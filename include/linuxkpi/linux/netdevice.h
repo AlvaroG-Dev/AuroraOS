@@ -41,6 +41,7 @@ struct nlattr;
 #define NETIF_F_HW_CSUM		(1ULL << 3)
 #define NETIF_F_IPV6_CSUM	(1ULL << 4)
 #define NETIF_F_HIGHDMA		(1ULL << 5)
+#define NETIF_F_VLAN_CHALLENGED (1ULL << 10)
 #define NETIF_F_HW_VLAN_CTAG_TX	(1ULL << 7)
 #define NETIF_F_HW_VLAN_CTAG_RX	(1ULL << 8)
 #define NETIF_F_HW_VLAN_CTAG_FILTER (1ULL << 9)
@@ -180,6 +181,7 @@ struct ifreq;
 struct wireless_dev;
 struct net_device {
 	char name[IFNAMSIZ];
+	unsigned long base_addr;
 	struct wireless_dev *ieee80211_ptr;
 	possible_net_t nd_net;
 	bool netns_immutable;
@@ -348,6 +350,7 @@ static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) { }
 #define netif_napi_set_irq_locked(napi, irq) netif_napi_set_irq(napi, irq)
 #define netif_napi_add_locked(dev, napi, poll) netif_napi_add(dev, napi, poll)
 #define napi_enable_locked(n) napi_enable(n)
+#define napi_disable_locked(n) napi_disable(n)
 static inline void netdev_lock(struct net_device *dev) { }
 static inline void netdev_unlock(struct net_device *dev) { }
 static inline unsigned int netif_get_num_default_rss_queues(void) { return 1; }
@@ -461,7 +464,7 @@ static inline bool dev_is_pci_dummy(void) { return false; }
 
 /* mensajes */
 const char *netdev_name(const struct net_device *dev);
-#define netdev_printk(lvl, dev, fmt, ...) dev_printk(lvl, &(dev)->dev, "%s: " fmt, (dev)->name, ##__VA_ARGS__)
+#define netdev_printk(lvl, ndev, fmt, ...) dev_printk(lvl, &(ndev)->dev, "%s: " fmt, (ndev)->name, ##__VA_ARGS__)
 #define netdev_emerg(dev, fmt, ...) printk(KERN_EMERG "%s: " fmt, (dev)->name, ##__VA_ARGS__)
 #define netdev_alert(dev, fmt, ...) printk(KERN_ALERT "%s: " fmt, (dev)->name, ##__VA_ARGS__)
 #define netdev_crit(dev, fmt, ...) printk(KERN_CRIT "%s: " fmt, (dev)->name, ##__VA_ARGS__)
@@ -518,6 +521,11 @@ struct net_device_path { int type; };
 enum net_device_path_type { DEV_PATH_ETHERNET = 0, DEV_PATH_VLAN, DEV_PATH_BRIDGE, DEV_PATH_PPPOE, DEV_PATH_DSA, DEV_PATH_MTK_WDMA };
 struct net_device_path_ctx { const struct net_device *dev; u8 daddr[6]; int num_vlans; };
 static inline void netif_addr_lock_bh(struct net_device *dev) { }
+static inline void netif_addr_lock(struct net_device *dev) { }
+static inline void netif_tx_lock(struct net_device *dev) { }
+static inline void netif_tx_unlock(struct net_device *dev) { }
+static inline void netif_addr_unlock(struct net_device *dev) { }
+static inline void netif_threaded_enable(struct net_device *dev) { }
 static inline void netif_addr_unlock_bh(struct net_device *dev) { }
 static inline void netif_receive_skb_list(struct list_head *head)
 { struct sk_buff *skb, *n; list_for_each_entry_safe(skb, n, head, list) { list_del(&skb->list); netif_receive_skb(skb); } }

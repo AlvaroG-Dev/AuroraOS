@@ -117,6 +117,8 @@ static inline void consume_skb(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void dev_kfree_skb(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void dev_kfree_skb_any(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void dev_consume_skb_any(struct sk_buff *skb) { kfree_skb(skb); }
+static inline void dev_consume_skb_irq(struct sk_buff *skb) { kfree_skb(skb); }
+void skb_copy_and_csum_dev(const struct sk_buff *skb, u8 *to);
 static inline void dev_kfree_skb_irq(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void napi_consume_skb(struct sk_buff *skb, int budget) { kfree_skb(skb); }
 static inline void kfree_skb_reason(struct sk_buff *skb, int reason) { kfree_skb(skb); }
@@ -211,6 +213,13 @@ static inline void skb_checksum_none_assert(const struct sk_buff *skb) { }
 static inline void skb_tx_timestamp(struct sk_buff *skb) { }
 static inline void skb_mark_not_on_list(struct sk_buff *skb) { skb->next = NULL; }
 static inline unsigned int skb_frag_size(const skb_frag_t *frag) { return frag->len; }
+static inline void skb_frag_size_set(skb_frag_t *frag, unsigned int size) { frag->len = size; }
+static inline void skb_frag_size_sub(skb_frag_t *frag, int delta) { frag->len -= delta; }
+static inline void skb_clear_hash(struct sk_buff *skb) { }
+static inline void skb_copy_hash(struct sk_buff *to, const struct sk_buff *from) { }
+static inline void __skb_frag_unref(skb_frag_t *frag, bool recycle) { }
+static inline void __vlan_hwaccel_clear_tag(struct sk_buff *skb) { skb->vlan_present = 0; skb->vlan_tci = 0; }
+static inline void __vlan_hwaccel_copy_tag(struct sk_buff *dst, const struct sk_buff *src) { dst->vlan_present = src->vlan_present; dst->vlan_tci = src->vlan_tci; }
 static inline void *skb_frag_address(const skb_frag_t *frag) { return page_address(frag->page) + frag->offset; }
 static inline struct page *skb_frag_page(const skb_frag_t *frag) { return frag->page; }
 static inline dma_addr_t skb_frag_dma_map(struct device *dev, const skb_frag_t *frag, size_t offset, size_t size, enum dma_data_direction dir)

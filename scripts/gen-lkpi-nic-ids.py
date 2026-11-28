@@ -13,6 +13,17 @@ DRIVERS = [
     ("lkpi_e1000", "drivers/net/ethernet/intel/e1000/e1000_main.c", "e1000_pci_tbl", ["drivers/net/ethernet/intel/e1000"]),
     ("lkpi_igb", "drivers/net/ethernet/intel/igb/igb_main.c", "igb_pci_tbl", ["drivers/net/ethernet/intel/igb"]),
     ("lkpi_tg3", "drivers/net/ethernet/broadcom/tg3.c", "tg3_pci_tbl", ["drivers/net/ethernet/broadcom"]),
+    ("lkpi_atl1c", "drivers/net/ethernet/atheros/atl1c/atl1c_main.c", "atl1c_pci_tbl", ["drivers/net/ethernet/atheros/atl1c"]),
+    ("lkpi_atl1e", "drivers/net/ethernet/atheros/atl1e/atl1e_main.c", "atl1e_pci_tbl", ["drivers/net/ethernet/atheros/atl1e"]),
+    ("lkpi_sky2", "drivers/net/ethernet/marvell/sky2.c", "sky2_id_table", ["drivers/net/ethernet/marvell"]),
+    ("lkpi_forcedeth", "drivers/net/ethernet/nvidia/forcedeth.c", "pci_tbl", ["drivers/net/ethernet/nvidia"]),
+    ("lkpi_mii,lkpi_8139too,lkpi_8139cp", "drivers/net/ethernet/realtek/8139too.c", "rtl8139_pci_tbl", ["drivers/net/ethernet/realtek"]),
+    ("lkpi_mii,lkpi_8139cp", "drivers/net/ethernet/realtek/8139cp.c", "cp_pci_tbl", ["drivers/net/ethernet/realtek"]),
+    ("lkpi_mii,lkpi_via_rhine", "drivers/net/ethernet/via/via-rhine.c", "rhine_pci_tbl", ["drivers/net/ethernet/via"]),
+    ("lkpi_via_velocity", "drivers/net/ethernet/via/via-velocity.c", "velocity_pci_id_table", ["drivers/net/ethernet/via"]),
+    ("lkpi_mii,lkpi_pcnet32", "drivers/net/ethernet/amd/pcnet32.c", "pcnet32_pci_tbl", ["drivers/net/ethernet/amd"]),
+    ("lkpi_mii,lkpi_e100", "drivers/net/ethernet/intel/e100.c", "e100_id_table", ["drivers/net/ethernet/intel"]),
+    ("lkpi_bnx2", "drivers/net/ethernet/broadcom/bnx2.c", "bnx2_pci_tbl", ["drivers/net/ethernet/broadcom"]),
     ("lkpi_alx", "drivers/net/ethernet/atheros/alx/main.c", "alx_pci_tbl", ["drivers/net/ethernet/atheros/alx"]),
 ]
 # Atendidos por un .aur nativo: el .aur manda salvo que aur.skip lo omita (entonces, Linux).
@@ -47,6 +58,8 @@ for mod, f, tbl, dirs in DRIVERS:
     if not m: sys.exit("no encuentro " + tbl)
     body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
     for e in re.finditer(r"INTEL_E1000_ETHERNET_DEVICE\(\s*(0x[0-9a-fA-F]+)\s*\)", body):
+        out.append((0x8086, int(e.group(1), 16), mod))
+    for e in re.finditer(r"INTEL_8255X_ETHERNET_DEVICE\(\s*(0x[0-9a-fA-F]+)\s*,", body):
         out.append((0x8086, int(e.group(1), 16), mod))
     for e in re.finditer(r"\{([^{}]*)\}", body):
         raw = e.group(1).strip()

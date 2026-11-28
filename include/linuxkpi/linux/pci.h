@@ -124,6 +124,7 @@ struct lkpi_pci_irqs;			/* vectores de la capa (pci/msi.c) */
 
 struct pci_dev {
 	unsigned int dev_flags;
+	unsigned int d3hot_delay;	/* ms tras D3hot->D0 (la capa no lo usa) */
 	struct list_head bus_list;
 	struct pci_bus *bus;
 	struct pci_bus *subordinate;
@@ -536,6 +537,13 @@ static inline void __iomem *pci_map_rom(struct pci_dev *pdev, size_t *size) { re
 static inline void pci_unmap_rom(struct pci_dev *pdev, void __iomem *rom) {}
 static inline int pci_assign_resource(struct pci_dev *dev, int i) { return -ENOSYS; }
 static inline bool pci_pme_capable(struct pci_dev *dev, int state) { return false; }
+static inline int pci_read_vpd_any(struct pci_dev *dev, loff_t pos, size_t count, void *buf) { return -ENODEV; }
+static inline int pci_write_vpd_any(struct pci_dev *dev, loff_t pos, size_t count, const void *buf) { return -ENODEV; }
+#ifndef PCI_STATUS_ERROR_BITS
+#define PCI_STATUS_ERROR_BITS (PCI_STATUS_DETECTED_PARITY | PCI_STATUS_SIG_SYSTEM_ERROR | PCI_STATUS_REC_MASTER_ABORT | PCI_STATUS_REC_TARGET_ABORT | PCI_STATUS_SIG_TARGET_ABORT | PCI_STATUS_PARITY)
+#endif
+static inline int pci_pme_active(struct pci_dev *dev, bool enable) { return 0; }
+static inline pci_power_t pci_choose_state(struct pci_dev *dev, pm_message_t state) { return PCI_D3hot; }
 static inline void pci_lock_rescan_remove(void) { }
 static inline void pci_unlock_rescan_remove(void) { }
 static inline struct pci_bus *pci_rescan_bus(struct pci_bus *bus) { return bus; }

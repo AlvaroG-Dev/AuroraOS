@@ -1281,3 +1281,27 @@ EXPORT_SYMBOL(kfree_skb_list);
 
 void skb_complete_wifi_ack(struct sk_buff *skb, bool acked) { kfree_skb(skb); }
 EXPORT_SYMBOL(skb_complete_wifi_ack);
+
+/* Copia lineal del skb a `to` (Aurora no genera CHECKSUM_PARTIAL, pero un driver
+ * puede pedir la copia con checksum, p. ej. 8139too con buferes de TX alineados). */
+void skb_copy_and_csum_dev(const struct sk_buff *skb, u8 *to)
+{
+	skb_copy_bits(skb, 0, to, skb->len);
+	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+		unsigned int start = skb_checksum_start_offset(skb);
+		u8 *p = to + start;
+		unsigned int i, len = skb->len - start;
+		u32 sum = 0;
+
+		for (i = 0; i + 1 < len; i += 2)
+			sum += (p[i] << 8) | p[i + 1];
+		if (len & 1)
+			sum += p[len - 1] << 8;
+		while (sum >> 16)
+			sum = (sum & 0xffff) + (sum >> 16);
+		sum = ~sum & 0xffff;
+		p[skb->csum_offset] = sum >> 8;
+		p[skb->csum_offset + 1] = sum;
+	}
+}
+EXPORT_SYMBOL(skb_copy_and_csum_dev);
