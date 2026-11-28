@@ -1233,69 +1233,66 @@ static void ud_free(struct lkpi_usbdev *ud)
 	kfree(ud);
 }
 
-/* Como usb_choose_configuration: la primera configuracion que no empiece por RNDIS
- * (Wireless Controller 0xe0/1/3, o 0xef/4/1); si todas lo hacen, la primera. */
-static int pick_config(struct lkpi_usbdev *ud, int nconf, int *out_value)
+/* RNDIS: usb_choose_configuration salta una configuracion que empiece por RNDIS
+ * (CDC-ACM vendor 2/2/0xff, Wireless Controller 0xe0/1/3, 0xef/4/1) si hay otra. */
+static bool cfg_is_rndis(const unsigned char *raw, int len)
 {
-	unsigned char *first = NULL, *chosen = NULL;
-	int first_len = 0, chosen_len = 0, i, rc;
+	int pos;
 
-	for (i = 0; i < nconf && !chosen; i++) {
-		unsigned char hdr[9], *raw;
-		bool rndis = false;
-		int total, pos;
+	for (pos = raw[0]; pos + 9 <= len && raw[pos] >= 2; pos += raw[pos])
+		if (raw[pos + 1] == USB_DT_INTERFACE)
+			return (raw[pos + 5] == USB_CLASS_COMM && raw[pos + 6] == 2 && raw[pos + 7] == 0xff) ||
+			       (raw[pos + 5] == USB_CLASS_WIRELESS_CONTROLLER && raw[pos + 6] == 1 &&
+				raw[pos + 7] == 3) ||
+			       (raw[pos + 5] == USB_CLASS_MISC && raw[pos + 6] == 4 && raw[pos + 7] == 1);
+	return false;
+}
 
-		rc = usb_control_msg(&ud->udev, 0, USB_REQ_GET_DESCRIPTOR, USB_DIR_IN,
-				     (USB_DT_CONFIG << 8) + i, 0, hdr, 9, 1000);
-		if (rc < 9) {
-			rc = rc < 0 ? rc : -EIO;
-			goto out;
-		}
-		total = hdr[2] | (hdr[3] << 8);
-		raw = kmalloc(total, GFP_KERNEL);
-		if (!raw) {
-			rc = -ENOMEM;
-			goto out;
-		}
-		rc = usb_control_msg(&ud->udev, 0, USB_REQ_GET_DESCRIPTOR, USB_DIR_IN,
-				     (USB_DT_CONFIG << 8) + i, 0, raw, total, 1000);
-		if (rc < 9) {
-			kfree(raw);
-			rc = rc < 0 ? rc : -EIO;
-			goto out;
-		}
-		for (pos = raw[0]; pos + 9 <= rc && raw[pos] >= 2; pos += raw[pos])
-			if (raw[pos + 1] == USB_DT_INTERFACE) {
-				rndis = (raw[pos + 5] == USB_CLASS_COMM && raw[pos + 6] == 2 && raw[pos + 7] == 0xff) ||
-					(raw[pos + 5] == USB_CLASS_WIRELESS_CONTROLLER && raw[pos + 6] == 1 &&
-					 raw[pos + 7] == 3) ||
-					(raw[pos + 5] == USB_CLASS_MISC && raw[pos + 6] == 4 && raw[pos + 7] == 1);
-				break;
-			}
-		if (!first) {
-			first = raw;
-			first_len = rc;
-			if (!rndis)
-				chosen = raw, chosen_len = rc;
-		} else if (!rndis) {
-			chosen = raw;
-			chosen_len = rc;
-		} else {
-			kfree(raw);
-		}
+static int fetch_cfg(struct lkpi_usbdev *ud, int i, unsigned char **out)
+{
+	unsigned char hdr[9], *raw;
+	int total, rc;
+
+	rc = usb_control_msg(&ud->udev, 0, USB_REQ_GET_DESCRIPTOR, USB_DIR_IN, (USB_DT_CONFIG << 8) + i,
+			     0, hdr, 9, 1000);
+	if (rc < 9)
+		return rc < 0 ? rc : -EIO;
+	total = hdr[2] | (hdr[3] << 8);
+	raw = kmalloc(total, GFP_KERNEL);
+	if (!raw)
+		return -ENOMEM;
+	rc = usb_control_msg(&ud->udev, 0, USB_REQ_GET_DESCRIPTOR, USB_DIR_IN, (USB_DT_CONFIG << 8) + i,
+			     0, raw, total, 1000);
+	if (rc < 9) {
+		kfree(raw);
+		return rc < 0 ? rc : -EIO;
 	}
-	if (!chosen) {
-		chosen = first;
-		chosen_len = first_len;
-	} else if (first && first != chosen) {
-		kfree(first);
-	}
-	ud->rawcfg = chosen;
-	*out_value = chosen[5];
-	return chosen_len;
-out:
-	kfree(first);
+	*out = raw;
 	return rc;
+}
+
+/* libera la configuracion montada para poder probar otra */
+static void cfg_reset(struct lkpi_usbdev *ud)
+{
+	int i;
+
+	ep_stop_all(ud);
+	ud->gone = false;
+	for (i = 0; i < USB_MAXINTERFACES; i++) {
+		kfree(ud->intfs[i]);
+		ud->intfs[i] = NULL;
+	}
+	kfree(ud->alts_blk);
+	kfree(ud->ep_blk);
+	kfree(ud->rawcfg);
+	ud->alts_blk = NULL;
+	ud->ep_blk = NULL;
+	ud->rawcfg = NULL;
+	memset(&ud->cfg, 0, sizeof(ud->cfg));
+	memset(ud->udev.ep_in, 0, sizeof(ud->udev.ep_in));
+	memset(ud->udev.ep_out, 0, sizeof(ud->udev.ep_out));
+	ud->udev.config = ud->udev.actconfig = NULL;
+	ud->bound = NULL;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1323,7 +1320,10 @@ static int do_probe(struct lkpi_drv *ld, void *h, int idx)
 	struct lkpi_usb_info info;
 	struct usb_device *udev;
 	u8 dd[18];
-	int rc, nconf, cfgval = 0, i;
+	int rc, nconf, cfgval = 0, i, c, norder;
+	int order[8], rlens[8] = { 0 };
+	unsigned char *raws[8] = { NULL };
+	const struct usb_device_id *id;
 	bool ok = false;
 	struct lkpi_bind *b;
 
@@ -1364,57 +1364,90 @@ static int do_probe(struct lkpi_drv *ld, void *h, int idx)
 	nconf = udev->descriptor.bNumConfigurations;
 	if (nconf < 1)
 		nconf = 1;
-	rc = pick_config(ud, nconf, &cfgval);
-	if (rc < 0)
-		goto fail;
-	rc = build_config(ud, ud->rawcfg, rc);
-	if (rc)
-		goto fail;
-	udev->config = &ud->cfg;
-	udev->actconfig = &ud->cfg;
-	/* la configuracion activa del kernel puede ser otra */
-	rc = lkpi_usb_ctrl(h, 0, USB_REQ_SET_CONFIGURATION, cfgval, 0, NULL, 0, 3000);
-	if (rc < 0)
-		pr_warn("usb: SET_CONFIGURATION(%d): %d\n", cfgval, rc);
-	lkpi_usb_ep_forget(h);
-
-	for (i = 0; i < ud->cfg.desc.bNumInterfaces; i++) {
-		struct usb_interface *it = ud->intfs[i];
-		int a;
-
-		it->dev.parent = &udev->dev;
-		it->usb_dev = &udev->dev;
-		device_initialize(&it->dev);
-		dev_set_name(&it->dev, "%d-%u:%u.%u", 1, info.addr, cfgval,
-			     it->altsetting[0].desc.bInterfaceNumber);
-		it->dev.parent = &udev->dev;
-		for (a = 0; a < it->num_altsetting; a++)
-			if (it->altsetting[a].desc.bAlternateSetting == 0)
-				set_active_endpoints(udev, &it->altsetting[a]);
-		it->condition = USB_INTERFACE_UNBOUND;
+	if (nconf > 8)
+		nconf = 8;
+	for (i = 0; i < nconf; i++) {
+		rc = fetch_cfg(ud, i, &raws[i]);
+		if (rc < 0)
+			goto fail;
+		rlens[i] = rc;
 	}
-	for (i = 0; i < ud->cfg.desc.bNumInterfaces && !ok; i++) {
-		struct usb_interface *it = ud->intfs[i];
-		const struct usb_device_id *id;
+	/* candidatas: la que elegiria Linux primero, luego las demas */
+	for (i = 0; i < nconf; i++)
+		if (!cfg_is_rndis(raws[i], rlens[i]))
+			break;
+	order[0] = i < nconf ? i : 0;
+	for (i = 0, norder = 1; i < nconf; i++)
+		if (i != order[0])
+			order[norder++] = i;
 
-		if (it->condition == USB_INTERFACE_BOUND)
+	for (c = 0; c < norder && !ok; c++) {
+		int k = order[c], a;
+		bool any = false;
+
+		ud->rawcfg = raws[k];
+		raws[k] = NULL;
+		cfgval = ud->rawcfg[5];
+		rc = build_config(ud, ud->rawcfg, rlens[k]);
+		if (rc) {
+			cfg_reset(ud);
 			continue;
-		for (id = drv->id_table; id && !id_is_end(id); id++) {
-			if (!usb_match_device(udev, id) || !match_intf(it, id, &udev->descriptor))
-				continue;
-			it->dev.driver = &drv->driver;
-			lkpi_netdev_probe_begin(&it->dev);
-			rc = drv->probe(it, id);
-			lkpi_netdev_probe_end(&it->dev);
-			if (!rc) {
-				it->condition = USB_INTERFACE_BOUND;
-				ud->bound = it;
-				ok = true;
-				break;
-			}
-			it->dev.driver = NULL;
-			dev_dbg(&it->dev, "probe: %d\n", rc);
 		}
+		udev->config = &ud->cfg;
+		udev->actconfig = &ud->cfg;
+		for (i = 0; i < ud->cfg.desc.bNumInterfaces; i++) {
+			struct usb_interface *it = ud->intfs[i];
+
+			it->dev.parent = &udev->dev;
+			it->usb_dev = &udev->dev;
+			device_initialize(&it->dev);
+			dev_set_name(&it->dev, "%d-%u:%u.%u", 1, info.addr, cfgval,
+				     it->altsetting[0].desc.bInterfaceNumber);
+			it->dev.parent = &udev->dev;
+			for (a = 0; a < it->num_altsetting; a++)
+				if (it->altsetting[a].desc.bAlternateSetting == 0)
+					set_active_endpoints(udev, &it->altsetting[a]);
+			it->condition = USB_INTERFACE_UNBOUND;
+			for (id = drv->id_table; id && !id_is_end(id); id++)
+				if (usb_match_device(udev, id) && match_intf(it, id, &udev->descriptor))
+					any = true;
+		}
+		if (!any) {
+			cfg_reset(ud);
+			continue;
+		}
+		/* la configuracion activa del kernel puede ser otra */
+		rc = lkpi_usb_ctrl(h, 0, USB_REQ_SET_CONFIGURATION, cfgval, 0, NULL, 0, 3000);
+		if (rc < 0)
+			pr_warn("usb: SET_CONFIGURATION(%d): %d\n", cfgval, rc);
+		lkpi_usb_ep_forget(h);
+		for (i = 0; i < ud->cfg.desc.bNumInterfaces && !ok; i++) {
+			struct usb_interface *it = ud->intfs[i];
+
+			if (it->condition == USB_INTERFACE_BOUND)
+				continue;
+			for (id = drv->id_table; id && !id_is_end(id); id++) {
+				if (!usb_match_device(udev, id) || !match_intf(it, id, &udev->descriptor))
+					continue;
+				it->dev.driver = &drv->driver;
+				lkpi_netdev_probe_begin(&it->dev);
+				rc = drv->probe(it, id);
+				lkpi_netdev_probe_end(&it->dev);
+				if (!rc) {
+					it->condition = USB_INTERFACE_BOUND;
+					ud->bound = it;
+					ok = true;
+					break;
+				}
+				it->dev.driver = NULL;
+			}
+		}
+		if (!ok)
+			cfg_reset(ud);
+	}
+	for (i = 0; i < 8; i++) {
+		kfree(raws[i]);
+		raws[i] = NULL;
 	}
 	if (!ok) {
 		rc = -ENODEV;
@@ -1432,6 +1465,8 @@ static int do_probe(struct lkpi_drv *ld, void *h, int idx)
 	spin_unlock(&lkpi_binds_lock);
 	return 0;
 fail:
+	for (i = 0; i < 8; i++)
+		kfree(raws[i]);
 	ud_free(ud);
 	return rc;
 }
@@ -1856,6 +1891,90 @@ next_desc:
 }
 
 EXPORT_SYMBOL(cdc_parse_cdc_header);
+
+
+/* ---- busqueda de endpoints comunes (drivers/usb/core/usb.c) ---- */
+int usb_find_common_endpoints(struct usb_host_interface *alt, struct usb_endpoint_descriptor **bulk_in,
+			      struct usb_endpoint_descriptor **bulk_out,
+			      struct usb_endpoint_descriptor **int_in,
+			      struct usb_endpoint_descriptor **int_out)
+{
+	struct usb_endpoint_descriptor *epd;
+	int i;
+
+	if (bulk_in)
+		*bulk_in = NULL;
+	if (bulk_out)
+		*bulk_out = NULL;
+	if (int_in)
+		*int_in = NULL;
+	if (int_out)
+		*int_out = NULL;
+	for (i = 0; i < alt->desc.bNumEndpoints; ++i) {
+		epd = &alt->endpoint[i].desc;
+		if (bulk_in && !*bulk_in && usb_endpoint_is_bulk_in(epd))
+			*bulk_in = epd;
+		else if (bulk_out && !*bulk_out && usb_endpoint_is_bulk_out(epd))
+			*bulk_out = epd;
+		else if (int_in && !*int_in && usb_endpoint_is_int_in(epd))
+			*int_in = epd;
+		else if (int_out && !*int_out && usb_endpoint_is_int_out(epd))
+			*int_out = epd;
+		if ((!bulk_in || *bulk_in) && (!bulk_out || *bulk_out) && (!int_in || *int_in) &&
+		    (!int_out || *int_out))
+			return 0;
+	}
+	return -ENXIO;
+}
+EXPORT_SYMBOL(usb_find_common_endpoints);
+
+int usb_find_common_endpoints_reverse(struct usb_host_interface *alt,
+				      struct usb_endpoint_descriptor **bulk_in,
+				      struct usb_endpoint_descriptor **bulk_out,
+				      struct usb_endpoint_descriptor **int_in,
+				      struct usb_endpoint_descriptor **int_out)
+{
+	struct usb_endpoint_descriptor *epd;
+	int i;
+
+	if (bulk_in)
+		*bulk_in = NULL;
+	if (bulk_out)
+		*bulk_out = NULL;
+	if (int_in)
+		*int_in = NULL;
+	if (int_out)
+		*int_out = NULL;
+	for (i = alt->desc.bNumEndpoints - 1; i >= 0; --i) {
+		epd = &alt->endpoint[i].desc;
+		if (bulk_in && !*bulk_in && usb_endpoint_is_bulk_in(epd))
+			*bulk_in = epd;
+		else if (bulk_out && !*bulk_out && usb_endpoint_is_bulk_out(epd))
+			*bulk_out = epd;
+		else if (int_in && !*int_in && usb_endpoint_is_int_in(epd))
+			*int_in = epd;
+		else if (int_out && !*int_out && usb_endpoint_is_int_out(epd))
+			*int_out = epd;
+		if ((!bulk_in || *bulk_in) && (!bulk_out || *bulk_out) && (!int_in || *int_in) &&
+		    (!int_out || *int_out))
+			return 0;
+	}
+	return -ENXIO;
+}
+EXPORT_SYMBOL(usb_find_common_endpoints_reverse);
+
+/* drivers de dispositivo (selectores de configuracion de r8152...): sin efecto */
+int usb_register_device_driver(struct usb_device_driver *new_udriver, struct module *owner)
+{
+	return 0;
+}
+EXPORT_SYMBOL(usb_register_device_driver);
+void usb_deregister_device_driver(struct usb_device_driver *udriver) { }
+EXPORT_SYMBOL(usb_deregister_device_driver);
+void usb_enable_lpm(struct usb_device *udev) { }
+EXPORT_SYMBOL(usb_enable_lpm);
+int usb_disable_lpm(struct usb_device *udev) { return 0; }
+EXPORT_SYMBOL(usb_disable_lpm);
 
 static int __init lkpi_usbcore_init(void)
 {

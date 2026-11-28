@@ -24,6 +24,7 @@
 #include "string.h"
 
 #include "lkpi_nic_ids.h" // PCI ID de NIC -> modulo (scripts/gen-lkpi-nic-ids.py)
+#include "lkpi_usb_ids.h" // USB vendor:product -> modulos (scripts/gen-lkpi-usb-ids.py)
 
 #define LKPI_BOOT_DIR "/lib/modules/linuxkpi/"
 
@@ -215,7 +216,13 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
         }
       }
     }
-    if (!nic)
+    const char *mods = NULL;
+    for (unsigned k = 0; k < sizeof(lkpi_usb_ids) / sizeof(lkpi_usb_ids[0]); k++)
+      if (lkpi_usb_ids[k].vendor == u->vendor_id && lkpi_usb_ids[k].product == u->product_id) {
+        mods = lkpi_usb_ids[k].module;
+        break;
+      }
+    if (!nic && !mods)
       continue;
     LOG_INFO("[LKPI] NIC USB %04x:%04x: driver de Linux (usbnet)", u->vendor_id,
              u->product_id);
@@ -224,13 +231,16 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
       snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
       snprintf(list, cap, "%s", tmp);
     }
-    list_add_module(list, cap, "lkpi_mii");
-    list_add_module(list, cap, "lkpi_usbcore");
-    list_add_module(list, cap, "lkpi_usbnet");
-    list_add_module(list, cap, "lkpi_cdc_ether");
-    list_add_module(list, cap, "lkpi_rndis_host");
+    if (mods)
+      list_add_module(list, cap, mods);
+    if (nic) {
+      list_add_module(list, cap, "lkpi_mii");
+      list_add_module(list, cap, "lkpi_usbcore");
+      list_add_module(list, cap, "lkpi_usbnet");
+      list_add_module(list, cap, "lkpi_cdc_ether");
+      list_add_module(list, cap, "lkpi_rndis_host");
+    }
     found++;
-    break;
   }
   return found;
 }

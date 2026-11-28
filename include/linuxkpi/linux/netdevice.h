@@ -66,6 +66,8 @@ struct nlattr;
 #define NETIF_F_GSO_UDP_TUNNEL	(1ULL << 25)
 #define NETIF_F_HW_TC		(1ULL << 26)
 #define NETIF_F_GSO_SOFTWARE (NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_GSO_UDP_L4)
+#define NETIF_F_FRAGLIST	(1ULL << 28)
+#define NETIF_F_GSO_MASK	(NETIF_F_GSO_GRE | NETIF_F_GSO_GRE_CSUM | NETIF_F_GSO_IPXIP4 | NETIF_F_GSO_IPXIP6 | NETIF_F_GSO_UDP_TUNNEL | NETIF_F_GSO_UDP_TUNNEL_CSUM | NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_GSO_UDP_L4)
 #define NETIF_F_GSO_GRE		(1ULL << 40)
 #define NETIF_F_GSO_GRE_CSUM	(1ULL << 41)
 #define NETIF_F_GSO_IPXIP4	(1ULL << 42)
@@ -83,6 +85,7 @@ struct nlattr;
 #define NET_NAME_ENUM 1
 #define NET_ADDR_PERM 0
 #define NET_ADDR_RANDOM 1
+#define NET_ADDR_STOLEN 2
 #define NETDEV_ALIGN 32
 #define MAX_ADDR_LEN 32
 #define IFNAMSIZ 16
@@ -552,4 +555,11 @@ static inline struct sk_buff *napi_get_frags(struct napi_struct *napi) { return 
 static inline gro_result_t napi_gro_frags(struct napi_struct *napi) { return GRO_DROP; }
 static inline void napi_free_frags(struct napi_struct *napi) { }
 #define netdev_WARN_ONCE(dev, fmt, ...) WARN_ONCE(1, fmt, ##__VA_ARGS__)
+
+static inline int dev_set_mac_address(struct net_device *dev, void *sa, void *extack)
+{
+	if (!dev->netdev_ops || !dev->netdev_ops->ndo_set_mac_address)
+		return -EOPNOTSUPP;
+	return dev->netdev_ops->ndo_set_mac_address(dev, sa);
+}
 #endif

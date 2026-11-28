@@ -95,6 +95,10 @@ static inline acpi_status acpi_get_handle(acpi_handle parent, const char *pathna
 {
 	return AE_NOT_FOUND;
 }
+static inline acpi_status acpi_evaluate_object(acpi_handle handle, const char *pathname, void *args, struct acpi_buffer *ret)
+{
+	return AE_NOT_FOUND;
+}
 static inline acpi_status acpi_get_name(acpi_handle handle, u32 name_type, struct acpi_buffer *buffer)
 {
 	return AE_NOT_FOUND;

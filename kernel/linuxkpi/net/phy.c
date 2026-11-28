@@ -886,3 +886,9 @@ int __mdiobus_modify(struct mii_bus *bus, int addr, u32 regnum, u16 mask, u16 se
 	return ret < 0 ? ret : 0;
 }
 EXPORT_SYMBOL(__mdiobus_modify);
+
+bool phy_check_valid(int speed, int duplex, unsigned long *features)
+{
+	return true;
+}
+EXPORT_SYMBOL(phy_check_valid);
