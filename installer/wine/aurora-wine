@@ -46,6 +46,12 @@ wine_sw() {
     export __GLX_VENDOR_LIBRARY_NAME=mesa
     export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
     export LIBGL_ALWAYS_SOFTWARE=1
+    # Con una GPU con driver de Mesa (i915 en el Portege, 2026-11-28) win32u
+    # abre el dispositivo EGL de esa GPU; con LIBGL_ALWAYS_SOFTWARE=1 Mesa lo
+    # rechaza ("Not allowed to force software rendering...") y cae en
+    # drisw_init_screen (libgallium+0xf9c2f, NULL): wineboot no crea el prefijo.
+    # kms_swrast abre ese dispositivo por software, como con NVIDIA o bochs.
+    export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
 }
 [ "${AURORA_WINE_GPU:-$gpu_def}" = 0 ] && wine_sw
 # Registro: errores de Wine en /data/aurora-wine.log, o en /tmp si /data no
