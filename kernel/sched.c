@@ -985,14 +985,19 @@ task_t *sched_create_forked_user_task_ex(registers_t *regs, uint64_t cr3,
 
   task_init_common(task, sp, cr3);
   task->stack = (uint64_t *)kstack;
-  // El hijo hereda XMM/MXCSR/x87 del padre (los carga task_switch/jump_to
-  // desde fpu_state al primer cambio de contexto).
-  {
-    void *parent = fpu_regs_area(regs);
-    if (parent)
-      memcpy((void *)task->fpu_state, parent, 512);
-  }
+  // La herencia de XMM/MXCSR/x87 la hace sched_inherit_fpu() con el registers_t
+  // ORIGINAL de la entrada al kernel: `regs` puede ser una copia local (fork),
+  // y el area FPU se localiza por el slot justo debajo del frame real.
   return task;
+}
+
+// El hijo hereda XMM/MXCSR/x87 del padre (los carga task_switch/jump_to desde
+// fpu_state al primer cambio de contexto). `entry_regs` debe ser el frame que
+// dejo la entrada al kernel (syscall/ISR), no una copia.
+void sched_inherit_fpu(task_t *child, const registers_t *entry_regs) {
+  void *parent = fpu_regs_area(entry_regs);
+  if (child && parent)
+    memcpy((void *)child->fpu_state, parent, 512);
 }
 
 task_t *sched_create_forked_user_task(registers_t *regs, uint64_t cr3) {

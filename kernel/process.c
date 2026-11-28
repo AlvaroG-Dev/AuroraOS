@@ -2202,6 +2202,8 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   if (child_rsp)
     fork_regs.rsp = child_rsp;
   task_t *child_task = sched_create_forked_user_task(&fork_regs, child_pml4_phys);
+  if (child_task)
+    sched_inherit_fpu(child_task, regs); // regs original, no la copia local
   if (!child_task) {
     LOG_ERR("[FORK] sched_create_forked_user_task falló");
     paging_free_user_space(child_pml4_phys);
@@ -2390,6 +2392,8 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
 
   task_t *child_task =
       sched_create_forked_user_task_ex(regs, parent->pml4_phys, stack);
+  if (child_task)
+    sched_inherit_fpu(child_task, regs);
   if (!child_task) {
     LOG_ERR("[CLONE] sched_create_forked_user_task_ex falló");
     return NULL;

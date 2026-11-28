@@ -140,6 +140,7 @@ void sched_stop_task(task_t *t);
 void sched_cont_task(task_t *t);
 
 task_t *sched_create_forked_user_task(registers_t *parent_regs, uint64_t cr3);
+void sched_inherit_fpu(task_t *child, const registers_t *entry_regs);
 
 void sched_set_blocked_deadline(task_t *t, uint64_t deadline);
 
