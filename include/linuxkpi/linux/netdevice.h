@@ -120,6 +120,8 @@ struct nlattr;
 #define netif_msg_timer(p) ((p)->msg_enable & NETIF_MSG_TIMER)
 
 enum netdev_tx { NETDEV_TX_OK = 0x00, NETDEV_TX_BUSY = 0x10 };
+#define NET_RX_SUCCESS 0
+#define NET_RX_DROP 1
 typedef enum netdev_tx netdev_tx_t;
 #define NETDEV_TX_LOCKED 0x20
 
@@ -483,6 +485,7 @@ const char *netdev_name(const struct net_device *dev);
 #define netif_dbg(priv, type, dev, fmt, ...) do { } while (0)
 #define netif_level(l, priv, type, dev, fmt, ...) do { } while (0)
 
+static inline void dev_get_tstats64(struct net_device *dev, struct rtnl_link_stats64 *s) { memset(s, 0, sizeof(*s)); }
 static inline struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev, struct rtnl_link_stats64 *storage)
 {
 	if (dev->netdev_ops->ndo_get_stats64) { memset(storage, 0, sizeof(*storage)); dev->netdev_ops->ndo_get_stats64(dev, storage); }

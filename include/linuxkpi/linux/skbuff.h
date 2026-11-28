@@ -211,6 +211,7 @@ static inline bool skb_is_gso(const struct sk_buff *skb) { return skb_shinfo(skb
 static inline bool skb_is_gso_v6(const struct sk_buff *skb) { return skb_shinfo(skb)->gso_type & SKB_GSO_TCPV6; }
 static inline void skb_checksum_none_assert(const struct sk_buff *skb) { }
 static inline void skb_tx_timestamp(struct sk_buff *skb) { }
+static inline bool skb_defer_rx_timestamp(struct sk_buff *skb) { return false; }
 static inline void skb_mark_not_on_list(struct sk_buff *skb) { skb->next = NULL; }
 static inline unsigned int skb_frag_size(const skb_frag_t *frag) { return frag->len; }
 static inline void skb_frag_size_set(skb_frag_t *frag, unsigned int size) { frag->len = size; }
@@ -286,6 +287,7 @@ void *netdev_alloc_frag(unsigned int fragsz);
 #define slab_build_skb(data) build_skb(data, 0)
 void skb_free_frag(void *addr);
 static inline void skb_metadata_set(struct sk_buff *skb, u8 meta_len) { }
+static inline void *__skb_push(struct sk_buff *skb, unsigned int len) { skb->data -= len; skb->len += len; return skb->data; }
 static inline void *__skb_pull(struct sk_buff *skb, unsigned int len) { skb->len -= len; return skb->data += len; }
 static inline void dummy_skb_end(void) { }
 

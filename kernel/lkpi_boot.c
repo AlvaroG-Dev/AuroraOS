@@ -19,6 +19,7 @@
 #include "klog.h"
 #include "aur_bus.h"
 #include "pci.h"
+#include "usb/usb_core.h"
 #include "kur_loader.h"
 #include "string.h"
 
@@ -187,6 +188,53 @@ static int lkpi_autodetect_nics(char *list, size_t cap) {
   return found;
 }
 
+// NIC USB conocidas: CDC Ethernet (clase 2/6), RNDIS (2/2/0xff, 0xe0/1/3, 0xef/4/1). Los
+// modulos de chips concretos (ax88179, r8152...) se anaden aqui por vendor:product.
+static int lkpi_autodetect_usb(char *list, size_t cap) {
+  char v[16];
+  if ((cmdline_get("net.auto", v, sizeof(v)) && !strcmp(v, "off")) ||
+      (cmdline_get("lkpi.auto", v, sizeof(v)) && !strcmp(v, "off")))
+    return 0;
+  int found = 0;
+  for (struct device *d = usb_bus.devices; d; d = d->next) {
+    const usb_device_t *u = (const usb_device_t *)d->priv;
+    if (!u || d->driver)
+      continue;
+    int nic = 0;
+    for (int c = 0; c < 8 && !nic; c++) {
+      if (!u->configs[c])
+        continue;
+      for (int i = 0; i < u->configs[c]->num_interface_structs; i++) {
+        const usb_interface_t *it = &u->configs[c]->interfaces[i];
+        if ((it->class == 0x02 && (it->subclass == 0x06 || it->subclass == 0x0d ||
+                                    (it->subclass == 0x02 && it->protocol == 0xff))) ||
+            (it->class == 0xe0 && it->subclass == 1 && it->protocol == 3) ||
+            (it->class == 0xef && it->subclass == 4 && it->protocol == 1)) {
+          nic = 1;
+          break;
+        }
+      }
+    }
+    if (!nic)
+      continue;
+    LOG_INFO("[LKPI] NIC USB %04x:%04x: driver de Linux (usbnet)", u->vendor_id,
+             u->product_id);
+    if (!list_has_module(list, "linuxkpi")) {
+      char tmp[320];
+      snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
+      snprintf(list, cap, "%s", tmp);
+    }
+    list_add_module(list, cap, "lkpi_mii");
+    list_add_module(list, cap, "lkpi_usbcore");
+    list_add_module(list, cap, "lkpi_usbnet");
+    list_add_module(list, cap, "lkpi_cdc_ether");
+    list_add_module(list, cap, "lkpi_rndis_host");
+    found++;
+    break;
+  }
+  return found;
+}
+
 static int boot_loaded;
 
 int lkpi_boot_loaded(void) { return boot_loaded; }
@@ -204,6 +252,7 @@ int lkpi_boot_load(void) {
       lkpi_fix_mismatch(list, sizeof(list));
   }
   lkpi_autodetect_nics(list, sizeof(list));
+  lkpi_autodetect_usb(list, sizeof(list));
   if (!list[0])
     return 0;
 

@@ -898,6 +898,8 @@ static void lkpi_netdev_auto_open(struct net_device *dev)
 		pr_err("%s: no abre (%d)\n", dev->name, ret);
 }
 
+void lkpi_netdev_probe_end(struct device *parent);
+EXPORT_SYMBOL(lkpi_netdev_probe_begin);
 void lkpi_netdev_probe_end(struct device *parent)
 {
 	struct net_device *dev, *next, *todo = NULL, **pp;
@@ -943,6 +945,8 @@ void lkpi_netdev_probe_end(struct device *parent)
 		}
 	}
 }
+
+EXPORT_SYMBOL(lkpi_netdev_probe_end);
 
 int register_netdev(struct net_device *dev)
 {

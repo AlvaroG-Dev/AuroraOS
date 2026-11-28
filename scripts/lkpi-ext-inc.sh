@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net21"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net23"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -86,5 +86,12 @@ for f in "$ABS"/include/linux/ieee80211-*.h; do [ -e "$f" ] && ln -sf "$f" "$OUT
 ln -sf "$ABS/include/net/mac80211.h" "$OUT/kreal/mac80211.h"
 for h in dropreason.h dropreason-core.h codel.h codel_impl.h fq.h fq_impl.h netlink.h cfg80211.h regulatory.h ieee80211_radiotap.h cfg80211-wext.h iw_handler.h; do
 	[ -e "include/linuxkpi/net/$h" ] || { [ -e "$ABS/include/net/$h" ] && ln -sf "$ABS/include/net/$h" "$OUT/net/$h"; }
+done
+# USB (Plan_Red.md N8): usb.h, usb/*.h y la UAPI de ch9/cdc del arbol tal cual.
+ln -sfn "$ABS/include/uapi/linux/usb" "$OUT/uapi/linux/usb"
+[ -e "include/linuxkpi/linux/usb.h" ] || ln -sf "$ABS/include/linux/usb.h" "$OUT/linux/usb.h"
+[ -e "include/linuxkpi/linux/usb" ] || ln -sfn "$ABS/include/linux/usb" "$OUT/linux/usb"
+for h in rndis.h crc16.h; do
+	[ -e "include/linuxkpi/linux/$h" ] || { [ -e "$ABS/include/linux/$h" ] && ln -sf "$ABS/include/linux/$h" "$OUT/linux/$h"; }
 done
 echo "$WANT" > "$STAMP"

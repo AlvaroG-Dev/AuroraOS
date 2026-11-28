@@ -85,6 +85,7 @@ static inline void __lkpi_init_work(struct work_struct *w, work_func_t f)
 	w->__lkpi_flags = 0;
 	atomic_set(&w->__lkpi_disable, 0);
 }
+#define from_work(var, callback_work, work_name) container_of(callback_work, typeof(*var), work_name)
 #define INIT_WORK(w, f) __lkpi_init_work((w), (f))
 #define INIT_WORK_ONSTACK(w, f) __lkpi_init_work((w), (f))
 #define PREPARE_WORK(w, f) do { (w)->func = (f); } while (0)
