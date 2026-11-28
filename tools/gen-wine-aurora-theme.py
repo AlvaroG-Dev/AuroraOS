@@ -181,6 +181,8 @@ def recolor_ini(mode, text):
             else:
                 val = "%d %d %d" % recolor(mode, r, g, b)
             line = m.group(1) + key + m.group(3) + val
+        elif re.match(r"^\s*\w*Font\s*=\s*Tahoma,", line) and "GlyphFont" not in line:
+            line = line.replace("Tahoma", "Inter", 1)  # letra de Aurora
         elif section == "[documentation]" and s.startswith("DisplayName"):
             line = "DisplayName = Aurora"
         elif section == "[documentation]" and s.startswith("ToolTip"):

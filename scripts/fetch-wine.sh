@@ -18,8 +18,29 @@ WINE_VER="${WINE_VER:-11.22-1}"
 ARCH_MIRROR="${ARCH_MIRROR:-https://geo.mirror.pkgbuild.com}"
 PKG="$OUT/arch/wine-$WINE_VER-x86_64.pkg.tar.zst"
 
+INF="$TREE/usr/share/wine/wine.inf"
+aurora_inf() { # $1 = wine.inf; deja el fragmento de Aurora al dia
+    python3 -I - "$1" "$ROOT/installer/wine/aurora-wine.inf" <<'PY'
+import sys
+inf, frag = sys.argv[1], sys.argv[2]
+s = open(inf, encoding="utf-8", newline="").read()
+f = open(frag, encoding="utf-8", newline="").read()
+i = s.find("; ---- AuroraOS")
+if i < 0:
+    i = s.find("\n[AuroraTheme]")
+if i >= 0:
+    s = s[:i].rstrip("\n") + "\n"  # fragmento anterior: se sustituye
+else:
+    a = s.index("[BaseInstall]")
+    b = s.index("ThemeManager", a)
+    s = s[:b] + "ThemeManager,\\\n    AuroraTheme" + s[b + len("ThemeManager"):]
+s += f
+open(inf, "w", encoding="utf-8", newline="").write(s)
+PY
+}
 [ "${1:-}" = "--force" ] && rm -rf "$TREE"
 if [ -x "$TREE/usr/bin/wine" ] && [ -f "$TREE/.aurora-wine-$WINE_VER" ]; then
+    aurora_inf "$INF" # el fragmento puede haber cambiado
     echo "[wine] ya esta en $TREE"; exit 0
 fi
 command -v zstd >/dev/null || { echo "[wine] falta zstd en el host: apt install zstd" >&2; exit 1; }
@@ -34,20 +55,8 @@ rm -rf "$TREE"; mkdir -p "$TREE"
 tar --zstd -xf "$PKG" -C "$TREE" usr
 rm -rf "$TREE/usr/share/man"
 # Aspecto de Aurora en cada prefijo nuevo: wine.inf aplica installer/wine/
-# aurora-wine.inf (paleta, Inter, sin msstyles) despues de ThemeManager.
-INF="$TREE/usr/share/wine/wine.inf"
-if ! grep -q '^\[AuroraTheme\]' "$INF"; then
-    python3 -I - "$INF" "$ROOT/installer/wine/aurora-wine.inf" <<'PY'
-import sys
-inf, frag = sys.argv[1], sys.argv[2]
-s = open(inf, encoding="utf-8", newline="").read()
-a = s.index("[BaseInstall]")
-b = s.index("ThemeManager", a)
-s = s[:b] + "ThemeManager,\\\n    AuroraTheme" + s[b + len("ThemeManager"):]
-s += open(frag, encoding="utf-8", newline="").read()
-open(inf, "w", encoding="utf-8", newline="").write(s)
-PY
-fi
+# aurora-wine.inf (paleta, Inter, estilo visual) despues de ThemeManager.
+aurora_inf "$INF"
 
 # Librerias que Wine carga (NEEDED o dlopen) y la ISO no trae. Ubuntu 24.04:
 # misma glibc. Las que ya estan en libs/glibc se saltan.

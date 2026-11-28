@@ -51,3 +51,16 @@ HKCU,"Software\Wine\X11 Driver","Managed",,"Y"
 HKCU,"Software\Wine\X11 Driver","Decorated",,"Y"
 ; Sin degradados en los títulos que dibuja Wine (MDI, ventanas sin gestor)
 HKCU,"Control Panel\Desktop","UserPreferencesMask",0x1,8e,1e,07,80,12,00,00,00
+; Inter suavizada a 120 ppp (como la interfaz de Aurora)
+HKCU,"Control Panel\Desktop","FontSmoothing",,"2"
+HKCU,"Control Panel\Desktop","FontSmoothingType",0x10001,1
+HKCU,"Control Panel\Desktop","FontSmoothingGamma",0x10001,1400
+HKCU,"Control Panel\Desktop","FontSmoothingOrientation",0x10001,1
+HKCU,"Control Panel\Desktop","LogPixels",0x10001,120
+HKLM,"System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts","LogPixels",0x10001,120
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","MS Shell Dlg",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","MS Shell Dlg 2",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Tahoma",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Segoe UI",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Microsoft Sans Serif",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","MS Sans Serif",,"Inter"

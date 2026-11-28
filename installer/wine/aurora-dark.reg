@@ -46,3 +46,23 @@ Windows Registry Editor Version 5.00
 "DllName"="Z:\\usr\\share\\aurora\\wine\\aurora-dark.msstyles"
 "ColorName"="Aurora"
 "SizeName"="NormalSize"
+
+; Letra de Aurora: Inter suavizada (sin esto Wine pinta la letra sin
+; antialiasing, pixelada) y a 120 ppp, el tamano de la interfaz de Aurora.
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"FontSmoothing"="2"
+"FontSmoothingType"=dword:00000001
+"FontSmoothingGamma"=dword:00000578
+"FontSmoothingOrientation"=dword:00000001
+"LogPixels"=dword:00000078
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts]
+"LogPixels"=dword:00000078
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]
+"MS Shell Dlg"="Inter"
+"MS Shell Dlg 2"="Inter"
+"Tahoma"="Inter"
+"Segoe UI"="Inter"
+"Microsoft Sans Serif"="Inter"
+"MS Sans Serif"="Inter"
