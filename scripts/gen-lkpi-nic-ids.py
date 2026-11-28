@@ -24,6 +24,10 @@ DRIVERS = [
     ("lkpi_mii,lkpi_pcnet32", "drivers/net/ethernet/amd/pcnet32.c", "pcnet32_pci_tbl", ["drivers/net/ethernet/amd"]),
     ("lkpi_mii,lkpi_e100", "drivers/net/ethernet/intel/e100.c", "e100_id_table", ["drivers/net/ethernet/intel"]),
     ("lkpi_bnx2", "drivers/net/ethernet/broadcom/bnx2.c", "bnx2_pci_tbl", ["drivers/net/ethernet/broadcom"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8822b", "drivers/net/wireless/realtek/rtw88/rtw8822be.c", "rtw_8822be_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8822c", "drivers/net/wireless/realtek/rtw88/rtw8822ce.c", "rtw_8822ce_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8821c", "drivers/net/wireless/realtek/rtw88/rtw8821ce.c", "rtw_8821ce_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8723d", "drivers/net/wireless/realtek/rtw88/rtw8723de.c", "rtw_8723de_id_table", ["drivers/net/wireless/realtek/rtw88"]),
     ("lkpi_alx", "drivers/net/ethernet/atheros/alx/main.c", "alx_pci_tbl", ["drivers/net/ethernet/atheros/alx"]),
 ]
 # Atendidos por un .aur nativo: el .aur manda salvo que aur.skip lo omita (entonces, Linux).
