@@ -109,7 +109,11 @@ sysroot:
 
 # Comprueba que lo imprescindible esta en sysroot/ antes de empaquetar el
 # initrd: avisa (o falla con STRICT=1) si algo no llego a la ISO.
-assets-check: sysroot
+# Va DESPUES de `env` (scripts/setup-env.sh descarga/compila weston, foot,
+# aurora-wayland, modulos GTK/Qt... en precompiled/ si faltan) y acepta que el
+# fichero este ya en sysroot/ o aun en precompiled/ (que se copia a sysroot/
+# dentro de la receta de initrd.tar, despues de esta comprobacion).
+assets-check: sysroot | env
 	@missing=0; \
 	for f in system/icons/app-terminal.bmp system/icons/app-monitor.bmp \
 	         system/icons/folder-icon.bmp system/wallpapers/aurora-noche.bmp \
@@ -118,7 +122,7 @@ assets-check: sysroot
 	         usr/lib/aurora-gtk/modules/libaurora-theme.so \
 	         usr/lib/x86_64-linux-gnu/qt5/plugins/platformthemes/libaurora.so \
 	         usr/share/applications; do \
-		if [ ! -e "sysroot/$$f" ]; then echo "[assets-check] FALTA sysroot/$$f"; missing=1; fi; \
+		if [ ! -e "sysroot/$$f" ] && [ ! -e "precompiled/$$f" ]; then echo "[assets-check] FALTA sysroot/$$f"; missing=1; fi; \
 	done; \
 	if [ "$(WITH_NVIDIA)" = "1" ]; then \
 		for f in nvidia nvidia-modeset nvidia-drm; do \
