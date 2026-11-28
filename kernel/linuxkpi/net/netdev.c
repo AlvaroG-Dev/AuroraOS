@@ -383,6 +383,8 @@ struct lkpi_ndev_extra {
 	struct ethtool_netdev_state ethtool;
 	spinlock_t xmit_lock;
 	void *handle;		/* aurora_netif_register() */
+	bool open_pending;	/* register_netdev durante el probe: se abre al acabar */
+	struct net_device *next_pending;
 	bool wifi_link;		/* Wi-Fi: la pila de Aurora ve enlace solo tras el 4-way handshake */
 };
 
@@ -852,6 +854,96 @@ static const struct aurora_netif_ops lkpi_nic_ops = {
 	.xmit = lkpi_xmit,
 };
 
+/* Linux no abre el interfaz hasta que el usuario lo pide, es decir, cuando el
+ * probe ya termino (muchos drivers crean recursos tras register_netdev: e100
+ * su dma_pool). Aqui el "ip link set up" automatico espera al final del probe. */
+#define LKPI_MAX_PROBING 16
+static struct device *lkpi_probing[LKPI_MAX_PROBING];
+static struct net_device *lkpi_pending_open;
+static DEFINE_SPINLOCK(lkpi_probing_lock);
+
+void lkpi_netdev_probe_begin(struct device *parent)
+{
+	int i;
+
+	spin_lock(&lkpi_probing_lock);
+	for (i = 0; i < LKPI_MAX_PROBING; i++)
+		if (!lkpi_probing[i]) {
+			lkpi_probing[i] = parent;
+			break;
+		}
+	spin_unlock(&lkpi_probing_lock);
+}
+
+static bool lkpi_netdev_is_probing(struct device *parent)
+{
+	bool r = false;
+	int i;
+
+	if (!parent)
+		return false;
+	spin_lock(&lkpi_probing_lock);
+	for (i = 0; i < LKPI_MAX_PROBING; i++)
+		if (lkpi_probing[i] == parent)
+			r = true;
+	spin_unlock(&lkpi_probing_lock);
+	return r;
+}
+
+static void lkpi_netdev_auto_open(struct net_device *dev)
+{
+	int ret = dev_open(dev, NULL);
+
+	if (ret)
+		pr_err("%s: no abre (%d)\n", dev->name, ret);
+}
+
+void lkpi_netdev_probe_end(struct device *parent)
+{
+	struct net_device *dev, *next, *todo = NULL, **pp;
+	int i;
+
+	spin_lock(&lkpi_probing_lock);
+	for (i = 0; i < LKPI_MAX_PROBING; i++)
+		if (lkpi_probing[i] == parent) {
+			lkpi_probing[i] = NULL;
+			break;
+		}
+	/* los pendientes de este padre, en orden de registro */
+	pp = &lkpi_pending_open;
+	while ((dev = *pp)) {
+		next = NDX(dev)->next_pending;
+		if (dev->dev.parent == parent) {
+			*pp = next;
+			NDX(dev)->next_pending = NULL;
+			NDX(dev)->open_pending = false;
+			NDX(dev)->next_pending = todo;
+			todo = dev;
+		} else {
+			pp = &NDX(dev)->next_pending;
+		}
+	}
+	spin_unlock(&lkpi_probing_lock);
+	/* todo esta invertido: abrir en orden de registro */
+	{
+		struct net_device *rev = NULL;
+
+		while (todo) {
+			next = NDX(todo)->next_pending;
+			NDX(todo)->next_pending = rev;
+			rev = todo;
+			todo = next;
+		}
+		while (rev) {
+			next = NDX(rev)->next_pending;
+			NDX(rev)->next_pending = NULL;
+			if (rev->lkpi_registered)
+				lkpi_netdev_auto_open(rev);
+			rev = next;
+		}
+	}
+}
+
 int register_netdev(struct net_device *dev)
 {
 	int ret;
@@ -879,9 +971,19 @@ int register_netdev(struct net_device *dev)
 	dev->lkpi_registered = 1;
 	pr_info("%s: registrada (%pM)\n", dev->name, dev->dev_addr);
 	/* como un "ip link set up": el sistema no tiene aun red de usuario */
-	ret = dev_open(dev, NULL);
-	if (ret)
-		pr_err("%s: no abre (%d)\n", dev->name, ret);
+	if (lkpi_netdev_is_probing(dev->dev.parent)) {
+		struct net_device **pp;
+
+		spin_lock(&lkpi_probing_lock);
+		NDX(dev)->open_pending = true;
+		NDX(dev)->next_pending = NULL;
+		for (pp = &lkpi_pending_open; *pp; pp = &NDX(*pp)->next_pending)
+			;
+		*pp = dev;
+		spin_unlock(&lkpi_probing_lock);
+		return 0;
+	}
+	lkpi_netdev_auto_open(dev);
 	return 0;
 }
 EXPORT_SYMBOL(register_netdev);
@@ -890,6 +992,18 @@ void unregister_netdev(struct net_device *dev)
 {
 	if (!dev->lkpi_registered)
 		return;
+	if (NDX(dev)->open_pending) {
+		struct net_device **pp;
+
+		spin_lock(&lkpi_probing_lock);
+		for (pp = &lkpi_pending_open; *pp; pp = &NDX(*pp)->next_pending)
+			if (*pp == dev) {
+				*pp = NDX(dev)->next_pending;
+				break;
+			}
+		NDX(dev)->open_pending = false;
+		spin_unlock(&lkpi_probing_lock);
+	}
 	dev_close(dev);
 	aurora_netif_unregister(NDX(dev)->handle);
 	NDX(dev)->handle = NULL;

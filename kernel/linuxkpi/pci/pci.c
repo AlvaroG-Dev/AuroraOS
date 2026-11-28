@@ -395,6 +395,27 @@ static void lkpi_pci_release_dev(struct device *dev)
 	kfree(pdev);
 }
 
+/* La INTx legacy de la linea irq, para request_irq(pdev->irq) a secas. */
+int lkpi_pci_legacy_irq_for(unsigned int irq)
+{
+	struct pci_dev *p, *found = NULL;
+	int rc = -EINVAL;
+
+	mutex_lock(&lkpi_pci_mutex);
+	list_for_each_entry(p, &lkpi_pci_devs, lkpi_node)
+		if (p->irq == irq && !p->lkpi_irqs && pci_is_enabled(p) &&
+		    kobject_get_unless_zero(&p->dev.kobj)) {
+			found = p;
+			break;
+		}
+	mutex_unlock(&lkpi_pci_mutex);
+	if (found) {
+		rc = lkpi_pci_setup_legacy_irq(found);
+		pci_dev_put(found);
+	}
+	return rc;
+}
+
 /* El pci_dev de B:S.F con una referencia, si existe y sigue vivo. */
 static struct pci_dev *lkpi_pci_cache_find(u8 bus, u8 slot, u8 func)
 {
@@ -1399,7 +1420,9 @@ static int lkpi_pci_bus_probe(struct device *dev)
 	/* Como local_pci_probe: una referencia de runtime PM mientras hay driver
 	 * (el driver que sabe dormir la suelta con pm_runtime_put_noidle). */
 	pm_runtime_get_sync(dev);
+	lkpi_netdev_probe_begin(dev);
 	rc = drv->probe(pdev, id);
+	lkpi_netdev_probe_end(dev);
 	if (rc) {
 		pm_runtime_put_sync(dev);
 		pdev->driver = NULL;
@@ -1422,7 +1445,8 @@ static void lkpi_pci_bus_remove(struct device *dev)
 	pm_runtime_put_sync(dev);		/* la de lkpi_pci_bus_probe */
 	/* Lo que el driver no libero (como hace Linux, con aviso). */
 	if (pdev->lkpi_irqs) {
-		pci_warn(pdev, "el driver no libero sus vectores de IRQ\n");
+		if (!lkpi_pci_legacy_irqs(pdev))
+			pci_warn(pdev, "el driver no libero sus vectores de IRQ\n");
 		lkpi_pci_free_irq_vectors(pdev);
 	}
 	if (pci_is_enabled(pdev) && !pdev->is_managed)
