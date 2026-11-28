@@ -343,9 +343,19 @@ static void lkpi_phy_setup_modes(struct phy_device *p)
 
 static void lkpi_phy_poll(struct work_struct *w);
 
+/* Buses registrados (phy_connect busca "<bus->id>:<addr hex>"). */
+#define LKPI_MAX_MDIO_BUSES 8
+static struct mii_bus *lkpi_mdio_buses[LKPI_MAX_MDIO_BUSES];
+
 int __mdiobus_register(struct mii_bus *bus, struct module *owner)
 {
-	int addr;
+	int addr, i;
+
+	for (i = 0; i < LKPI_MAX_MDIO_BUSES; i++)
+		if (!lkpi_mdio_buses[i]) {
+			lkpi_mdio_buses[i] = bus;
+			break;
+		}
 
 	bus->state = MDIOBUS_REGISTERED;
 	for (addr = 0; addr < PHY_MAX_ADDR; addr++) {
@@ -372,6 +382,7 @@ int __mdiobus_register(struct mii_bus *bus, struct module *owner)
 		mutex_init(&p->lock);
 		INIT_DELAYED_WORK(&p->state_queue, lkpi_phy_poll);
 		lkpi_phy_setup_modes(p);
+		dev_set_name(&p->mdio.dev, PHY_ID_FMT, bus->id, addr);
 		bus->mdio_map[addr] = (struct mdio_device *)p;
 		pr_info("PHY %d: id %08x\n", addr, p->phy_id);
 	}
@@ -553,6 +564,31 @@ static void lkpi_phy_poll(struct work_struct *w)
 		schedule_delayed_work(&p->state_queue, HZ);
 }
 
+void mdiobus_unregister(struct mii_bus *bus)
+{
+	int i;
+
+	for (i = 0; i < LKPI_MAX_MDIO_BUSES; i++)
+		if (lkpi_mdio_buses[i] == bus)
+			lkpi_mdio_buses[i] = NULL;
+	for (i = 0; i < PHY_MAX_ADDR; i++) {
+		struct phy_device *ph = (struct phy_device *)bus->mdio_map[i];
+		if (ph) {
+			cancel_delayed_work_sync(&ph->state_queue);
+			kfree(ph);
+			bus->mdio_map[i] = NULL;
+		}
+	}
+	bus->state = MDIOBUS_UNREGISTERED;
+}
+EXPORT_SYMBOL(mdiobus_unregister);
+
+void mdiobus_free(struct mii_bus *bus)
+{
+	kfree(bus);
+}
+EXPORT_SYMBOL(mdiobus_free);
+
 int phy_connect_direct(struct net_device *dev, struct phy_device *phydev,
 		       void (*handler)(struct net_device *), phy_interface_t interface)
 {
@@ -564,6 +600,77 @@ int phy_connect_direct(struct net_device *dev, struct phy_device *phydev,
 	return 0;
 }
 EXPORT_SYMBOL(phy_connect_direct);
+
+struct phy_device *phy_connect(struct net_device *dev, const char *bus_id,
+			       void (*handler)(struct net_device *), phy_interface_t interface)
+{
+	int i, a;
+
+	for (i = 0; i < LKPI_MAX_MDIO_BUSES; i++) {
+		struct mii_bus *bus = lkpi_mdio_buses[i];
+
+		if (!bus)
+			continue;
+		for (a = 0; a < PHY_MAX_ADDR; a++) {
+			struct phy_device *p = (struct phy_device *)bus->mdio_map[a];
+			char name[MII_BUS_ID_SIZE + 4];
+
+			if (!p)
+				continue;
+			snprintf(name, sizeof(name), PHY_ID_FMT, bus->id, a);
+			if (!strcmp(name, bus_id)) {
+				int ret = phy_connect_direct(dev, p, handler, interface);
+				return ret ? ERR_PTR(ret) : p;
+			}
+		}
+	}
+	return ERR_PTR(-ENODEV);
+}
+EXPORT_SYMBOL(phy_connect);
+
+void phy_ethtool_ksettings_get(struct phy_device *p, struct ethtool_link_ksettings *cmd)
+{
+	linkmode_copy(cmd->link_modes.supported, p->supported);
+	linkmode_copy(cmd->link_modes.advertising, p->advertising);
+	linkmode_copy(cmd->link_modes.lp_advertising, p->lp_advertising);
+	cmd->base.speed = p->link ? p->speed : SPEED_UNKNOWN;
+	cmd->base.duplex = p->link ? p->duplex : DUPLEX_UNKNOWN;
+	cmd->base.port = PORT_TP;
+	cmd->base.phy_address = p->mdio.addr;
+	cmd->base.autoneg = p->autoneg;
+}
+EXPORT_SYMBOL(phy_ethtool_ksettings_get);
+
+int phy_ethtool_ksettings_set(struct phy_device *p, const struct ethtool_link_ksettings *cmd)
+{
+	p->autoneg = cmd->base.autoneg;
+	if (p->autoneg)
+		linkmode_copy(p->advertising, cmd->link_modes.advertising);
+	else {
+		p->speed = cmd->base.speed;
+		p->duplex = cmd->base.duplex;
+	}
+	return phy_start_aneg(p);
+}
+EXPORT_SYMBOL(phy_ethtool_ksettings_set);
+
+int phy_mii_ioctl(struct phy_device *phydev, struct ifreq *ifr, int cmd)
+{
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(phy_mii_ioctl);
+
+bool phy_validate_pause(struct phy_device *phydev, struct ethtool_pauseparam *pp)
+{
+	if (!linkmode_test_bit(ETHTOOL_LINK_MODE_Pause_BIT, phydev->supported) &&
+	    pp->rx_pause)
+		return false;
+	if (!linkmode_test_bit(ETHTOOL_LINK_MODE_Asym_Pause_BIT, phydev->supported) &&
+	    pp->rx_pause != pp->tx_pause)
+		return false;
+	return true;
+}
+EXPORT_SYMBOL(phy_validate_pause);
 
 void phy_disconnect(struct phy_device *phydev)
 {

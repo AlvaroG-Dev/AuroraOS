@@ -345,6 +345,13 @@ static inline void __netif_tx_unlock_bh(struct netdev_queue *txq) { }
 #define NETDEV_QUEUE_TYPE_RX 0
 #define NETDEV_QUEUE_TYPE_TX 1
 static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) { }
+#define netif_napi_set_irq_locked(napi, irq) netif_napi_set_irq(napi, irq)
+#define netif_napi_add_locked(dev, napi, poll) netif_napi_add(dev, napi, poll)
+#define napi_enable_locked(n) napi_enable(n)
+static inline void netdev_lock(struct net_device *dev) { }
+static inline void netdev_unlock(struct net_device *dev) { }
+static inline unsigned int netif_get_num_default_rss_queues(void) { return 1; }
+static inline int device_get_mac_address(struct device *dev, char *addr) { return -ENODEV; }
 static inline void netif_queue_set_napi(struct net_device *dev, unsigned int q_idx, int type, struct napi_struct *napi) { }
 static inline unsigned long dev_trans_start(struct net_device *dev) { return jiffies; }
 static inline void netdev_rss_key_fill(void *buffer, size_t len) { memset(buffer, 0x5a, len); }

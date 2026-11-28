@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net20"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net21"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -61,7 +61,7 @@ for h in if.h libc-compat.h; do [ -e "include/linuxkpi/linux/$h" ] || [ -e "$OUT
 for h in if_ether.h netlink.h; do ln -sf "$ABS/include/uapi/linux/$h" "$OUT/uapi/linux/$h"; done
 for h in ethtool.h mii.h mdio.h phy.h linkmode.h mii_timestamper.h \
          if_link.h ethtool_netlink.h net_tstamp.h \
-         phylib_stubs.h in6.h icmp.h; do
+         phylib_stubs.h in6.h icmp.h brcmphy.h; do
 	if [ -e "$ABS/include/uapi/linux/$h" ]; then
 		ln -sf "$ABS/include/uapi/linux/$h" "$OUT/uapi/linux/$h"
 	fi

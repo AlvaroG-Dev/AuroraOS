@@ -12,6 +12,7 @@ DRIVERS = [
     ("lkpi_igc", "drivers/net/ethernet/intel/igc/igc_main.c", "igc_pci_tbl", ["drivers/net/ethernet/intel/igc"]),
     ("lkpi_e1000", "drivers/net/ethernet/intel/e1000/e1000_main.c", "e1000_pci_tbl", ["drivers/net/ethernet/intel/e1000"]),
     ("lkpi_igb", "drivers/net/ethernet/intel/igb/igb_main.c", "igb_pci_tbl", ["drivers/net/ethernet/intel/igb"]),
+    ("lkpi_tg3", "drivers/net/ethernet/broadcom/tg3.c", "tg3_pci_tbl", ["drivers/net/ethernet/broadcom"]),
     ("lkpi_alx", "drivers/net/ethernet/atheros/alx/main.c", "alx_pci_tbl", ["drivers/net/ethernet/atheros/alx"]),
 ]
 # Atendidos por un .aur nativo: el .aur manda salvo que aur.skip lo omita (entonces, Linux).
@@ -62,7 +63,7 @@ for mod, f, tbl, dirs in DRIVERS:
         if mm:
             vend = defs.get("PCI_VENDOR_ID_" + mm.group(1)); dev = val(mm.group(2))
         else:
-            mm = re.match(r"PCI_DEVICE\(\s*(\w+)\s*,\s*(\w+)\s*\)", raw)
+            mm = re.match(r"PCI_DEVICE(?:_SUB)?\(\s*(\w+)\s*,\s*(\w+)\s*[,)]", raw)
             if mm: vend = val(mm.group(1)); dev = val(mm.group(2))
             else:
                 a = [x.strip() for x in raw.split(",")]

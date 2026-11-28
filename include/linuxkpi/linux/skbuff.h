@@ -273,6 +273,8 @@ static inline void net_prefetch(void *p) { prefetch(p); }
 struct sk_buff *build_skb(void *data, unsigned int frag_size);
 struct sk_buff *napi_build_skb(void *data, unsigned int frag_size);
 void *netdev_alloc_frag(unsigned int fragsz);
+#define napi_alloc_frag(fragsz) netdev_alloc_frag(fragsz)
+#define slab_build_skb(data) build_skb(data, 0)
 void skb_free_frag(void *addr);
 static inline void skb_metadata_set(struct sk_buff *skb, u8 meta_len) { }
 static inline void *__skb_pull(struct sk_buff *skb, unsigned int len) { skb->len -= len; return skb->data += len; }

@@ -5,6 +5,7 @@
  */
 #ifndef _LKPI_LINUX_PCI_IDS_H
 #define _LKPI_LINUX_PCI_IDS_H
+#include <linux/pci_ids_net.h>
 
 /* Clases (clase << 8 | subclase) */
 #define PCI_CLASS_NOT_DEFINED 0x0000

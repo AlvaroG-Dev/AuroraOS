@@ -117,6 +117,7 @@ struct pci_bus {
 	unsigned char number;
 	unsigned char primary;
 	int domain_nr;
+	struct { unsigned long start, end; } busn_res;	/* sin rellenar: solo lo lee tg3 (quirks de puentes antiguos) */
 };
 
 struct lkpi_pci_irqs;			/* vectores de la capa (pci/msi.c) */
@@ -410,6 +411,15 @@ struct pci_dev *lkpi_pci_get_class(unsigned int class, struct pci_dev *from);
 struct pci_dev *lkpi_pci_get_domain_bus_and_slot(int domain, unsigned int bus,
 						 unsigned int devfn);
 struct pci_dev *lkpi_pci_dev_get(struct pci_dev *dev);
+/* VPD: la capa no lo implementa; tg3 cae a leer el VPD de su NVRAM. */
+#define PCI_VPD_RO_KEYWORD_PARTNO "PN"
+#define PCI_VPD_RO_KEYWORD_SERIALNO "SN"
+#define PCI_VPD_RO_KEYWORD_MFR_ID "MN"
+#define PCI_VPD_RO_KEYWORD_VENDOR0 "V0"
+#define PCI_VPD_RO_KEYWORD_CHKSUM "RV"
+static inline void *pci_vpd_alloc(struct pci_dev *dev, unsigned int *size) { return ERR_PTR(-ENODEV); }
+static inline int pci_vpd_check_csum(const void *buf, unsigned int len) { return -EINVAL; }
+static inline int pci_vpd_find_ro_info_keyword(const void *buf, unsigned int len, const char *kw, unsigned int *size) { return -ENOENT; }
 void lkpi_pci_dev_put(struct pci_dev *dev);
 const struct pci_device_id *lkpi_pci_match_id(const struct pci_device_id *ids,
 					      struct pci_dev *dev);
