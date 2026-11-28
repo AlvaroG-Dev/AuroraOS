@@ -28,6 +28,12 @@ DRIVERS = [
     ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8822c", "drivers/net/wireless/realtek/rtw88/rtw8822ce.c", "rtw_8822ce_id_table", ["drivers/net/wireless/realtek/rtw88"]),
     ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8821c", "drivers/net/wireless/realtek/rtw88/rtw8821ce.c", "rtw_8821ce_id_table", ["drivers/net/wireless/realtek/rtw88"]),
     ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8723d", "drivers/net/wireless/realtek/rtw88/rtw8723de.c", "rtw_8723de_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852a", "drivers/net/wireless/realtek/rtw89/rtw8852ae.c", "rtw89_8852ae_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852b", "drivers/net/wireless/realtek/rtw89/rtw8852be.c", "rtw89_8852be_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852b,lkpi_rtw89_8852bt", "drivers/net/wireless/realtek/rtw89/rtw8852bte.c", "rtw89_8852bte_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852c", "drivers/net/wireless/realtek/rtw89/rtw8852ce.c", "rtw89_8852ce_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8851b", "drivers/net/wireless/realtek/rtw89/rtw8851be.c", "rtw89_8851be_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8922a", "drivers/net/wireless/realtek/rtw89/rtw8922ae.c", "rtw89_8922ae_id_table", ["drivers/net/wireless/realtek/rtw89"]),
     ("lkpi_alx", "drivers/net/ethernet/atheros/alx/main.c", "alx_pci_tbl", ["drivers/net/ethernet/atheros/alx"]),
 ]
 # Atendidos por un .aur nativo: el .aur manda salvo que aur.skip lo omita (entonces, Linux).

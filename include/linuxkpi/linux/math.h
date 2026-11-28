@@ -52,6 +52,7 @@ static inline u64 div64_u64_rem(u64 dividend, u64 divisor, u64 *remainder)
 	return dividend / divisor;
 }
 static inline u64 div_u64(u64 dividend, u32 divisor) { return dividend / divisor; }
+static inline u64 roundup_u64(u64 x, u32 y) { return ((x + y - 1) / y) * y; }
 static inline s64 div_s64(s64 dividend, s32 divisor) { return dividend / divisor; }
 static inline u64 div64_u64(u64 dividend, u64 divisor) { return dividend / divisor; }
 static inline s64 div64_s64(s64 dividend, s64 divisor) { return dividend / divisor; }

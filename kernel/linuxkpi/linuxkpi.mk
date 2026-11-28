@@ -74,7 +74,7 @@ linuxkpi-build: $(LKPI_BUILD)/linuxkpi.kur linuxkpi-tests linuxkpi-modules linux
 
 # Modulos de infraestructura de Linux sobre la capa (kernel/linuxkpi/drivers/<n>.mk):
 # el nucleo virtio (L5) y, mas adelante, el de DRM. Se cargan bajo demanda.
-LKPI_MODULES := lkpi_virtio lkpi_drm lkpi_ttm lkpi_drm_display lkpi_i915 lkpi_bochs lkpi_simpledrm lkpi_virtio_gpu lkpi_r8169 lkpi_e1000e lkpi_igc lkpi_cfg80211 lkpi_mac80211 lkpi_iwlwifi lkpi_iwlmvm lkpi_e1000 lkpi_igb lkpi_alx lkpi_tg3 lkpi_mii lkpi_atl1c lkpi_atl1e lkpi_sky2 lkpi_forcedeth lkpi_8139too lkpi_8139cp lkpi_via_rhine lkpi_via_velocity lkpi_pcnet32 lkpi_e100 lkpi_bnx2 lkpi_rtw88 lkpi_rtw88_8822b lkpi_rtw88_8822c lkpi_rtw88_8821c lkpi_rtw88_8723d lkpi_virtio_net lkpi_wlansim
+LKPI_MODULES := lkpi_virtio lkpi_drm lkpi_ttm lkpi_drm_display lkpi_i915 lkpi_bochs lkpi_simpledrm lkpi_virtio_gpu lkpi_r8169 lkpi_e1000e lkpi_igc lkpi_cfg80211 lkpi_mac80211 lkpi_iwlwifi lkpi_iwlmvm lkpi_e1000 lkpi_igb lkpi_alx lkpi_tg3 lkpi_mii lkpi_atl1c lkpi_atl1e lkpi_sky2 lkpi_forcedeth lkpi_8139too lkpi_8139cp lkpi_via_rhine lkpi_via_velocity lkpi_pcnet32 lkpi_e100 lkpi_bnx2 lkpi_rtw88 lkpi_rtw88_8822b lkpi_rtw88_8822c lkpi_rtw88_8821c lkpi_rtw88_8723d lkpi_rtw89 lkpi_rtw89_8852a lkpi_rtw89_8852b lkpi_rtw89_8852bt lkpi_rtw89_8852c lkpi_rtw89_8851b lkpi_rtw89_8922a lkpi_virtio_net lkpi_wlansim
 .PHONY: linuxkpi-modules
 linuxkpi-modules: tools/kurbuild
 	@[ -f $(LKPI_LINUX)/drivers/net/ethernet/intel/igb/igb_main.c ] || { \
