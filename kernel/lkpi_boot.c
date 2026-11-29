@@ -201,12 +201,14 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
     const usb_device_t *u = (const usb_device_t *)d->priv;
     if (!u || d->driver)
       continue;
-    int nic = 0;
+    int nic = 0, bt = 0;
     for (int c = 0; c < 8 && !nic; c++) {
       if (!u->configs[c])
         continue;
       for (int i = 0; i < u->configs[c]->num_interface_structs; i++) {
         const usb_interface_t *it = &u->configs[c]->interfaces[i];
+        if (it->class == 0xe0 && it->subclass == 1 && it->protocol == 1)
+          bt = 1; // Bluetooth HCI (btusb)
         if ((it->class == 0x02 && (it->subclass == 0x06 || it->subclass == 0x0d ||
                                     (it->subclass == 0x02 && it->protocol == 0xff))) ||
             (it->class == 0xe0 && it->subclass == 1 && it->protocol == 3) ||
@@ -222,10 +224,10 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
         mods = lkpi_usb_ids[k].module;
         break;
       }
-    if (!nic && !mods)
+    if (!nic && !mods && !bt)
       continue;
-    LOG_INFO("[LKPI] NIC USB %04x:%04x: driver de Linux (usbnet)", u->vendor_id,
-             u->product_id);
+    LOG_INFO("[LKPI] %s USB %04x:%04x: driver de Linux", nic ? "NIC" : "dispositivo",
+             u->vendor_id, u->product_id);
     if (!list_has_module(list, "linuxkpi")) {
       char tmp[320];
       snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
@@ -233,6 +235,11 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
     }
     if (mods)
       list_add_module(list, cap, mods);
+    if (bt && !(mods && list_has_module(mods, "lkpi_btusb"))) {
+      list_add_module(list, cap, "lkpi_usbcore");
+      list_add_module(list, cap, "lkpi_bt");
+      list_add_module(list, cap, "lkpi_btusb");
+    }
     if (nic) {
       list_add_module(list, cap, "lkpi_mii");
       list_add_module(list, cap, "lkpi_usbcore");

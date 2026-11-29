@@ -15,3 +15,8 @@ Prueba hecha: compilar btusb.c con las cabeceras reales falla en 8 sitios, casi 
 ## Riesgos
 - Sin hardware ni modelo QEMU real para chips Intel/Realtek/MediaTek: solo se verifica con `usb-bt-dongle` (CSR genérico).
 - WPA3/TKIP/802.1X y combos Wi-Fi/BT (AX201) comparten firmware; el AX201 usa btintel por USB interno.
+
+## Estado (2026-11-29)
+- B1 hecho: lkpi_bt (motor HCI, /dev/hciN con tramas H4) y lkpi_btusb (btusb + btintel/btbcm/btrtl/btmtk/btqca) compilan, enlazan y cargan en QEMU. Autocarga USB por clase e0/01/01 y por vendor:product (btusb.c). Firmware BT (intel/ibt-*, rtl_bt, mediatek/BT_*, qca, brcm/*.hcd) en firmware.list.
+- Sin probar con un dongle real (este QEMU no tiene usb-bt-dongle). btintel: sin regmap/ACPI/EFI (stubs).
+- Pendiente B2: servicio de usuario sobre /dev/hciN (init HCI, escaneo, emparejado, HID, luego A2DP).

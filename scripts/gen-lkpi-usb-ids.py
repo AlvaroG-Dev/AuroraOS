@@ -12,6 +12,7 @@ DRIVERS = [
     (BASE + ",lkpi_ax88179", ["drivers/net/usb/ax88179_178a.c"]),
     (BASE + ",lkpi_asix", ["drivers/net/usb/asix_devices.c", "drivers/net/usb/asix.h"]),
     (BASE + ",lkpi_smsc95xx", ["drivers/net/usb/smsc95xx.c"]),
+    ("lkpi_usbcore,lkpi_bt,lkpi_btusb", ["drivers/bluetooth/btusb.c"]),
     (BASE + ",lkpi_dm9601", ["drivers/net/usb/dm9601.c"]),
     (BASE + ",lkpi_cdc_ether", ["drivers/net/usb/cdc_ether.c"]),
     (BASE + ",lkpi_cdc_ether,lkpi_cdc_subset", ["drivers/net/usb/cdc_subset.c"]),

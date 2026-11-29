@@ -23,4 +23,6 @@ static inline struct gpio_desc *gpiod_get_index(struct device *dev, const char *
 { return ERR_PTR(-ENOENT); }
 static inline void gpiod_put(struct gpio_desc *desc) { }
 static inline int gpiod_set_consumer_name(struct gpio_desc *desc, const char *name) { return 0; }
+static inline struct gpio_desc *gpiod_get_optional(struct device *dev, const char *con_id, enum gpiod_flags flags)
+{ return NULL; }
 #endif

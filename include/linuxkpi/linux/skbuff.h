@@ -208,6 +208,15 @@ static inline int skb_padto(struct sk_buff *skb, unsigned int len)
 	skb->tail += len - skb->len; skb->len = len;
 	return 0;
 }
+static inline void *skb_pull_data(struct sk_buff *skb, size_t len)
+{
+	void *data = skb->data;
+
+	if (skb->len < len)
+		return NULL;
+	skb_pull(skb, len);
+	return data;
+}
 static inline int skb_pad(struct sk_buff *skb, int pad)
 {
 	if (skb_tailroom(skb) < pad) {
