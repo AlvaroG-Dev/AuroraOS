@@ -1,0 +1,17 @@
+# Plan_Bluetooth.md — Bluetooth sobre LinuxKPI
+
+Estado (2026-11-29): sin empezar a compilar; el árbol de Linux 6.18.59 ya trae `net/bluetooth`, `include/net/bluetooth` y `drivers/bluetooth` (scripts/fetch-linux-drivers.sh y scripts/lkpi-ext-inc.sh enlazan las cabeceras).
+
+## Qué hay que decidir
+Los controladores (btusb, btintel, btbcm, btrtl, btmtk, btqca) hablan con `struct hci_dev` (hci_alloc_dev, hci_register_dev, hci_recv_frame, hdev->send/setup/shutdown...). Las cabeceras reales (`net/bluetooth/bluetooth.h`) arrastran `struct sock`, `msghdr`, `sockcm_cookie` y `sa_family_t`, es decir, la capa de sockets de Linux.
+
+Prueba hecha: compilar btusb.c con las cabeceras reales falla en 8 sitios, casi todos por `struct sock` incompleto (sk_priority, sk_shutdown, creds), `struct msghdr`/`sockcm_cookie`, `sa_family_t`, `skb_pull_data`, `gpiod_get_optional` y `__counted_by_le`. btrtl/btqca definen funciones que la cabecera repite como stubs (hace falta CONFIG_BT_RTL/CONFIG_BT_QCA=1).
+
+## Camino recomendado (por etapas)
+- **B1 — controladores sin pila de Linux.** Shim propio de `hci_core.h`/`hci.h` (solo struct hci_dev y las funciones que usan los drivers), sin sockets. `hci_recv_frame()` entrega las tramas a un dispositivo de caracteres `/dev/hci0` (HCI crudo, como `HCI_CHANNEL_USER`) y `hdev->send` escribe en él. btusb + btintel/btbcm/btrtl/btmtk/btqca como módulos .kur; carga de firmware con la ruta de linux-firmware ya existente. Criterio: en QEMU con `-device usb-bt-dongle`, `hciconfig`-equivalente lee el BD_ADDR (HCI_Reset + Read_BD_ADDR).
+- **B2 — servicio en usuario.** `aurora-bluetoothd` sobre /dev/hci0: HCI init, inquiry/scan, emparejamiento simple, HID (teclado/ratón) y A2DP después. BlueZ solo si se compila contra glibc del repo (Alvaro usa glibc).
+- **B3 — pila de Linux entera (opcional).** Solo si hace falta AF_BLUETOOTH real para software de Linux (Wine, BlueZ): requiere `struct sock` completo en la capa de sockets de la compat Linux, crypto (AES-CMAC, ECDH) para SMP, y los ~50k líneas de net/bluetooth.
+
+## Riesgos
+- Sin hardware ni modelo QEMU real para chips Intel/Realtek/MediaTek: solo se verifica con `usb-bt-dongle` (CSR genérico).
+- WPA3/TKIP/802.1X y combos Wi-Fi/BT (AX201) comparten firmware; el AX201 usa btintel por USB interno.

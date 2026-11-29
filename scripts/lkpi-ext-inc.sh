@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net25"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -105,4 +105,6 @@ for h in phylink.h; do
 done
 mkdir -p "$OUT/net"
 [ -e "include/linuxkpi/net/eee.h" ] || ln -sf "$ABS/include/net/eee.h" "$OUT/net/eee.h"
+# Bluetooth: cabeceras del arbol tal cual (hci_core.h, hci.h, bluetooth.h ...)
+ln -sfn "$ABS/include/net/bluetooth" "$OUT/net/bluetooth"
 echo "$WANT" > "$STAMP"
