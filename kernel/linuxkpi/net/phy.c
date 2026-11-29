@@ -892,3 +892,38 @@ bool phy_check_valid(int speed, int duplex, unsigned long *features)
 	return true;
 }
 EXPORT_SYMBOL(phy_check_valid);
+
+/* Bajo consumo del PHY generico: BMCR_PDOWN (asix, smsc95xx lo usan como .resume/.suspend). */
+int genphy_suspend(struct phy_device *phydev)
+{
+	return phy_modify(phydev, MII_BMCR, 0, BMCR_PDOWN);
+}
+EXPORT_SYMBOL(genphy_suspend);
+
+int genphy_resume(struct phy_device *phydev)
+{
+	return phy_modify(phydev, MII_BMCR, BMCR_PDOWN, 0);
+}
+EXPORT_SYMBOL(genphy_resume);
+
+#include <linux/irqdomain.h>
+const struct irq_domain_ops irq_domain_simple_ops = { 0 };
+EXPORT_SYMBOL(irq_domain_simple_ops);
+
+int genphy_read_status(struct phy_device *phydev)
+{
+	lkpi_read_status(phydev);
+	return 0;
+}
+EXPORT_SYMBOL(genphy_read_status);
+
+struct phy_device *phy_find_first(struct mii_bus *bus)
+{
+	int i;
+
+	for (i = 0; i < PHY_MAX_ADDR; i++)
+		if (bus->mdio_map[i])
+			return (struct phy_device *)bus->mdio_map[i];
+	return NULL;
+}
+EXPORT_SYMBOL(phy_find_first);

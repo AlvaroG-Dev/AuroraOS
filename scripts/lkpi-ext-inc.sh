@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net24"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net25"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -94,8 +94,15 @@ ln -sfn "$ABS/include/uapi/linux/usb" "$OUT/uapi/linux/usb"
 for h in rndis.h crc16.h; do
 	[ -e "include/linuxkpi/linux/$h" ] || { [ -e "$ABS/include/linux/$h" ] && ln -sf "$ABS/include/linux/$h" "$OUT/linux/$h"; }
 done
-echo "$WANT" > "$STAMP"
 
 # mt76 (Plan_Red.md): cabecera de Airoha NPU del arbol (sin NPU: stubs en linea).
 mkdir -p "$OUT/linux/soc/airoha"
 ln -sf "$ABS/include/linux/soc/airoha/airoha_offload.h" "$OUT/linux/soc/airoha/airoha_offload.h"
+
+# phylink (asix, smsc95xx): cabecera del arbol; la implementacion minima es net/phylink.c
+for h in phylink.h; do
+	[ -e "include/linuxkpi/linux/$h" ] || ln -sf "$ABS/include/linux/$h" "$OUT/linux/$h"
+done
+mkdir -p "$OUT/net"
+[ -e "include/linuxkpi/net/eee.h" ] || ln -sf "$ABS/include/net/eee.h" "$OUT/net/eee.h"
+echo "$WANT" > "$STAMP"

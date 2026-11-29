@@ -10,6 +10,8 @@ BASE = "lkpi_mii,lkpi_usbcore,lkpi_usbnet"
 DRIVERS = [
     (BASE + ",lkpi_r8152", ["drivers/net/usb/r8152.c", "include/linux/usb/r8152.h"]),
     (BASE + ",lkpi_ax88179", ["drivers/net/usb/ax88179_178a.c"]),
+    (BASE + ",lkpi_asix", ["drivers/net/usb/asix_devices.c", "drivers/net/usb/asix.h"]),
+    (BASE + ",lkpi_smsc95xx", ["drivers/net/usb/smsc95xx.c"]),
     (BASE + ",lkpi_dm9601", ["drivers/net/usb/dm9601.c"]),
     (BASE + ",lkpi_cdc_ether", ["drivers/net/usb/cdc_ether.c"]),
     (BASE + ",lkpi_cdc_ether,lkpi_cdc_subset", ["drivers/net/usb/cdc_subset.c"]),
