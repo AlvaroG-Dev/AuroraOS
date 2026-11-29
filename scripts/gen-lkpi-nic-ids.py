@@ -34,6 +34,7 @@ DRIVERS = [
     ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852c", "drivers/net/wireless/realtek/rtw89/rtw8852ce.c", "rtw89_8852ce_id_table", ["drivers/net/wireless/realtek/rtw89"]),
     ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8851b", "drivers/net/wireless/realtek/rtw89/rtw8851be.c", "rtw89_8851be_id_table", ["drivers/net/wireless/realtek/rtw89"]),
     ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8922a", "drivers/net/wireless/realtek/rtw89/rtw8922ae.c", "rtw89_8922ae_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_mt7921e", "drivers/net/wireless/mediatek/mt76/mt7921/pci.c", "mt7921_pci_device_table", ["drivers/net/wireless/mediatek/mt76"]),
     ("lkpi_alx", "drivers/net/ethernet/atheros/alx/main.c", "alx_pci_tbl", ["drivers/net/ethernet/atheros/alx"]),
 ]
 # Atendidos por un .aur nativo: el .aur manda salvo que aur.skip lo omita (entonces, Linux).

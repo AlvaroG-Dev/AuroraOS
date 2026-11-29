@@ -185,6 +185,7 @@ struct ifreq;
 #include <net/net_namespace.h>
 struct wireless_dev;
 struct net_device {
+	bool threaded;
 	char name[IFNAMSIZ];
 	unsigned long base_addr;
 	struct wireless_dev *ieee80211_ptr;

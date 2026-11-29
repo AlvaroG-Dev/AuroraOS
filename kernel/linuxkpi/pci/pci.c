@@ -1076,6 +1076,50 @@ void __iomem *lkpi_pcim_iomap_region(struct pci_dev *pdev, int bar, const char *
 }
 EXPORT_SYMBOL(lkpi_pcim_iomap_region);
 
+/* API antigua pcim_iomap_regions()/pcim_iomap_table(): tabla de 6 BAR por dispositivo. */
+#define LKPI_PCIM_TBL_MAX 16
+static struct { struct pci_dev *pdev; void __iomem *bar[PCI_STD_NUM_BARS]; } lkpi_pcim_tbls[LKPI_PCIM_TBL_MAX];
+static DEFINE_SPINLOCK(lkpi_pcim_tbl_lock);
+
+void __iomem **lkpi_pcim_table(struct pci_dev *pdev)
+{
+	void __iomem **r = NULL;
+	int i, free = -1;
+
+	spin_lock(&lkpi_pcim_tbl_lock);
+	for (i = 0; i < LKPI_PCIM_TBL_MAX; i++) {
+		if (lkpi_pcim_tbls[i].pdev == pdev) { r = lkpi_pcim_tbls[i].bar; break; }
+		if (free < 0 && !lkpi_pcim_tbls[i].pdev) free = i;
+	}
+	if (!r && free >= 0) {
+		lkpi_pcim_tbls[free].pdev = pdev;
+		r = lkpi_pcim_tbls[free].bar;
+	}
+	spin_unlock(&lkpi_pcim_tbl_lock);
+	return r;
+}
+EXPORT_SYMBOL(lkpi_pcim_table);
+
+int lkpi_pcim_iomap_regions(struct pci_dev *pdev, int mask, const char *name)
+{
+	void __iomem **t = lkpi_pcim_table(pdev);
+	int bar;
+
+	if (!t)
+		return -ENOMEM;
+	for (bar = 0; bar < PCI_STD_NUM_BARS; bar++) {
+		void __iomem *a;
+		if (!(mask & (1 << bar)))
+			continue;
+		a = lkpi_pcim_iomap_region(pdev, bar, name);
+		if (IS_ERR(a))
+			return PTR_ERR(a);
+		t[bar] = a;
+	}
+	return 0;
+}
+EXPORT_SYMBOL(lkpi_pcim_iomap_regions);
+
 /* ---------------------------------------------- estado, energia, FLR */
 
 static const u8 lkpi_pcie_saved_regs[] = {

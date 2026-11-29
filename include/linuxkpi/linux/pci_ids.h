@@ -75,3 +75,10 @@
 #define PCI_VENDOR_ID_ATTANSIC 0x1969
 #endif
 #endif
+
+#ifndef PCI_VENDOR_ID_MEDIATEK
+#define PCI_VENDOR_ID_MEDIATEK 0x14c3
+#endif
+#ifndef PCI_VENDOR_ID_ITTIM
+#define PCI_VENDOR_ID_ITTIM 0x0b48
+#endif

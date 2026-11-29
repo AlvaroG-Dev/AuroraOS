@@ -337,6 +337,11 @@ void lkpi_pci_iounmap(struct pci_dev *dev, void __iomem *addr);
 void __iomem *lkpi_pcim_iomap(struct pci_dev *pdev, int bar, unsigned long maxlen);
 void __iomem *lkpi_pcim_iomap_region(struct pci_dev *pdev, int bar, const char *name);
 void lkpi_pcim_iounmap(struct pci_dev *pdev, void __iomem *addr);
+/* pcim_iomap_regions()/pcim_iomap_table() (API antigua): mapa por BAR en lkpi_pcim_table() */
+void __iomem **lkpi_pcim_table(struct pci_dev *pdev);
+int lkpi_pcim_iomap_regions(struct pci_dev *pdev, int mask, const char *name);
+#define pcim_iomap_regions(d, m, n) lkpi_pcim_iomap_regions(d, m, n)
+#define pcim_iomap_table(d) lkpi_pcim_table(d)
 #define pci_enable_device(d) lkpi_pci_enable_device(d)
 #define pci_enable_device_mem(d) lkpi_pci_enable_device_mem(d)
 #define pcim_enable_device(d) lkpi_pcim_enable_device(d)

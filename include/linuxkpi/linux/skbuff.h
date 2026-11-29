@@ -204,6 +204,15 @@ static inline int skb_padto(struct sk_buff *skb, unsigned int len)
 	skb->tail += len - skb->len; skb->len = len;
 	return 0;
 }
+static inline int skb_pad(struct sk_buff *skb, int pad)
+{
+	if (skb_tailroom(skb) < pad) {
+		int err = pskb_expand_head(skb, 0, pad, GFP_ATOMIC);
+		if (err) { kfree_skb(skb); return err; }
+	}
+	memset(skb->data + skb->len, 0, pad);
+	return 0;
+}
 static inline int __skb_put_padto(struct sk_buff *skb, unsigned int len, bool free_on_error)
 { return skb_padto(skb, len); }
 static inline int skb_put_padto(struct sk_buff *skb, unsigned int len) { return skb_padto(skb, len); }
