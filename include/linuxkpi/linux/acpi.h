@@ -18,6 +18,7 @@
 #include <linux/property.h>
 
 typedef void *acpi_handle;
+typedef char *acpi_string;
 typedef u32 acpi_status;
 typedef u32 acpi_object_type;
 typedef u64 acpi_integer;

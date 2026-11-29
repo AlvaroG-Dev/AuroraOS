@@ -17,4 +17,15 @@ struct device;
 static inline int led_classdev_register(struct device *parent, struct led_classdev *led) { return 0; }
 static inline int devm_led_classdev_register(struct device *parent, struct led_classdev *led) { return 0; }
 static inline void led_classdev_unregister(struct led_classdev *led) { }
+struct gpio_led {
+	const char *name;
+	const char *default_trigger;
+	unsigned gpio;
+	unsigned active_low : 1;
+	unsigned retain_state_suspended : 1;
+	unsigned panic_indicator : 1;
+	unsigned default_state : 2;
+	unsigned retain_state_shutdown : 1;
+	struct gpio_desc *gpiod;
+};
 #endif

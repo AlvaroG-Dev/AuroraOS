@@ -1,7 +1,7 @@
 # ath9k.kur: Atheros AR5008/AR9002/AR9003 (802.11n PCI/PCIe) = ath (comun) + ath9k_hw + ath9k_common + ath9k en un modulo.
 # Sin debugfs, WoW ni Bluetooth coex.
 LKPI_DRV_SRCDIR := $(LKPI_LINUX)/drivers/net/wireless/ath
-LKPI_DRV_SRCS   := main.c regd.c hw.c key.c dfs_pattern_detector.c dfs_pri_detector.c \
+LKPI_DRV_SRCS   := \
   ath9k/ar9002_hw.c ath9k/ar9003_hw.c ath9k/hw.c ath9k/ar9003_phy.c ath9k/ar9002_phy.c ath9k/ar5008_phy.c \
   ath9k/ar9002_calib.c ath9k/ar9003_calib.c ath9k/calib.c ath9k/eeprom.c ath9k/eeprom_def.c ath9k/eeprom_4k.c \
   ath9k/eeprom_9287.c ath9k/ani.c ath9k/mac.c ath9k/ar9002_mac.c ath9k/ar9003_mac.c ath9k/ar9003_eeprom.c ath9k/ar9003_paprd.c \

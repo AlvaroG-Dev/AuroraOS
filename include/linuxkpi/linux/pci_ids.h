@@ -82,3 +82,7 @@
 #ifndef PCI_VENDOR_ID_ITTIM
 #define PCI_VENDOR_ID_ITTIM 0x0b48
 #endif
+
+#ifndef PCI_VENDOR_ID_UBIQUITI
+#define PCI_VENDOR_ID_UBIQUITI 0x0777
+#endif

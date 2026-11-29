@@ -317,6 +317,7 @@ static inline struct sk_buff *__skb_dequeue(struct sk_buff_head *list)
 	skb->next = skb->prev = NULL; list->qlen--;
 	return skb;
 }
+static inline __u32 skb_queue_len_lockless(const struct sk_buff_head *list) { return READ_ONCE(list->qlen); }
 static inline __u32 skb_queue_len(const struct sk_buff_head *list) { return list->qlen; }
 static inline int skb_queue_empty(const struct sk_buff_head *list) { return list->next == (const struct sk_buff *)list; }
 
