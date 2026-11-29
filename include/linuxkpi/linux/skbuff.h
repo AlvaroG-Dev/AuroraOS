@@ -42,6 +42,8 @@ enum {
 	SKB_GSO_DODGY = 1 << 1,
 	SKB_GSO_TCP_ECN = 1 << 2,
 	SKB_GSO_TCPV6 = 1 << 4,
+	SKB_GSO_UDP_TUNNEL = 1 << 8,
+	SKB_GSO_UDP_TUNNEL_CSUM = 1 << 9,
 	SKB_GSO_UDP_L4 = 1 << 16,
 };
 
@@ -92,6 +94,8 @@ struct sk_buff {
 	__be16 vlan_proto;
 	__be16 protocol;
 	__u16 transport_header, network_header, mac_header;
+	__u16 inner_transport_header, inner_network_header, inner_mac_header;
+	__u8 csum_level:2;
 	__u32 priority;
 	__wsum csum;
 	__u16 csum_start, csum_offset;
@@ -404,11 +408,24 @@ static inline struct sk_buff *skb_share_check(struct sk_buff *skb, gfp_t gfp) { 
 #ifndef _LKPI_SKB_MORE
 #define _LKPI_SKB_MORE
 typedef u64 netdev_features_t;
+#ifdef CONFIG_X86
+static inline unsigned long long native_read_pmc(int counter)
+{
+	unsigned int lo, hi;
+	__asm__ volatile("rdpmc" : "=a"(lo), "=d"(hi) : "c"(counter));
+	return ((unsigned long long)hi << 32) | lo;
+}
+#endif
 #define skb_list_walk_safe(first, skb, next_skb) \
 	for ((skb) = (first), (next_skb) = (skb) ? (skb)->next : NULL; (skb); \
 	     (skb) = (next_skb), (next_skb) = (skb) ? (skb)->next : NULL)
 static inline void skb_set_mac_header(struct sk_buff *skb, const int offset) { skb->mac_header = skb->data - skb->head + offset; }
-static inline void skb_set_inner_transport_header(struct sk_buff *skb, const int offset) { }
+static inline void skb_set_inner_transport_header(struct sk_buff *skb, const int offset) { skb->inner_transport_header = skb->data - skb->head + offset; }
+static inline void skb_set_inner_network_header(struct sk_buff *skb, const int offset) { skb->inner_network_header = skb->data - skb->head + offset; }
+static inline int skb_inner_transport_offset(const struct sk_buff *skb) { return (int)(skb->head + skb->inner_transport_header - skb->data); }
+static inline unsigned char *skb_inner_network_header(const struct sk_buff *skb) { return skb->head + skb->inner_network_header; }
+static inline unsigned char *skb_inner_transport_header(const struct sk_buff *skb) { return skb->head + skb->inner_transport_header; }
+static inline void skb_frag_fill_page_desc(skb_frag_t *frag, struct page *page, int off, int size) { frag->page = page; frag->offset = off; frag->len = size; }
 static inline bool skb_needs_linearize(struct sk_buff *skb, netdev_features_t features) { return false; }
 static inline int skb_ensure_writable(struct sk_buff *skb, unsigned int write_len) { return write_len <= skb->len ? 0 : -EFAULT; }
 static inline int skb_csum_hwoffload_help(struct sk_buff *skb, const netdev_features_t features) { return 0; }

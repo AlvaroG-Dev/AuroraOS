@@ -56,6 +56,9 @@ struct nlattr;
 #define NETIF_F_LOOPBACK	(1ULL << 18)
 #define NETIF_F_GRO		(1ULL << 19)
 #define NETIF_F_NTUPLE		(1ULL << 20)
+#ifndef NETIF_F_LRO
+#define NETIF_F_LRO		(1ULL << 60)
+#endif
 #define NETIF_F_ALL_TSO		(NETIF_F_TSO | NETIF_F_TSO6)
 #define NETIF_F_CSUM_MASK	(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_HW_CSUM)
 #define NETIF_F_GSO_UDP_L4	(1ULL << 21)

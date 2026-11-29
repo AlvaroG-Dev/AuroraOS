@@ -26,6 +26,7 @@ static inline void eth_random_addr(u8 *addr)
 }
 static inline void eth_hw_addr_random(struct net_device *dev)
 { u8 a[ETH_ALEN]; eth_random_addr(a); memcpy(dev->dev_addr, a, ETH_ALEN); dev->addr_assign_type = 1; }
+static inline void dev_addr_set(struct net_device *dev, const u8 *addr) { memcpy(dev->dev_addr, addr, ETH_ALEN); }
 static inline void eth_hw_addr_set(struct net_device *dev, const u8 *addr) { memcpy(dev->dev_addr, addr, ETH_ALEN); }
 static inline u32 ether_crc(int length, const unsigned char *p)
 {

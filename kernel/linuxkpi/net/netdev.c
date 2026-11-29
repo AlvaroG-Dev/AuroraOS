@@ -384,6 +384,7 @@ struct lkpi_ndev_extra {
 	spinlock_t xmit_lock;
 	void *handle;		/* aurora_netif_register() */
 	bool open_pending;	/* register_netdev durante el probe: se abre al acabar */
+	bool open_done;		/* ndo_open ya volvio: como dev_activate(), desde aqui se puede transmitir */
 	struct net_device *next_pending;
 	bool wifi_link;		/* Wi-Fi: la pila de Aurora ve enlace solo tras el 4-way handshake */
 };
@@ -666,7 +667,7 @@ static int lkpi_xmit(void *cookie, const void *frame, size_t len)
 	unsigned long flags;
 	netdev_tx_t rc;
 
-	if (!netif_running(dev) || !netif_carrier_ok(dev))
+	if (!netif_running(dev) || !NDX(dev)->open_done || !netif_carrier_ok(dev))
 		return -ENETDOWN;
 	if (netif_queue_stopped(dev))
 		return -EAGAIN;
@@ -819,6 +820,7 @@ int dev_open(struct net_device *dev, void *extack)
 		return ret;
 	}
 	dev->flags |= IFF_UP;
+	NDX(dev)->open_done = true;
 	if (dev->netdev_ops->ndo_set_rx_mode)
 		dev->netdev_ops->ndo_set_rx_mode(dev);
 	return 0;
@@ -831,6 +833,7 @@ void dev_close(struct net_device *dev)
 		return;
 	netif_tx_stop_all_queues(dev);
 	dev->netdev_ops->ndo_stop(dev);
+	NDX(dev)->open_done = false;
 	clear_bit(__LINK_STATE_START, &dev->state);
 	dev->flags &= ~IFF_UP;
 }

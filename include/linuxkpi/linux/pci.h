@@ -405,6 +405,7 @@ static inline void *pci_iov_get_pf_drvdata(struct pci_dev *dev, struct pci_drive
 {
 	return ERR_PTR(-EINVAL);
 }
+static inline bool pci_msi_enabled(void) { return true; }
 static inline bool pci_ari_enabled(struct pci_bus *bus) { return false; }
 
 /* Busqueda y referencias */

@@ -250,6 +250,7 @@ static const struct { uint16_t vendor, device; uint8_t native; const char *modul
     {0x14ea, 0xab06, 0, "lkpi_mii,lkpi_8139too,lkpi_8139cp"},
     {0x14ea, 0xab07, 0, "lkpi_mii,lkpi_8139too,lkpi_8139cp"},
     {0x1500, 0x1360, 0, "lkpi_mii,lkpi_8139too,lkpi_8139cp"},
+    {0x15ad, 0x07b0, 0, "lkpi_vmxnet3"},
     {0x168c, 0x0023, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_ath,lkpi_ath9k"},
     {0x168c, 0x0024, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_ath,lkpi_ath9k"},
     {0x168c, 0x0027, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_ath,lkpi_ath9k"},

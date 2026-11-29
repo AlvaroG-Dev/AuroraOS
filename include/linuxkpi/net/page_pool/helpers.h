@@ -87,3 +87,10 @@ static inline bool page_pool_get_stats(const struct page_pool *pp, struct page_p
 static inline u64 *page_pool_ethtool_stats_get(u64 *data, const void *stats) { return data; }
 static inline int page_pool_ethtool_stats_get_count(void) { return 0; }
 static inline u8 *page_pool_ethtool_stats_get_strings(u8 *data) { return data; }
+static inline struct page *page_pool_alloc_pages(struct page_pool *pp, gfp_t gfp)
+{
+	unsigned int off;
+	return page_pool_dev_alloc_frag(pp, &off, PAGE_SIZE);
+}
+static inline void page_pool_recycle_direct(struct page_pool *pp, struct page *page)
+{ page_pool_put_full_page(pp, page, true); }
