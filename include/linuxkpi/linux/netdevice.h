@@ -324,6 +324,8 @@ typedef enum { GRO_MERGED, GRO_MERGED_FREE, GRO_HELD, GRO_NORMAL, GRO_CONSUMED, 
 gro_result_t napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb);
 struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int length);
 struct sk_buff *__netdev_alloc_skb(struct net_device *dev, unsigned int length, gfp_t gfp);
+static inline struct sk_buff *__dev_alloc_skb(unsigned int length, gfp_t gfp)
+{ return __netdev_alloc_skb(NULL, length, gfp); }
 static inline struct sk_buff *netdev_alloc_skb(struct net_device *dev, unsigned int length)
 { return __netdev_alloc_skb(dev, length, GFP_ATOMIC); }
 static inline struct sk_buff *netdev_alloc_skb_ip_align(struct net_device *dev, unsigned int length)

@@ -14,6 +14,7 @@ static inline bool is_broadcast_ether_addr(const u8 *addr) { return (addr[0] & a
 static inline bool is_unicast_ether_addr(const u8 *addr) { return !is_multicast_ether_addr(addr); }
 static inline bool is_valid_ether_addr(const u8 *addr)
 { return !is_multicast_ether_addr(addr) && !is_zero_ether_addr(addr); }
+static inline bool ether_addr_equal_64bits(const u8 *a, const u8 *b) { return !memcmp(a, b, ETH_ALEN); }
 static inline bool ether_addr_equal(const u8 *a, const u8 *b) { return !memcmp(a, b, ETH_ALEN); }
 static inline void ether_addr_copy(u8 *dst, const u8 *src) { memcpy(dst, src, ETH_ALEN); }
 static inline void eth_zero_addr(u8 *addr) { memset(addr, 0x00, ETH_ALEN); }
