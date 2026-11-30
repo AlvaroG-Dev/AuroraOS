@@ -19,4 +19,5 @@ Prueba hecha: compilar btusb.c con las cabeceras reales falla en 8 sitios, casi 
 ## Estado (2026-11-29)
 - B1 hecho: lkpi_bt (motor HCI, /dev/hciN con tramas H4) y lkpi_btusb (btusb + btintel/btbcm/btrtl/btmtk/btqca) compilan, enlazan y cargan en QEMU. Autocarga USB por clase e0/01/01 y por vendor:product (btusb.c). Firmware BT (intel/ibt-*, rtl_bt, mediatek/BT_*, qca, brcm/*.hcd) en firmware.list.
 - Sin probar con un dongle real (este QEMU no tiene usb-bt-dongle). btintel: sin regmap/ACPI/EFI (stubs).
-- Pendiente B2: servicio de usuario sobre /dev/hciN (init HCI, escaneo, emparejado, HID, luego A2DP).
+- B2 primera fase hecha (2026-11-30): `aurora-bt` (user/musl/apps/aurora-bt) con `info`, `scan [seg]` y `daemon` (reinicia el escaneo cada 30 s y escribe /run/aurora-bt/devices). Probado en QEMU contra `lkpi_btsim` (controlador simulado: `lkpi.load=linuxkpi,lkpi_bt,lkpi_btsim`): version, direccion, nombre, inquiry BR/EDR con RSSI y anuncio LE.
+- Pendiente: emparejado simple (SSP), conexion ACL y HID (teclado/raton), luego A2DP; arranque automatico del daemon al aparecer /dev/hci0.
