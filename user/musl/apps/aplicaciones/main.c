@@ -723,6 +723,31 @@ static void icon_convert(const app_t *a) {
   }
 }
 
+// Cobertura (0..255) del cuadrado redondeado de radio 14 que ocupa el icono,
+// con borde suavizado; misma forma que las baldosas del Dock.
+static int tile_cov(int i, int j) {
+  const int R = 14;
+  float fx = i + 0.5f, fy = j + 0.5f;
+  float cx = fx < R ? R - fx : (fx > ICON - R ? fx - (ICON - R) : 0);
+  float cy = fy < R ? R - fy : (fy > ICON - R ? fy - (ICON - R) : 0);
+  if (cx <= 0 && cy <= 0)
+    return 255;
+  float d2 = cx * cx + cy * cy, d;
+  __asm__("sqrtss %1, %0" : "=x"(d) : "x"(d2));
+  float c = R + 0.5f - d;
+  return c <= 0 ? 0 : (c >= 1 ? 255 : (int)(c * 255));
+}
+
+// Los iconos que ya son una baldosa se recortan con la forma común.
+static void tile_mask(uint32_t *ic) {
+  for (int j = 0; j < ICON; j++)
+    for (int i = 0; i < ICON; i++) {
+      uint32_t c = ic[j * ICON + i];
+      uint32_t a = (c >> 24) * (uint32_t)tile_cov(i, j) / 255;
+      ic[j * ICON + i] = (c & 0x00FFFFFFu) | (a << 24);
+    }
+}
+
 // Prepara un icono pendiente de los visibles; 1 si hizo trabajo.
 static int icon_step(void) {
   for (int k = 0; k < g_nvis; k++) {
@@ -745,6 +770,8 @@ static int icon_step(void) {
       }
       if (opaque < ICON * ICON / 2)
         a->backing = opaque && lum / opaque < 90 ? 2 : 1;
+      else
+        tile_mask(a->pix);
     }
     return 1;
   }
@@ -1022,6 +1049,42 @@ static void blit_icon(const uint32_t *ic, int x, int y, int top, int bottom) {
   }
 }
 
+// Filete de 1 px alrededor de la baldosa (como en el Dock): separa del fondo
+// las baldosas de color parecido al de la ventana.
+static void tile_ring(int x, int y, int top, int bottom) {
+  uint32_t col = P == &PAL_LIGHT ? 0x20000000u : 0x2CFFFFFFu;
+  uint32_t ca = col >> 24;
+  for (int j = 0; j < ICON; j++) {
+    int Y = y + j;
+    if (Y < top || Y >= bottom || Y < 0 || Y >= g_ch)
+      continue;
+    for (int i = 0; i < ICON; i++) {
+      int X = x + i;
+      if (X < 0 || X >= g_cw)
+        continue;
+      int o = tile_cov(i, j);
+      if (!o)
+        continue;
+      // anillo = cobertura exterior menos la del cuadro encogido 1 px
+      int in = (i == 0 || j == 0 || i == ICON - 1 || j == ICON - 1)
+                   ? 0
+                   : (tile_cov(i - 1, j) < 255 || tile_cov(i + 1, j) < 255 ||
+                      tile_cov(i, j - 1) < 255 || tile_cov(i, j + 1) < 255)
+                         ? 0
+                         : 255;
+      int r = o > in ? o - in : 0;
+      if (!r)
+        continue;
+      uint32_t a = ca * (uint32_t)r / 255;
+      uint32_t *d = &g_px[Y * g_cw + X];
+      uint32_t R = (((col >> 16) & 0xFF) * a + ((*d >> 16) & 0xFF) * (255 - a)) / 255;
+      uint32_t G = (((col >> 8) & 0xFF) * a + ((*d >> 8) & 0xFF) * (255 - a)) / 255;
+      uint32_t B = ((col & 0xFF) * a + (*d & 0xFF) * (255 - a)) / 255;
+      *d = 0xFF000000u | (R << 16) | (G << 8) | B;
+    }
+  }
+}
+
 // Baldosa con iniciales para las apps sin icono: texto ampliado x2.
 static void tile_initials(const app_t *a, int x, int y, int top, int bottom) {
   static uint32_t tile[ICON * ICON];
@@ -1163,10 +1226,13 @@ static void redraw(void) {
       int ix = x + (CELL_W - ICON) / 2, iy = sy + 14;
       if (a->pix && a->backing && iy >= top && iy + ICON <= bottom)
         fill_round(ix, iy, ICON, ICON, 14, a->backing == 2 ? 0xFFE9EAEE : P->field);
-      if (a->pix)
+      if (a->pix) {
         blit_icon(a->pix, ix, iy, top, bottom);
-      else
+        tile_ring(ix, iy, top, bottom);
+      } else {
         tile_initials(a, ix, iy, top, bottom);
+        tile_ring(ix, iy, top, bottom);
+      }
       int ty = iy + ICON + 10;
       if (ty >= top && ty + fh <= bottom)
         text_center(x + 8, ty, CELL_W - 16, a->name, sel ? P->sel_text : P->text);

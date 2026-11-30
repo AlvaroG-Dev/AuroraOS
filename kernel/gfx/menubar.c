@@ -106,6 +106,9 @@ enum { POP_NONE = 0, POP_NET, POP_CC, POP_CAL, POP_BAT };
 #define POP_PAD 12
 #define NET_ROW_H 32
 #define NET_MAX_ROWS 8
+/* Las cabeceras de panel ("Red", mes...) se suben un poco para que el
+ * margen visual sobre la letra iguale al de los lados. */
+#define POP_HEAD_TOP (POP_PAD - 4)
 
 static struct {
   int pop;         /* panel abierto */
@@ -380,28 +383,29 @@ static int cal_rows(void) {
 
 #define CAL_CELL_W 36
 #define CAL_CELL_H 30
-#define CC_W 320
+#define CC_W 344
 #define CC_TILE_H 58
-#define CC_SLIDER_H 56
+#define CC_SLIDER_H 68
 
 static int pop_height(int p) {
   switch (p) {
   case POP_NET: {
-    int h = POP_PAD + 30 + 9; /* título + separador */
+    int h = POP_HEAD_TOP + 30 + 9; /* título + separador */
     if (S.st.eth_up)
       h += NET_ROW_H;
     if (S.st.wifi_off || S.st.wifi_state == SYS_WIFI_NONE)
       h += NET_ROW_H;
     else
       h += 24 + (net_rows() ? net_rows() : 1) * NET_ROW_H;
-    return h + 9 + NET_ROW_H + POP_PAD - 4;
+    /* las filas con resaltado quedan a 6 px de todos los bordes */
+    return h + 9 + (NET_ROW_H - 4) + 6;
   }
   case POP_CC:
     return POP_PAD + 2 * CC_TILE_H + 8 + 2 * (CC_SLIDER_H + 8) + 44 + POP_PAD;
   case POP_CAL:
-    return POP_PAD + 34 + 22 + cal_rows() * CAL_CELL_H + POP_PAD;
+    return POP_HEAD_TOP + 34 + 22 + cal_rows() * CAL_CELL_H + POP_PAD + 4;
   case POP_BAT:
-    return POP_PAD + 30 + 9 + 44 + POP_PAD;
+    return POP_HEAD_TOP + 30 + 9 + 22 + 28 + 6;
   }
   return 0;
 }
@@ -494,6 +498,7 @@ static int pop_hits(hit_t *h) {
   int y = p.y + POP_PAD;
   switch (S.pop) {
   case POP_NET: {
+    y = p.y + POP_HEAD_TOP;
     h[n++] = (hit_t){{p.x + p.w - POP_PAD - 40, y + 3, 40, 24}, H_NET_TOGGLE};
     y += 30 + 9;
     if (S.st.eth_up)
@@ -525,13 +530,18 @@ static int pop_hits(hit_t *h) {
     h[n++] = (hit_t){{x1, y, tw, 36}, H_CC_OFF};
     break;
   }
-  case POP_CAL:
-    h[n++] = (hit_t){{p.x + p.w - POP_PAD - 60, y + 2, 26, 26}, H_CAL_PREV};
-    h[n++] = (hit_t){{p.x + p.w - POP_PAD - 26, y + 2, 26, 26}, H_CAL_NEXT};
-    h[n++] = (hit_t){{p.x + POP_PAD, y, 150, 30}, H_CAL_TODAY};
+  case POP_CAL: {
+    /* Flechas centradas sobre las columnas S y D. */
+    int gx = p.x + POP_PAD + 2, hy = p.y + POP_HEAD_TOP;
+    h[n++] = (hit_t){{gx + 5 * CAL_CELL_W + CAL_CELL_W / 2 - 13, hy + 2, 26, 26},
+                     H_CAL_PREV};
+    h[n++] = (hit_t){{gx + 6 * CAL_CELL_W + CAL_CELL_W / 2 - 13, hy + 2, 26, 26},
+                     H_CAL_NEXT};
+    h[n++] = (hit_t){{gx, hy, 150, 30}, H_CAL_TODAY};
     break;
+  }
   case POP_BAT:
-    y += 30 + 9 + 8;
+    y = p.y + POP_HEAD_TOP + 30 + 9 + 22;
     h[n++] = (hit_t){{x, y, w, 28}, H_BAT_SETTINGS};
     break;
   }
@@ -634,6 +644,42 @@ static menu_action_t pop_click(int x, int y) {
 static void text_at(uint32_t *d, int st, rect_t c, int x, int top, int h,
                     const char *s, uint32_t col, font_id_t f) {
   gfx_draw_string(d, st, c, x, gfx_text_center_y(f, top, h), s, col, f);
+}
+
+static int cap_height(font_id_t f) {
+  const font_aa_t *fa = font_manager_get(f);
+  return fa ? font_aa_cap_height(fa) : 9;
+}
+/* Texto con la parte alta de las mayúsculas exactamente en `cap_top`. */
+static void text_cap(uint32_t *d, int st, rect_t c, int x, int cap_top,
+                     const char *s, uint32_t col, font_id_t f) {
+  int ch = cap_height(f);
+  text_at(d, st, c, x, cap_top, ch, s, col, f);
+}
+/* Copia `s` en `out` recortándola con "..." para que quepa en `maxw`. */
+static const char *fit_text(const char *s, int maxw, font_id_t f, char *out,
+                            int cap) {
+  if (gfx_text_width(s, f) <= maxw)
+    return s;
+  int n = 0;
+  while (s[n] && n < cap - 4)
+    n++;
+  while (n > 0) {
+    int k = 0;
+    for (; k < n; k++)
+      out[k] = s[k];
+    /* no cortar en mitad de un carácter UTF-8 */
+    while (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0x80)
+      k--;
+    if (k > 0 && ((unsigned char)out[k - 1] & 0xC0) == 0xC0)
+      k--;
+    out[k] = '.', out[k + 1] = '.', out[k + 2] = '.', out[k + 3] = 0;
+    if (gfx_text_width(out, f) <= maxw)
+      return out;
+    n = k - 1;
+  }
+  out[0] = 0;
+  return out;
 }
 
 static int net_icon_bars(void) {
@@ -739,7 +785,7 @@ static uint32_t badge_glyph(int on) {
 }
 
 static void render_net(uint32_t *d, int st, rect_t c, rect_t p) {
-  int x = p.x + POP_PAD, y = p.y + POP_PAD;
+  int x = p.x + POP_PAD, y = p.y + POP_HEAD_TOP;
   text_at(d, st, c, x + 4, y, 30, S.st.wifi_state == SYS_WIFI_NONE ? "Red" : "Wi-Fi",
           AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
   if (S.st.wifi_state != SYS_WIFI_NONE)
@@ -814,12 +860,18 @@ static void render_net(uint32_t *d, int st, rect_t c, rect_t p) {
           AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR);
 }
 
+static uint32_t card_color(void) {
+  return g_theme->light ? 0x3CFFFFFF : 0x14FFFFFF;
+}
+
+/* Baldosa: círculo de 28 px a 14 px del borde y bloque de texto (una o dos
+ * líneas) centrado en vertical por la altura real de las letras. */
 static void cc_tile(uint32_t *d, int st, rect_t c, rect_t r, int on, int hover,
                     int glyph, const char *title, const char *sub) {
-  gfx_fill_rounded_rect(d, st, c, r, 14, g_theme->light ? 0x3CFFFFFF : 0x14FFFFFF);
+  gfx_fill_rounded_rect(d, st, c, r, 12, card_color());
   if (hover)
-    gfx_fill_rounded_rect(d, st, c, r, 14, hover_color());
-  float bx = r.x + 26.0f, by = r.y + r.h / 2.0f;
+    gfx_fill_rounded_rect(d, st, c, r, 12, hover_color());
+  float bx = r.x + 28.0f, by = r.y + r.h / 2.0f;
   round_badge(d, st, c, bx, by, on);
   uint32_t g = badge_glyph(on);
   switch (glyph) {
@@ -828,45 +880,50 @@ static void cc_tile(uint32_t *d, int st, rect_t c, rect_t r, int on, int hover,
   case 2: icon_moon(d, st, c, bx, by, 6.5f, g); break;
   case 3: icon_gear(d, st, c, bx, by, 8.0f, g); break;
   }
-  int tx = r.x + 48;
-  int ty = sub ? r.y + r.h / 2 - 17 : r.y;
-  int th = sub ? 18 : r.h;
-  text_at(d, st, c, tx, ty, th, title, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
-  if (sub) {
-    char s[24];
-    int k = 0;
-    while (sub[k] && k < 15)
-      s[k] = sub[k], k++;
-    if (sub[k]) /* recorta con puntos */
-      s[k++] = '.', s[k++] = '.', s[k++] = '.';
-    s[k] = 0;
-    text_at(d, st, c, tx, r.y + r.h / 2 + 1, 16, s, AURORA_TEXT_TERTIARY,
-            FONT_ID_MENUBAR);
+  int tx = r.x + 52, maxw = r.x + r.w - 12 - tx;
+  char b1[48], b2[48];
+  int c1 = cap_height(FONT_ID_MENUBAR_BOLD), c2 = cap_height(FONT_ID_MENUBAR);
+  const char *t = fit_text(title, maxw, FONT_ID_MENUBAR_BOLD, b1, sizeof(b1));
+  if (!sub) {
+    text_cap(d, st, c, tx, r.y + (r.h - c1) / 2, t, AURORA_TEXT_PRIMARY,
+             FONT_ID_MENUBAR_BOLD);
+    return;
   }
+  const int gap = 7; /* de la base del título a la parte alta del subtítulo */
+  int top = r.y + (r.h - (c1 + gap + c2)) / 2;
+  text_cap(d, st, c, tx, top, t, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
+  text_cap(d, st, c, tx, top + c1 + gap,
+           fit_text(sub, maxw, FONT_ID_MENUBAR, b2, sizeof(b2)),
+           AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
 }
 
+/* Tarjeta con título y barra: mismo margen (14 px) arriba, abajo y a los
+ * lados, medido sobre la letra y sobre la cápsula. */
 static void cc_slider(uint32_t *d, int st, rect_t c, rect_t r, const char *title,
                       const char *note, int icon) {
-  gfx_fill_rounded_rect(d, st, c, r, 14, g_theme->light ? 0x3CFFFFFF : 0x14FFFFFF);
-  text_at(d, st, c, r.x + 14, r.y + 6, 18, title, AURORA_TEXT_PRIMARY,
-          FONT_ID_MENUBAR_BOLD);
-  int ty = r.y + 32;
-  gfx_draw_capsule(d, st, c, r.x + 24.0f, ty + 0.5f, r.x + r.w - 24.0f, ty + 0.5f,
-                   9.0f, g_theme->light ? 0x14000000 : 0x1AFFFFFF);
+  gfx_fill_rounded_rect(d, st, c, r, 12, card_color());
+  const int pad = 14;
+  text_cap(d, st, c, r.x + pad, r.y + pad, title, AURORA_TEXT_PRIMARY,
+           FONT_ID_MENUBAR_BOLD);
+  const float rad = 10.0f;
+  float ty = r.y + r.h - pad - rad;
+  gfx_draw_capsule(d, st, c, r.x + pad + rad, ty, r.x + r.w - pad - rad, ty,
+                   rad, g_theme->light ? 0x14000000 : 0x1AFFFFFF);
   uint32_t ig = with_alpha(ic_color(), 0x70);
   if (icon == 0) { /* sol */
-    gfx_fill_circle(d, st, c, r.x + 24.0f, ty + 0.5f, 3.2f, ig);
+    gfx_fill_circle(d, st, c, r.x + pad + rad, ty, 3.2f, ig);
   } else {
-    icon_speaker(d, st, c, r.x + 16, ty - 8, -1, ig);
+    icon_speaker(d, st, c, (int)(r.x + pad + rad) - 8, (int)ty - 8, -1, ig);
   }
+  int ch = cap_height(FONT_ID_MENUBAR);
   int nw = gfx_text_width(note, FONT_ID_MENUBAR);
-  text_at(d, st, c, r.x + (r.w - nw) / 2, ty - 8, 18, note, AURORA_TEXT_TERTIARY,
-          FONT_ID_MENUBAR);
+  text_cap(d, st, c, r.x + (r.w - nw) / 2, (int)(ty - ch / 2.0f + 0.5f), note,
+           AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
 }
 
 static void cc_button(uint32_t *d, int st, rect_t c, rect_t r, int hover,
                       int which, const char *label) {
-  gfx_fill_rounded_rect(d, st, c, r, 12, g_theme->light ? 0x3CFFFFFF : 0x14FFFFFF);
+  gfx_fill_rounded_rect(d, st, c, r, 12, card_color());
   if (hover)
     gfx_fill_rounded_rect(d, st, c, r, 12, hover_color());
   int lw = gfx_text_width(label, FONT_ID_MENUBAR);
@@ -911,7 +968,7 @@ static void render_cal(uint32_t *d, int st, rect_t c, rect_t p) {
                                       "mayo", "junio", "julio", "agosto",
                                       "septiembre", "octubre", "noviembre",
                                       "diciembre"};
-  int x = p.x + POP_PAD + 2, y = p.y + POP_PAD;
+  int x = p.x + POP_PAD + 2, y = p.y + POP_HEAD_TOP;
   char title[40];
   int k = 0;
   for (const char *s = k_mon[S.cal_m - 1]; *s && k < 20; s++)
@@ -929,15 +986,18 @@ static void render_cal(uint32_t *d, int st, rect_t c, rect_t p) {
   title[k] = 0;
   if (title[0] >= 'a' && title[0] <= 'z')
     title[0] = (char)(title[0] - 32);
-  text_at(d, st, c, x + 2, y, 30, title, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
-  /* flechas */
+  /* El título empieza donde la letra de la primera columna (L). */
+  int lw = gfx_text_width("L", FONT_ID_MENUBAR);
+  text_at(d, st, c, x + (CAL_CELL_W - lw) / 2, y, 30, title, AURORA_TEXT_PRIMARY,
+          FONT_ID_MENUBAR_BOLD);
+  /* flechas, centradas sobre las columnas S y D */
   uint32_t ac = ic_color();
-  float ax = p.x + p.w - POP_PAD - 47.0f, ay = y + 15.0f;
+  float ax = x + 5 * CAL_CELL_W + CAL_CELL_W / 2.0f, ay = y + 15.0f;
   if (S.hover_row == H_CAL_PREV)
     gfx_fill_circle(d, st, c, ax, ay, 12.0f, hover_color());
   gfx_draw_capsule(d, st, c, ax + 2.0f, ay - 5.0f, ax - 3.0f, ay, 1.0f, ac);
   gfx_draw_capsule(d, st, c, ax - 3.0f, ay, ax + 2.0f, ay + 5.0f, 1.0f, ac);
-  ax += 34.0f;
+  ax += CAL_CELL_W;
   if (S.hover_row == H_CAL_NEXT)
     gfx_fill_circle(d, st, c, ax, ay, 12.0f, hover_color());
   gfx_draw_capsule(d, st, c, ax - 2.0f, ay - 5.0f, ax + 3.0f, ay, 1.0f, ac);
@@ -978,7 +1038,7 @@ static void render_cal(uint32_t *d, int st, rect_t c, rect_t p) {
 }
 
 static void render_bat(uint32_t *d, int st, rect_t c, rect_t p) {
-  int x = p.x + POP_PAD, y = p.y + POP_PAD;
+  int x = p.x + POP_PAD, y = p.y + POP_HEAD_TOP;
   text_at(d, st, c, x + 4, y, 30, "Batería", AURORA_TEXT_PRIMARY,
           FONT_ID_MENUBAR_BOLD);
   char pc[8];
@@ -1063,13 +1123,6 @@ static int title_at(int x, int y) {
 /* ---------------- Menú desplegable ---------------- */
 static int has_focus(void) {
   return M.prov && M.prov->has_focused && M.prov->has_focused();
-}
-
-static int menu_rows(int m) {
-  int n = k_menus[m].n;
-  if (k_menus[m].dynamic && M.dyn_n > 0)
-    n += 1 + M.dyn_n; /* separador + ventanas */
-  return n;
 }
 
 static int menu_height(int m) {
@@ -1451,7 +1504,7 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
     if (!it->label) {
       gfx_blend_rect(dst, stride, clip,
                      (rect_t){mr.x + 14, cy + SEP_H / 2, mr.w - 28, 1},
-                     0x26FFFFFF);
+                     sep_color());
       cy += SEP_H;
       continue;
     }
@@ -1472,7 +1525,7 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
   if (k_menus[m].dynamic && M.dyn_n > 0) {
     gfx_blend_rect(dst, stride, clip,
                    (rect_t){mr.x + 14, cy + SEP_H / 2, mr.w - 28, 1},
-                   0x26FFFFFF);
+                   sep_color());
     cy += SEP_H;
     row++;
     for (int i = 0; i < M.dyn_n; i++, row++) {
@@ -1480,10 +1533,11 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
       if (row == M.hover)
         gfx_fill_rounded_rect(dst, stride, clip, ir, 8, AURORA_MENU_HILITE);
       if (M.dyn_focus[i]) { /* marca de verificación de la ventana activa */
-        int kx = mr.x + 15, ky = cy + ITEM_H / 2;
-        gfx_draw_line(dst, stride, clip, kx, ky, kx + 3, ky + 3, 0xFFFFFFFF);
-        gfx_draw_line(dst, stride, clip, kx + 3, ky + 3, kx + 9, ky - 4,
-                      0xFFFFFFFF);
+        float kx = mr.x + 15.0f, ky = cy + ITEM_H / 2.0f;
+        uint32_t kc = row == M.hover ? g_theme->accent_text : ic_color();
+        gfx_draw_capsule(dst, stride, clip, kx, ky, kx + 3.0f, ky + 3.0f, 0.9f, kc);
+        gfx_draw_capsule(dst, stride, clip, kx + 3.0f, ky + 3.0f, kx + 9.0f,
+                         ky - 4.0f, 0.9f, kc);
       }
       gfx_draw_string(dst, stride, clip, mr.x + 32,
                       gfx_text_center_y(FONT_ID_MENUBAR, cy, ITEM_H),
