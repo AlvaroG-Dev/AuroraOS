@@ -11,6 +11,12 @@
 #include "theme.h"
 #include <stddef.h>
 
+static inline float win_sqrtf(float x) {
+  float r;
+  __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x));
+  return r;
+}
+
 #define SH AURORA_SHADOW_SIZE
 #define R AURORA_CORNER_RADIUS
 
@@ -383,25 +389,49 @@ static void draw_window(window_t *win, rect_t s_clip) {
    * translúcida: el cuerpo empieza debajo de ella. */
   const int mica = 1; /* cuerpo y barra de cristal (desenfoque en vivo) */
   if (mica) {
-    /* La sombra se extiende un poco bajo el borde: con cuerpo translúcido se
-     * vería a través. Se vacía el interior (salvo las esquinas redondeadas,
-     * donde la sombra es el antialiasing del contorno). */
+    /* La sombra se queda solo FUERA de la ventana: dentro se multiplica por
+     * (1 - cobertura) de la forma redondeada, así el antialiasing del contorno
+     * pasa de sombra a cristal sin arco oscuro. */
+    const float Rf = (float)R;
     for (int y = imax(sc.y, SH); y < imin(sc.y + sc.h, SH + win->height); y++) {
       int dy = y - SH;
-      int e = dy < R ? dy : (dy >= win->height - R ? win->height - 1 - dy : R);
-      int inset = 0;
-      if (e < R) {
-        int d = R - e, v = R * R - d * d, s2 = 0;
-        while ((s2 + 1) * (s2 + 1) <= v)
-          s2++;
-        inset = R - s2 + 1;
+      int corner_row = dy < R || dy >= win->height - R;
+      uint32_t *row = &win->surface[y * win->surface_w];
+      int x0 = imax(SH, sc.x), x1 = imin(SH + win->width, sc.x + sc.w);
+      if (!corner_row) {
+        if (x1 > x0)
+          simd_fill_row(&row[x0], 0x00000000, (size_t)(x1 - x0));
+        continue;
       }
-      int x0 = SH + inset, x1 = SH + win->width - inset;
-      x0 = imax(x0, sc.x);
-      x1 = imin(x1, sc.x + sc.w);
-      if (x1 > x0)
-        simd_fill_row(&win->surface[y * win->surface_w + x0], 0x00000000,
-                      (size_t)(x1 - x0));
+      /* centro del arco en y (coordenadas de píxel + 0,5) */
+      float py = (float)dy + 0.5f;
+      float cyc = dy < R ? Rf : (float)win->height - Rf;
+      float ddy = py - cyc;
+      for (int x = x0; x < x1; x++) {
+        int dx = x - SH;
+        float px = (float)dx + 0.5f, ddx = 0.0f;
+        if (dx < R)
+          ddx = Rf - px;
+        else if (dx >= win->width - R)
+          ddx = px - ((float)win->width - Rf);
+        else {
+          row[x] = 0;
+          continue;
+        }
+        if (ddx < 0.0f)
+          ddx = 0.0f;
+        float dd = ddy < 0.0f ? -ddy : ddy;
+        if (dy >= R && dy < win->height - R)
+          dd = 0.0f;
+        float d = win_sqrtf(ddx * ddx + dd * dd) - Rf; /* <0 dentro */
+        float cov = 0.5f - d;
+        if (cov >= 1.0f) {
+          row[x] = 0;
+        } else if (cov > 0.0f) {
+          uint32_t a = row[x] >> 24;
+          row[x] = (uint32_t)((float)a * (1.0f - cov)) << 24;
+        }
+      }
     }
   }
   rect_t body_clip = sc;
@@ -536,8 +566,8 @@ static void draw_window(window_t *win, rect_t s_clip) {
                                   : AURORA_BORDER_INACTIVE);
   gfx_blend_rect(win->surface, win->surface_w, sc,
                  (rect_t){SH + R, SH, win->width - R * 2, 1},
-                 focused ? (0x58000000 | (g_theme->glass_rim & 0x00FFFFFF))
-                         : 0x1CFFFFFF);
+                 focused ? (0x30000000 | (g_theme->glass_rim & 0x00FFFFFF))
+                         : 0x12FFFFFF);
 }
 
 static inline int surface_needs_redraw(const window_t *win) {

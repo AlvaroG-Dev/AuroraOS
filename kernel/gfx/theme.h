@@ -139,12 +139,12 @@ int aurora_kiosk(void);
 // Sombra en dos capas, como macOS: una de contacto, corta y algo más oscura,
 // y otra ambiental, ancha y desplazada hacia abajo. La superficie de la
 // ventana reserva BLUR + OFFSET_Y px por lado.
-#define AURORA_SHADOW_BLUR 30          /* alcance de la capa ambiental */
-#define AURORA_SHADOW_OFFSET_Y 10      /* desplazamiento de la ambiental */
-#define AURORA_SHADOW_KEY_BLUR 9       /* alcance de la capa de contacto */
+#define AURORA_SHADOW_BLUR 40          /* alcance de la capa ambiental */
+#define AURORA_SHADOW_OFFSET_Y 12      /* desplazamiento de la ambiental */
+#define AURORA_SHADOW_KEY_BLUR 12       /* alcance de la capa de contacto */
 #define AURORA_SHADOW_KEY_OFFSET_Y 2
-#define AURORA_SHADOW_AMB_ALPHA 66
-#define AURORA_SHADOW_KEY_ALPHA 72
+#define AURORA_SHADOW_AMB_ALPHA 50
+#define AURORA_SHADOW_KEY_ALPHA 36
 #define AURORA_SHADOW_INACTIVE 150     /* intensidad 0..256 sin foco */
 #define AURORA_SHADOW_SIZE (AURORA_SHADOW_BLUR + AURORA_SHADOW_OFFSET_Y)
 
