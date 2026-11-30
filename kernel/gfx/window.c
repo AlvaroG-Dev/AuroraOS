@@ -419,11 +419,14 @@ static void draw_window(window_t *win, rect_t s_clip) {
   /* 3-5. Barra de título, semáforos y título (solo si el clip los alcanza) */
   if (rect_intersects(sc, titlebar)) {
     uint32_t tbc = focused ? AURORA_TITLEBAR_ACTIVE : AURORA_TITLEBAR_INACTIVE;
-    if (mica) /* translúcida: deja ver el fondo desenfocado */
-      tbc = (tbc & 0x00FFFFFF) |
-            ((uint32_t)(g_theme->light ? (focused ? 0x60 : 0x78)
-                                       : (focused ? 0x50 : 0x68))
-             << 24);
+    if (mica) {
+      /* Barra y contenido son una sola pieza de cristal: la barra toma el
+       * color de fondo de la app (arriba a la izquierda del contenido) y la
+       * misma transparencia que el cuerpo. */
+      if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
+        tbc = win->content_buffer[win->content_w + 1];
+      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x5C : 0x48) << 24);
+    }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
                               tbc);
 
@@ -456,10 +459,11 @@ static void draw_window(window_t *win, rect_t s_clip) {
                       FONT_ID_TITLEBAR);
     }
 
-    /* Línea fina que separa la barra del contenido. */
-    gfx_blend_rect(win->surface, win->surface_w, sc,
-                   (rect_t){SH, SH + tb - 1, win->width, 1},
-                   AURORA_TITLEBAR_HAIRLINE);
+    /* Sin línea separadora con cristal: barra y contenido son homogéneos. */
+    if (!mica)
+      gfx_blend_rect(win->surface, win->surface_w, sc,
+                     (rect_t){SH, SH + tb - 1, win->width, 1},
+                     AURORA_TITLEBAR_HAIRLINE);
   }
 
   /* 6. Contenido cliente */
