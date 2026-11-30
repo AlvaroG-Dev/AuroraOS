@@ -467,18 +467,43 @@ static void draw_window(window_t *win, rect_t s_clip) {
                        win->content_w, win->content_h, sc, SH, SH + tb, SH, SH,
                        win->width, win->height, R);
 
-  /* 6b. Cuerpo translúcido (Mica): el alfa de todo lo que hay bajo la barra
-   * de título se reduce; la ventana deja ver el fondo desenfocado. */
+  /* 6b. Cuerpo de cristal: solo el FONDO de la app se vuelve translúcido.
+   * Se reconoce por el color: oscuro y poco saturado en modo oscuro, claro y
+   * poco saturado en modo claro. Texto, iconos y controles (con contraste o
+   * color) se quedan opacos; el antialiasing del texto pasa suave de uno a
+   * otro. */
   if (mica) {
-    uint32_t k = g_theme->light ? 0x9A : 0x84;
+    const int light = g_theme->light;
+    const int k = light ? 0x9A : 0x84;
     int y0 = imax(sc.y, SH + tb), y1 = imin(sc.y + sc.h, SH + win->height);
     for (int y = y0; y < y1; y++) {
       uint32_t *row = &win->surface[y * win->surface_w];
-      for (int x = imax(sc.x, SH); x < imin(sc.x + sc.w, SH + win->width);
-           x++) {
+      /* Solo dentro de la forma redondeada: fuera de la curva (esquinas
+       * inferiores) está la sombra, que no debe aclararse. */
+      int e = SH + win->height - 1 - y, inset = 0;
+      if (e < R) {
+        int d = R - e, v = R * R - d * d, s2 = 0;
+        while ((s2 + 1) * (s2 + 1) <= v)
+          s2++;
+        inset = R - s2; /* incluye el píxel de antialiasing */
+      }
+      for (int x = imax(sc.x, SH + inset);
+           x < imin(sc.x + sc.w, SH + win->width - inset); x++) {
         uint32_t px = row[x], a = px >> 24;
-        if (a)
-          row[x] = (px & 0x00FFFFFF) | (((a * k + 127) / 255) << 24);
+        if (!a)
+          continue;
+        int r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, bl = px & 0xFF;
+        int mx = r > g ? (r > bl ? r : bl) : (g > bl ? g : bl);
+        int mn = r < g ? (r < bl ? r : bl) : (g < bl ? g : bl);
+        int luma = (r * 77 + g * 150 + bl * 29) >> 8;
+        /* opacidad extra 0..256: 0 = fondo puro, 256 = contenido */
+        int t = light ? (236 - luma) * 256 / 40 : (luma - 46) * 256 / 44;
+        int tc = (mx - mn - 24) * 256 / 32;
+        if (tc > t)
+          t = tc;
+        t = t < 0 ? 0 : (t > 256 ? 256 : t);
+        int na = k + (((255 - k) * t) >> 8);
+        row[x] = (px & 0x00FFFFFF) | ((uint32_t)((int)a * na / 255) << 24);
       }
     }
   }
