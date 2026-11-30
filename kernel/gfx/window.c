@@ -379,15 +379,53 @@ static void draw_window(window_t *win, rect_t s_clip) {
   const int tb = AURORA_TITLEBAR_HEIGHT;
   rect_t titlebar = {SH, SH, win->width, tb};
 
-  /* 2. Cuerpo opaco con esquinas redondeadas */
-  gfx_fill_rounded_rect(win->surface, win->surface_w, sc, win_local, R,
-                        AURORA_WIN_BG);
+  /* 2. Cuerpo opaco con esquinas redondeadas. Con Mica la barra de título es
+   * translúcida: el cuerpo empieza debajo de ella. */
+  const int mica = compositor_mica(NULL) != NULL;
+  if (mica) {
+    /* La sombra se extiende un poco bajo el borde: con cuerpo translúcido se
+     * vería a través. Se vacía el interior (salvo las esquinas redondeadas,
+     * donde la sombra es el antialiasing del contorno). */
+    for (int y = imax(sc.y, SH); y < imin(sc.y + sc.h, SH + win->height); y++) {
+      int dy = y - SH;
+      int e = dy < R ? dy : (dy >= win->height - R ? win->height - 1 - dy : R);
+      int inset = 0;
+      if (e < R) {
+        int d = R - e, v = R * R - d * d, s2 = 0;
+        while ((s2 + 1) * (s2 + 1) <= v)
+          s2++;
+        inset = R - s2 + 1;
+      }
+      int x0 = SH + inset, x1 = SH + win->width - inset;
+      x0 = imax(x0, sc.x);
+      x1 = imin(x1, sc.x + sc.w);
+      if (x1 > x0)
+        simd_fill_row(&win->surface[y * win->surface_w + x0], 0x00000000,
+                      (size_t)(x1 - x0));
+    }
+  }
+  rect_t body_clip = sc;
+  if (mica) {
+    int top = SH + tb;
+    if (body_clip.y < top) {
+      body_clip.h -= top - body_clip.y;
+      body_clip.y = top;
+    }
+  }
+  if (body_clip.h > 0)
+    gfx_fill_rounded_rect(win->surface, win->surface_w, body_clip, win_local, R,
+                          AURORA_WIN_BG);
 
   /* 3-5. Barra de título, semáforos y título (solo si el clip los alcanza) */
   if (rect_intersects(sc, titlebar)) {
+    uint32_t tbc = focused ? AURORA_TITLEBAR_ACTIVE : AURORA_TITLEBAR_INACTIVE;
+    if (mica) /* translúcida: deja ver el fondo desenfocado */
+      tbc = (tbc & 0x00FFFFFF) |
+            ((uint32_t)(g_theme->light ? (focused ? 0x9A : 0xB4)
+                                       : (focused ? 0x88 : 0xA4))
+             << 24);
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
-                              focused ? AURORA_TITLEBAR_ACTIVE
-                                      : AURORA_TITLEBAR_INACTIVE);
+                              tbc);
 
     /* Semáforos a la izquierda. Inactiva y sin hover: los tres grises. */
     int show = focused || win->hover_controls;
@@ -428,6 +466,22 @@ static void draw_window(window_t *win, rect_t s_clip) {
   gfx_bit_blat_rounded(win->surface, win->surface_w, win->content_buffer,
                        win->content_w, win->content_h, sc, SH, SH + tb, SH, SH,
                        win->width, win->height, R);
+
+  /* 6b. Cuerpo translúcido (Mica): el alfa de todo lo que hay bajo la barra
+   * de título se reduce; la ventana deja ver el fondo desenfocado. */
+  if (mica) {
+    uint32_t k = g_theme->light ? 0xD4 : 0xC8;
+    int y0 = imax(sc.y, SH + tb), y1 = imin(sc.y + sc.h, SH + win->height);
+    for (int y = y0; y < y1; y++) {
+      uint32_t *row = &win->surface[y * win->surface_w];
+      for (int x = imax(sc.x, SH); x < imin(sc.x + sc.w, SH + win->width);
+           x++) {
+        uint32_t px = row[x], a = px >> 24;
+        if (a)
+          row[x] = (px & 0x00FFFFFF) | (((a * k + 127) / 255) << 24);
+      }
+    }
+  }
 
   /* 7. Borde fino y luz superior */
   gfx_draw_rounded_border(win->surface, win->surface_w, sc, win_local, R,
@@ -631,6 +685,32 @@ static void render_genie(window_t *win, uint32_t *dst, int stride,
   }
 }
 
+/* Mica: bajo la ventana translúcida se copia el fondo desenfocado (solo
+ * dentro de la forma redondeada). wx, wy: esquina de la ventana. */
+static void mica_under_window(const window_t *win, uint32_t *dst,
+                              int dst_stride, rect_t clip, int wx, int wy) {
+  int ms = 0;
+  const uint32_t *mica = compositor_mica(&ms);
+  if (!mica || (win->flags & WIN_FLAGS_NODECORATION))
+    return;
+  rect_t r = rect_clip(clip, (rect_t){wx, wy, win->width, win->height});
+  r = rect_clip(r, (rect_t){0, 0, ms, 100000});
+  for (int y = r.y; y < r.y + r.h; y++) {
+    int dy = y - wy, inset = 0;
+    int e = dy < R ? dy : (dy >= win->height - R ? win->height - 1 - dy : R);
+    if (e < R) {
+      int d = R - e, v = R * R - d * d, s2 = 0;
+      while ((s2 + 1) * (s2 + 1) <= v)
+        s2++;
+      inset = R - s2 + 1;
+    }
+    int x0 = imax(r.x, wx + inset), x1 = imin(r.x + r.w, wx + win->width - inset);
+    if (x1 > x0)
+      simd_copy_normal(&dst[y * dst_stride + x0], &mica[y * ms + x0],
+                       (size_t)(x1 - x0));
+  }
+}
+
 /* Blit de la superficie a 1:1. El cuerpo de una ventana decorada es opaco:
  * en cada fila, el tramo que cae dentro de la forma (todo el ancho en las
  * filas centrales, sin las esquinas en las bandas superior e inferior) se
@@ -642,7 +722,9 @@ static void blit_surface(const window_t *win, uint32_t *dst, int dst_stride,
                                       win->surface_h});
   if (r.w <= 0 || r.h <= 0)
     return;
-  int opaque = !(win->flags & WIN_FLAGS_NODECORATION);
+  /* Con Mica el cuerpo es translúcido: no hay tramo opaco que copiar. */
+  int opaque = !(win->flags & WIN_FLAGS_NODECORATION) &&
+               compositor_mica(NULL) == NULL;
   int wx = surf_x + SH, wy = surf_y + SH;
   for (int y = r.y; y < r.y + r.h; y++) {
     uint32_t *drow = &dst[y * dst_stride];
@@ -696,6 +778,7 @@ void window_render_frame(window_t *win, uint32_t *dst, int dst_stride,
   int surf_y = win->y - SH + win->anim_dy;
 
   if (win->anim_alpha >= 255) {
+    mica_under_window(win, dst, dst_stride, clip, surf_x + SH, surf_y + SH);
     blit_surface(win, dst, dst_stride, clip, surf_x, surf_y);
   } else if (win->anim_alpha > 0) {
     gfx_blit_with_alpha(dst, dst_stride, win->surface, win->surface_w, clip,

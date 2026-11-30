@@ -19,9 +19,10 @@ static const aurora_theme_t k_dark = {
     .dock_tint = 0x40CFFFE6,
     .menubar_scrim = 0x40000000,
     .menubar_text_shadow = 0x70000000,
-    .menubar_pill = 0x38FFFFFF,
+    .menubar_pill = 0x30FFFFFF,
     .icon_tile = 0xFF141F22,
     .accent_text = 0xFF04261A,
+    .bar_tint = 0x600E1A16,
     .glass_rim = 0x00BDFFE2,
     .light = 0,
 };
@@ -47,6 +48,7 @@ static const aurora_theme_t k_light = {
     .menubar_pill = 0x24000000,
     .icon_tile = 0xFFFFFFFF,
     .accent_text = 0xFF04261A,
+    .bar_tint = 0x80F2F8F5,
     .glass_rim = 0x00FFFFFF,
     .light = 1,
 };

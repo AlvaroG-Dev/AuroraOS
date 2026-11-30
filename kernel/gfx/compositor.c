@@ -518,6 +518,7 @@ static const menubar_provider_t k_menu_provider = {
     prov_count, prov_title, prov_focused, prov_has_focused};
 
 static void reload_wallpaper(void);
+static void mica_rebuild(void);
 
 /* ---- Modo claro/oscuro persistente ------------------------------------
  * Se guarda en /data/aurora-theme ("light"/"dark"). /data puede montarse
@@ -2322,13 +2323,133 @@ void compositor_init(void) {
     }
   }
 
+  mica_rebuild();
   cursor_drawn = cursor_rect();
   compositor_invalidate_rect(screen_rect());
 }
 
+
+/* ---- Mica: el fondo de pantalla desenfocado y algo saturado, calculado una
+ * vez (1/8 de resolución, box blur y ampliación bilineal). Las barras de
+ * título y la barra de menús se dibujan translúcidas sobre él: efecto
+ * "cristal" casi gratis, sin desenfocar en cada fotograma. */
+static uint32_t *mica_buf = NULL;
+
+const uint32_t *compositor_mica(int *stride) {
+  if (stride)
+    *stride = (int)fb_width;
+  return mica_buf;
+}
+
+static void mica_rebuild(void) {
+  if (!wallpaper_cache || fb_width < 64 || fb_height < 64)
+    return;
+  const int F = 8;
+  int W = (int)fb_width, H = (int)fb_height;
+  int sw = (W + F - 1) / F, sh = (H + F - 1) / F;
+  uint32_t *sm = (uint32_t *)kmalloc((size_t)sw * sh * 3 * sizeof(uint32_t));
+  if (!sm)
+    return;
+  uint32_t *pl[3] = {sm, sm + (size_t)sw * sh, sm + (size_t)2 * sw * sh};
+  for (int by = 0; by < sh; by++)
+    for (int bx = 0; bx < sw; bx++) {
+      uint32_t r = 0, g = 0, bl = 0, n = 0;
+      for (int y = by * F; y < by * F + F && y < H; y++)
+        for (int x = bx * F; x < bx * F + F && x < W; x++) {
+          uint32_t p = wallpaper_cache[y * W + x];
+          r += (p >> 16) & 0xFF;
+          g += (p >> 8) & 0xFF;
+          bl += p & 0xFF;
+          n++;
+        }
+      pl[0][by * sw + bx] = r / n;
+      pl[1][by * sw + bx] = g / n;
+      pl[2][by * sw + bx] = bl / n;
+    }
+  /* Box blur 3x3, tres pasadas, sobre cada plano (en sitio con fila temporal). */
+  static uint32_t tmp_row[1024];
+  if (sw <= 1024)
+    for (int c = 0; c < 3; c++)
+      for (int pass = 0; pass < 3; pass++) {
+        uint32_t *p = pl[c];
+        for (int y = 0; y < sh; y++) {
+          for (int x = 0; x < sw; x++) {
+            int x0 = x > 0 ? x - 1 : 0, x1 = x < sw - 1 ? x + 1 : sw - 1;
+            tmp_row[x] = (p[y * sw + x0] + p[y * sw + x] + p[y * sw + x1]) / 3;
+          }
+          for (int x = 0; x < sw; x++)
+            p[y * sw + x] = tmp_row[x];
+        }
+        for (int x = 0; x < sw; x++) {
+          uint32_t prev = p[x];
+          for (int y = 0; y < sh; y++) {
+            int y1 = y < sh - 1 ? y + 1 : sh - 1;
+            uint32_t cur = p[y * sw + x];
+            uint32_t v = (prev + cur + p[y1 * sw + x]) / 3;
+            prev = cur;
+            p[y * sw + x] = v;
+          }
+        }
+      }
+
+  uint32_t *out = mica_buf;
+  if (!out) {
+    out = (uint32_t *)kmalloc((size_t)W * H * sizeof(uint32_t));
+    if (!out) {
+      kfree(sm);
+      return;
+    }
+  }
+  int light = theme_is_light();
+  for (int y = 0; y < H; y++) {
+    int fy = (y * 256) / F - 128;
+    if (fy < 0)
+      fy = 0;
+    int y0 = fy >> 8, wy = fy & 255;
+    int y1 = y0 < sh - 1 ? y0 + 1 : sh - 1;
+    if (y0 > sh - 1)
+      y0 = sh - 1;
+    for (int x = 0; x < W; x++) {
+      int fx = (x * 256) / F - 128;
+      if (fx < 0)
+        fx = 0;
+      int x0 = fx >> 8, wx = fx & 255;
+      int x1 = x0 < sw - 1 ? x0 + 1 : sw - 1;
+      if (x0 > sw - 1)
+        x0 = sw - 1;
+      int ch[3];
+      for (int c = 0; c < 3; c++) {
+        const uint32_t *p = pl[c];
+        int top = p[y0 * sw + x0] * (256 - wx) + p[y0 * sw + x1] * wx;
+        int bot = p[y1 * sw + x0] * (256 - wx) + p[y1 * sw + x1] * wx;
+        ch[c] = (top * (256 - wy) + bot * wy) >> 16;
+      }
+      /* Más color: se aleja de la luminancia un 35 %. */
+      int lum = (ch[0] * 77 + ch[1] * 150 + ch[2] * 29) >> 8;
+      for (int c = 0; c < 3; c++) {
+        int v = lum + ((ch[c] - lum) * (light ? 345 : 460) >> 8);
+        if (light)
+          v = v + ((255 - v) * 40 >> 8);
+        else
+          v = v * 300 / 256 + 22;
+        ch[c] = v < 0 ? 0 : (v > 255 ? 255 : v);
+      }
+      out[y * W + x] = 0xFF000000 | (ch[0] << 16) | (ch[1] << 8) | ch[2];
+    }
+  }
+  kfree(sm);
+  mica_buf = out;
+}
+
+static void reload_wallpaper_inner(void);
 /* Vuelve a pintar el fondo según el modo actual. Si falta el BMP se deja el
  * anterior. */
 static void reload_wallpaper(void) {
+  reload_wallpaper_inner();
+  mica_rebuild();
+}
+
+static void reload_wallpaper_inner(void) {
   rect_t clip = {0, 0, (int)fb_width, (int)fb_height};
   if (custom_wall && wallpaper_cache &&
       bmp_draw_scaled(custom_wall, wallpaper_cache, fb_width, clip, 0, 0,
