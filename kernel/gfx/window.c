@@ -435,7 +435,8 @@ static void draw_window(window_t *win, rect_t s_clip) {
                                   : AURORA_BORDER_INACTIVE);
   gfx_blend_rect(win->surface, win->surface_w, sc,
                  (rect_t){SH + R, SH, win->width - R * 2, 1},
-                 focused ? 0x38FFFFFF : 0x1CFFFFFF);
+                 focused ? (0x58000000 | (g_theme->glass_rim & 0x00FFFFFF))
+                         : 0x1CFFFFFF);
 }
 
 static inline int surface_needs_redraw(const window_t *win) {

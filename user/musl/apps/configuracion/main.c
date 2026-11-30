@@ -1020,7 +1020,7 @@ static void on_byte(unsigned char c) {
 }
 
 int main(int argc, char **argv) {
-  g_font = font_system_mono();
+  g_font = font_system_ui();
   if (!g_font)
     return 1;
   // configuracion --claro | --oscuro: cambia el modo sin abrir ventana.

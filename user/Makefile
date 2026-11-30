@@ -113,10 +113,18 @@ regen-font:
 	  echo '#include "font_system.h"'; \
 	  sed -e 's|#include "../font_aa.h"||' \
 	      -e '/#pragma once/d' \
-	      ../kernel/gfx/fonts/font_jetbrains_regular14.h; \
+	      ../kernel/gfx/fonts/font_jetbrains_regular14.h \
+	      ../kernel/gfx/fonts/font_inter_regular14.h \
+	      ../kernel/gfx/fonts/font_inter_bold14.h; \
 	  echo ''; \
 	  echo 'const font_aa_t *font_system_mono(void) {'; \
 	  echo '  return &font_jetbrainsmono_regular_regular_14;'; \
+	  echo '}'; \
+	  echo 'const font_aa_t *font_system_ui(void) {'; \
+	  echo '  return &font_inter_regular_14;'; \
+	  echo '}'; \
+	  echo 'const font_aa_t *font_system_ui_bold(void) {'; \
+	  echo '  return &font_inter_bold_14;'; \
 	  echo '}'; \
 	} > lib/font_system.c
 	@echo "[font] lib/font_system.c regenerado"

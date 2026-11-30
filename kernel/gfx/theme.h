@@ -19,6 +19,7 @@ typedef struct {
   uint32_t menubar_scrim, menubar_text_shadow, menubar_pill;
   uint32_t icon_tile;   /* baldosa que se pone detrás de iconos sin fondo */
   uint32_t accent_text; /* texto sobre el acento */
+  uint32_t glass_rim;   /* RGB del filo especular del cristal y las ventanas */
   int light;
 } aurora_theme_t;
 

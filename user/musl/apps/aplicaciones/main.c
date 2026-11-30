@@ -1375,7 +1375,7 @@ static int resize_buffer(int w, int h) {
 }
 
 int main(int argc, char **argv) {
-  g_font = font_system_mono();
+  g_font = font_system_ui();
   if (!g_font)
     return 1;
   g_fp_loaded = fingerprint();
