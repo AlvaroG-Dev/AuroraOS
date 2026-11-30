@@ -1,7 +1,8 @@
 // aurora-bt: cliente HCI sobre /dev/hciN (Plan_Bluetooth.md B2).
 //   aurora-bt [-d /dev/hci0] info          inicializa el controlador y muestra version, direccion y nombre
 //   aurora-bt [-d /dev/hci0] scan [seg]    busca dispositivos BR/EDR (inquiry) y LE; seg por omision 8
-//   aurora-bt [-d /dev/hci0] daemon        inicializa, repite el escaneo cada 30 s y escribe /run/aurora-bt/devices
+//   aurora-bt [-d /dev/hci0] daemon        servicio: espera /dev/hci0, reconecta los dispositivos emparejados
+//                                          (los llama y acepta sus llamadas) y reenvia sus informes
 //   aurora-bt [-d /dev/hci0] connect AA:BB:CC:DD:EE:FF [pin]
 //                                          empareja (SSP "just works" o PIN, 0000 por omision), abre los
 //                                          canales L2CAP de HID y reenvia teclado/raton a /dev/hidinject
@@ -33,7 +34,9 @@
 #define OP_LE_SET_SCAN_PARAM OP(8, 0x0b)
 #define OP_LE_SET_SCAN_ENABLE OP(8, 0x0c)
 
+#define PAUSE_FILE "/run/aurora-bt/pause"
 static int fd = -1;
+static void unpause(void) { unlink(PAUSE_FILE); }
 
 static double now(void) {
   struct timespec t;
@@ -320,25 +323,39 @@ static void l2_connect(uint16_t psm, struct chan *c, uint8_t id) {
   sig(0x02, id, p, 4);
 }
 
-static int hid_connect(const char *addrs, const char *pin) {
-  uint8_t r[260], key[16];
+static int setup_ctrl(void) {
+  uint8_t r[260];
+  if (init_ctrl(0)) return 1;
+  uint8_t sspm = 1;
+  cmd(OP(3, 0x56), &sspm, 1, r, sizeof(r));          // Write Simple Pairing Mode
+  uint8_t sc = 2;                                    // conectable (page scan): reconexion desde el dispositivo
+  cmd(OP_WRITE_SCAN_ENABLE, &sc, 1, r, sizeof(r));
+  return 0;
+}
+
+// Una sesion con un dispositivo. incoming=0: lo llamamos (addr_in). incoming=1: esperamos hasta
+// wait_s segundos a que nos llame un dispositivo emparejado. Devuelve 3 si nadie llamo.
+static int hid_session(const char *addr_in, const char *pin, int incoming, int wait_s) {
+  uint8_t key[16];
+  char addrs[20] = "";
+  if (addr_in) snprintf(addrs, sizeof(addrs), "%s", addr_in);
+  acl_handle = 0;
+  ctl = (struct chan){ 0x40, 0, 0, 0 };
+  intr = (struct chan){ 0x41, 0, 0, 0 };
   int step = 0, plen = pin ? (int)strlen(pin) : 4;
   if (plen > 16) plen = 16;
   const char *use_pin = pin ? pin : "0000";
   if (hidfd < 0) hidfd = open("/dev/hidinject", O_WRONLY);
   if (hidfd < 0) fprintf(stderr, "aurora-bt: sin /dev/hidinject (los informes solo se mostraran)\n");
-  if (init_ctrl(0)) return 1;
-  uint8_t sspm = 1;
-  cmd(OP(3, 0x56), &sspm, 1, r, sizeof(r));          // Write Simple Pairing Mode
-  uint8_t sc = 1;
-  cmd(OP_WRITE_SCAN_ENABLE, &sc, 1, r, sizeof(r));
   uint8_t cc[13];
   memcpy(cc, peer, 6);
   cc[6] = 0x18; cc[7] = 0xcc;  // tipos de paquete DM1 DH1 DM3 DH3 DM5 DH5
   cc[8] = 1; cc[9] = 0; cc[10] = cc[11] = 0; cc[12] = 1;
-  printf("Conectando con %s...\n", addrs);
-  if (send_cmd(OP(1, 0x05), cc, 13) < 0) return 1;
-  double end = now() + 60;
+  if (!incoming) {
+    printf("Conectando con %s...\n", addrs);
+    if (send_cmd(OP(1, 0x05), cc, 13) < 0) return 1;
+  }
+  double end = now() + (incoming ? wait_s : 60);
   int reports = 0;
   uint8_t e[1100];
   while (now() < end) {
@@ -347,12 +364,28 @@ static int hid_connect(const char *addrs, const char *pin) {
     if (l < 2) continue;
     if (type == 4) {
       switch (e[0]) {
+      case 0x04:  // Connection Request (un dispositivo nos llama)
+        if (!incoming || e[11] != 1 || key_load((baddr(addrs, e + 2), addrs), key) == 0) {
+          uint8_t b[7]; memcpy(b, e + 2, 6); b[6] = 0x0f;  // rechazar: dispositivo no emparejado
+          send_cmd(OP(1, 0x0a), b, 7);
+          addrs[0] = 0;
+          break;
+        }
+        memcpy(peer, e + 2, 6);
+        { uint8_t b[7]; memcpy(b, peer, 6); b[6] = 1; send_cmd(OP(1, 0x09), b, 7); }
+        printf("Llamada de %s\n", addrs);
+        end = now() + 60;
+        break;
       case 0x03:  // Connection Complete
-        if (e[2]) { fprintf(stderr, "conexion rechazada (0x%02x)\n", e[2]); return 1; }
+        if (e[2]) {
+          if (!incoming) fprintf(stderr, "conexion rechazada (0x%02x)\n", e[2]);
+          return 1;
+        }
         acl_handle = (e[3] | e[4] << 8) & 0x0fff;
         printf("Enlace ACL abierto (handle %u)\n", acl_handle);
-        { uint8_t h[2] = { acl_handle & 0xff, acl_handle >> 8 }; send_cmd(OP(1, 0x11), h, 2); }
+        if (!incoming) { uint8_t h[2] = { acl_handle & 0xff, acl_handle >> 8 }; send_cmd(OP(1, 0x11), h, 2); }
         step = 1;
+        end = now() + 60;
         break;
       case 0x17:  // Link Key Request
         if (key_load(addrs, key)) {
@@ -367,13 +400,20 @@ static int hid_connect(const char *addrs, const char *pin) {
         break;
       }
       case 0x31: {  // IO Capability Request: NoInputNoOutput, enlazar sin MITM
-        uint8_t b[9]; memcpy(b, peer, 6); b[6] = 3; b[7] = 0; b[8] = 0x04;
+        uint8_t b[9]; memcpy(b, peer, 6); b[6] = 0; b[7] = 0; b[8] = 0x04;  // DisplayOnly
         send_cmd(OP(1, 0x2b), b, 9);
         break;
       }
       case 0x33:  // User Confirmation Request: "just works"
         send_cmd(OP(1, 0x2c), peer, 6);
         break;
+      case 0x3b: {  // Passkey Notification: hay que teclearlo en el teclado
+        uint32_t pk = e[8] | e[9] << 8 | e[10] << 16 | (uint32_t)e[11] << 24;
+        printf("Teclea %06u en el teclado y pulsa Enter\n", pk);
+        FILE *o = fopen("/run/aurora-bt/passkey", "w");
+        if (o) { fprintf(o, "%06u\n", pk); fclose(o); }
+        break;
+      }
       case 0x34:  // Passkey Request: no hay forma de teclearlo aqui todavia
         send_cmd(OP(1, 0x2e), peer, 6);
         break;
@@ -384,13 +424,13 @@ static int hid_connect(const char *addrs, const char *pin) {
         break;
       case 0x06:  // Authentication Complete
         if (e[2]) { fprintf(stderr, "emparejado falla (0x%02x)\n", e[2]); return 1; }
-        { uint8_t b[3] = { acl_handle & 0xff, acl_handle >> 8, 1 }; send_cmd(OP(1, 0x13), b, 3); }
+        if (!incoming) { uint8_t b[3] = { acl_handle & 0xff, acl_handle >> 8, 1 }; send_cmd(OP(1, 0x13), b, 3); }
         break;
       case 0x08:  // Encryption Change
         if (e[2]) { fprintf(stderr, "cifrado falla (0x%02x)\n", e[2]); return 1; }
         printf("Enlace autenticado y cifrado\n");
         step = 2;
-        l2_connect(0x11, &ctl, 1);
+        if (!incoming) l2_connect(0x11, &ctl, 1);
         break;
       case 0x05:  // Disconnection Complete
         printf("Desconectado (motivo 0x%02x)\n", e[5]);
@@ -406,7 +446,16 @@ static int hid_connect(const char *addrs, const char *pin) {
       if (cid == 1 && pl >= 4) {
         uint8_t code = P[0], id = P[1];
         const uint8_t *d = P + 4;
-        if (code == 0x03) {  // Connection Response
+        if (code == 0x02) {  // Connection Request del dispositivo (reconexion)
+          uint16_t psm = d[0] | d[1] << 8, scid = d[2] | d[3] << 8;
+          struct chan *c = psm == 0x11 ? &ctl : &intr;
+          uint8_t rs[8] = { c->local & 0xff, c->local >> 8, scid & 0xff, scid >> 8, 0, 0, 0, 0 };
+          uint8_t cq[4] = { scid & 0xff, scid >> 8, 0, 0 };
+          if (psm != 0x11 && psm != 0x13) rs[0] = rs[1] = 0, rs[4] = 2;  // PSM no soportado
+          else c->remote = scid;
+          sig(0x03, id, rs, 8);
+          if (!rs[4]) sig(0x04, 0x20 + id, cq, 4);
+        } else if (code == 0x03) {  // Connection Response
           uint16_t dcid = d[0] | d[1] << 8, scid = d[2] | d[3] << 8, res = d[4] | d[5] << 8;
           struct chan *c = scid == ctl.local ? &ctl : &intr;
           if (res) { fprintf(stderr, "L2CAP: conexion %u rechazada (%u)\n", scid, res); return 1; }
@@ -424,19 +473,19 @@ static int hid_connect(const char *addrs, const char *pin) {
           struct chan *c = scid == ctl.local ? &ctl : &intr;
           c->cfg_out = 1;
         }
-        if (step == 2 && ctl.cfg_in && ctl.cfg_out) {
+        if (step >= 2 && step < 3 && ctl.cfg_in && ctl.cfg_out) {
           uint8_t sp = 0x70;  // SET_PROTOCOL: Boot
           send_acl(ctl.remote, &sp, 1);
           step = 3;
         }
-        if (step == 4 && intr.cfg_in && intr.cfg_out) {
+        if (step >= 3 && step < 5 && intr.cfg_in && intr.cfg_out) {
           printf("Canales HID abiertos. Reenviando informes (Ctrl+C para salir)\n");
           step = 5;
           end = now() + 100000;
         }
       } else if (cid == ctl.local && step == 3) {
         if (pl >= 1 && P[0] != 0) fprintf(stderr, "aviso: SET_PROTOCOL respondio 0x%02x\n", P[0]);
-        l2_connect(0x13, &intr, 3);
+        if (!incoming) l2_connect(0x13, &intr, 3);
         step = 4;
       } else if (cid == intr.local && pl >= 4 && P[0] == 0xa1) {
         char out[20];
@@ -454,8 +503,26 @@ static int hid_connect(const char *addrs, const char *pin) {
       return 0;
     }
   }
+  if (incoming && step == 0) return 3;
   fprintf(stderr, "aurora-bt: tiempo agotado\n");
   return 1;
+}
+
+// Direcciones con clave guardada (emparejadas), sin repetir.
+static int known(char addrs[][20], int max) {
+  int n = 0;
+  for (int k = 0; k < 2; k++) {
+    FILE *f = fopen(keyfile(k), "r");
+    char a[32], h[40];
+    if (!f) continue;
+    while (n < max && fscanf(f, "%31s %39s", a, h) == 2) {
+      int dup = 0;
+      for (int i = 0; i < n; i++) dup |= !strcmp(addrs[i], a);
+      if (!dup && strlen(a) == 17) snprintf(addrs[n++], 20, "%s", a);
+    }
+    fclose(f);
+  }
+  return n;
 }
 
 int main(int argc, char **argv) {
@@ -463,7 +530,50 @@ int main(int argc, char **argv) {
   int a = 1;
   if (a + 1 < argc && !strcmp(argv[a], "-d")) { dev = argv[a + 1]; a += 2; }
   const char *c = a < argc ? argv[a] : "info";
+  signal(SIGPIPE, SIG_IGN);
+  mkdir("/run", 0755);
+  mkdir("/run/aurora-bt", 0755);
+  for (int i = a + 1; i < argc; i++)
+    if (!strcmp(argv[i], "--once")) once = 1;
+  if (!strcmp(c, "daemon")) {
+    // Sin controlador todavia: esperar a que aparezca el dispositivo (modulo cargado / dongle conectado).
+    while ((fd = open(dev, O_RDWR)) < 0)
+      sleep(5);
+    for (int tries = 0; setup_ctrl() && tries < 20; tries++)
+      sleep(3);
+    for (;;) {
+      // Otra instancia (aurora-bt connect/scan) pide el controlador: soltarlo hasta que termine.
+      if (access(PAUSE_FILE, F_OK) == 0) {
+        close(fd);
+        while (access(PAUSE_FILE, F_OK) == 0)
+          sleep(1);
+        while ((fd = open(dev, O_RDWR)) < 0)
+          sleep(2);
+        setup_ctrl();
+      }
+      char ad[16][20];
+      int n = known(ad, 16);
+      for (int i = 0; i < n; i++) {
+        if (parse_addr(ad[i], peer)) continue;
+        int r = hid_session(ad[i], NULL, 0, 0);
+        if (once && r == 0) return 0;
+      }
+      int r = hid_session(NULL, NULL, 1, 5);
+      if (r == 3) sleep(2);
+      if (once && r == 0) return 0;
+    }
+  }
   fd = open(dev, O_RDWR);
+  if (fd < 0 && errno == EBUSY) {
+    // El servicio lo tiene abierto: pedirle que lo suelte.
+    int pf = open(PAUSE_FILE, O_WRONLY | O_CREAT, 0644);
+    if (pf >= 0) close(pf);
+    atexit(unpause);
+    for (int i = 0; i < 40 && fd < 0; i++) {
+      sleep(1);
+      fd = open(dev, O_RDWR);
+    }
+  }
   if (fd < 0) { fprintf(stderr, "aurora-bt: no abre %s: %s\n", dev, strerror(errno)); return 1; }
   if (!strcmp(c, "info")) {
     return init_ctrl(1) ? 1 : 0;
@@ -476,30 +586,17 @@ int main(int argc, char **argv) {
     printf("%d dispositivos\n", n);
     show(f, n, stdout);
     return 0;
-  } else if (!strcmp(c, "daemon")) {
-    static struct found f[64];
-    mkdir("/run", 0755);
-    mkdir("/run/aurora-bt", 0755);
-    if (init_ctrl(0)) return 1;
-    for (;;) {
-      int n = scan(f, 64, 8);
-      FILE *o = fopen("/run/aurora-bt/devices.tmp", "w");
-      if (o) { show(f, n, o); fclose(o); rename("/run/aurora-bt/devices.tmp", "/run/aurora-bt/devices"); }
-      sleep(30);
-    }
   }
   if (!strcmp(c, "connect") || !strcmp(c, "pair")) {
     if (a + 1 >= argc || parse_addr(argv[a + 1], peer)) {
       fprintf(stderr, "uso: aurora-bt connect AA:BB:CC:DD:EE:FF [pin]\n");
       return 2;
     }
-    signal(SIGPIPE, SIG_IGN);
     const char *pin = NULL;
-    for (int i = a + 2; i < argc; i++) {
-      if (!strcmp(argv[i], "--once")) once = 1;
-      else pin = argv[i];
-    }
-    return hid_connect(argv[a + 1], pin);
+    for (int i = a + 2; i < argc; i++)
+      if (strcmp(argv[i], "--once")) pin = argv[i];
+    if (setup_ctrl()) return 1;
+    return hid_session(argv[a + 1], pin, 0, 0);
   }
   fprintf(stderr, "uso: aurora-bt [-d /dev/hciN] info|scan [seg]|daemon|connect addr [pin]\n");
   return 2;
