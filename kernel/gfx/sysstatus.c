@@ -209,7 +209,7 @@ static int eth_up(void) {
 static char g_bat_path[96];
 static int g_bat_tries;
 
-static int read_battery(int *pct, int *charging) {
+static int read_battery_locked(int *pct, int *charging) {
   if (!g_bat_path[0]) {
     if (g_bat_tries++ > 2 || aml_find_battery(g_bat_path, sizeof(g_bat_path)))
       return 0;
@@ -247,6 +247,15 @@ static int read_battery(int *pct, int *charging) {
   *pct = v > 100 ? 100 : v;
   *charging = (state & 2) ? 1 : 0;
   return 1;
+}
+
+/* Los temporales del intérprete AML van a un arena que se recicla en cada
+ * lectura, así la consulta periódica no va llenando el heap. */
+static int read_battery(int *pct, int *charging) {
+  aml_scratch_begin();
+  int r = read_battery_locked(pct, charging);
+  aml_scratch_end();
+  return r;
 }
 
 /* ---------------- Hilo ---------------- */
