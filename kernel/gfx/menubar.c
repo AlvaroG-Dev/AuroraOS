@@ -5,11 +5,13 @@
 #include "font_manager.h"
 #include "taskbar.h"
 #include "theme.h"
+#include "sysstatus.h"
+#include "../rtc.h"
 #include <stddef.h>
 
 #define ORB_X 16
 #define ORB_D 14
-#define TITLE_GAP 22   /* separación entre títulos de menú */
+#define TITLE_GAP 24   /* separación entre títulos de menú */
 #define PILL_PAD 9     /* relleno del resaltado alrededor del título */
 #define MENU_MIN_W 210
 #define MENU_PAD 7
@@ -58,7 +60,7 @@ static const item_t k_help[] = {{"Acerca de AuroraOS", MENU_ACT_ABOUT, 0}};
 /* 0 orbe, 1 app (negrita, su título es dinámico), 2.. menús fijos */
 static const menu_t k_menus[] = {
     {NULL, k_aurora, (int)(sizeof(k_aurora) / sizeof(k_aurora[0])), 0},   {NULL, k_app, 2, 0},
-    {"Aplicaciones", k_apps, (int)(sizeof(k_apps) / sizeof(k_apps[0])), 0}, {"Archivo", k_file, 1, 0}, {"Ventana", k_window, 2, 1},
+    {"Ir", k_apps, (int)(sizeof(k_apps) / sizeof(k_apps[0])), 0}, {"Archivo", k_file, 1, 0}, {"Ventana", k_window, 2, 1},
     {"Ayuda", k_help, 1, 0},
 };
 #define NMENUS ((int)(sizeof(k_menus) / sizeof(k_menus[0])))
@@ -91,6 +93,939 @@ static void mark(rect_t r) {
   M.dirty = 1;
 }
 
+/* ===================================================================
+ * Zona de estado (derecha): red, batería, sonido, centro de control y
+ * fecha/hora, con sus paneles de cristal (red, centro de control,
+ * calendario, batería).
+ * =================================================================== */
+enum { IT_NONE = -1, IT_CLOCK, IT_CC, IT_DND, IT_NET, IT_BAT, IT_VOL, IT_COUNT };
+enum { POP_NONE = 0, POP_NET, POP_CC, POP_CAL, POP_BAT };
+
+#define SLOT_W 30
+#define BAT_SLOT_W 62
+#define POP_PAD 12
+#define NET_ROW_H 32
+#define NET_MAX_ROWS 8
+
+static struct {
+  int pop;         /* panel abierto */
+  int hover_item;  /* icono de la barra bajo el cursor */
+  int hover_row;   /* fila/control bajo el cursor dentro del panel */
+  int dnd;         /* No molestar */
+  uint32_t gen;    /* sysstatus_generation() ya pintada */
+  sys_status_t st; /* copia del estado para este frame */
+  int cal_y, cal_m; /* mes mostrado en el calendario */
+  char ssid_pending[33];
+  rect_t item_r[IT_COUNT];
+} S = {.pop = POP_NONE, .hover_item = IT_NONE, .hover_row = -1};
+
+const char *menubar_wifi_ssid(void) { return S.ssid_pending; }
+
+static uint32_t ic_color(void) {
+  return g_theme->light ? 0xFF1C1C1E : 0xFFFFFFFF;
+}
+static uint32_t with_alpha(uint32_t c, uint32_t a) {
+  return (c & 0x00FFFFFF) | (a << 24);
+}
+static float mb_sqrtf(float x) {
+  float r;
+  __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x));
+  return r;
+}
+static float clampf(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+static void put_px(uint32_t *dst, int stride, rect_t clip, int x, int y,
+                   uint32_t color, float cov) {
+  if (cov <= 0.0f || x < clip.x || y < clip.y || x >= clip.x + clip.w ||
+      y >= clip.y + clip.h)
+    return;
+  uint32_t a = (uint32_t)((float)(color >> 24) * clampf(cov) + 0.5f);
+  if (a)
+    dst[y * stride + x] = blend_pixel_fast(with_alpha(color, a), dst[y * stride + x]);
+}
+
+/* Arco de anillo (radio r, semiancho hw) con centro (cx, cy) abierto hacia
+ * "arriba" (dir 0) o "derecha" (dir 1), en una cuña de ±45°. */
+static void draw_arc(uint32_t *dst, int stride, rect_t clip, float cx, float cy,
+                     float r, float hw, int dir, uint32_t color) {
+  int x0 = (int)(cx - r - hw - 2), x1 = (int)(cx + r + hw + 2);
+  int y0 = (int)(cy - r - hw - 2), y1 = (int)(cy + r + hw + 2);
+  for (int y = y0; y <= y1; y++)
+    for (int x = x0; x <= x1; x++) {
+      float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy;
+      float along = dir == 0 ? -dy : dx, across = dir == 0 ? dx : dy;
+      if (along <= 0.0f)
+        continue;
+      float ac = across < 0 ? -across : across;
+      float cov_ang = clampf((along - ac) * 0.7071f + 0.5f);
+      float d = mb_sqrtf(dx * dx + dy * dy) - r;
+      float cov_r = clampf(hw + 0.5f - (d < 0 ? -d : d));
+      put_px(dst, stride, clip, x, y, color, cov_ang * cov_r);
+    }
+}
+
+/* Icono Wi-Fi: punto y dos arcos; `bars` (0..3) a color pleno, el resto
+ * atenuado. (x, y) = esquina superior izquierda de una caja de 16x16. */
+static void icon_wifi(uint32_t *d, int st, rect_t c, int x, int y, int bars,
+                      uint32_t col) {
+  uint32_t dim = with_alpha(col, (col >> 24) * 30 / 100);
+  float cx = (float)x + 8.0f, cy = (float)y + 13.6f;
+  draw_arc(d, st, c, cx, cy, 1.6f, 1.6f, 0, bars >= 1 ? col : dim);
+  draw_arc(d, st, c, cx, cy, 6.4f, 1.2f, 0, bars >= 2 ? col : dim);
+  draw_arc(d, st, c, cx, cy, 10.8f, 1.2f, 0, bars >= 3 ? col : dim);
+}
+
+/* Icono de red cableada: tres nodos unidos. */
+static void icon_ethernet(uint32_t *d, int st, rect_t c, int x, int y,
+                          uint32_t col) {
+  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 5, y + 1, 6, 5}, 1, col);
+  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 1, y + 10, 6, 5}, 1, col);
+  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 9, y + 10, 6, 5}, 1, col);
+  gfx_draw_capsule(d, st, c, x + 8.0f, y + 6.0f, x + 8.0f, y + 8.0f, 0.7f, col);
+  gfx_draw_capsule(d, st, c, x + 4.0f, y + 8.0f, x + 12.0f, y + 8.0f, 0.7f, col);
+  gfx_draw_capsule(d, st, c, x + 4.0f, y + 8.0f, x + 4.0f, y + 10.0f, 0.7f, col);
+  gfx_draw_capsule(d, st, c, x + 12.0f, y + 8.0f, x + 12.0f, y + 10.0f, 0.7f, col);
+}
+
+/* Altavoz con 0..2 ondas (o tachado si mute). */
+static void icon_speaker(uint32_t *d, int st, rect_t c, int x, int y, int waves,
+                         uint32_t col) {
+  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 1, y + 6, 4, 5}, 1, col);
+  gfx_fill_triangle(d, st, c, x + 3.5f, y + 8.5f, x + 9.0f, y + 3.0f, x + 9.0f,
+                    y + 14.0f, col);
+  if (waves >= 1)
+    draw_arc(d, st, c, x + 8.5f, y + 8.5f, 3.2f, 0.75f, 1, col);
+  if (waves >= 2)
+    draw_arc(d, st, c, x + 8.5f, y + 8.5f, 6.2f, 0.75f, 1, col);
+  if (waves < 0)
+    gfx_draw_capsule(d, st, c, x + 11.0f, y + 6.0f, x + 15.0f, y + 11.0f, 0.8f,
+                     col);
+}
+
+/* Centro de control: dos interruptores. */
+static void icon_cc(uint32_t *d, int st, rect_t c, int x, int y, uint32_t col) {
+  uint32_t track = with_alpha(col, (col >> 24) * 45 / 100);
+  gfx_draw_capsule(d, st, c, x + 4.5f, y + 4.5f, x + 11.5f, y + 4.5f, 3.0f, track);
+  gfx_draw_capsule(d, st, c, x + 4.5f, y + 11.5f, x + 11.5f, y + 11.5f, 3.0f, track);
+  gfx_fill_circle(d, st, c, x + 4.5f, y + 4.5f, 3.0f, col);
+  gfx_fill_circle(d, st, c, x + 11.5f, y + 11.5f, 3.0f, col);
+}
+
+/* Luna (No molestar): disco menos un disco desplazado. */
+static void icon_moon(uint32_t *d, int st, rect_t c, float cx, float cy, float r,
+                      uint32_t col) {
+  for (int y = (int)(cy - r - 1); y <= (int)(cy + r + 1); y++)
+    for (int x = (int)(cx - r - 1); x <= (int)(cx + r + 1); x++) {
+      float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+      float a = clampf(r + 0.5f - mb_sqrtf(dx * dx + dy * dy));
+      float ex = dx - r * 0.55f, ey = dy + r * 0.45f;
+      float b = clampf(mb_sqrtf(ex * ex + ey * ey) - r * 0.8f + 0.5f);
+      put_px(d, st, c, x, y, col, a * b);
+    }
+}
+
+/* Medio disco (modo claro/oscuro): aro + mitad izquierda rellena. */
+static void icon_contrast(uint32_t *d, int st, rect_t c, float cx, float cy,
+                          float r, uint32_t col) {
+  for (int y = (int)(cy - r - 1); y <= (int)(cy + r + 1); y++)
+    for (int x = (int)(cx - r - 1); x <= (int)(cx + r + 1); x++) {
+      float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+      float dist = mb_sqrtf(dx * dx + dy * dy);
+      float disk = clampf(r + 0.5f - dist);
+      float ring = clampf(1.0f - (dist > r - 0.7f ? dist - (r - 0.7f) : (r - 0.7f) - dist));
+      float half = clampf(0.5f - dx);
+      float cov = ring > disk * half ? ring : disk * half;
+      put_px(d, st, c, x, y, col, cov);
+    }
+}
+
+/* Engranaje (Configuración). */
+static void icon_gear(uint32_t *d, int st, rect_t c, float cx, float cy, float r,
+                      uint32_t col) {
+  static const float k[8][2] = {{1, 0}, {0.7071f, 0.7071f}, {0, 1},
+                                {-0.7071f, 0.7071f}, {-1, 0},
+                                {-0.7071f, -0.7071f}, {0, -1},
+                                {0.7071f, -0.7071f}};
+  for (int i = 0; i < 8; i++)
+    gfx_draw_capsule(d, st, c, cx + k[i][0] * r * 0.55f, cy + k[i][1] * r * 0.55f,
+                     cx + k[i][0] * r * 0.92f, cy + k[i][1] * r * 0.92f,
+                     r * 0.17f, col);
+  for (int y = (int)(cy - r); y <= (int)(cy + r); y++)
+    for (int x = (int)(cx - r); x <= (int)(cx + r); x++) {
+      float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+      float dist = mb_sqrtf(dx * dx + dy * dy);
+      float cov = clampf(r * 0.72f + 0.5f - dist) * clampf(dist - r * 0.3f + 0.5f);
+      put_px(d, st, c, x, y, col, cov);
+    }
+}
+
+/* Encendido: arco abierto arriba + barra. */
+static void icon_power(uint32_t *d, int st, rect_t c, float cx, float cy, float r,
+                       uint32_t col) {
+  for (int y = (int)(cy - r - 2); y <= (int)(cy + r + 2); y++)
+    for (int x = (int)(cx - r - 2); x <= (int)(cx + r + 2); x++) {
+      float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+      float dd = mb_sqrtf(dx * dx + dy * dy) - r;
+      float cov = clampf(1.4f - (dd < 0 ? -dd : dd));
+      float ax = dx < 0 ? -dx : dx;
+      float gap = clampf((ax - (-dy) * 0.6f) * 0.8f + 0.5f); /* hueco arriba */
+      if (dy > 0)
+        gap = 1.0f;
+      put_px(d, st, c, x, y, col, cov * gap);
+    }
+  gfx_draw_capsule(d, st, c, cx, cy - r - 1.0f, cx, cy - 1.0f, 1.0f, col);
+}
+
+/* Reiniciar: arco casi completo + punta de flecha. */
+static void icon_restart(uint32_t *d, int st, rect_t c, float cx, float cy,
+                         float r, uint32_t col) {
+  for (int y = (int)(cy - r - 2); y <= (int)(cy + r + 2); y++)
+    for (int x = (int)(cx - r - 2); x <= (int)(cx + r + 2); x++) {
+      float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+      float dd = mb_sqrtf(dx * dx + dy * dy) - r;
+      float cov = clampf(1.4f - (dd < 0 ? -dd : dd));
+      if (dx > 0 && dy < 0 && dx > -dy * 0.4f) /* hueco arriba a la derecha */
+        cov *= clampf(0.5f - (dx + dy * 0.4f) * 0.6f);
+      put_px(d, st, c, x, y, col, cov);
+    }
+  gfx_fill_triangle(d, st, c, cx + 1.0f, cy - r - 3.5f, cx + 5.0f, cy - r,
+                    cx + 1.0f, cy - r + 3.5f, col);
+}
+
+/* Candado pequeño (redes con clave). */
+static void icon_lock(uint32_t *d, int st, rect_t c, int x, int y, uint32_t col) {
+  gfx_fill_rounded_rect(d, st, c, (rect_t){x, y + 5, 9, 7}, 2, col);
+  draw_arc(d, st, c, x + 4.5f, y + 5.5f, 2.8f, 0.8f, 0, col);
+  gfx_draw_capsule(d, st, c, x + 1.7f, y + 3.5f, x + 1.7f, y + 5.5f, 0.8f, col);
+  gfx_draw_capsule(d, st, c, x + 7.3f, y + 3.5f, x + 7.3f, y + 5.5f, 0.8f, col);
+}
+
+static void icon_battery(uint32_t *d, int st, rect_t c, int x, int y, int pct,
+                         int charging, uint32_t col) {
+  rect_t body = {x, y + 3, 23, 11};
+  gfx_draw_rounded_border(d, st, c, body, 3, with_alpha(col, (col >> 24) * 55 / 100));
+  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 24, y + 6, 2, 5}, 1,
+                        with_alpha(col, (col >> 24) * 55 / 100));
+  int w = (19 * (pct < 0 ? 0 : pct) + 50) / 100;
+  if (w < 2)
+    w = 2;
+  uint32_t fill = charging ? AURORA_ACCENT : (pct <= 20 ? 0xFFFF453A : col);
+  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 2, y + 5, w, 7}, 2, fill);
+}
+
+/* ---------------- Disposición de la zona de estado ---------------- */
+static void join_datetime(char *out, size_t cap);
+
+static void status_layout(void) {
+  sysstatus_get(&S.st);
+  for (int i = 0; i < IT_COUNT; i++)
+    S.item_r[i] = (rect_t){0, 0, 0, 0};
+  char buf[48];
+  join_datetime(buf, sizeof(buf));
+  int x = M.sw - 10;
+  int w = gfx_text_width(buf, FONT_ID_MENUBAR) + 16;
+  x -= w;
+  S.item_r[IT_CLOCK] = (rect_t){x, 3, w, MENUBAR_H - 6};
+  x -= SLOT_W + 2;
+  S.item_r[IT_CC] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+  if (S.dnd) {
+    x -= SLOT_W;
+    S.item_r[IT_DND] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+  }
+  x -= SLOT_W;
+  S.item_r[IT_NET] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+  if (S.st.bat_present) {
+    x -= BAT_SLOT_W;
+    S.item_r[IT_BAT] = (rect_t){x, 3, BAT_SLOT_W, MENUBAR_H - 6};
+  }
+  if (S.st.audio_present) {
+    x -= SLOT_W;
+    S.item_r[IT_VOL] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+  }
+}
+
+static int item_at(int x, int y) {
+  if (y < 0 || y >= MENUBAR_H)
+    return IT_NONE;
+  for (int i = 0; i < IT_COUNT; i++) {
+    rect_t r = S.item_r[i];
+    if (r.w > 0 && x >= r.x && x < r.x + r.w)
+      return i;
+  }
+  return IT_NONE;
+}
+
+/* ---------------- Paneles ---------------- */
+static int net_rows(void) {
+  int n = S.st.nnets;
+  return n > NET_MAX_ROWS ? NET_MAX_ROWS : n;
+}
+
+static int days_in_month(int y, int m) {
+  static const int k[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0))
+    return 29;
+  return k[m - 1];
+}
+static int weekday_mon0(int y, int m, int d) { /* 0 = lunes */
+  static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+  int yy = y - (m < 3);
+  int wd = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7; /* 0 = dom */
+  return (wd + 6) % 7;
+}
+static int cal_rows(void) {
+  int first = weekday_mon0(S.cal_y, S.cal_m, 1);
+  return (first + days_in_month(S.cal_y, S.cal_m) + 6) / 7;
+}
+
+#define CAL_CELL_W 36
+#define CAL_CELL_H 30
+#define CC_W 320
+#define CC_TILE_H 58
+#define CC_SLIDER_H 56
+
+static int pop_height(int p) {
+  switch (p) {
+  case POP_NET: {
+    int h = POP_PAD + 30 + 9; /* título + separador */
+    if (S.st.eth_up)
+      h += NET_ROW_H;
+    if (S.st.wifi_off || S.st.wifi_state == SYS_WIFI_NONE)
+      h += NET_ROW_H;
+    else
+      h += 24 + (net_rows() ? net_rows() : 1) * NET_ROW_H;
+    return h + 9 + NET_ROW_H + POP_PAD - 4;
+  }
+  case POP_CC:
+    return POP_PAD + 2 * CC_TILE_H + 8 + 2 * (CC_SLIDER_H + 8) + 44 + POP_PAD;
+  case POP_CAL:
+    return POP_PAD + 34 + 22 + cal_rows() * CAL_CELL_H + POP_PAD;
+  case POP_BAT:
+    return POP_PAD + 30 + 9 + 44 + POP_PAD;
+  }
+  return 0;
+}
+static int pop_width(int p) {
+  switch (p) {
+  case POP_NET: return 300;
+  case POP_CC: return CC_W;
+  case POP_CAL: return 7 * CAL_CELL_W + 2 * POP_PAD + 4;
+  case POP_BAT: return 250;
+  }
+  return 0;
+}
+static int pop_anchor(int p) {
+  switch (p) {
+  case POP_NET: return IT_NET;
+  case POP_CC: return IT_CC;
+  case POP_CAL: return IT_CLOCK;
+  case POP_BAT: return IT_BAT;
+  }
+  return IT_NONE;
+}
+static rect_t pop_rect(void) {
+  if (S.pop == POP_NONE)
+    return (rect_t){0, 0, 0, 0};
+  int an = pop_anchor(S.pop);
+  if (an < 0 || an >= IT_COUNT)
+    return (rect_t){0, 0, 0, 0};
+  rect_t a = S.item_r[an];
+  int w = pop_width(S.pop), h = pop_height(S.pop);
+  int x = a.x + a.w - w;
+  if (S.pop == POP_NET || S.pop == POP_BAT)
+    x = a.x + a.w / 2 - w / 2;
+  if (x + w > M.sw - 8)
+    x = M.sw - w - 8;
+  if (x < 8)
+    x = 8;
+  return (rect_t){x, MENUBAR_H + 4, w, h};
+}
+
+static void status_mark(void) {
+  mark(bar_rect());
+  if (S.pop != POP_NONE)
+    mark(pop_rect());
+}
+
+static void pop_close(void) {
+  if (S.pop == POP_NONE)
+    return;
+  mark(pop_rect());
+  S.pop = POP_NONE;
+  S.hover_row = -1;
+  mark(bar_rect());
+}
+
+static void pop_open(int p) {
+  pop_close();
+  S.pop = p;
+  S.hover_row = -1;
+  if (p == POP_CAL) {
+    rtc_datetime_t now;
+    if (rtc_read_datetime(&now) && now.month >= 1 && now.month <= 12) {
+      S.cal_y = now.year;
+      S.cal_m = now.month;
+    } else if (!S.cal_y) {
+      S.cal_y = 2026;
+      S.cal_m = 1;
+    }
+  }
+  if (p == POP_NET && !S.st.wifi_off)
+    sysstatus_wifi_cmd("scan");
+  status_mark();
+}
+
+/* --- geometría de filas/controles de cada panel (para hover y clic) --- */
+typedef struct {
+  rect_t r;
+  int id;
+} hit_t;
+#define MAX_HITS 24
+enum {
+  H_NET_TOGGLE = 1, H_NET_ROW = 100, H_NET_SETTINGS = 2,
+  H_CC_WIFI = 10, H_CC_THEME, H_CC_DND, H_CC_CONFIG, H_CC_RESTART, H_CC_OFF,
+  H_CAL_PREV = 20, H_CAL_NEXT, H_CAL_TODAY,
+  H_BAT_SETTINGS = 30,
+};
+
+static int pop_hits(hit_t *h) {
+  rect_t p = pop_rect();
+  int n = 0, x = p.x + 6, w = p.w - 12;
+  int y = p.y + POP_PAD;
+  switch (S.pop) {
+  case POP_NET: {
+    h[n++] = (hit_t){{p.x + p.w - POP_PAD - 40, y + 3, 40, 24}, H_NET_TOGGLE};
+    y += 30 + 9;
+    if (S.st.eth_up)
+      y += NET_ROW_H;
+    if (S.st.wifi_off || S.st.wifi_state == SYS_WIFI_NONE) {
+      y += NET_ROW_H;
+    } else {
+      y += 24;
+      int rows = net_rows();
+      for (int i = 0; i < rows && n < MAX_HITS - 1; i++, y += NET_ROW_H)
+        h[n++] = (hit_t){{x, y, w, NET_ROW_H}, H_NET_ROW + i};
+      if (!rows)
+        y += NET_ROW_H;
+    }
+    y += 9;
+    h[n++] = (hit_t){{x, y, w, NET_ROW_H - 4}, H_NET_SETTINGS};
+    break;
+  }
+  case POP_CC: {
+    int tw = (p.w - 2 * POP_PAD - 8) / 2;
+    int x0 = p.x + POP_PAD, x1 = x0 + tw + 8;
+    h[n++] = (hit_t){{x0, y, tw, CC_TILE_H}, H_CC_WIFI};
+    h[n++] = (hit_t){{x1, y, tw, CC_TILE_H}, H_CC_THEME};
+    y += CC_TILE_H + 8;
+    h[n++] = (hit_t){{x0, y, tw, CC_TILE_H}, H_CC_DND};
+    h[n++] = (hit_t){{x1, y, tw, CC_TILE_H}, H_CC_CONFIG};
+    y += CC_TILE_H + 8 + 2 * (CC_SLIDER_H + 8);
+    h[n++] = (hit_t){{x0, y, tw, 36}, H_CC_RESTART};
+    h[n++] = (hit_t){{x1, y, tw, 36}, H_CC_OFF};
+    break;
+  }
+  case POP_CAL:
+    h[n++] = (hit_t){{p.x + p.w - POP_PAD - 60, y + 2, 26, 26}, H_CAL_PREV};
+    h[n++] = (hit_t){{p.x + p.w - POP_PAD - 26, y + 2, 26, 26}, H_CAL_NEXT};
+    h[n++] = (hit_t){{p.x + POP_PAD, y, 150, 30}, H_CAL_TODAY};
+    break;
+  case POP_BAT:
+    y += 30 + 9 + 8;
+    h[n++] = (hit_t){{x, y, w, 28}, H_BAT_SETTINGS};
+    break;
+  }
+  return n;
+}
+
+static int pop_hit_at(int x, int y) {
+  hit_t h[MAX_HITS];
+  int n = pop_hits(h);
+  for (int i = 0; i < n; i++)
+    if (x >= h[i].r.x && x < h[i].r.x + h[i].r.w && y >= h[i].r.y &&
+        y < h[i].r.y + h[i].r.h)
+      return h[i].id;
+  return -1;
+}
+
+static int in_rect(rect_t r, int x, int y) {
+  return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+/* Clic dentro del panel. Devuelve la acción para el compositor. */
+static menu_action_t pop_click(int x, int y) {
+  int id = pop_hit_at(x, y);
+  switch (id) {
+  case H_NET_TOGGLE:
+  case H_CC_WIFI:
+    sysstatus_set_wifi_off(!S.st.wifi_off);
+    S.st.wifi_off = !S.st.wifi_off;
+    status_mark();
+    return MENU_ACT_NONE;
+  case H_NET_SETTINGS:
+  case H_CC_CONFIG:
+  case H_BAT_SETTINGS:
+    pop_close();
+    return MENU_ACT_LAUNCH_CONFIG;
+  case H_CC_THEME:
+    pop_close();
+    return MENU_ACT_THEME;
+  case H_CC_DND:
+    S.dnd = !S.dnd;
+    status_mark();
+    status_layout();
+    status_mark();
+    return MENU_ACT_NONE;
+  case H_CC_RESTART:
+    pop_close();
+    return MENU_ACT_RESTART;
+  case H_CC_OFF:
+    pop_close();
+    return MENU_ACT_SHUTDOWN;
+  case H_CAL_PREV:
+  case H_CAL_NEXT:
+    mark(pop_rect());
+    S.cal_m += id == H_CAL_NEXT ? 1 : -1;
+    if (S.cal_m > 12) {
+      S.cal_m = 1;
+      S.cal_y++;
+    } else if (S.cal_m < 1) {
+      S.cal_m = 12;
+      S.cal_y--;
+    }
+    mark(pop_rect());
+    return MENU_ACT_NONE;
+  case H_CAL_TODAY:
+    pop_open(POP_CAL);
+    return MENU_ACT_NONE;
+  default:
+    break;
+  }
+  if (id >= H_NET_ROW && id < H_NET_ROW + NET_MAX_ROWS) {
+    const sys_wifi_net_t *w = &S.st.nets[id - H_NET_ROW];
+    int k = 0;
+    for (; w->ssid[k] && k < 32; k++)
+      S.ssid_pending[k] = w->ssid[k];
+    S.ssid_pending[k] = '\0';
+    int same = S.st.wifi_state == SYS_WIFI_CONNECTED;
+    for (int j = 0; same && j < 33; j++) {
+      if (S.st.wifi_ssid[j] != w->ssid[j])
+        same = 0;
+      if (!w->ssid[j])
+        break;
+    }
+    if (same)
+      return MENU_ACT_NONE;
+    pop_close();
+    if (w->secure)
+      return MENU_ACT_WIFI_PASSWORD; /* Terminal con aurora-wifi connect */
+    char cmd[64] = "connect\t";
+    int o = 8;
+    for (int j = 0; w->ssid[j] && o < 60; j++)
+      cmd[o++] = w->ssid[j];
+    cmd[o++] = '\t';
+    cmd[o] = '\0';
+    sysstatus_wifi_cmd(cmd);
+  }
+  return MENU_ACT_NONE;
+}
+
+/* ---------------- Render de la zona de estado ---------------- */
+static void text_at(uint32_t *d, int st, rect_t c, int x, int top, int h,
+                    const char *s, uint32_t col, font_id_t f) {
+  gfx_draw_string(d, st, c, x, gfx_text_center_y(f, top, h), s, col, f);
+}
+
+static int net_icon_bars(void) {
+  if (S.st.wifi_state != SYS_WIFI_CONNECTED)
+    return 0;
+  return sysstatus_bars(S.st.wifi_signal);
+}
+
+static void status_render(uint32_t *d, int st, rect_t c) {
+  uint32_t col = ic_color();
+  for (int i = 0; i < IT_COUNT; i++) {
+    rect_t r = S.item_r[i];
+    if (r.w <= 0)
+      continue;
+    int active = (S.pop != POP_NONE && pop_anchor(S.pop) == i) ||
+                 (S.hover_item == i && M.open < 0);
+    if (active)
+      gfx_fill_rounded_rect(d, st, c, r, 7,
+                            S.pop != POP_NONE && pop_anchor(S.pop) == i
+                                ? AURORA_MENUBAR_PILL
+                                : with_alpha(AURORA_MENUBAR_PILL,
+                                             (AURORA_MENUBAR_PILL >> 24) * 2 / 3));
+    int ix = r.x + (r.w - 16) / 2, iy = (MENUBAR_H - 16) / 2;
+    switch (i) {
+    case IT_CLOCK: {
+      char buf[48];
+      join_datetime(buf, sizeof(buf));
+      text_at(d, st, c, r.x + 8, 0, MENUBAR_H, buf, AURORA_TEXT_PRIMARY,
+              FONT_ID_MENUBAR);
+      break;
+    }
+    case IT_CC:
+      icon_cc(d, st, c, ix, iy, col);
+      break;
+    case IT_DND:
+      icon_moon(d, st, c, ix + 8.0f, iy + 8.0f, 6.0f, col);
+      break;
+    case IT_NET:
+      if (S.st.wifi_state == SYS_WIFI_NONE || S.st.wifi_off) {
+        if (S.st.eth_up)
+          icon_ethernet(d, st, c, ix, iy, col);
+        else if (S.st.wifi_off)
+          icon_wifi(d, st, c, ix, iy, 0, with_alpha(col, 0x90));
+        else
+          icon_ethernet(d, st, c, ix, iy, with_alpha(col, 0x60));
+      } else if (S.st.wifi_state == SYS_WIFI_CONNECTED) {
+        icon_wifi(d, st, c, ix, iy, net_icon_bars(), col);
+      } else if (S.st.eth_up) {
+        icon_ethernet(d, st, c, ix, iy, col);
+      } else {
+        icon_wifi(d, st, c, ix, iy, 0, col);
+      }
+      break;
+    case IT_BAT: {
+      char p[8];
+      int v = S.st.bat_percent, k = 0;
+      if (v >= 100)
+        p[k++] = '1', p[k++] = '0', p[k++] = '0';
+      else {
+        if (v >= 10)
+          p[k++] = (char)('0' + v / 10);
+        p[k++] = (char)('0' + v % 10);
+      }
+      p[k++] = ' ';
+      p[k++] = '%';
+      p[k] = 0;
+      int tw = gfx_text_width(p, FONT_ID_MENUBAR);
+      text_at(d, st, c, r.x + 4, 0, MENUBAR_H, p, AURORA_TEXT_PRIMARY,
+              FONT_ID_MENUBAR);
+      icon_battery(d, st, c, r.x + 4 + tw + 5, iy, v, S.st.bat_charging, col);
+      break;
+    }
+    case IT_VOL:
+      icon_speaker(d, st, c, ix, iy, 2, col);
+      break;
+    }
+  }
+}
+
+static uint32_t sep_color(void) {
+  return g_theme->light ? 0x1E000000 : 0x26FFFFFF;
+}
+static uint32_t hover_color(void) {
+  return g_theme->light ? 0x12000000 : 0x16FFFFFF;
+}
+
+static void draw_switch(uint32_t *d, int st, rect_t c, int x, int y, int on) {
+  gfx_draw_capsule(d, st, c, x + 10.0f, y + 11.0f, x + 26.0f, y + 11.0f, 10.0f,
+                   on ? AURORA_ACCENT : (g_theme->light ? 0x30000000 : 0x40FFFFFF));
+  gfx_fill_circle(d, st, c, on ? x + 26.0f : x + 10.0f, y + 11.0f, 8.5f,
+                  0xFFFFFFFF);
+}
+
+/* Círculo con glifo (botones del centro de control y del panel de red). */
+static void round_badge(uint32_t *d, int st, rect_t c, float cx, float cy,
+                        int on) {
+  gfx_fill_circle(d, st, c, cx, cy, 14.0f, on ? AURORA_ACCENT
+                                              : (g_theme->light ? 0x22000000
+                                                                : 0x30FFFFFF));
+}
+static uint32_t badge_glyph(int on) {
+  return on ? AURORA_ACCENT_TEXT : ic_color();
+}
+
+static void render_net(uint32_t *d, int st, rect_t c, rect_t p) {
+  int x = p.x + POP_PAD, y = p.y + POP_PAD;
+  text_at(d, st, c, x + 4, y, 30, S.st.wifi_state == SYS_WIFI_NONE ? "Red" : "Wi-Fi",
+          AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
+  if (S.st.wifi_state != SYS_WIFI_NONE)
+    draw_switch(d, st, c, p.x + p.w - POP_PAD - 40, y + 4, !S.st.wifi_off);
+  y += 30;
+  gfx_blend_rect(d, st, c, (rect_t){x, y + 4, p.w - 2 * POP_PAD, 1}, sep_color());
+  y += 9;
+  if (S.st.eth_up) {
+    round_badge(d, st, c, x + 16.0f, y + NET_ROW_H / 2.0f, 1);
+    icon_ethernet(d, st, c, x + 8, y + NET_ROW_H / 2 - 8, AURORA_ACCENT_TEXT);
+    text_at(d, st, c, x + 40, y, NET_ROW_H, "Ethernet", AURORA_TEXT_PRIMARY,
+            FONT_ID_MENUBAR);
+    int tw = gfx_text_width("Conectado", FONT_ID_MENUBAR);
+    text_at(d, st, c, p.x + p.w - POP_PAD - tw - 4, y, NET_ROW_H, "Conectado",
+            AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+    y += NET_ROW_H;
+  }
+  if (S.st.wifi_state == SYS_WIFI_NONE) {
+    text_at(d, st, c, x + 4, y, NET_ROW_H, "No hay ninguna tarjeta Wi-Fi",
+            AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+    y += NET_ROW_H;
+  } else if (S.st.wifi_off) {
+    text_at(d, st, c, x + 4, y, NET_ROW_H, "Wi-Fi desactivado",
+            AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+    y += NET_ROW_H;
+  } else {
+    const char *sub = S.st.wifi_state == SYS_WIFI_SCANNING     ? "Buscando redes..."
+                      : S.st.wifi_state == SYS_WIFI_CONNECTING ? "Conectando..."
+                      : S.st.wifi_state == SYS_WIFI_FAILED     ? "No se pudo conectar"
+                                                               : "Redes";
+    text_at(d, st, c, x + 4, y, 24, sub, AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+    y += 24;
+    int rows = net_rows();
+    for (int i = 0; i < rows; i++, y += NET_ROW_H) {
+      const sys_wifi_net_t *w = &S.st.nets[i];
+      int conn = S.st.wifi_state == SYS_WIFI_CONNECTED;
+      for (int j = 0; conn && j < 33; j++) {
+        if (S.st.wifi_ssid[j] != w->ssid[j])
+          conn = 0;
+        if (!w->ssid[j])
+          break;
+      }
+      rect_t rr = {p.x + 6, y, p.w - 12, NET_ROW_H};
+      if (S.hover_row == H_NET_ROW + i)
+        gfx_fill_rounded_rect(d, st, c, rr, 8, hover_color());
+      round_badge(d, st, c, x + 16.0f, y + NET_ROW_H / 2.0f, conn);
+      icon_wifi(d, st, c, x + 8, y + NET_ROW_H / 2 - 9, sysstatus_bars(w->signal),
+                badge_glyph(conn));
+      char name[34];
+      int k = 0;
+      for (; w->ssid[k] && k < 33; k++)
+        name[k] = w->ssid[k];
+      name[k] = 0;
+      text_at(d, st, c, x + 40, y, NET_ROW_H, name, AURORA_TEXT_PRIMARY,
+              conn ? FONT_ID_MENUBAR_BOLD : FONT_ID_MENUBAR);
+      if (w->secure)
+        icon_lock(d, st, c, p.x + p.w - POP_PAD - 13, y + NET_ROW_H / 2 - 7,
+                  with_alpha(ic_color(), 0x99));
+    }
+    if (!rows) {
+      text_at(d, st, c, x + 4, y, NET_ROW_H, "No se ve ninguna red",
+              AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+      y += NET_ROW_H;
+    }
+  }
+  gfx_blend_rect(d, st, c, (rect_t){x, y + 4, p.w - 2 * POP_PAD, 1}, sep_color());
+  y += 9;
+  rect_t sr = {p.x + 6, y, p.w - 12, NET_ROW_H - 4};
+  if (S.hover_row == H_NET_SETTINGS)
+    gfx_fill_rounded_rect(d, st, c, sr, 8, hover_color());
+  text_at(d, st, c, x + 4, y, NET_ROW_H - 4, "Ajustes de red...",
+          AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR);
+}
+
+static void cc_tile(uint32_t *d, int st, rect_t c, rect_t r, int on, int hover,
+                    int glyph, const char *title, const char *sub) {
+  gfx_fill_rounded_rect(d, st, c, r, 14, g_theme->light ? 0x3CFFFFFF : 0x14FFFFFF);
+  if (hover)
+    gfx_fill_rounded_rect(d, st, c, r, 14, hover_color());
+  float bx = r.x + 26.0f, by = r.y + r.h / 2.0f;
+  round_badge(d, st, c, bx, by, on);
+  uint32_t g = badge_glyph(on);
+  switch (glyph) {
+  case 0: icon_wifi(d, st, c, (int)bx - 8, (int)by - 9, on ? 3 : 0, g); break;
+  case 1: icon_contrast(d, st, c, bx, by, 6.5f, g); break;
+  case 2: icon_moon(d, st, c, bx, by, 6.5f, g); break;
+  case 3: icon_gear(d, st, c, bx, by, 8.0f, g); break;
+  }
+  int tx = r.x + 48;
+  int ty = sub ? r.y + r.h / 2 - 17 : r.y;
+  int th = sub ? 18 : r.h;
+  text_at(d, st, c, tx, ty, th, title, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
+  if (sub) {
+    char s[24];
+    int k = 0;
+    while (sub[k] && k < 15)
+      s[k] = sub[k], k++;
+    if (sub[k]) /* recorta con puntos */
+      s[k++] = '.', s[k++] = '.', s[k++] = '.';
+    s[k] = 0;
+    text_at(d, st, c, tx, r.y + r.h / 2 + 1, 16, s, AURORA_TEXT_TERTIARY,
+            FONT_ID_MENUBAR);
+  }
+}
+
+static void cc_slider(uint32_t *d, int st, rect_t c, rect_t r, const char *title,
+                      const char *note, int icon) {
+  gfx_fill_rounded_rect(d, st, c, r, 14, g_theme->light ? 0x3CFFFFFF : 0x14FFFFFF);
+  text_at(d, st, c, r.x + 14, r.y + 6, 18, title, AURORA_TEXT_PRIMARY,
+          FONT_ID_MENUBAR_BOLD);
+  int ty = r.y + 32;
+  gfx_draw_capsule(d, st, c, r.x + 24.0f, ty + 0.5f, r.x + r.w - 24.0f, ty + 0.5f,
+                   9.0f, g_theme->light ? 0x14000000 : 0x1AFFFFFF);
+  uint32_t ig = with_alpha(ic_color(), 0x70);
+  if (icon == 0) { /* sol */
+    gfx_fill_circle(d, st, c, r.x + 24.0f, ty + 0.5f, 3.2f, ig);
+  } else {
+    icon_speaker(d, st, c, r.x + 16, ty - 8, -1, ig);
+  }
+  int nw = gfx_text_width(note, FONT_ID_MENUBAR);
+  text_at(d, st, c, r.x + (r.w - nw) / 2, ty - 8, 18, note, AURORA_TEXT_TERTIARY,
+          FONT_ID_MENUBAR);
+}
+
+static void cc_button(uint32_t *d, int st, rect_t c, rect_t r, int hover,
+                      int which, const char *label) {
+  gfx_fill_rounded_rect(d, st, c, r, 12, g_theme->light ? 0x3CFFFFFF : 0x14FFFFFF);
+  if (hover)
+    gfx_fill_rounded_rect(d, st, c, r, 12, hover_color());
+  int lw = gfx_text_width(label, FONT_ID_MENUBAR);
+  int x = r.x + (r.w - lw - 24) / 2;
+  float cy = r.y + r.h / 2.0f;
+  if (which == 0)
+    icon_restart(d, st, c, x + 7.0f, cy, 5.5f, ic_color());
+  else
+    icon_power(d, st, c, x + 7.0f, cy + 0.5f, 5.5f, ic_color());
+  text_at(d, st, c, x + 24, r.y, r.h, label, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR);
+}
+
+static void render_cc(uint32_t *d, int st, rect_t c, rect_t p) {
+  hit_t h[MAX_HITS];
+  int n = pop_hits(h);
+  (void)n;
+  const char *wsub = S.st.wifi_state == SYS_WIFI_NONE ? "Sin tarjeta"
+                     : S.st.wifi_off                  ? "Desactivado"
+                     : S.st.wifi_state == SYS_WIFI_CONNECTED
+                         ? S.st.wifi_ssid
+                         : "Sin conexión";
+  int won = S.st.wifi_state == SYS_WIFI_CONNECTED && !S.st.wifi_off;
+  cc_tile(d, st, c, h[0].r, won, S.hover_row == H_CC_WIFI, 0, "Wi-Fi", wsub);
+  cc_tile(d, st, c, h[1].r, !g_theme->light, S.hover_row == H_CC_THEME, 1,
+          "Modo oscuro", g_theme->light ? "Desactivado" : "Activado");
+  cc_tile(d, st, c, h[2].r, S.dnd, S.hover_row == H_CC_DND, 2, "No molestar",
+          S.dnd ? "Activado" : "Desactivado");
+  cc_tile(d, st, c, h[3].r, 0, S.hover_row == H_CC_CONFIG, 3, "Configuración",
+          NULL);
+  int y = h[2].r.y + CC_TILE_H + 8;
+  rect_t sr = {p.x + POP_PAD, y, p.w - 2 * POP_PAD, CC_SLIDER_H};
+  cc_slider(d, st, c, sr, "Pantalla", "Sin control de brillo", 0);
+  sr.y += CC_SLIDER_H + 8;
+  cc_slider(d, st, c, sr, "Sonido",
+            S.st.audio_present ? "" : "Sin dispositivo de sonido", 1);
+  cc_button(d, st, c, h[4].r, S.hover_row == H_CC_RESTART, 0, "Reiniciar");
+  cc_button(d, st, c, h[5].r, S.hover_row == H_CC_OFF, 1, "Apagar");
+}
+
+static void render_cal(uint32_t *d, int st, rect_t c, rect_t p) {
+  static const char *const k_mon[] = {"enero", "febrero", "marzo", "abril",
+                                      "mayo", "junio", "julio", "agosto",
+                                      "septiembre", "octubre", "noviembre",
+                                      "diciembre"};
+  int x = p.x + POP_PAD + 2, y = p.y + POP_PAD;
+  char title[40];
+  int k = 0;
+  for (const char *s = k_mon[S.cal_m - 1]; *s && k < 20; s++)
+    title[k++] = *s;
+  title[k++] = ' ';
+  int yv = S.cal_y;
+  char yy[6];
+  int yn = 0;
+  do {
+    yy[yn++] = (char)('0' + yv % 10);
+    yv /= 10;
+  } while (yv && yn < 5);
+  while (yn)
+    title[k++] = yy[--yn];
+  title[k] = 0;
+  if (title[0] >= 'a' && title[0] <= 'z')
+    title[0] = (char)(title[0] - 32);
+  text_at(d, st, c, x + 2, y, 30, title, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
+  /* flechas */
+  uint32_t ac = ic_color();
+  float ax = p.x + p.w - POP_PAD - 47.0f, ay = y + 15.0f;
+  if (S.hover_row == H_CAL_PREV)
+    gfx_fill_circle(d, st, c, ax, ay, 12.0f, hover_color());
+  gfx_draw_capsule(d, st, c, ax + 2.0f, ay - 5.0f, ax - 3.0f, ay, 1.0f, ac);
+  gfx_draw_capsule(d, st, c, ax - 3.0f, ay, ax + 2.0f, ay + 5.0f, 1.0f, ac);
+  ax += 34.0f;
+  if (S.hover_row == H_CAL_NEXT)
+    gfx_fill_circle(d, st, c, ax, ay, 12.0f, hover_color());
+  gfx_draw_capsule(d, st, c, ax - 2.0f, ay - 5.0f, ax + 3.0f, ay, 1.0f, ac);
+  gfx_draw_capsule(d, st, c, ax + 3.0f, ay, ax - 2.0f, ay + 5.0f, 1.0f, ac);
+  y += 34;
+  static const char *const k_wd[] = {"L", "M", "X", "J", "V", "S", "D"};
+  for (int i = 0; i < 7; i++) {
+    int tw = gfx_text_width(k_wd[i], FONT_ID_MENUBAR);
+    text_at(d, st, c, x + i * CAL_CELL_W + (CAL_CELL_W - tw) / 2, y, 20, k_wd[i],
+            AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+  }
+  y += 22;
+  rtc_datetime_t now;
+  int td = 0;
+  if (rtc_read_datetime(&now) && now.year == S.cal_y && now.month == S.cal_m)
+    td = now.day;
+  int first = weekday_mon0(S.cal_y, S.cal_m, 1);
+  int nd = days_in_month(S.cal_y, S.cal_m);
+  for (int day = 1; day <= nd; day++) {
+    int cell = first + day - 1;
+    int cx = x + (cell % 7) * CAL_CELL_W, cy = y + (cell / 7) * CAL_CELL_H;
+    char s[3];
+    int k2 = 0;
+    if (day >= 10)
+      s[k2++] = (char)('0' + day / 10);
+    s[k2++] = (char)('0' + day % 10);
+    s[k2] = 0;
+    uint32_t col = (cell % 7) >= 5 ? AURORA_TEXT_SECONDARY : AURORA_TEXT_PRIMARY;
+    if (day == td) {
+      gfx_fill_circle(d, st, c, cx + CAL_CELL_W / 2.0f, cy + CAL_CELL_H / 2.0f,
+                      12.5f, AURORA_ACCENT);
+      col = AURORA_ACCENT_TEXT;
+    }
+    int tw = gfx_text_width(s, day == td ? FONT_ID_MENUBAR_BOLD : FONT_ID_MENUBAR);
+    text_at(d, st, c, cx + (CAL_CELL_W - tw) / 2, cy, CAL_CELL_H, s, col,
+            day == td ? FONT_ID_MENUBAR_BOLD : FONT_ID_MENUBAR);
+  }
+}
+
+static void render_bat(uint32_t *d, int st, rect_t c, rect_t p) {
+  int x = p.x + POP_PAD, y = p.y + POP_PAD;
+  text_at(d, st, c, x + 4, y, 30, "Batería", AURORA_TEXT_PRIMARY,
+          FONT_ID_MENUBAR_BOLD);
+  char pc[8];
+  int v = S.st.bat_percent, k = 0;
+  if (v >= 100)
+    pc[k++] = '1', pc[k++] = '0', pc[k++] = '0';
+  else {
+    if (v >= 10)
+      pc[k++] = (char)('0' + v / 10);
+    pc[k++] = (char)('0' + v % 10);
+  }
+  pc[k++] = ' ', pc[k++] = '%', pc[k] = 0;
+  int tw = gfx_text_width(pc, FONT_ID_MENUBAR_BOLD);
+  text_at(d, st, c, p.x + p.w - POP_PAD - tw - 4, y, 30, pc,
+          AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
+  y += 30;
+  gfx_blend_rect(d, st, c, (rect_t){x, y + 4, p.w - 2 * POP_PAD, 1}, sep_color());
+  y += 9;
+  text_at(d, st, c, x + 4, y, 20,
+          S.st.bat_charging ? "Cargando" : "Con batería",
+          AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+  y += 22;
+  rect_t sr = {p.x + 6, y, p.w - 12, 28};
+  if (S.hover_row == H_BAT_SETTINGS)
+    gfx_fill_rounded_rect(d, st, c, sr, 8, hover_color());
+  text_at(d, st, c, x + 4, y, 28, "Ajustes de energía...", AURORA_TEXT_PRIMARY,
+          FONT_ID_MENUBAR);
+}
+
+static void pop_render(uint32_t *d, int st, rect_t c) {
+  if (S.pop == POP_NONE)
+    return;
+  rect_t p = pop_rect();
+  if (!rect_intersects(c, p))
+    return;
+  gfx_glass_panel(d, st, c, p, 16, AURORA_MENU_TINT, AURORA_GLASS_BLUR,
+                  AURORA_GLASS_SAT,
+                  ((size_t)p.w * p.h <= M.scratch_px) ? M.scratch : NULL,
+                  M.scratch_px);
+  switch (S.pop) {
+  case POP_NET: render_net(d, st, c, p); break;
+  case POP_CC: render_cc(d, st, c, p); break;
+  case POP_CAL: render_cal(d, st, c, p); break;
+  case POP_BAT: render_bat(d, st, c, p); break;
+  }
+}
+
 /* ---------------- Disposición de los títulos ---------------- */
 static const char *menu_title(int m) {
   if (m == 1)
@@ -99,7 +1034,7 @@ static const char *menu_title(int m) {
 }
 
 static font_id_t menu_font(int m) {
-  return m == 1 ? FONT_ID_MAIN_BOLD : FONT_ID_MAIN_REGULAR;
+  return m == 1 ? FONT_ID_MENUBAR_BOLD : FONT_ID_MENUBAR;
 }
 
 /* x y ancho del texto de cada título. El orbe es el 0. */
@@ -151,10 +1086,10 @@ static int menu_width(int m) {
   for (int i = 0; i < k_menus[m].n; i++)
     if (k_menus[m].items[i].label)
       w = imax(w, gfx_text_width(k_menus[m].items[i].label,
-                                 FONT_ID_MAIN_REGULAR) + 44);
+                                 FONT_ID_MENUBAR) + 44);
   if (k_menus[m].dynamic)
     for (int i = 0; i < M.dyn_n; i++)
-      w = imax(w, gfx_text_width(M.dyn_title[i], FONT_ID_MAIN_REGULAR) + 52);
+      w = imax(w, gfx_text_width(M.dyn_title[i], FONT_ID_MENUBAR) + 52);
   return w;
 }
 
@@ -217,6 +1152,7 @@ static void snapshot_windows(void) {
 }
 
 static void open_menu(int m) {
+  pop_close();
   if (M.open >= 0)
     mark(menu_rect(M.open));
   M.open = m;
@@ -275,19 +1211,31 @@ void menubar_set_app_name(const char *name) {
     menubar_close(); /* el layout cambió bajo el menú abierto */
 }
 
-void menubar_clock_changed(void) { mark(bar_rect()); }
+void menubar_clock_changed(void) {
+  uint32_t g = sysstatus_generation();
+  if (g != S.gen) {
+    S.gen = g;
+    status_mark(); /* zona/panel anteriores */
+    status_layout();
+  }
+  status_mark();
+}
 
 int menubar_glass_rects(glass_rect_t *out, int max) {
-  if (M.open < 0 || max < 1)
-    return 0;
-  out[0] = (glass_rect_t){menu_rect(M.open), AURORA_GLASS_BLUR};
-  return 1;
+  int n = 0;
+  if (M.open >= 0 && n < max)
+    out[n++] = (glass_rect_t){menu_rect(M.open), AURORA_GLASS_BLUR};
+  if (S.pop != POP_NONE && n < max)
+    out[n++] = (glass_rect_t){pop_rect(), AURORA_GLASS_BLUR};
+  return n;
 }
 
 rect_t menubar_get_damage_rect(void) {
   rect_t r = bar_rect();
   if (M.open >= 0)
     r = rect_bounding_box(r, menu_rect(M.open));
+  if (S.pop != POP_NONE)
+    r = rect_bounding_box(r, pop_rect());
   return r;
 }
 
@@ -299,9 +1247,10 @@ int menubar_take_damage(rect_t *out) {
   return 1;
 }
 
-int menubar_is_open(void) { return M.open >= 0; }
+int menubar_is_open(void) { return M.open >= 0 || S.pop != POP_NONE; }
 
 void menubar_close(void) {
+  pop_close();
   if (M.open < 0)
     return;
   mark(menu_rect(M.open)); /* repintar donde estaba el menú */
@@ -313,6 +1262,21 @@ void menubar_close(void) {
 int menubar_mouse_move(int x, int y) {
   if (aurora_kiosk())
     return 0;
+  int it = M.open < 0 ? item_at(x, y) : IT_NONE;
+  if (it != S.hover_item) {
+    S.hover_item = it;
+    mark(bar_rect());
+  }
+  if (S.pop != POP_NONE) {
+    rect_t pr = pop_rect();
+    int hr = in_rect(pr, x, y) ? pop_hit_at(x, y) : -1;
+    if (hr != S.hover_row) {
+      S.hover_row = hr;
+      mark(pr);
+    }
+    if (in_rect(pr, x, y))
+      return 1;
+  }
   if (M.open >= 0) {
     int t = title_at(x, y);
     if (t >= 0 && t != M.open) { /* como macOS: cambia de menú al pasar */
@@ -369,7 +1333,32 @@ int menubar_mouse_press(int x, int y, menu_action_t *act) {
     return 1; /* un clic con el menú abierto nunca llega a las ventanas */
   }
 
+  if (S.pop != POP_NONE) {
+    rect_t pr = pop_rect();
+    if (in_rect(pr, x, y)) {
+      menu_action_t a = pop_click(x, y);
+      if (act)
+        *act = a;
+      return 1;
+    }
+    int anchor = pop_anchor(S.pop);
+    int it = item_at(x, y);
+    pop_close();
+    if (it == anchor || !(y >= 0 && y < MENUBAR_H))
+      return 1; /* clic fuera: solo cierra */
+  }
+
   if (y >= 0 && y < MENUBAR_H) {
+    status_layout();
+    int it = item_at(x, y);
+    if (it != IT_NONE) {
+      int p = it == IT_CLOCK ? POP_CAL
+              : it == IT_NET ? POP_NET
+              : it == IT_BAT ? POP_BAT
+                             : POP_CC;
+      pop_open(p);
+      return 1;
+    }
     int t = title_at(x, y);
     if (t >= 0)
       open_menu(t);
@@ -439,15 +1428,11 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
                   AURORA_TEXT_PRIMARY, menu_font(m));
   }
 
-  /* Fecha y hora a la derecha. */
-  char buf[48];
-  join_datetime(buf, sizeof(buf));
-  if (buf[0]) {
-    int w = gfx_text_width(buf, FONT_ID_MAIN_REGULAR);
-    shadowed_text(dst, stride, clip, M.sw - w - 16,
-                  gfx_text_center_y(FONT_ID_MAIN_REGULAR, 0, MENUBAR_H), buf,
-                  AURORA_TEXT_PRIMARY, FONT_ID_MAIN_REGULAR);
-  }
+  /* Zona de estado a la derecha (red, batería, centro de control, hora). */
+  status_layout();
+  status_render(dst, stride, clip);
+
+  pop_render(dst, stride, clip);
 
   /* ---- Menú desplegable (cristal) ---- */
   if (M.open < 0)
@@ -475,12 +1460,12 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
     if (row == M.hover && enabled)
       gfx_fill_rounded_rect(dst, stride, clip, ir, 8, AURORA_MENU_HILITE);
     gfx_draw_string(dst, stride, clip, mr.x + 18,
-                    gfx_text_center_y(FONT_ID_MAIN_REGULAR, cy, ITEM_H),
+                    gfx_text_center_y(FONT_ID_MENUBAR, cy, ITEM_H),
                     it->label,
                     !enabled ? AURORA_TEXT_DISABLED
                     : (row == M.hover ? g_theme->accent_text
                                       : AURORA_TEXT_PRIMARY),
-                    FONT_ID_MAIN_REGULAR);
+                    FONT_ID_MENUBAR);
     cy += ITEM_H;
   }
 
@@ -501,11 +1486,11 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
                       0xFFFFFFFF);
       }
       gfx_draw_string(dst, stride, clip, mr.x + 32,
-                      gfx_text_center_y(FONT_ID_MAIN_REGULAR, cy, ITEM_H),
+                      gfx_text_center_y(FONT_ID_MENUBAR, cy, ITEM_H),
                       M.dyn_title[i],
                       row == M.hover ? g_theme->accent_text
                                      : AURORA_TEXT_PRIMARY,
-                      FONT_ID_MAIN_REGULAR);
+                      FONT_ID_MENUBAR);
       cy += ITEM_H;
     }
   }

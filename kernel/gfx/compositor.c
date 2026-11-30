@@ -45,6 +45,7 @@
 #include "gfx.h"
 #include "gfx_filter.h"
 #include "menubar.h"
+#include "sysstatus.h"
 #include "taskbar.h"
 #include "theme.h"
 #include "window.h"
@@ -714,6 +715,28 @@ static int launch_thread(void *arg) {
 static void launch_app(const char *path) {
   kthread_run(launch_thread, (void *)path, "launch");
 }
+
+/* Panel de red: una red con clave abre la Terminal con
+ * `aurora-wifi connect 'SSID'`, que pide la clave. */
+static char wifi_cmd[96];
+static int wifi_launch_thread(void *arg) {
+  (void)arg;
+  const char *argv[] = {"/usr/bin/terminal", "-e", wifi_cmd};
+  process_load_args("/usr/bin/terminal", 3, argv);
+  return 0;
+}
+static void launch_wifi_password(const char *ssid) {
+  const char *pre = "aurora-wifi connect '";
+  size_t n = 0;
+  while (*pre && n < sizeof(wifi_cmd) - 3)
+    wifi_cmd[n++] = *pre++;
+  for (; ssid && *ssid && n < sizeof(wifi_cmd) - 3; ssid++)
+    if (*ssid != '\'')
+      wifi_cmd[n++] = *ssid;
+  wifi_cmd[n++] = '\'';
+  wifi_cmd[n] = '\0';
+  kthread_run(wifi_launch_thread, NULL, "launch");
+}
 #define APLICACIONES_APP_ID "aurora.aplicaciones"
 
 /* Aplica el modo (claro/oscuro) a todo lo que dibuja el kernel y avisa a los
@@ -778,6 +801,9 @@ static void run_menu_action(menu_action_t act) {
     break;
   case MENU_ACT_LAUNCH_NOTAS:
     launch_app("/usr/bin/notas");
+    break;
+  case MENU_ACT_WIFI_PASSWORD:
+    launch_wifi_password(menubar_wifi_ssid());
     break;
   case MENU_ACT_RESTART:
     kthread_run(power_thread, (void *)(uintptr_t)POWER_ACTION_RESTART,
@@ -2406,6 +2432,7 @@ static void reload_wallpaper_inner(void) {
 void compositor_thread(void) {
   compositor_task_ref = sched_current();
   LOG_INFO("[COMP] Compositor thread started");
+  sysstatus_start(); /* red y batería para la barra de menús */
 
   uint64_t tsc_freq = klog_get_tsc_freq();
   uint64_t last_tsc = comp_rdtsc();

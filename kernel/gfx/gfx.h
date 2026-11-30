@@ -16,6 +16,8 @@ typedef enum {
   FONT_ID_TITLEBAR,
   FONT_ID_MONO,
   FONT_ID_MONO_BOLD,
+  FONT_ID_MENUBAR,      /* Inter Medium 13, cifras de ancho fijo */
+  FONT_ID_MENUBAR_BOLD, /* Inter Bold 13 (nombre de la app activa) */
   FONT_ID_COUNT
 } font_id_t;
 

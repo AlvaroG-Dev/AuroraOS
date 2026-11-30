@@ -118,6 +118,8 @@ typedef struct {
   int power_q_count;
 } aml_ec_info_t;
 int aml_find_ec(aml_ec_info_t *out);
+// Batería de control (PNP0C0A): ruta del dispositivo en `path`. 0 si existe.
+int aml_find_battery(char *path, size_t cap);
 
 // 1 si `path` existe y es un metodo.
 int aml_method_exists(const char *path);

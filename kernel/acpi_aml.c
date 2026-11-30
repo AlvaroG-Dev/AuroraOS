@@ -2300,6 +2300,7 @@ static int diag_hid_kind(const aml_node_t *n, const char **kind) {
       case 0x0E0CD041: *kind = "PNP0C0E (boton de suspension)"; return 1;
       case 0x0D0CD041: *kind = "PNP0C0D (tapa)"; return 1;
       case 0x090CD041: *kind = "PNP0C09 (EC)"; return 1;
+      case 0x0A0CD041: *kind = "PNP0C0A (bateria)"; return 1;
       }
     } else if (c->value->type == AML_STRING && c->value->string.data) {
       const char *s = c->value->string.data;
@@ -2307,6 +2308,7 @@ static int diag_hid_kind(const aml_node_t *n, const char **kind) {
       if (!strcmp(s, "PNP0C0E")) { *kind = "PNP0C0E (boton de suspension)"; return 1; }
       if (!strcmp(s, "PNP0C0D")) { *kind = "PNP0C0D (tapa)"; return 1; }
       if (!strcmp(s, "PNP0C09")) { *kind = "PNP0C09 (EC)"; return 1; }
+      if (!strcmp(s, "PNP0C0A")) { *kind = "PNP0C0A (bateria)"; return 1; }
     }
   }
   return 0;
@@ -2461,6 +2463,16 @@ static int body_notifies_button(const uint8_t *code, uint32_t len,
       if (!memcmp(last, names[k], 4))
         return 1;
   }
+  return 0;
+}
+
+int aml_find_battery(char *path, size_t cap) {
+  if (!path || cap < 8 || !g_ready || !g_root)
+    return -1;
+  const aml_node_t *b = find_kind(g_root, "PNP0C0A", 0);
+  if (!b)
+    return -1;
+  diag_path(b, path, cap);
   return 0;
 }
 

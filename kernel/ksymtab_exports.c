@@ -268,6 +268,11 @@ _Static_assert(sizeof(task_info_t) == 48 && offsetof(task_info_t, proc) == 16 &&
 // Apagado/reinicio (Plan_Power.md P7): LinuxKPI registra sus notificadores y
 // pide el apagado desde kernel_power_off()/kernel_restart().
 KEXPORT_SYMBOL(power_request);
+
+// Barra de menús: estado de red publicado por el módulo Wi-Fi.
+#include "gfx/sysstatus.h"
+KEXPORT_SYMBOL(sysstatus_wifi_publish);
+KEXPORT_SYMBOL(sysstatus_wifi_cmd_hook);
 KEXPORT_SYMBOL(power_register_notifier);
 KEXPORT_SYMBOL(power_unregister_notifier);
 

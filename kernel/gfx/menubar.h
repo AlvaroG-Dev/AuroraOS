@@ -27,6 +27,7 @@ typedef enum {
   MENU_ACT_MINIMIZE,
   MENU_ACT_ZOOM,
   MENU_ACT_CLOSE,
+  MENU_ACT_WIFI_PASSWORD, /* abrir Terminal para la clave de menubar_wifi_ssid() */
   MENU_ACT_FOCUS_BASE = 100 /* + índice de ventana */
 } menu_action_t;
 
@@ -61,6 +62,9 @@ void menubar_render(uint32_t *dst, int dst_stride, rect_t clip);
 int menubar_glass_rects(glass_rect_t *out, int max);
 
 int menubar_is_open(void);
+
+// SSID elegido en el panel de red que necesita clave (MENU_ACT_WIFI_PASSWORD).
+const char *menubar_wifi_ssid(void);
 void menubar_close(void);
 
 // Hover. Devuelve 1 si el cursor está sobre la barra o el menú abierto.
