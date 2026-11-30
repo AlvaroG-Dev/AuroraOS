@@ -67,7 +67,7 @@ extern void fb_flush_rect(const uint32_t *src, uint32_t src_pitch, uint32_t x,
 static uint32_t *backbuffer = NULL;
 /* Cristal de ventanas y barra de menús: desenfoque en vivo de lo que hay
  * debajo (dos pasadas de box blur ~ gaussiana). */
-#define GLASS_WIN_BLUR 12
+#define GLASS_WIN_BLUR 8
 #define GLASS_WIN_PASSES 3
 #define GLASS_WIN_SAT 330
 static uint32_t *glass_tmp = NULL;

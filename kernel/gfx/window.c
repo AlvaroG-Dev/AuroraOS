@@ -421,8 +421,8 @@ static void draw_window(window_t *win, rect_t s_clip) {
     uint32_t tbc = focused ? AURORA_TITLEBAR_ACTIVE : AURORA_TITLEBAR_INACTIVE;
     if (mica) /* translúcida: deja ver el fondo desenfocado */
       tbc = (tbc & 0x00FFFFFF) |
-            ((uint32_t)(g_theme->light ? (focused ? 0x8C : 0xA4)
-                                       : (focused ? 0x7A : 0x94))
+            ((uint32_t)(g_theme->light ? (focused ? 0x60 : 0x78)
+                                       : (focused ? 0x50 : 0x68))
              << 24);
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
                               tbc);
@@ -472,9 +472,16 @@ static void draw_window(window_t *win, rect_t s_clip) {
    * poco saturado en modo claro. Texto, iconos y controles (con contraste o
    * color) se quedan opacos; el antialiasing del texto pasa suave de uno a
    * otro. */
-  if (mica) {
-    const int light = g_theme->light;
-    const int k = light ? 0x9A : 0x84;
+  if (mica && win->content_buffer && win->content_w > 2 && win->content_h > 2) {
+    const int k = g_theme->light ? 0x5C : 0x48;
+    /* Colores de fondo de la app: se muestrean en el margen izquierdo del
+     * contenido (arriba, centro y abajo). Solo los píxeles casi iguales a uno
+     * de ellos se vuelven translúcidos; un icono oscuro sobre fondo oscuro
+     * (Terminal, XTerm) se distingue y sigue opaco. */
+    const int cw = win->content_w, ch = win->content_h;
+    uint32_t ref[3] = {win->content_buffer[1 * cw + 1],
+                       win->content_buffer[(ch / 2) * cw + 1],
+                       win->content_buffer[(ch - 2) * cw + 1]};
     int y0 = imax(sc.y, SH + tb), y1 = imin(sc.y + sc.h, SH + win->height);
     for (int y = y0; y < y1; y++) {
       uint32_t *row = &win->surface[y * win->surface_w];
@@ -487,23 +494,34 @@ static void draw_window(window_t *win, rect_t s_clip) {
           s2++;
         inset = R - s2; /* incluye el píxel de antialiasing */
       }
+      uint32_t last = 0xFFFFFFFFu;
+      int last_na = 255;
       for (int x = imax(sc.x, SH + inset);
            x < imin(sc.x + sc.w, SH + win->width - inset); x++) {
         uint32_t px = row[x], a = px >> 24;
         if (!a)
           continue;
-        int r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, bl = px & 0xFF;
-        int mx = r > g ? (r > bl ? r : bl) : (g > bl ? g : bl);
-        int mn = r < g ? (r < bl ? r : bl) : (g < bl ? g : bl);
-        int luma = (r * 77 + g * 150 + bl * 29) >> 8;
-        /* opacidad extra 0..256: 0 = fondo puro, 256 = contenido */
-        int t = light ? (236 - luma) * 256 / 40 : (luma - 46) * 256 / 44;
-        int tc = (mx - mn - 24) * 256 / 32;
-        if (tc > t)
-          t = tc;
-        t = t < 0 ? 0 : (t > 256 ? 256 : t);
-        int na = k + (((255 - k) * t) >> 8);
-        row[x] = (px & 0x00FFFFFF) | ((uint32_t)((int)a * na / 255) << 24);
+        uint32_t rgb = px & 0x00FFFFFF;
+        if (rgb != last) {
+          int best = 255;
+          for (int i = 0; i < 3; i++) {
+            int dr = (int)((rgb >> 16) & 0xFF) - (int)((ref[i] >> 16) & 0xFF);
+            int dg = (int)((rgb >> 8) & 0xFF) - (int)((ref[i] >> 8) & 0xFF);
+            int db = (int)(rgb & 0xFF) - (int)(ref[i] & 0xFF);
+            dr = dr < 0 ? -dr : dr;
+            dg = dg < 0 ? -dg : dg;
+            db = db < 0 ? -db : db;
+            int d = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+            if (d < best)
+              best = d;
+          }
+          /* opacidad extra 0..256: 0 = fondo puro, 256 = contenido */
+          int t = (best - 4) * 256 / 10;
+          t = t < 0 ? 0 : (t > 256 ? 256 : t);
+          last = rgb;
+          last_na = k + (((255 - k) * t) >> 8);
+        }
+        row[x] = rgb | ((uint32_t)((int)a * last_na / 255) << 24);
       }
     }
   }

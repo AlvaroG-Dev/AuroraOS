@@ -22,7 +22,7 @@ static const aurora_theme_t k_dark = {
     .menubar_pill = 0x30FFFFFF,
     .icon_tile = 0xFF141F22,
     .accent_text = 0xFF04261A,
-    .bar_tint = 0x4A141416,
+    .bar_tint = 0x30141416,
     .glass_rim = 0x00FFFFFF,
     .light = 0,
 };
@@ -48,7 +48,7 @@ static const aurora_theme_t k_light = {
     .menubar_pill = 0x24000000,
     .icon_tile = 0xFFFFFFFF,
     .accent_text = 0xFF04261A,
-    .bar_tint = 0x66FFFFFF,
+    .bar_tint = 0x40FFFFFF,
     .glass_rim = 0x00FFFFFF,
     .light = 1,
 };
