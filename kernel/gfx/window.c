@@ -421,8 +421,8 @@ static void draw_window(window_t *win, rect_t s_clip) {
     uint32_t tbc = focused ? AURORA_TITLEBAR_ACTIVE : AURORA_TITLEBAR_INACTIVE;
     if (mica) /* translúcida: deja ver el fondo desenfocado */
       tbc = (tbc & 0x00FFFFFF) |
-            ((uint32_t)(g_theme->light ? (focused ? 0x9A : 0xB4)
-                                       : (focused ? 0x88 : 0xA4))
+            ((uint32_t)(g_theme->light ? (focused ? 0x84 : 0x98)
+                                       : (focused ? 0x74 : 0x8C))
              << 24);
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
                               tbc);
@@ -470,7 +470,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
   /* 6b. Cuerpo translúcido (Mica): el alfa de todo lo que hay bajo la barra
    * de título se reduce; la ventana deja ver el fondo desenfocado. */
   if (mica) {
-    uint32_t k = g_theme->light ? 0xD4 : 0xC8;
+    uint32_t k = g_theme->light ? 0xAA : 0x9C;
     int y0 = imax(sc.y, SH + tb), y1 = imin(sc.y + sc.h, SH + win->height);
     for (int y = y0; y < y1; y++) {
       uint32_t *row = &win->surface[y * win->surface_w];

@@ -2434,6 +2434,14 @@ static void mica_rebuild(void) {
           v = v * 300 / 256 + 22;
         ch[c] = v < 0 ? 0 : (v > 255 ? 255 : v);
       }
+      /* Tinte verde aurora: mezcla con un verde translúcido (cristal). */
+      {
+        static const int tg_d[3] = {10, 70, 48}, tg_l[3] = {196, 245, 224};
+        const int *tg = light ? tg_l : tg_d;
+        int k = light ? 110 : 120; /* /256 */
+        for (int c = 0; c < 3; c++)
+          ch[c] = (ch[c] * (256 - k) + tg[c] * k) >> 8;
+      }
       out[y * W + x] = 0xFF000000 | (ch[0] << 16) | (ch[1] << 8) | ch[2];
     }
   }
