@@ -594,6 +594,19 @@ static void usb_hid_process_mouse_boot(usb_hid_dev_t *h, const uint8_t *data,
   memcpy(h->prev_data, data, len < 8 ? len : 8);
 }
 
+// Informes de boot inyectados por quien no es un dispositivo USB (aurora-bt:
+// teclado/raton Bluetooth por /dev/hidinject). Pasan por el mismo camino que
+// uno USB en Boot Protocol: input nativo, TTY y evdev.
+void usb_hid_inject(int mouse, const uint8_t *data, int len) {
+  static usb_hid_dev_t vk = {.kind = HID_KIND_KEYBOARD, .name = "bt-kbd"};
+  static usb_hid_dev_t vm = {.kind = HID_KIND_MOUSE, .name = "bt-mouse"};
+
+  if (mouse)
+    usb_hid_process_mouse_boot(&vm, data, len);
+  else
+    usb_hid_process_kbd_boot(&vk, data, len);
+}
+
 // ===========================================================================
 // Kthread
 // ===========================================================================

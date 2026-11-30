@@ -96,12 +96,161 @@ static void le_adv(struct hci_dev *hdev)
 	ev(hdev, HCI_EV_LE_META, b, p - b);
 }
 
+/* ----- enlace ACL, emparejado y L2CAP/HID simulados (teclado 11:22:33:44:55:66) ----- */
+#define SIM_HANDLE 0x0001
+static const u8 sim_peer[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+static u16 sim_ctl_remote, sim_intr_remote;	/* CID del host */
+
+static void acl_tx(struct hci_dev *hdev, u16 cid, const void *p, u16 n)
+{
+	struct sk_buff *skb = bt_skb_alloc(4 + 4 + n, GFP_ATOMIC);
+	struct hci_acl_hdr *ah;
+	u8 *l;
+
+	if (!skb)
+		return;
+	ah = skb_put(skb, 4);
+	ah->handle = cpu_to_le16(SIM_HANDLE);
+	ah->dlen = cpu_to_le16(4 + n);
+	l = skb_put(skb, 4);
+	l[0] = n & 0xff; l[1] = n >> 8; l[2] = cid & 0xff; l[3] = cid >> 8;
+	skb_put_data(skb, p, n);
+	hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
+	hci_recv_frame(hdev, skb);
+}
+
+static void sigtx(struct hci_dev *hdev, u8 code, u8 id, const void *p, u8 n)
+{
+	u8 b[32];
+
+	b[0] = code; b[1] = id; b[2] = n; b[3] = 0;
+	memcpy(b + 4, p, n);
+	acl_tx(hdev, 1, b, 4 + n);
+}
+
+static void hid_reports(struct hci_dev *hdev)
+{
+	static const u8 down[] = { 0xa1, 0, 0, 0x04, 0, 0, 0, 0, 0 };	/* 'a' pulsada */
+	static const u8 up[] = { 0xa1, 0, 0, 0, 0, 0, 0, 0, 0 };
+	static const u8 mouse[] = { 0xa1, 0x01, 5, 0xfd, 0 };
+
+	acl_tx(hdev, sim_intr_remote, down, sizeof(down));
+	acl_tx(hdev, sim_intr_remote, up, sizeof(up));
+	acl_tx(hdev, sim_intr_remote, mouse, sizeof(mouse));
+	acl_tx(hdev, sim_intr_remote, mouse, sizeof(mouse));
+}
+
+static void sim_acl(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	const u8 *d = skb->data;
+	u16 plen, cid;
+	const u8 *p;
+
+	if (skb->len < 8)
+		return;
+	plen = d[4] | d[5] << 8;
+	cid = d[6] | d[7] << 8;
+	p = d + 8;
+	if (plen > skb->len - 8)
+		return;
+	if (cid == 1 && plen >= 4) {
+		u8 code = p[0], id = p[1];
+		const u8 *a = p + 4;
+
+		if (code == 0x02) {		/* Connection Request: psm, scid */
+			u16 psm = a[0] | a[1] << 8, scid = a[2] | a[3] << 8;
+			u16 mine = psm == 0x11 ? 0x40 : 0x41;
+			u8 rsp[8] = { mine, 0, a[2], a[3], 0, 0, 0, 0 };
+			u8 cq[4] = { a[2], a[3], 0, 0 };
+
+			if (psm == 0x11)
+				sim_ctl_remote = scid;
+			else
+				sim_intr_remote = scid;
+			sigtx(hdev, 0x03, id, rsp, 8);
+			sigtx(hdev, 0x04, 0x80 + mine, cq, 4);
+		} else if (code == 0x04) {	/* Configuration Request: dcid, flags */
+			u16 dcid = a[0] | a[1] << 8;
+			u16 host = dcid == 0x40 ? sim_ctl_remote : sim_intr_remote;
+			u8 rsp[6] = { host & 0xff, host >> 8, 0, 0, 0, 0 };
+
+			sigtx(hdev, 0x05, id, rsp, 6);
+		} else if (code == 0x05) {	/* Configuration Response a la nuestra */
+			u16 host = a[0] | a[1] << 8;
+
+			if (host == sim_intr_remote)
+				hid_reports(hdev);
+		}
+	} else if (cid == 0x40 && plen >= 1 && p[0] == 0x70) {	/* SET_PROTOCOL */
+		u8 hs = 0;
+
+		acl_tx(hdev, sim_ctl_remote, &hs, 1);
+	}
+}
+
+static void sim_conn_cmd(struct hci_dev *hdev, u16 op, const u8 *par)
+{
+	u8 b[16];
+
+	switch (op) {
+	case HCI_OP_CREATE_CONN:
+		cmd_status(hdev, op, 0);
+		b[0] = 0; b[1] = SIM_HANDLE; b[2] = 0;
+		memcpy(b + 3, par, 6);
+		b[9] = 1; b[10] = 0;
+		ev(hdev, HCI_EV_CONN_COMPLETE, b, 11);
+		break;
+	case HCI_OP_AUTH_REQUESTED:
+		cmd_status(hdev, op, 0);
+		ev(hdev, HCI_EV_LINK_KEY_REQ, sim_peer, 6);
+		break;
+	case HCI_OP_LINK_KEY_NEG_REPLY:
+		ev(hdev, HCI_EV_IO_CAPA_REQUEST, sim_peer, 6);
+		break;
+	case HCI_OP_IO_CAPABILITY_REPLY:
+		memcpy(b, sim_peer, 6);
+		b[6] = 1; b[7] = 0; b[8] = 0x04;
+		ev(hdev, HCI_EV_IO_CAPA_REPLY, b, 9);
+		memcpy(b, sim_peer, 6);
+		b[6] = 0x40; b[7] = 0xe2; b[8] = 1; b[9] = 0;
+		ev(hdev, HCI_EV_USER_CONFIRM_REQUEST, b, 10);
+		break;
+	case HCI_OP_USER_CONFIRM_REPLY:
+		b[0] = 0;
+		memcpy(b + 1, sim_peer, 6);
+		ev(hdev, HCI_EV_SIMPLE_PAIR_COMPLETE, b, 7);
+		memcpy(b, sim_peer, 6);
+		memset(b + 6, 0xA5, 10);
+		{
+			u8 lk[23];
+
+			memcpy(lk, b, 6);
+			memset(lk + 6, 0xA5, 16);
+			lk[22] = 4;
+			ev(hdev, HCI_EV_LINK_KEY_NOTIFY, lk, 23);
+		}
+		b[0] = 0; b[1] = SIM_HANDLE; b[2] = 0;
+		ev(hdev, HCI_EV_AUTH_COMPLETE, b, 3);
+		break;
+	case HCI_OP_SET_CONN_ENCRYPT:
+		cmd_status(hdev, op, 0);
+		b[0] = 0; b[1] = SIM_HANDLE; b[2] = 0; b[3] = 1;
+		ev(hdev, HCI_EV_ENCRYPT_CHANGE, b, 4);
+		break;
+	}
+}
+
 static int sim_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_command_hdr *h;
 	u16 op;
 	u8 r[64] = { 0 };
 
+	if (hci_skb_pkt_type(skb) == HCI_ACLDATA_PKT) {
+		sim_acl(hdev, skb);
+		kfree_skb(skb);
+		return 0;
+	}
 	if (hci_skb_pkt_type(skb) != HCI_COMMAND_PKT || skb->len < HCI_COMMAND_HDR_SIZE) {
 		kfree_skb(skb);
 		return 0;
@@ -137,6 +286,27 @@ static int sim_send(struct hci_dev *hdev, struct sk_buff *skb)
 		cmd_complete(hdev, op, r, 1);
 		if (skb->len >= HCI_COMMAND_HDR_SIZE + 1 && skb->data[HCI_COMMAND_HDR_SIZE])
 			le_adv(hdev);
+		break;
+	case HCI_OP_CREATE_CONN:
+	case HCI_OP_AUTH_REQUESTED:
+	case HCI_OP_SET_CONN_ENCRYPT:
+		sim_conn_cmd(hdev, op, skb->data + HCI_COMMAND_HDR_SIZE);
+		break;
+	case HCI_OP_LINK_KEY_NEG_REPLY:
+	case HCI_OP_IO_CAPABILITY_REPLY:
+	case HCI_OP_USER_CONFIRM_REPLY:
+		sim_conn_cmd(hdev, op, skb->data + HCI_COMMAND_HDR_SIZE);
+		cmd_complete(hdev, op, r, 1);
+		break;
+	case 0x040b: {	/* Link Key Reply: ya emparejados */
+		u8 ac[3] = { 0, SIM_HANDLE, 0 };
+
+		cmd_complete(hdev, op, r, 1);
+		ev(hdev, HCI_EV_AUTH_COMPLETE, ac, 3);
+		break;
+	}
+	case 0x0c56:	/* Write Simple Pairing Mode */
+		cmd_complete(hdev, op, r, 1);
 		break;
 	default:
 		r[0] = 0x01;	/* comando desconocido */
