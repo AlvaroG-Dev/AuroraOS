@@ -983,6 +983,13 @@ rect_t gfx_glass_source_rect(rect_t clip, rect_t r, int blur) {
   return rect_clip(rect_grow(o, blur), r);
 }
 
+void gfx_backdrop_blur_sat(uint32_t *dst, int dst_stride, rect_t clip,
+                           rect_t r, int corner_radius, int blur_radius,
+                           int sat256, uint32_t *tmp, size_t tmp_px) {
+  blur_core(dst, dst_stride, clip, r, corner_radius, blur_radius, sat256, tmp,
+            tmp_px);
+}
+
 void gfx_backdrop_blur_rounded(uint32_t *dst, int dst_stride, rect_t clip,
                                rect_t r, int corner_radius, int blur_radius,
                                uint32_t *tmp, size_t tmp_px) {

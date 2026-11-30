@@ -213,5 +213,3 @@ void window_start_restore_animation(window_t *win, rect_t target);
 // llamarse desde el hilo del compositor. No emite WINSRV_EV_RESIZE.
 void window_resize(window_t *win, int new_w, int new_h);
 
-/* Fondo desenfocado (Mica) para barras translúcidas; NULL si no hay. */
-const uint32_t *compositor_mica(int *stride);

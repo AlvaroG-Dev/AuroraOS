@@ -4,8 +4,6 @@
 #include "../heap.h"
 #include "font_manager.h"
 #include "taskbar.h"
-#include "window.h"
-#include "../simd.h"
 #include "theme.h"
 #include <stddef.h>
 
@@ -413,25 +411,11 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
   if (!rect_intersects(clip, menubar_get_damage_rect()))
     return;
 
-  /* Barra de cristal: fondo desenfocado (Mica) + tinte + filo inferior. Sin
-   * Mica (no hay fondo cargado) queda el velo tenue de antes. */
-  {
-    int ms = 0;
-    const uint32_t *mica = compositor_mica(&ms);
-    rect_t br = rect_clip(clip, bar);
-    if (mica && br.w > 0 && br.h > 0 && br.x + br.w <= ms) {
-      for (int y = br.y; y < br.y + br.h; y++)
-        simd_copy_normal(&dst[y * stride + br.x], &mica[y * ms + br.x],
-                         (size_t)br.w);
-      gfx_blend_rect(dst, stride, clip, bar, g_theme->bar_tint);
-      gfx_blend_rect(dst, stride, clip,
-                     (rect_t){bar.x, bar.y + bar.h - 1, bar.w, 1},
-                     0x30000000 | (g_theme->glass_rim & 0x00FFFFFF));
-    } else {
-      gfx_gradient_rect_v(dst, stride, clip, bar, AURORA_MENUBAR_SCRIM,
-                          0x00000000);
-    }
-  }
+  /* Barra de cristal: el compositor ya ha desenfocado lo que hay debajo;
+   * aquí van el tinte y un filo inferior muy fino. */
+  gfx_blend_rect(dst, stride, clip, bar, g_theme->bar_tint);
+  gfx_blend_rect(dst, stride, clip, (rect_t){bar.x, bar.y + bar.h - 1, bar.w, 1},
+                 g_theme->light ? 0x22000000 : 0x26FFFFFF);
 
   int tx[NMENUS], tw[NMENUS];
   layout(tx, tw);

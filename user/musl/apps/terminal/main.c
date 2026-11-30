@@ -289,6 +289,14 @@ int main(int argc, char **argv) {
     sys_win_destroy(win);
     return 1;
   }
+  /* Tema actual antes del primer pintado: el margen (padding) se rellenaba
+   * con el fondo oscuro aunque el sistema estuviera en modo claro. */
+  terminal_set_theme(&g_term, (int)(sys_theme_get() & 1));
+  {
+    const uint32_t bg0 = 0xFF000000u | term_default_bg();
+    for (int i = 0; i < g_cw * g_ch; i++)
+      g_pixels[i] = bg0;
+  }
 
   terminal_render(&g_term, g_pixels, g_cw, PAD_X, PAD_Y, g_cell_w, g_cell_h,
                   font_system_mono());

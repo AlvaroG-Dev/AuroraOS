@@ -132,6 +132,11 @@ void gfx_backdrop_blur_rounded(uint32_t *dst, int dst_stride, rect_t clip,
                                rect_t r, int corner_radius, int blur_radius,
                                uint32_t *tmp, size_t tmp_px);
 
+/* Igual, con saturación (256 = sin cambio): base del cristal de ventanas. */
+void gfx_backdrop_blur_sat(uint32_t *dst, int dst_stride, rect_t clip,
+                           rect_t r, int corner_radius, int blur_radius,
+                           int sat256, uint32_t *tmp, size_t tmp_px);
+
 /* Panel de "cristal líquido" (Dock, menús, tooltips): desenfoque + saturación
  * del fondo ya compuesto, tinte, brillo superior y borde especular. `tmp` es
  * el buffer de desenfoque (NULL = solo tinte). El rectángulo debe estar
