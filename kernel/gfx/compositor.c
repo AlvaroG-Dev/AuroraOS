@@ -2319,6 +2319,36 @@ void compositor_init(void) {
       it->icon_bmp_node = tar_find_file("system/icons/app-aplicaciones.bmp");
     }
   }
+  /* Apps nativas fijadas tras Aplicaciones. Sus ventanas se agrupan en el
+   * icono por el app_id "aurora.<ejecutable>" (winsrv lo pone al crearlas). */
+  {
+    static const struct {
+      const char *name, *sym, *path, *id, *icon;
+      uint32_t color;
+    } k_pins[] = {
+        {"Archivos", "Ar", "/usr/bin/archivos", "aurora.archivos",
+         "system/icons/app-archivos.bmp", 0xFF3B82F6},
+        {"Terminal", ">_", "/usr/bin/terminal", "aurora.terminal",
+         "system/icons/app-terminal.bmp", 0xFF1C1C1E},
+        {"Notas", "No", "/usr/bin/notas", "aurora.notas",
+         "system/icons/app-notas.bmp", 0xFFF5C518},
+        {"Imágenes", "Im", "/usr/bin/imagenes", "aurora.imagenes",
+         "system/icons/app-imagenes.bmp", 0xFFF2545B},
+        {"Configuración", "Cf", "/usr/bin/configuracion", "aurora.configuracion",
+         "system/icons/app-configuracion.bmp", 0xFF5A5F6A},
+    };
+    for (size_t i = 0; i < sizeof(k_pins) / sizeof(k_pins[0]); i++) {
+      taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, k_pins[i].name,
+                                            k_pins[i].sym, k_pins[i].color,
+                                            taskbar_item_on_click);
+      if (!it)
+        continue;
+      it->pinned = 1;
+      it->launch_path = k_pins[i].path;
+      strncpy(it->app_id, k_pins[i].id, sizeof(it->app_id) - 1);
+      it->icon_bmp_node = tar_find_file(k_pins[i].icon);
+    }
+  }
   taskbar_refresh_clock();
   kthread_run(theme_restore_thread, NULL, "theme-restore");
 
@@ -2483,6 +2513,7 @@ void compositor_thread(void) {
      * compara por puntero). */
     int win_anim = compositor_tick_animations(dt);
     int dock_anim = dock_update(dt);
+    int menu_anim = menubar_tick(dt);
 
     rect_t r;
     if (dock_take_damage(&r))
@@ -2493,7 +2524,7 @@ void compositor_thread(void) {
     /* 6. Render */
     int rendered = compositor_render();
 
-    compositor_animating = (win_anim || dock_anim) ? 1 : 0;
+    compositor_animating = (win_anim || dock_anim || menu_anim) ? 1 : 0;
 
     /* Ritmo de frames (~62 fps). Sin esto, con un ratón a 1000 Hz cada
      * evento provoca un volcado a VRAM y, si el frame tarda, el compositor

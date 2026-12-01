@@ -4882,10 +4882,11 @@ static int keymap_init(void) {
 // WAYLAND_DISPLAY/XDG_RUNTIME_DIR ya preparados) y se recoge al terminar.
 // ---------------------------------------------------------------------------
 #define DOCK_CONF_PATH "/usr/share/aurora/dock.conf"
-#define MAX_LAUNCHERS 16
+#define MAX_LAUNCHERS 64
 static struct {
   char name[32], app_id[48], symbol[8], icon[64], cmd[192];
   uint32_t color;
+  int pinned; /* 1 = dock.conf (fijado en el Dock); 0 = solo instalada */
 } g_launchers[MAX_LAUNCHERS];
 static int g_nlaunchers;
 static struct wl_event_source *g_launch_timer;
@@ -4927,6 +4928,7 @@ static void launchers_load(void) {
     g_launchers[i].color = (uint32_t)strtoul(trim(fld[3]), NULL, 16) | 0xFF000000u;
     snprintf(g_launchers[i].icon, sizeof(g_launchers[i].icon), "%s", trim(fld[4]));
     snprintf(g_launchers[i].cmd, sizeof(g_launchers[i].cmd), "%s", trim(fld[5]));
+    g_launchers[i].pinned = 1;
     if (g_launchers[i].app_id[0] && g_launchers[i].cmd[0])
       g_nlaunchers++;
   }
@@ -4935,7 +4937,7 @@ static void launchers_load(void) {
 
 static int has_launcher(const char *app_id) {
   for (int i = 0; i < g_nlaunchers; i++)
-    if (app_id[0] && !strcmp(g_launchers[i].app_id, app_id))
+    if (app_id[0] && g_launchers[i].pinned && !strcmp(g_launchers[i].app_id, app_id))
       return 1;
   return 0;
 }
@@ -5063,13 +5065,20 @@ static void desktop_launchers_load(void) {
         snprintf(g_launchers[i].icon, sizeof(g_launchers[i].icon), "%s", ip);
     }
     snprintf(g_launchers[i].cmd, sizeof(g_launchers[i].cmd), "%s", exec);
+    /* Las apps instaladas se abren desde Aplicaciones; el Dock solo lleva las
+     * nativas y lo fijado en dock.conf. */
+    g_launchers[i].pinned = 0;
     g_nlaunchers++;
   }
   closedir(d);
 }
 
 static void launchers_pin(void) {
+  int npinned = 0;
   for (int i = 0; i < g_nlaunchers; i++) {
+    if (!g_launchers[i].pinned)
+      continue;
+    npinned++;
     struct {
       uint32_t launch_id, color;
       char name[32], symbol[8], app_id[48], icon[64];
@@ -5083,7 +5092,7 @@ static void launchers_pin(void) {
     snprintf(r.icon, sizeof(r.icon), "%s", g_launchers[i].icon);
     syscall(ASYS_DOCK_PIN, &r);
   }
-  fprintf(stderr, "[aurora-wayland] %d lanzador(es) fijados en el Dock\n", g_nlaunchers);
+  fprintf(stderr, "[aurora-wayland] %d lanzador(es) fijados en el Dock\n", npinned);
 }
 
 static void launch_app(int idx) {

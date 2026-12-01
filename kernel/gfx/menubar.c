@@ -93,6 +93,56 @@ static void mark(rect_t r) {
   M.dirty = 1;
 }
 
+/* Fundido de entrada de menús y paneles (0..256). Se guarda lo que hay debajo
+ * antes de pintar el panel y luego se mezcla con la opacidad del momento. */
+#define FADE_MS 140
+static int g_fade = 256;
+static uint32_t *g_fadebuf;
+static size_t g_fadebuf_px;
+static rect_t g_fade_r;
+
+static void fade_start(void) { g_fade = 0; }
+
+static int fade_save(uint32_t *d, int st, rect_t clip, rect_t r) {
+  if (g_fade >= 256)
+    return 0;
+  int x0 = r.x > clip.x ? r.x : clip.x, y0 = r.y > clip.y ? r.y : clip.y;
+  int x1 = r.x + r.w < clip.x + clip.w ? r.x + r.w : clip.x + clip.w;
+  int y1 = r.y + r.h < clip.y + clip.h ? r.y + r.h : clip.y + clip.h;
+  if (x1 <= x0 || y1 <= y0)
+    return 0;
+  size_t n = (size_t)(x1 - x0) * (size_t)(y1 - y0);
+  if (n > g_fadebuf_px) {
+    if (g_fadebuf)
+      kfree(g_fadebuf);
+    g_fadebuf = (uint32_t *)kmalloc(n * sizeof(uint32_t));
+    g_fadebuf_px = g_fadebuf ? n : 0;
+    if (!g_fadebuf)
+      return 0;
+  }
+  g_fade_r = (rect_t){x0, y0, x1 - x0, y1 - y0};
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++)
+      g_fadebuf[(size_t)(y - y0) * g_fade_r.w + (x - x0)] = d[(size_t)y * st + x];
+  return 1;
+}
+
+static void fade_apply(uint32_t *d, int st) {
+  /* ease-out: rápido al principio, suave al final */
+  int t = g_fade, inv = 256 - t;
+  int a = 256 - (inv * inv / 256) * inv / 256;
+  rect_t r = g_fade_r;
+  for (int y = r.y; y < r.y + r.h; y++)
+    for (int x = r.x; x < r.x + r.w; x++) {
+      uint32_t o = g_fadebuf[(size_t)(y - r.y) * r.w + (x - r.x)];
+      uint32_t n = d[(size_t)y * st + x];
+      uint32_t rr = (((o >> 16) & 0xFF) * (256 - a) + ((n >> 16) & 0xFF) * a) >> 8;
+      uint32_t gg = (((o >> 8) & 0xFF) * (256 - a) + ((n >> 8) & 0xFF) * a) >> 8;
+      uint32_t bb = ((o & 0xFF) * (256 - a) + (n & 0xFF) * a) >> 8;
+      d[(size_t)y * st + x] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
+    }
+}
+
 /* ===================================================================
  * Zona de estado (derecha): red, batería, sonido, centro de control y
  * fecha/hora, con sus paneles de cristal (red, centro de control,
@@ -461,8 +511,11 @@ static void pop_close(void) {
 }
 
 static void pop_open(int p) {
+  int was = S.pop != POP_NONE || M.open >= 0;
   pop_close();
   S.pop = p;
+  if (!was)
+    fade_start();
   S.hover_row = -1;
   if (p == POP_CAL) {
     rtc_datetime_t now;
@@ -1205,6 +1258,10 @@ static void snapshot_windows(void) {
 }
 
 static void open_menu(int m) {
+  /* Al pasar de un menú a otro con uno ya abierto no hay fundido (como en
+   * macOS); solo al abrir el primero. */
+  if (M.open < 0 && S.pop == POP_NONE)
+    fade_start();
   pop_close();
   if (M.open >= 0)
     mark(menu_rect(M.open));
@@ -1290,6 +1347,21 @@ rect_t menubar_get_damage_rect(void) {
   if (S.pop != POP_NONE)
     r = rect_bounding_box(r, pop_rect());
   return r;
+}
+
+int menubar_tick(int dt_ms) {
+  if (g_fade >= 256)
+    return 0;
+  if (M.open < 0 && S.pop == POP_NONE) {
+    g_fade = 256;
+    return 0;
+  }
+  int step = 256 * (dt_ms > 0 ? dt_ms : 16) / FADE_MS;
+  g_fade += step < 1 ? 1 : step;
+  if (g_fade > 256)
+    g_fade = 256;
+  mark(M.open >= 0 ? menu_rect(M.open) : pop_rect());
+  return 1;
 }
 
 int menubar_take_damage(rect_t *out) {
@@ -1485,13 +1557,19 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
   status_layout();
   status_render(dst, stride, clip);
 
-  pop_render(dst, stride, clip);
+  if (S.pop != POP_NONE) {
+    int f = fade_save(dst, stride, clip, pop_rect());
+    pop_render(dst, stride, clip);
+    if (f)
+      fade_apply(dst, stride);
+  }
 
   /* ---- Menú desplegable (cristal) ---- */
   if (M.open < 0)
     return;
   int m = M.open;
   rect_t mr = menu_rect(m);
+  int faded = fade_save(dst, stride, clip, mr);
   gfx_glass_panel(dst, stride, clip, mr, 14, AURORA_MENU_TINT,
                   AURORA_GLASS_BLUR,
                   AURORA_GLASS_SAT,
@@ -1548,4 +1626,6 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
       cy += ITEM_H;
     }
   }
+  if (faded)
+    fade_apply(dst, stride);
 }

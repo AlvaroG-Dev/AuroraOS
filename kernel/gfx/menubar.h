@@ -50,6 +50,8 @@ void menubar_set_app_name(const char *name);
 void menubar_clock_changed(void);
 
 // Si hay algo pendiente de repintar, devuelve 1 y rellena `out`.
+/* Avanza el fundido de menús/paneles; 1 mientras anima. */
+int menubar_tick(int dt_ms);
 int menubar_take_damage(rect_t *out);
 
 // Barra (+ menú desplegable si está abierto). El compositor repinta todo

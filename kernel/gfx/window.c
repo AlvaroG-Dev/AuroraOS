@@ -455,7 +455,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
        * misma transparencia que el cuerpo. */
       if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
         tbc = win->content_buffer[win->content_w + 1];
-      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x5C : 0x48) << 24);
+      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x5C : 0x3A) << 24);
     }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
                               tbc);
@@ -507,7 +507,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
    * color) se quedan opacos; el antialiasing del texto pasa suave de uno a
    * otro. */
   if (mica && win->content_buffer && win->content_w > 2 && win->content_h > 2) {
-    const int k = g_theme->light ? 0x5C : 0x48;
+    const int k = g_theme->light ? 0x5C : 0x3A;
     /* Colores de fondo de la app: se muestrean en el margen izquierdo del
      * contenido (arriba, centro y abajo). Solo los píxeles casi iguales a uno
      * de ellos se vuelven translúcidos; un icono oscuro sobre fondo oscuro
