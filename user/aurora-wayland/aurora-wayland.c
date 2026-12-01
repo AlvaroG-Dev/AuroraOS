@@ -5076,15 +5076,16 @@ static void desktop_launchers_load(void) {
 static void launchers_pin(void) {
   int npinned = 0;
   for (int i = 0; i < g_nlaunchers; i++) {
-    if (!g_launchers[i].pinned)
-      continue;
-    npinned++;
+    npinned += g_launchers[i].pinned;
     struct {
       uint32_t launch_id, color;
       char name[32], symbol[8], app_id[48], icon[64];
     } r;
     memset(&r, 0, sizeof(r));
     r.launch_id = (uint32_t)i + 1;
+    /* Bit alto: no fijarla, solo darla a conocer (relanzar desde Recientes). */
+    if (!g_launchers[i].pinned)
+      r.launch_id |= 0x80000000u;
     r.color = g_launchers[i].color;
     snprintf(r.name, sizeof(r.name), "%s", g_launchers[i].name);
     snprintf(r.symbol, sizeof(r.symbol), "%s", g_launchers[i].symbol);

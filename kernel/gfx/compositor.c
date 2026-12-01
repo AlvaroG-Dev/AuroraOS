@@ -453,14 +453,14 @@ static void taskbar_item_on_click(taskbar_item_t *item) {
       return;
     }
   }
-  /* Lanzador fijado sin ventanas: abrir la app. */
-  if (item->pinned && item->launch_path && !item->launching) {
+  /* Lanzador fijado (o reciente) sin ventanas: abrir la app. */
+  if ((item->pinned || item->recent) && item->launch_path && !item->launching) {
     item->launching = 8000;
     launch_app(item->launch_path);
     dock_bounce(item);
     return;
   }
-  if (item->pinned && item->launch_id && !item->launching) {
+  if ((item->pinned || item->recent) && item->launch_id && !item->launching) {
     item->launching = 8000; /* hasta que aparezca su ventana (o 8 s) */
     launch_request(item->launch_id);
     dock_bounce(item);
@@ -1009,6 +1009,44 @@ static void do_unfocus_all(void) {
 }
 
 /* Destrucción final (tras la animación de cierre). */
+/* ---- Recientes del Dock ---- */
+#define DOCK_RECENT_MAX 3
+#define DOCK_KNOWN_ONLY 0x80000000u
+#define MAX_KNOWN 64
+static struct {
+  uint32_t id;
+  char app_id[48];
+} g_known[MAX_KNOWN];
+static uint32_t g_recent_seq;
+
+static uint32_t known_launcher(const char *app_id) {
+  for (int i = 0; i < MAX_KNOWN; i++)
+    if (g_known[i].id && !strcmp(g_known[i].app_id, app_id))
+      return g_known[i].id;
+  return 0;
+}
+
+/* Deja como mucho DOCK_RECENT_MAX recientes: se van las más antiguas. */
+static void recents_trim(void) {
+  for (;;) {
+    int n = 0;
+    taskbar_item_t *oldest = NULL;
+    for (taskbar_item_t *i = taskbar_items_head(); i; i = i->next)
+      if (i->recent && i->win_count == 0) {
+        n++;
+        if (!oldest || i->recent_seq < oldest->recent_seq)
+          oldest = i;
+      }
+    if (n <= DOCK_RECENT_MAX || !oldest)
+      break;
+    dock_forget(oldest);
+    if (dock_pressed_item == oldest)
+      dock_pressed_item = NULL;
+    taskbar_remove_item_ptr(oldest);
+  }
+  dock_invalidate_layout();
+}
+
 static void do_destroy(window_t *win) {
   if (!win)
     return;
@@ -1034,6 +1072,23 @@ static void do_destroy(window_t *win) {
     if (pin->win_count == 0)
       pin->is_active = 0;
     win->taskbar_item = NULL;
+  }
+  if (win->taskbar_item && win->taskbar_item->win_count > 1) {
+    /* App no fijada con más ventanas abiertas: el icono sigue. */
+    win->taskbar_item->win_count--;
+    win->taskbar_item = NULL;
+  } else if (win->taskbar_item && win->taskbar_item->app_id[0] &&
+             (win->taskbar_item->launch_path || win->taskbar_item->launch_id) &&
+             !(win->flags & WIN_FLAGS_POPUP)) {
+    /* Última ventana de una app no fijada que se sabe relanzar: pasa a la
+     * zona de recientes del Dock. */
+    taskbar_item_t *it = win->taskbar_item;
+    it->win_count = 0;
+    it->is_active = 0;
+    it->recent = 1;
+    it->recent_seq = ++g_recent_seq;
+    win->taskbar_item = NULL;
+    recents_trim();
   }
   if (win->taskbar_item) {
     dock_forget(win->taskbar_item);
@@ -1092,8 +1147,27 @@ static void do_toggle_maximize(window_t *win) {
   winsrv_post_event(win, WINSRV_EV_STATE, win->maximized, 0, 0);
 }
 
-/* Fija (o actualiza) un lanzador en el Dock. */
+/* Fija (o actualiza) un lanzador en el Dock. Con el bit alto de launch_id,
+ * userspace solo da a conocer una app instalada (sin fijarla): sirve para
+ * relanzarla desde la zona de recientes. */
 static void do_dock_pin(const comp_cmd_t *c) {
+  if ((uint32_t)c->value & DOCK_KNOWN_ONLY) {
+    uint32_t id = (uint32_t)c->value & ~DOCK_KNOWN_ONLY;
+    int slot = -1;
+    for (int i = 0; i < MAX_KNOWN; i++)
+      if (g_known[i].id && !strcmp(g_known[i].app_id, c->app_id)) {
+        slot = i;
+        break;
+      }
+    for (int i = 0; slot < 0 && i < MAX_KNOWN; i++)
+      if (!g_known[i].id)
+        slot = i;
+    if (slot >= 0) {
+      g_known[slot].id = id;
+      strncpy(g_known[slot].app_id, c->app_id, sizeof(g_known[slot].app_id) - 1);
+    }
+    return;
+  }
   taskbar_item_t *it = NULL;
   for (taskbar_item_t *i = taskbar_items_head(); i; i = i->next)
     if (i->pinned && !strcmp(i->app_id, c->app_id)) {
@@ -1123,12 +1197,32 @@ static void do_dock_pin(const comp_cmd_t *c) {
 static void do_win_app(window_t *win, const char *app_id) {
   taskbar_item_t *pin = NULL;
   for (taskbar_item_t *i = taskbar_items_head(); i; i = i->next)
-    if (i->pinned && !strcmp(i->app_id, app_id)) {
+    if ((i->pinned || i->recent || (i->app_id[0] && i->win_count > 0)) &&
+        i != win->taskbar_item && !strcmp(i->app_id, app_id)) {
       pin = i;
       break;
     }
-  if (!pin || win->taskbar_item == pin)
+  if (!pin) {
+    /* Primera ventana de una app no fijada: su icono aprende a relanzarla
+     * (para la zona de recientes). */
+    taskbar_item_t *it = win->taskbar_item;
+    if (!it || it->pinned || it->app_id[0])
+      return;
+    strncpy(it->app_id, app_id, sizeof(it->app_id) - 1);
+    it->win_count = 1;
+    if (!strncmp(app_id, "aurora.", 7) && app_id[7]) {
+      char *b = it->launch_buf;
+      memcpy(b, "/usr/bin/", 9);
+      strncpy(b + 9, app_id + 7, sizeof(it->launch_buf) - 10);
+      it->launch_path = b;
+    } else {
+      it->launch_id = known_launcher(app_id);
+    }
     return;
+  }
+  if (win->taskbar_item == pin)
+    return;
+  pin->recent = 0;
   taskbar_item_t *old = win->taskbar_item;
   win->taskbar_item = pin;
   if (old) {
