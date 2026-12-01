@@ -11,6 +11,12 @@
 #include "theme.h"
 #include <stddef.h>
 
+static inline float win_sqrtf(float x) {
+  float r;
+  __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x));
+  return r;
+}
+
 #define SH AURORA_SHADOW_SIZE
 #define R AURORA_CORNER_RADIUS
 
@@ -379,15 +385,80 @@ static void draw_window(window_t *win, rect_t s_clip) {
   const int tb = AURORA_TITLEBAR_HEIGHT;
   rect_t titlebar = {SH, SH, win->width, tb};
 
-  /* 2. Cuerpo opaco con esquinas redondeadas */
-  gfx_fill_rounded_rect(win->surface, win->surface_w, sc, win_local, R,
-                        AURORA_WIN_BG);
+  /* 2. Cuerpo opaco con esquinas redondeadas. Con Mica la barra de título es
+   * translúcida: el cuerpo empieza debajo de ella. */
+  const int mica = 1; /* cuerpo y barra de cristal (desenfoque en vivo) */
+  if (mica) {
+    /* La sombra se queda solo FUERA de la ventana: dentro se multiplica por
+     * (1 - cobertura) de la forma redondeada, así el antialiasing del contorno
+     * pasa de sombra a cristal sin arco oscuro. */
+    const float Rf = (float)R;
+    for (int y = imax(sc.y, SH); y < imin(sc.y + sc.h, SH + win->height); y++) {
+      int dy = y - SH;
+      int corner_row = dy < R || dy >= win->height - R;
+      uint32_t *row = &win->surface[y * win->surface_w];
+      int x0 = imax(SH, sc.x), x1 = imin(SH + win->width, sc.x + sc.w);
+      if (!corner_row) {
+        if (x1 > x0)
+          simd_fill_row(&row[x0], 0x00000000, (size_t)(x1 - x0));
+        continue;
+      }
+      /* centro del arco en y (coordenadas de píxel + 0,5) */
+      float py = (float)dy + 0.5f;
+      float cyc = dy < R ? Rf : (float)win->height - Rf;
+      float ddy = py - cyc;
+      for (int x = x0; x < x1; x++) {
+        int dx = x - SH;
+        float px = (float)dx + 0.5f, ddx = 0.0f;
+        if (dx < R)
+          ddx = Rf - px;
+        else if (dx >= win->width - R)
+          ddx = px - ((float)win->width - Rf);
+        else {
+          row[x] = 0;
+          continue;
+        }
+        if (ddx < 0.0f)
+          ddx = 0.0f;
+        float dd = ddy < 0.0f ? -ddy : ddy;
+        if (dy >= R && dy < win->height - R)
+          dd = 0.0f;
+        float d = win_sqrtf(ddx * ddx + dd * dd) - Rf; /* <0 dentro */
+        float cov = 0.5f - d;
+        if (cov >= 1.0f) {
+          row[x] = 0;
+        } else if (cov > 0.0f) {
+          uint32_t a = row[x] >> 24;
+          row[x] = (uint32_t)((float)a * (1.0f - cov)) << 24;
+        }
+      }
+    }
+  }
+  rect_t body_clip = sc;
+  if (mica) {
+    int top = SH + tb;
+    if (body_clip.y < top) {
+      body_clip.h -= top - body_clip.y;
+      body_clip.y = top;
+    }
+  }
+  if (body_clip.h > 0)
+    gfx_fill_rounded_rect(win->surface, win->surface_w, body_clip, win_local, R,
+                          AURORA_WIN_BG);
 
   /* 3-5. Barra de título, semáforos y título (solo si el clip los alcanza) */
   if (rect_intersects(sc, titlebar)) {
+    uint32_t tbc = focused ? AURORA_TITLEBAR_ACTIVE : AURORA_TITLEBAR_INACTIVE;
+    if (mica) {
+      /* Barra y contenido son una sola pieza de cristal: la barra toma el
+       * color de fondo de la app (arriba a la izquierda del contenido) y la
+       * misma transparencia que el cuerpo. */
+      if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
+        tbc = win->content_buffer[win->content_w + 1];
+      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x5C : 0x3A) << 24);
+    }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
-                              focused ? AURORA_TITLEBAR_ACTIVE
-                                      : AURORA_TITLEBAR_INACTIVE);
+                              tbc);
 
     /* Semáforos a la izquierda. Inactiva y sin hover: los tres grises. */
     int show = focused || win->hover_controls;
@@ -418,10 +489,11 @@ static void draw_window(window_t *win, rect_t s_clip) {
                       FONT_ID_TITLEBAR);
     }
 
-    /* Línea fina que separa la barra del contenido. */
-    gfx_blend_rect(win->surface, win->surface_w, sc,
-                   (rect_t){SH, SH + tb - 1, win->width, 1},
-                   AURORA_TITLEBAR_HAIRLINE);
+    /* Sin línea separadora con cristal: barra y contenido son homogéneos. */
+    if (!mica)
+      gfx_blend_rect(win->surface, win->surface_w, sc,
+                     (rect_t){SH, SH + tb - 1, win->width, 1},
+                     AURORA_TITLEBAR_HAIRLINE);
   }
 
   /* 6. Contenido cliente */
@@ -429,13 +501,73 @@ static void draw_window(window_t *win, rect_t s_clip) {
                        win->content_w, win->content_h, sc, SH, SH + tb, SH, SH,
                        win->width, win->height, R);
 
+  /* 6b. Cuerpo de cristal: solo el FONDO de la app se vuelve translúcido.
+   * Se reconoce por el color: oscuro y poco saturado en modo oscuro, claro y
+   * poco saturado en modo claro. Texto, iconos y controles (con contraste o
+   * color) se quedan opacos; el antialiasing del texto pasa suave de uno a
+   * otro. */
+  if (mica && win->content_buffer && win->content_w > 2 && win->content_h > 2) {
+    const int k = g_theme->light ? 0x5C : 0x3A;
+    /* Colores de fondo de la app: se muestrean en el margen izquierdo del
+     * contenido (arriba, centro y abajo). Solo los píxeles casi iguales a uno
+     * de ellos se vuelven translúcidos; un icono oscuro sobre fondo oscuro
+     * (Terminal, XTerm) se distingue y sigue opaco. */
+    const int cw = win->content_w, ch = win->content_h;
+    uint32_t ref[3] = {win->content_buffer[1 * cw + 1],
+                       win->content_buffer[(ch / 2) * cw + 1],
+                       win->content_buffer[(ch - 2) * cw + 1]};
+    int y0 = imax(sc.y, SH + tb), y1 = imin(sc.y + sc.h, SH + win->height);
+    for (int y = y0; y < y1; y++) {
+      uint32_t *row = &win->surface[y * win->surface_w];
+      /* Solo dentro de la forma redondeada: fuera de la curva (esquinas
+       * inferiores) está la sombra, que no debe aclararse. */
+      int e = SH + win->height - 1 - y, inset = 0;
+      if (e < R) {
+        int d = R - e, v = R * R - d * d, s2 = 0;
+        while ((s2 + 1) * (s2 + 1) <= v)
+          s2++;
+        inset = R - s2; /* incluye el píxel de antialiasing */
+      }
+      uint32_t last = 0xFFFFFFFFu;
+      int last_na = 255;
+      for (int x = imax(sc.x, SH + inset);
+           x < imin(sc.x + sc.w, SH + win->width - inset); x++) {
+        uint32_t px = row[x], a = px >> 24;
+        if (!a)
+          continue;
+        uint32_t rgb = px & 0x00FFFFFF;
+        if (rgb != last) {
+          int best = 255;
+          for (int i = 0; i < 3; i++) {
+            int dr = (int)((rgb >> 16) & 0xFF) - (int)((ref[i] >> 16) & 0xFF);
+            int dg = (int)((rgb >> 8) & 0xFF) - (int)((ref[i] >> 8) & 0xFF);
+            int db = (int)(rgb & 0xFF) - (int)(ref[i] & 0xFF);
+            dr = dr < 0 ? -dr : dr;
+            dg = dg < 0 ? -dg : dg;
+            db = db < 0 ? -db : db;
+            int d = dr > dg ? (dr > db ? dr : db) : (dg > db ? dg : db);
+            if (d < best)
+              best = d;
+          }
+          /* opacidad extra 0..256: 0 = fondo puro, 256 = contenido */
+          int t = (best - 4) * 256 / 10;
+          t = t < 0 ? 0 : (t > 256 ? 256 : t);
+          last = rgb;
+          last_na = k + (((255 - k) * t) >> 8);
+        }
+        row[x] = rgb | ((uint32_t)((int)a * last_na / 255) << 24);
+      }
+    }
+  }
+
   /* 7. Borde fino y luz superior */
   gfx_draw_rounded_border(win->surface, win->surface_w, sc, win_local, R,
                           focused ? AURORA_BORDER_ACTIVE
                                   : AURORA_BORDER_INACTIVE);
   gfx_blend_rect(win->surface, win->surface_w, sc,
                  (rect_t){SH + R, SH, win->width - R * 2, 1},
-                 focused ? 0x38FFFFFF : 0x1CFFFFFF);
+                 focused ? (0x30000000 | (g_theme->glass_rim & 0x00FFFFFF))
+                         : 0x12FFFFFF);
 }
 
 static inline int surface_needs_redraw(const window_t *win) {
@@ -539,6 +671,9 @@ rect_t window_visual_rect(const window_t *win) {
 }
 
 int window_covers(const window_t *win, rect_t r) {
+  /* Ventanas de cristal: siempre se ve lo de debajo (desenfocado). */
+  if (!(win && (win->flags & WIN_FLAGS_NODECORATION)))
+    return 0;
   if (!win || (win->flags & (WIN_FLAGS_HIDDEN | WIN_FLAGS_NODECORATION)) ||
       win->anim_state != WIN_ANIM_NONE || win->anim_alpha < 255)
     return 0;
@@ -641,7 +776,8 @@ static void blit_surface(const window_t *win, uint32_t *dst, int dst_stride,
                                       win->surface_h});
   if (r.w <= 0 || r.h <= 0)
     return;
-  int opaque = !(win->flags & WIN_FLAGS_NODECORATION);
+  /* Con Mica el cuerpo es translúcido: no hay tramo opaco que copiar. */
+  int opaque = 0;
   int wx = surf_x + SH, wy = surf_y + SH;
   for (int y = r.y; y < r.y + r.h; y++) {
     uint32_t *drow = &dst[y * dst_stride];

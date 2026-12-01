@@ -171,6 +171,7 @@ typedef struct process {
   uint64_t next_mmap_addr;
 
   struct vma *vma_list;
+  struct vma *vma_cache; // ultimo VMA encontrado por vma_find (bajo mm_lock)
   mutex_t mm_lock;
   uint64_t stack_base;
   uint64_t stack_low;
@@ -207,6 +208,12 @@ typedef struct process {
   // [U6] Capabilities (Linux): root las tiene todas; el resto, solo las que reciba.
   uint64_t cap_eff, cap_prm, cap_inh, cap_bnd, cap_amb;
   uint8_t keepcaps; // prctl(PR_SET_KEEPCAPS)
+  // prctl(PR_SET_NAME) del hilo principal: nombre visible (comm de Linux,
+  // /proc/PID/comm y stat). Vacio = el del binario (name). No sustituye a
+  // name, que el kernel usa para identificar (p. ej. los drivers .aur).
+  char comm[16];
+  // prctl(PR_SET_PDEATHSIG): senal al morir el padre (0 = ninguna).
+  int pdeath_sig;
   uint32_t groups[NGROUPS_MAX];
   int ngroups;
 
@@ -297,7 +304,32 @@ typedef struct process {
   // de capabilities viven en 4.3+; aquí solo parseamos y guardamos.
   struct aur_module_info aur;
 
+  // Dueño actual de mm_lock (tarea) y profundidad: mm_lock es reentrante
+  // para la misma tarea (sys_mmap -> ops->mmap -> fallo de página, etc.).
+  task_t *mm_owner;
+  int mm_depth;
+
 } process_t;
+
+// Serializa los cambios del espacio de direcciones (VMAs, next_mmap_addr,
+// PTEs de demanda) entre los hilos de un proceso. Reentrante por tarea.
+static inline void mm_lock(process_t *p) {
+  task_t *me = sched_current();
+  if (me && __atomic_load_n(&p->mm_owner, __ATOMIC_ACQUIRE) == me) {
+    p->mm_depth++;
+    return;
+  }
+  mutex_lock(&p->mm_lock);
+  __atomic_store_n(&p->mm_owner, me, __ATOMIC_RELEASE);
+  p->mm_depth = 1;
+}
+
+static inline void mm_unlock(process_t *p) {
+  if (--p->mm_depth > 0)
+    return;
+  __atomic_store_n(&p->mm_owner, (task_t *)0, __ATOMIC_RELEASE);
+  mutex_unlock(&p->mm_lock);
+}
 
 void process_init(void);
 

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Archivos de Windows
+Comment=Explorador de archivos de Wine (con el tema de Aurora)
+Exec=aurora-wine explorer
+Icon=wine
+Terminal=false
+Categories=Wine;
+StartupWMClass=explorer.exe

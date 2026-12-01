@@ -21,6 +21,8 @@
 #include "../../../lib/font_system.c"
 #include "terminal.c"
 
+extern int access(const char *path, int mode); // sin <unistd.h> (choca con lib/)
+
 extern void _exit(int status) __attribute__((noreturn));
 
 // ---------------------------------------------------------------------------
@@ -233,8 +235,19 @@ static char *find_sub(char *hay, const char *needle) {
 }
 
 int main(int argc, char **argv) {
-  (void)argc;
-  (void)argv;
+  // terminal -e ORDEN [ARGS...]: ejecuta ORDEN en lugar del shell (apps de
+  // Linux con Terminal=true en su .desktop, p. ej. htop o vim).
+  static char run_cmd[1024];
+  if (argc > 2 && argv[1][0] == '-' && argv[1][1] == 'e' && !argv[1][2]) {
+    size_t o = 0;
+    for (int i = 2; i < argc; i++) {
+      if (i > 2 && o + 1 < sizeof(run_cmd))
+        run_cmd[o++] = ' ';
+      for (const char *c = argv[i]; *c && o + 1 < sizeof(run_cmd); c++)
+        run_cmd[o++] = *c;
+    }
+    run_cmd[o] = 0;
+  }
 
   const font_aa_t *font = font_system_mono();
   if (font) {
@@ -251,9 +264,8 @@ int main(int argc, char **argv) {
   int win = sys_win_create(80, 60, win_w, win_h + TERM_TITLEBAR_H, "Terminal");
   if (win < 0)
     return 1;
-  sys_win_set_icon(win, (sys_theme_get() & 1)
-                            ? "/system/icons/terminal-window-light.bmp"
-                            : "/system/icons/terminal-window-dark.bmp");
+  /* Mismo icono que el lanzador (baldosa oscura) en los dos modos. */
+  sys_win_set_icon(win, "/system/icons/app-terminal.bmp");
 
   g_win = win;
   g_cw = win_w;
@@ -275,6 +287,14 @@ int main(int argc, char **argv) {
     free(g_pixels);
     sys_win_destroy(win);
     return 1;
+  }
+  /* Tema actual antes del primer pintado: el margen (padding) se rellenaba
+   * con el fondo oscuro aunque el sistema estuviera en modo claro. */
+  terminal_set_theme(&g_term, (int)(sys_theme_get() & 1));
+  {
+    const uint32_t bg0 = 0xFF000000u | term_default_bg();
+    for (int i = 0; i < g_cw * g_ch; i++)
+      g_pixels[i] = bg0;
   }
 
   terminal_render(&g_term, g_pixels, g_cw, PAD_X, PAD_Y, g_cell_w, g_cell_h,
@@ -376,11 +396,14 @@ int main(int argc, char **argv) {
   char *sh_argv[] = {"/usr/bin/sh", NULL};
   char *login_auto_argv[] = {"/usr/bin/aurora-login", "-f", login_user, NULL};
   char *login_prompt_argv[] = {"/usr/bin/aurora-login", NULL};
+  char *run_argv[] = {"/usr/bin/sh", "-c", run_cmd, NULL};
   char **child_argv = sh_argv;
   if (login_mode && access("/usr/bin/aurora-login", 1) == 0)
     child_argv = login_mode == 1 ? login_auto_argv : login_prompt_argv;
+  if (run_cmd[0])
+    child_argv = run_argv;
   spawn_fds_t fds = {slave, slave, slave};
-  int child_argc = (child_argv == login_auto_argv) ? 3 : 1;
+  int child_argc = (child_argv == login_auto_argv || child_argv == run_argv) ? 3 : 1;
   int child = spawn_args_fds(child_argv[0], child_argv, child_argc, &fds);
   close(slave);
   if (child < 0)
@@ -400,8 +423,6 @@ int main(int argc, char **argv) {
       if (th != theme_seen) {
         theme_seen = th;
         terminal_set_theme(&g_term, (int)(th & 1));
-        sys_win_set_icon(g_win, (th & 1) ? "/system/icons/terminal-window-light.bmp"
-                                         : "/system/icons/terminal-window-dark.bmp");
         const uint32_t bgp = 0xFF000000u | term_default_bg();
         for (int i = 0; i < g_cw * g_ch; i++)
           g_pixels[i] = bgp;
@@ -564,8 +585,13 @@ int main(int argc, char **argv) {
     // 6. Reap child.
     if (g_child > 0) {
       int st = 0;
-      if (waitpid(g_child, &st, WNOHANG) == g_child)
+      if (waitpid(g_child, &st, WNOHANG) == g_child) {
         g_child = -1;
+        if (run_cmd[0]) { // -e: la ventana queda abierta con lo que escribió
+          static const char fin[] = "\r\n\033[2m[Proceso terminado]\033[0m";
+          terminal_feed(&g_term, (const uint8_t *)fin, sizeof(fin) - 1);
+        }
+      }
     }
 
     // 7. Esperar 16 ms.

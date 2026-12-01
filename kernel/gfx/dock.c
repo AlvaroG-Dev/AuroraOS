@@ -375,13 +375,6 @@ taskbar_item_t *dock_hit_test(int x, int y) {
 // ---------------------------------------------------------------------------
 // Icono de la caché: BMP escalado, o baldosa con degradado + símbolo.
 // ---------------------------------------------------------------------------
-static uint32_t lighten(uint32_t c, int amt) {
-  int r = imin(255, (int)((c >> 16) & 0xFF) + amt);
-  int g = imin(255, (int)((c >> 8) & 0xFF) + amt);
-  int b = imin(255, (int)(c & 0xFF) + amt);
-  return 0xFF000000 | (uint32_t)(r << 16) | (uint32_t)(g << 8) | (uint32_t)b;
-}
-
 /* Baldosa por defecto (apps sin icono propio): cuadrado redondeado de color
  * liso con un degradado vertical muy suave (más claro arriba, más oscuro
  * abajo) y la inicial o el símbolo en blanco. */
@@ -494,8 +487,23 @@ static void apply_theme_backing(uint32_t *icon) {
   for (int i = 0; i < S * S; i++)
     cover += icon[i] >> 24;
   /* Cobertura media de alfa; una baldosa redondeada a sangre pasa del 80 %. */
-  if (cover * 100 / ((long)S * S * 255) >= 70)
+  if (cover * 100 / ((long)S * S * 255) >= 70) {
+    /* Ya es una baldosa: se recorta con la misma forma que las demás para
+     * que todos los iconos del Dock tengan idénticas esquinas y tamaño. */
+    static uint32_t mask[DOCK_ICON_SRC * DOCK_ICON_SRC];
+    rect_t mclip = {0, 0, S, S};
+    const int inset = S / 24, radius = S * 9 / 40;
+    for (int i = 0; i < S * S; i++)
+      mask[i] = 0;
+    gfx_fill_rounded_rect(mask, S, mclip,
+                          (rect_t){inset, inset, S - 2 * inset, S - 2 * inset},
+                          radius, 0xFFFFFFFF);
+    for (int i = 0; i < S * S; i++) {
+      uint32_t a = (icon[i] >> 24) * (mask[i] >> 24) / 255;
+      icon[i] = (icon[i] & 0x00FFFFFF) | (a << 24);
+    }
     return;
+  }
   for (int i = 0; i < S * S; i++) {
     glyph[i] = icon[i];
     icon[i] = 0;
@@ -610,7 +618,7 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
      * es la activa; tenue mientras un lanzador se está abriendo). Un lanzador
      * sin ventanas no lleva punto. */
     if (!it->pinned || it->win_count > 0 || it->launching > 0) {
-      uint32_t col = it->is_active ? 0xF2FFFFFF : 0x80FFFFFF;
+      uint32_t col = it->is_active ? 0xFF3EE89B : 0x90FFFFFF;
       if (it->pinned && it->win_count == 0)
         col = 0x50FFFFFF;
       gfx_fill_circle(dst, stride, clip, (float)r.x + r.w / 2.0f,

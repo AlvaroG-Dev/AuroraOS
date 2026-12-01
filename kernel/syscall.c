@@ -7,6 +7,7 @@
 
 #include "power.h"
 #include "syscall.h"
+#include "vdso.h"
 #include "gfx/theme.h"
 #include "rseq.h"
 #include "smp_boot.h"
@@ -35,6 +36,12 @@
 #include "paging.h"
 #include "pf.h"
 #include "pmm.h"
+#include "pipe.h"
+// [SysV shm] kernel/sysvshm.c
+int64_t k_shmget(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_shmat(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_shmdt(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_shmctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #include "process.h"
 #include "rtc.h"
 #include "sched.h"
@@ -244,7 +251,7 @@ void syscall_init(void) {
   efer |= EFER_SCE;
   wrmsr(MSR_EFER, efer);
 
-  uint64_t star = ((uint64_t)KERNEL_CS << 32) | ((uint64_t)USER_CS << 48);
+  uint64_t star = ((uint64_t)KERNEL_CS << 32) | ((uint64_t)USER_STAR_BASE << 48);
   wrmsr(MSR_STAR, star);
 
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
@@ -258,7 +265,7 @@ void syscall_init_ap(void) {
   efer |= EFER_SCE;
   wrmsr(MSR_EFER, efer);
 
-  uint64_t star = ((uint64_t)KERNEL_CS << 32) | ((uint64_t)USER_CS << 48);
+  uint64_t star = ((uint64_t)KERNEL_CS << 32) | ((uint64_t)USER_STAR_BASE << 48);
   wrmsr(MSR_STAR, star);
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
   wrmsr(MSR_SFMASK, MSR_SFMASK_BITS);
@@ -551,6 +558,13 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
     int boring =
         (fd == -ENOENT &&
          !(linux_flags & (LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_RDWR)));
+    // Wine/glibc ponen nombre a cada hilo en /proc/<pid>/task/<tid>/comm.
+    if (fd == -ENOENT && strncmp(kpath, "/proc/", 6) == 0) {
+      const char *t = kpath + 6;
+      while (*t && *t != '/') t++;
+      if (strncmp(t, "/task/", 6) == 0)
+        boring = 1;
+    }
     if (!boring)
       LOG_INFO("[OPEN-FAIL] path='%s' flags=0x%x rc=%d", kpath, linux_flags,
                fd);
@@ -1848,16 +1862,15 @@ static int64_t k_getsid(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4,
 
 // ---------- prctl ----------
 //
-// Multiplexado. Aurora no tiene namespaces, capabilities, core dumps
-// ni nombres de thread. Aceptamos todo con 0 (éxito), salvo
-// PR_GET_DUMPABLE (3) que devolvemos 1 como hace Linux por defecto.
+// Multiplexado. Aurora no tiene namespaces ni core dumps: lo desconocido
+// se acepta con 0 (éxito), como antes.
 //
-// Opciones que musl/busybox usan realmente:
-//   1  PR_SET_PDEATHSIG   → ignorar
+//   1/2 PR_SET/GET_PDEATHSIG → real (señal al morir el padre)
 //   3  PR_GET_DUMPABLE    → devolver 1
 //   4  PR_SET_DUMPABLE    → ignorar
-//   15 PR_SET_NAME        → ignorar
-//   16 PR_GET_NAME        → escribir "" en el buffer del usuario
+//   15 PR_SET_NAME        → real en el hilo principal (comm: ps, top,
+//                           /proc/PID/comm); en los demás hilos se ignora
+//   16 PR_GET_NAME        → comm del proceso
 //   38/39 PR_SET/GET_NO_NEW_PRIVS → real (execve ya no concede setuid)
 static int64_t k_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
                        uint64_t arg4, uint64_t arg5) {
@@ -1927,14 +1940,55 @@ static int64_t k_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
     process_t *pp = process_current();
     return pp ? pp->no_new_privs : 0;
   }
-  case 16: /* PR_GET_NAME */ {
-    if (arg2 && access_ok((void *)arg2, 16)) {
-      // Copiamos 16 bytes de ceros (Linux pone el nombre del proceso
-      // ahí, 16 bytes con terminador).
-      char empty[16] = {0};
-      if (copy_to_user((void *)arg2, empty, 16) < 0)
+  case 1: /* PR_SET_PDEATHSIG */ {
+    process_t *pp = process_current();
+    if (arg2 >= 65)
+      return -EINVAL;
+    if (pp)
+      pp->pdeath_sig = (int)arg2;
+    return 0;
+  }
+  case 2: /* PR_GET_PDEATHSIG */ {
+    process_t *pp = process_current();
+    int v = pp ? pp->pdeath_sig : 0;
+    if (!arg2 || copy_to_user((void *)arg2, &v, sizeof(v)) < 0)
+      return -EFAULT;
+    return 0;
+  }
+  case 15: /* PR_SET_NAME */ {
+    process_t *pp = process_current();
+    task_t *t = sched_current();
+    char nm[16];
+    if (!arg2)
+      return -EFAULT;
+    // Hasta 16 bytes; Linux trunca a 15 + terminador.
+    if (copy_from_user(nm, (void *)arg2, sizeof(nm)) < 0) {
+      // Puede acabar cerca del final de una página: byte a byte.
+      size_t i = 0;
+      for (; i < sizeof(nm); i++)
+        if (copy_from_user(&nm[i], (void *)(arg2 + i), 1) < 0 || !nm[i])
+          break;
+      if (i == 0)
         return -EFAULT;
+      if (i == sizeof(nm))
+        i--;
+      nm[i] = 0;
     }
+    nm[15] = 0;
+    if (pp && t && t->tid == 0)
+      memcpy(pp->comm, nm, sizeof(nm));
+    return 0;
+  }
+  case 16: /* PR_GET_NAME */ {
+    process_t *pp = process_current();
+    char nm[16] = {0};
+    if (pp) {
+      const char *src = pp->comm[0] ? pp->comm : pp->name;
+      for (int i = 0; i < 15 && src[i]; i++)
+        nm[i] = src[i];
+    }
+    if (!arg2 || copy_to_user((void *)arg2, nm, sizeof(nm)) < 0)
+      return -EFAULT;
     return 0;
   }
   default:
@@ -2074,7 +2128,7 @@ static int64_t k_pipe_impl(uint64_t fds_ptr, int *out_rd, int *out_wr) {
     return -EFAULT;
   }
 
-  LOG_INFO("[PIPE] OK rd=%d wr=%d", rd, wr);
+  LOG_TRACE("[PIPE] OK rd=%d wr=%d", rd, wr);
   if (out_rd)
     *out_rd = rd;
   if (out_wr)
@@ -2242,6 +2296,347 @@ static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
   return total;
 }
 
+// ---------- preadv / pwritev (+ v2) ----------
+// Como readv/writev pero con offset explícito (sin mover el del fd). En los
+// v2, offset -1 = el offset actual (readv/writev); los flags RWF_* se aceptan
+// sin efecto (RWF_NOWAIT, RWF_HIPRI, RWF_DSYNC, RWF_SYNC, RWF_APPEND).
+static int64_t do_prwv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
+                       uint64_t offset, int write) {
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  if ((int64_t)offset < 0)
+    return -EINVAL;
+  if (iovcnt == 0)
+    return 0;
+  if (iovcnt > 1024)
+    return -EINVAL;
+  if (!access_ok((void *)iov_uptr, iovcnt * sizeof(struct k_iovec)))
+    return -EFAULT;
+  int64_t total = 0;
+  for (uint64_t i = 0; i < iovcnt; i++) {
+    struct k_iovec v;
+    if (copy_from_user(&v, (void *)(iov_uptr + i * sizeof(v)), sizeof(v)) < 0)
+      return total > 0 ? total : -EFAULT;
+    if (v.iov_len == 0)
+      continue;
+    if (!access_ok((void *)v.iov_base, (size_t)v.iov_len))
+      return total > 0 ? total : -EFAULT;
+    int64_t r = write ? vfs_pwrite_for_proc(proc, (int)fd, (const void *)v.iov_base,
+                                            (size_t)v.iov_len, offset + (uint64_t)total)
+                      : vfs_pread_for_proc(proc, (int)fd, (void *)v.iov_base,
+                                           (size_t)v.iov_len, offset + (uint64_t)total);
+    if (r < 0)
+      return total > 0 ? total : r;
+    total += r;
+    if ((uint64_t)r < v.iov_len)
+      break; // corto o EOF
+  }
+  return total;
+}
+
+static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
+                       uint64_t a4, uint64_t a5);
+static int64_t k_writev(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
+                        uint64_t a4, uint64_t a5);
+
+static int64_t k_preadv(uint64_t fd, uint64_t iov, uint64_t cnt, uint64_t off,
+                        uint64_t a5) {
+  (void)a5;
+  return do_prwv(fd, iov, cnt, off, 0);
+}
+static int64_t k_pwritev(uint64_t fd, uint64_t iov, uint64_t cnt, uint64_t off,
+                         uint64_t a5) {
+  (void)a5;
+  return do_prwv(fd, iov, cnt, off, 1);
+}
+// preadv2/pwritev2: (fd, iov, cnt, pos_l, pos_h, flags); en x86_64 pos_l
+// lleva el offset entero. El 6.º argumento (flags) no llega aquí: se ignora.
+static int64_t k_preadv2(uint64_t fd, uint64_t iov, uint64_t cnt, uint64_t off,
+                         uint64_t a5) {
+  (void)a5;
+  if ((int64_t)off == -1)
+    return k_readv(fd, iov, cnt, 0, 0);
+  return do_prwv(fd, iov, cnt, off, 0);
+}
+static int64_t k_pwritev2(uint64_t fd, uint64_t iov, uint64_t cnt, uint64_t off,
+                          uint64_t a5) {
+  (void)a5;
+  if ((int64_t)off == -1)
+    return k_writev(fd, iov, cnt, 0, 0);
+  return do_prwv(fd, iov, cnt, off, 1);
+}
+
+// ---------- fdatasync (75) / syncfs (306) ----------
+static int64_t k_fsync(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
+                       uint64_t a5);
+static int64_t k_sync(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                      uint64_t a5);
+static int64_t k_fdatasync(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
+                           uint64_t a5) {
+  return k_fsync(fd, a2, a3, a4, a5); // sin distinguir metadatos
+}
+static int64_t k_syncfs(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
+                        uint64_t a5) {
+  process_t *proc = process_current();
+  if (!proc || (int)fd < 0 || (int)fd >= MAX_PROCESS_FDS || !proc->fds[fd])
+    return -EBADF;
+  return k_sync(0, a2, a3, a4, a5); // todos los FS (Linux: solo el del fd)
+}
+
+// ---------- close_range (436) ----------
+// close_range(first, last, flags): CLOSE_RANGE_CLOEXEC (4) marca en vez de
+// cerrar; CLOSE_RANGE_UNSHARE (2) no hace falta (no hay tablas compartidas
+// entre procesos). Lo usan systemd, glib (g_spawn), Python subprocess y
+// OpenSSH para no filtrar fds al hijo.
+static int64_t k_close_range(uint64_t first, uint64_t last, uint64_t flags,
+                             uint64_t a4, uint64_t a5) {
+  (void)a4;
+  (void)a5;
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  if (flags & ~6ULL)
+    return -EINVAL;
+  if ((uint32_t)first > (uint32_t)last)
+    return -EINVAL;
+  uint64_t hi = (uint32_t)last;
+  if (hi >= MAX_PROCESS_FDS)
+    hi = MAX_PROCESS_FDS - 1;
+  for (uint64_t i = (uint32_t)first; i <= hi; i++) {
+    if (!proc->fds[i])
+      continue;
+    if (flags & 4)
+      fd_cloexec_set(proc, (int)i);
+    else
+      vfs_close_for_proc(proc, (int)i);
+  }
+  return 0;
+}
+
+// ---------- renameat2 (316) ----------
+// RENAME_NOREPLACE (1): EEXIST si el destino existe. RENAME_EXCHANGE (2) y
+// RENAME_WHITEOUT (4) no existen aquí: EINVAL, y glibc/coreutils caen a
+// rename normal (mv lo hace así en kernels sin soporte).
+static int64_t k_renameat2(uint64_t odfd, uint64_t oldp, uint64_t ndfd,
+                           uint64_t newp, uint64_t flags) {
+  if (flags & ~1ULL)
+    return -EINVAL;
+  if (flags & 1) {
+    process_t *proc = process_current();
+    if (!proc)
+      return -EFAULT;
+    char np[VFS_PATH_MAX];
+    int rc = resolve_at_path(proc, (int)ndfd, (const char *)newp, np, sizeof(np));
+    if (rc != 0)
+      return rc;
+    vfs_node_t *n = vfs_lookup_nofollow(np);
+    if (n) {
+      vfs_node_free(n);
+      return -EEXIST;
+    }
+  }
+  return k_renameat(odfd, oldp, ndfd, newp, 0);
+}
+
+// ---------- planificador: prioridades y políticas ----------
+// Un solo planificador (round-robin con nice): SCHED_OTHER/BATCH/IDLE se
+// aceptan; SCHED_FIFO/RR (tiempo real) solo con prioridad 1..99 y se
+// tratan como OTHER. Antes: ENOSYS, y PipeWire, JACK o los hilos de audio
+// de Chrome/Firefox se quejaban.
+#define K_SCHED_OTHER 0
+#define K_SCHED_FIFO 1
+#define K_SCHED_RR 2
+#define K_SCHED_BATCH 3
+#define K_SCHED_IDLE 5
+static int64_t k_sched_get_priority_max(uint64_t pol, uint64_t a2, uint64_t a3,
+                                        uint64_t a4, uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  pol &= ~0x40000000ULL; // SCHED_RESET_ON_FORK
+  if (pol == K_SCHED_FIFO || pol == K_SCHED_RR)
+    return 99;
+  if (pol == K_SCHED_OTHER || pol == K_SCHED_BATCH || pol == K_SCHED_IDLE)
+    return 0;
+  return -EINVAL;
+}
+static int64_t k_sched_get_priority_min(uint64_t pol, uint64_t a2, uint64_t a3,
+                                        uint64_t a4, uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  pol &= ~0x40000000ULL;
+  if (pol == K_SCHED_FIFO || pol == K_SCHED_RR)
+    return 1;
+  if (pol == K_SCHED_OTHER || pol == K_SCHED_BATCH || pol == K_SCHED_IDLE)
+    return 0;
+  return -EINVAL;
+}
+static int64_t k_sched_setscheduler(uint64_t pid, uint64_t pol, uint64_t param,
+                                    uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  if ((int64_t)pid < 0)
+    return -EINVAL;
+  if (pid && !process_find_by_pid((uint32_t)pid)) {
+    task_t *t = sched_find_tid_get((uint32_t)pid);
+    if (!t)
+      return -ESRCH;
+    task_put(t);
+  }
+  int prio = 0;
+  if (!param || copy_from_user(&prio, (void *)param, sizeof(prio)) < 0)
+    return -EFAULT;
+  pol &= ~0x40000000ULL;
+  if (pol == K_SCHED_FIFO || pol == K_SCHED_RR)
+    return (prio >= 1 && prio <= 99) ? 0 : -EINVAL;
+  if (pol == K_SCHED_OTHER || pol == K_SCHED_BATCH || pol == K_SCHED_IDLE)
+    return prio == 0 ? 0 : -EINVAL;
+  return -EINVAL;
+}
+static int64_t k_sched_setparam(uint64_t pid, uint64_t param, uint64_t a3,
+                                uint64_t a4, uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  int prio = 0;
+  if (!param || copy_from_user(&prio, (void *)param, sizeof(prio)) < 0)
+    return -EFAULT;
+  (void)pid;
+  return prio == 0 ? 0 : -EINVAL; // política OTHER: prioridad 0
+}
+static int64_t k_sched_rr_get_interval(uint64_t pid, uint64_t tp, uint64_t a3,
+                                       uint64_t a4, uint64_t a5) {
+  (void)pid; (void)a3; (void)a4; (void)a5;
+  int64_t ts[2] = {0, 10 * 1000 * 1000}; // cuanto de 10 ms
+  if (!tp || copy_to_user((void *)tp, ts, sizeof(ts)) < 0)
+    return -EFAULT;
+  return 0;
+}
+
+// ---------- mlock & co. (149-152, 325) ----------
+// No hay swap a disco de páginas anónimas: la memoria ya está "bloqueada".
+// Se valida lo básico y se devuelve éxito (gpg, ssh-agent, PipeWire,
+// navegadores lo piden y abortan o avisan con ENOSYS).
+static int64_t k_mlock(uint64_t addr, uint64_t len, uint64_t a3, uint64_t a4,
+                       uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  if (addr + len < addr)
+    return -EINVAL;
+  return 0;
+}
+static int64_t k_mlockall(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4,
+                          uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  if (!flags || (flags & ~7ULL)) // MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT
+    return -EINVAL;
+  return 0;
+}
+static int64_t k_munlockall(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                            uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return 0;
+}
+
+// ---------- personality (135) ----------
+// Solo PER_LINUX (0). 0xffffffff = consultar.
+static int64_t k_personality(uint64_t persona, uint64_t a2, uint64_t a3,
+                             uint64_t a4, uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  if ((uint32_t)persona == 0xffffffffu || (uint32_t)persona == 0)
+    return 0;
+  // ADDR_NO_RANDOMIZE (0x0040000) y similares: aceptados (sin ASLR que quitar).
+  if (((uint32_t)persona & 0xff) == 0)
+    return 0;
+  return -EINVAL;
+}
+
+// ---------- readahead (187) / ioprio (251-252) ----------
+static int64_t k_readahead(uint64_t fd, uint64_t off, uint64_t cnt, uint64_t a4,
+                           uint64_t a5) {
+  (void)off; (void)cnt; (void)a4; (void)a5;
+  process_t *proc = process_current();
+  if (!proc || (int)fd < 0 || (int)fd >= MAX_PROCESS_FDS || !proc->fds[fd])
+    return -EBADF;
+  return 0; // pista: la caché de bloques ya lee por adelantado
+}
+static int64_t k_ioprio_set(uint64_t which, uint64_t who, uint64_t prio,
+                            uint64_t a4, uint64_t a5) {
+  (void)who; (void)prio; (void)a4; (void)a5;
+  return (which >= 1 && which <= 3) ? 0 : -EINVAL;
+}
+static int64_t k_ioprio_get(uint64_t which, uint64_t who, uint64_t a3,
+                            uint64_t a4, uint64_t a5) {
+  (void)who; (void)a3; (void)a4; (void)a5;
+  if (which < 1 || which > 3)
+    return -EINVAL;
+  return (2 << 13) | 4; // IOPRIO_CLASS_BE, nivel 4 (el de Linux por omisión)
+}
+
+// ---------- mincore (27) ----------
+// Todo lo mapeado cuenta como residente (las páginas que aún no se han
+// tocado también: se traen en el primer acceso sin E/S casi siempre).
+static int64_t k_mincore(uint64_t addr, uint64_t len, uint64_t vec, uint64_t a4,
+                         uint64_t a5) {
+  (void)a4; (void)a5;
+  if (addr & 0xFFF)
+    return -EINVAL;
+  uint64_t pages = (len + 0xFFF) >> 12;
+  if (addr + len < addr || addr + len > 0x0000800000000000ULL)
+    return -ENOMEM;
+  // Como Linux: ENOMEM si alguna pagina del rango no esta mapeada (sin VMA).
+  // Wine y libunwind sondean asi si una direccion esta libre; con "todo
+  // mapeado" Wine recorria 2^25 paginas una a una en cada proceso.
+  process_t *proc = process_current();
+  if (!proc)
+    return -ENOMEM;
+  uint8_t buf[64];
+  mm_lock(proc);
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+  for (uint64_t i = 0; i < pages;) {
+    uint64_t va = addr + (i << 12);
+    vma_t *v = vma_find(proc, va);
+    uint64_t lim;
+    if (v) {
+      lim = v->end;
+    } else if (va >= proc->heap_start && va < proc->heap_end) {
+      lim = (proc->heap_end + 0xFFF) & ~0xFFFULL; // heap de brk (bajo demanda)
+    } else if (proc->stack_low && va >= proc->stack_low && va < proc->stack_base) {
+      lim = proc->stack_base; // pila (crece por fallos, sin VMA propio)
+    } else if (paging_get_phys_in(pml4, va)) {
+      lim = va + 0x1000; // mapeada sin VMA (heap de brk, ELF antiguo...)
+    } else {
+      mm_unlock(proc);
+      return -ENOMEM;
+    }
+    uint64_t n = 0;
+    while (n < sizeof(buf) && i + n < pages && addr + ((i + n) << 12) < lim) {
+      buf[n] = paging_get_phys_in(pml4, addr + ((i + n) << 12)) ? 1 : 0;
+      n++;
+    }
+    mm_unlock(proc);
+    if (copy_to_user((void *)(vec + i), buf, n) < 0)
+      return -EFAULT;
+    mm_lock(proc);
+    i += n;
+  }
+  mm_unlock(proc);
+  return 0;
+}
+
+// ---------- rt_sigqueueinfo (129) / rt_tgsigqueueinfo (297) ----------
+// Se entrega la señal; el siginfo propio (si_value de sigqueue) no viaja.
+static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
+                      uint64_t a5);
+static int64_t k_tgkill(uint64_t tgid, uint64_t tid, uint64_t sig, uint64_t a4,
+                        uint64_t a5);
+static int64_t k_rt_sigqueueinfo(uint64_t pid, uint64_t sig, uint64_t info,
+                                 uint64_t a4, uint64_t a5) {
+  (void)info; (void)a4; (void)a5;
+  if ((int64_t)pid <= 0)
+    return -EINVAL;
+  return k_kill(pid, sig, 0, 0, 0);
+}
+static int64_t k_rt_tgsigqueueinfo(uint64_t tgid, uint64_t tid, uint64_t sig,
+                                   uint64_t info, uint64_t a5) {
+  (void)info; (void)a5;
+  return k_tgkill(tgid, tid, sig, 0, 0);
+}
+
 // ---------- sched_yield ----------
 static int64_t k_sched_yield(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                              uint64_t a5) {
@@ -2287,14 +2682,24 @@ static int64_t k_arch_prctl(uint64_t code, uint64_t addr, uint64_t a3,
                (void *)addr);
       return -EPERM;
     }
-    proc->fs_base = addr;
-    if (proc->task)
-      proc->task->fs_base = addr;
+    {
+      // Como Linux: %fs vuelve al selector nulo (si el hilo tenía cargado
+      // un TLS de 32 bits, su base dejaría de valer).
+      __asm__ volatile("mov %0, %%fs" ::"r"((uint32_t)0));
+      // Del hilo que llama (antes se ponía en el principal aunque llamara
+      // otro hilo).
+      task_t *ct = sched_current();
+      if (ct && ct->proc == proc)
+        ct->fs_base = addr;
+      if (!ct || ct == proc->task)
+        proc->fs_base = addr;
+    }
     wrmsr(0xC0000100, addr);
     return 0;
 
   case ARCH_GET_FS: {
-    uint64_t val = proc->fs_base;
+    task_t *ct = sched_current();
+    uint64_t val = (ct && ct->proc == proc) ? ct->fs_base : proc->fs_base;
     if (!access_ok((void *)addr, sizeof(uint64_t)))
       return -EFAULT;
     if (copy_to_user((void *)addr, &val, sizeof(val)) < 0)
@@ -2302,9 +2707,27 @@ static int64_t k_arch_prctl(uint64_t code, uint64_t addr, uint64_t a3,
     return 0;
   }
 
-  case ARCH_SET_GS:
-  case ARCH_GET_GS:
-    return -EINVAL;
+  // %gs de userland (Wine x86_64 guarda ahí el TEB: %gs:0x30). En el kernel
+  // está en MSR_KERNEL_GS_BASE; el swapgs de la vuelta la pone en %gs.
+  case ARCH_SET_GS: {
+    if (!paging_is_canonical(addr) || addr >= 0x0000800000000000ULL)
+      return -EPERM;
+    task_t *ct = sched_current();
+    if (!ct)
+      return -EFAULT;
+    ct->gs_base = addr;
+    wrmsr(MSR_KERNEL_GS_BASE, addr);
+    return 0;
+  }
+  case ARCH_GET_GS: {
+    task_t *ct = sched_current();
+    uint64_t val = ct ? ct->gs_base : 0;
+    if (!access_ok((void *)addr, sizeof(uint64_t)))
+      return -EFAULT;
+    if (copy_to_user((void *)addr, &val, sizeof(val)) < 0)
+      return -EFAULT;
+    return 0;
+  }
 
   default:
     return -EINVAL;
@@ -2417,7 +2840,11 @@ static int64_t k_uname(uint64_t buf, uint64_t a2, uint64_t a3, uint64_t a4,
   } u;
   memset(&u, 0, sizeof(u));
   strcpy(u.sysname, "Aurora");
-  strcpy(u.nodename, "aurora");
+  extern char g_hostname[64];
+  size_t hnl = strlen(g_hostname);
+  if (hnl >= sizeof(u.nodename))
+    hnl = sizeof(u.nodename) - 1;
+  memcpy(u.nodename, g_hostname, hnl); // sethostname se refleja en uname
   strcpy(u.release, "0.1.0");
   strcpy(u.version, "Aurora OS v0.1.0");
   strcpy(u.machine, "x86_64");
@@ -2553,19 +2980,26 @@ static int64_t k_sigaltstack(uint64_t ss_uptr, uint64_t oss_uptr, uint64_t a3,
   (void)a3;
   (void)a4;
   (void)a5;
-  process_t *proc = process_current();
-  if (!proc)
+  task_t *t = sched_current();
+  if (!t || !t->proc)
     return -EFAULT;
+  // SS_ONSTACK: el hilo está ejecutando sobre su altstack (no se puede
+  // cambiar mientras tanto).
+  int onstack = 0;
+  if (t->ss_sp && !(t->ss_flags & SS_DISABLE) && t->syscall_regs) {
+    uint64_t usp = t->syscall_regs->rsp;
+    onstack = usp > t->ss_sp && usp <= t->ss_sp + t->ss_size;
+  }
 
   // 1) Devolver estado actual (antes de tocar nada).
   if (oss_uptr) {
     if (!access_ok((void *)oss_uptr, sizeof(struct k_stack_t)))
       return -EFAULT;
     struct k_stack_t old = {
-        .ss_sp = proc->sigaltstack_sp,
-        .ss_flags = proc->sigaltstack_flags,
+        .ss_sp = t->ss_sp,
+        .ss_flags = onstack ? SS_ONSTACK : t->ss_flags,
         ._pad = 0,
-        .ss_size = proc->sigaltstack_size,
+        .ss_size = t->ss_size,
     };
     if (copy_to_user((void *)oss_uptr, &old, sizeof(old)) < 0)
       return -EFAULT;
@@ -2581,9 +3015,10 @@ static int64_t k_sigaltstack(uint64_t ss_uptr, uint64_t oss_uptr, uint64_t a3,
   if (copy_from_user(&nss, (void *)ss_uptr, sizeof(nss)) < 0)
     return -EFAULT;
 
-  // SS_ONSTACK no es user-settable.
-  if (nss.ss_flags & SS_ONSTACK)
+  if (onstack)
     return -EPERM;
+  // SS_ONSTACK (1) lo aceptan Linux y glibc como "activar" (igual que 0).
+  nss.ss_flags &= ~SS_ONSTACK;
 
   // Solo SS_DISABLE y SS_AUTODISARM son válidos del user.
   if (nss.ss_flags & ~(SS_DISABLE | (int32_t)SS_AUTODISARM))
@@ -2593,15 +3028,15 @@ static int64_t k_sigaltstack(uint64_t ss_uptr, uint64_t oss_uptr, uint64_t a3,
     // Linux exige ss_size == 0 con SS_DISABLE.
     if (nss.ss_size != 0 || nss.ss_sp != 0)
       return -EINVAL;
-    proc->sigaltstack_sp = 0;
-    proc->sigaltstack_size = 0;
-    proc->sigaltstack_flags = SS_DISABLE;
+    t->ss_sp = 0;
+    t->ss_size = 0;
+    t->ss_flags = SS_DISABLE;
   } else {
     if (nss.ss_size < MINSIGSTKSZ)
       return -ENOMEM;
-    proc->sigaltstack_sp = nss.ss_sp;
-    proc->sigaltstack_size = nss.ss_size;
-    proc->sigaltstack_flags = nss.ss_flags & (int32_t)SS_AUTODISARM;
+    t->ss_sp = nss.ss_sp;
+    t->ss_size = nss.ss_size;
+    t->ss_flags = nss.ss_flags & (int32_t)SS_AUTODISARM;
   }
   return 0;
 }
@@ -2765,15 +3200,19 @@ static int64_t k_faccessat(uint64_t dirfd, uint64_t path, uint64_t mode,
 // fork()+execve() no puede conservar accidentalmente un extremo del pipe
 // y retrasar el EOF del lector.
 //
-// O_NONBLOCK todavía no está implementado por el pipe/VFS; devolver EINVAL
-// es preferible a fingir que la operación es no bloqueante.
+// O_NONBLOCK: lo mismo que fcntl(F_SETFL) en los dos extremos (read y
+// write devuelven EAGAIN en vez de dormir).
+static int64_t k_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a4,
+                       uint64_t a5);
 static int64_t k_pipe2(uint64_t fds_ptr, uint64_t flags, uint64_t a3,
                        uint64_t a4, uint64_t a5) {
   (void)a3;
   (void)a4;
   (void)a5;
 
-  const uint64_t supported = LINUX_O_CLOEXEC;
+  // O_NONBLOCK y O_DIRECT (modo paquete, aquí sin efecto) también: Qt, libuv,
+  // Rust (mio) y Wayland piden pipe2(O_CLOEXEC | O_NONBLOCK); antes EINVAL.
+  const uint64_t supported = LINUX_O_CLOEXEC | LINUX_O_NONBLOCK | 0x4000 /* O_DIRECT */;
   if (flags & ~supported)
     return -EINVAL;
 
@@ -2786,9 +3225,16 @@ static int64_t k_pipe2(uint64_t fds_ptr, uint64_t flags, uint64_t a3,
   if (rc < 0)
     return rc;
 
-  if (flags & LINUX_O_CLOEXEC)
+  // Antes faltaban las llaves: el extremo de escritura salía SIEMPRE con
+  // FD_CLOEXEC y pipe2(fds, 0) + exec perdía la escritura del pipe.
+  if (flags & LINUX_O_CLOEXEC) {
     fd_cloexec_set(proc, rd);
     fd_cloexec_set(proc, wr);
+  }
+  if (flags & LINUX_O_NONBLOCK) {
+    k_fcntl((uint64_t)rd, F_SETFL, LINUX_O_NONBLOCK, 0, 0);
+    k_fcntl((uint64_t)wr, F_SETFL, LINUX_O_NONBLOCK, 0, 0);
+  }
 
   return 0;
 }
@@ -3134,10 +3580,15 @@ static int64_t realtime_now_ms(void) {
     uint32_t expected = 0;
     if (__atomic_compare_exchange_n(&g_realtime_offset_state, &expected, 1, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-      uint64_t ticks = sched_get_ticks();
-      int64_t epoch = rtc_get_epoch();
-      g_realtime_offset_ms =
-          (epoch > 0) ? (epoch * 1000LL - (int64_t)ticks) : 0;
+      int64_t vo = vdso_realtime_offset_ms();
+      if (vo > 0) {
+        g_realtime_offset_ms = vo;
+      } else {
+        uint64_t ticks = sched_get_ticks();
+        int64_t epoch = rtc_get_epoch();
+        g_realtime_offset_ms =
+            (epoch > 0) ? (epoch * 1000LL - (int64_t)ticks) : 0;
+      }
       __atomic_store_n(&g_realtime_offset_state, 2, __ATOMIC_RELEASE);
     } else {
       while (__atomic_load_n(&g_realtime_offset_state, __ATOMIC_ACQUIRE) != 2)
@@ -3881,14 +4332,30 @@ static int64_t k_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a4,
     else
       fd_cloexec_clr(proc, kfd);
     return 0;
-  case F_GETFL:
-    return (int64_t)f->flags;
+  case F_GETFL: {
+    // Sin los bits internos de Aurora (VFS_O_*): en su lugar los de Linux.
+    int64_t v = (int64_t)(f->flags & ~(VFS_O_APPEND | VFS_O_SYNC));
+    if (f->flags & VFS_O_APPEND)
+      v |= LINUX_O_APPEND;
+    if (f->flags & VFS_O_SYNC)
+      v |= 0x101000; // O_SYNC
+    return v;
+  }
   case F_SETFL: {
     int newflags = (int)arg;
     // [LinuxKPI L4] O_ASYNC (SIGIO al dueño de F_SETOWN): solo en ficheros
     // que lo implementan (setfl); el resto lo ignora, como antes.
-    int want = (f->flags & ~(LINUX_O_NONBLOCK | LINUX_O_ASYNC)) |
-               (newflags & (LINUX_O_NONBLOCK | LINUX_O_ASYNC));
+    // Como Linux, F_SETFL también cambia O_APPEND (y acepta O_DIRECT y
+    // O_NOATIME, que aquí no hacen nada); antes O_APPEND se perdía y un
+    // fcntl(fd, F_SETFL, fl | O_APPEND) seguía escribiendo encima.
+    const int settable = LINUX_O_NONBLOCK | LINUX_O_ASYNC | LINUX_O_APPEND |
+                         0x4000 /* O_DIRECT */ | 0x40000 /* O_NOATIME */;
+    int want = (f->flags & ~(settable | VFS_O_APPEND)) | (newflags & settable);
+    if (newflags & LINUX_O_APPEND) { // bit interno que mira write()
+      want |= VFS_O_APPEND;
+      if (f->node && (f->node->flags & VFS_FILE))
+        f->offset = f->node->size;
+    }
     if (f->node && f->node->ops && f->node->ops->setfl) {
       int rc = f->node->ops->setfl(f, want);
       if (rc < 0)
@@ -3913,6 +4380,38 @@ static int64_t k_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a4,
     return 0;
   case 9: /* F_GETOWN */
     return f->owner;
+  case 15: /* F_SETOWN_EX: struct f_owner_ex {int type; pid_t pid;} */ {
+    int ex[2];
+    if (copy_from_user(ex, (void *)arg, sizeof(ex)) < 0)
+      return -EFAULT;
+    if (ex[0] < 0 || ex[0] > 2) // F_OWNER_TID / PID / PGRP
+      return -EINVAL;
+    f->owner = ex[0] == 2 ? -ex[1] : ex[1];
+    if (f->node && f->node->ops && f->node->ops->setfl)
+      f->node->ops->setfl(f, f->flags);
+    return 0;
+  }
+  case 16: /* F_GETOWN_EX */ {
+    int ex[2] = {f->owner < 0 ? 2 : 1, f->owner < 0 ? -f->owner : f->owner};
+    if (copy_to_user((void *)arg, ex, sizeof(ex)) < 0)
+      return -EFAULT;
+    return 0;
+  }
+  case 10: /* F_SETSIG: SIGIO es la única señal de E/S asíncrona aquí */
+    return (arg == 0 || arg == 29 /* SIGIO */) ? 0 : -EINVAL;
+  case 11: /* F_GETSIG */
+    return 0;
+  case 1025: /* F_GETLEASE: sin leases */
+    return 2; /* F_UNLCK */
+  case 1024: /* F_SETLEASE */
+    return arg == 2 ? 0 : -EAGAIN;
+  case 1031: /* F_SETPIPE_SZ: tamaño fijo, informa del real */
+  case 1032: /* F_GETPIPE_SZ */
+    if (!vfs_node_is_pipe(f->node))
+      return -EBADF;
+    if (cmd == 1031 && arg > PIPE_BUF_SIZE)
+      return -EPERM; // como Linux por encima de pipe-max-size sin CAP
+    return PIPE_BUF_SIZE;
   case 5:  /* F_GETLK */
   case 6:  /* F_SETLK */
   case 7:  /* F_SETLKW */
@@ -4874,6 +5373,48 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
         hn = rd > 0 ? (int)rd : 0;
       }
       vfs_node_free(sn);
+    }
+    // Programas Windows (MZ/PE), como binfmt_misc de Linux: los abre el
+    // lanzador de Aurora, que decide con que (Wine, mini-VM...). argv pasa a
+    // [aurora-run, --binfmt, ruta, argv[1..]].
+    if (hn >= 2 && hdr[0] == 'M' && hdr[1] == 'Z') {
+      static const char runner[] = "/usr/bin/aurora-run";
+      static const char flag[] = "--binfmt";
+      vfs_node_t *rn = vfs_lookup(runner);
+      if (!rn) {
+        kfree(buf);
+        ret = -ENOEXEC;
+        goto out;
+      }
+      vfs_node_free(rn);
+      size_t pl = strlen(path);
+      if (argc + 2 > PROCESS_ARGV_MAX ||
+          pool_used + pl + 1 + sizeof(runner) + sizeof(flag) > PROCESS_ARGENV_POOL) {
+        kfree(buf);
+        ret = -E2BIG;
+        goto out;
+      }
+      char *spath = &pool[pool_used];
+      memcpy(spath, path, pl + 1);
+      pool_used += pl + 1;
+      char *rpool = &pool[pool_used];
+      memcpy(rpool, runner, sizeof(runner));
+      pool_used += sizeof(runner);
+      char *fpool = &pool[pool_used];
+      memcpy(fpool, flag, sizeof(flag));
+      pool_used += sizeof(flag);
+      if (argc == 0)
+        argc = 1;
+      kargv[0] = spath; // argv[0] original -> ruta real del .exe
+      for (int i = argc - 1; i >= 0; i--)
+        kargv[i + 2] = kargv[i];
+      kargv[0] = rpool;
+      kargv[1] = fpool;
+      argc += 2;
+      memcpy(path, runner, sizeof(runner));
+      process_set_exe_path(proc, path);
+      LOG_INFO("[EXECVE] MZ -> %s", path);
+      break; // aurora-run es ELF
     }
     if (hn < 3 || hdr[0] != '#' || hdr[1] != '!')
       break;
@@ -7742,6 +8283,47 @@ static int64_t a_theme_get(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                    (uint64_t)theme_is_light());
 }
 
+static int64_t a_theme_set(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                           uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  if (a1 > 1)
+    return -EINVAL;
+  compositor_request_theme((int)a1);
+  return 0;
+}
+
+static int64_t a_wallpaper_set(uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  char path[192];
+  path[0] = 0;
+  if (a1) {
+    long n = strncpy_from_user(path, (const char *)a1, sizeof(path));
+    if (n < 0)
+      return -EFAULT;
+    if (n >= (long)sizeof(path))
+      return -ENAMETOOLONG;
+    if (path[0] && path[0] != '/')
+      return -EINVAL;
+  }
+  return compositor_set_wallpaper(path);
+}
+
+static int64_t a_wallpaper_get(uint64_t a1, uint64_t a2, uint64_t a3,
+                               uint64_t a4, uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  char path[192];
+  if (!a2)
+    return -EINVAL;
+  compositor_get_wallpaper(path, sizeof(path));
+  size_t n = strlen(path) + 1;
+  if (n > a2)
+    return -ERANGE;
+  if (!access_ok((void *)a1, n) || copy_to_user((void *)a1, path, n) < 0)
+    return -EFAULT;
+  return (int64_t)(n - 1);
+}
+
 extern uint32_t fb_width, fb_height;
 static int64_t a_screen_size(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                              uint64_t a5) {
@@ -8114,7 +8696,6 @@ static const syscall_entry_t linux_table[] = {
     [SYS_CHMOD] = {k_chmod, "chmod"},
     [SYS_FCHMOD] = {k_fchmod, "fchmod"},
     [SYS_CHOWN] = {k_chown, "chown"},
-    [SYS_FCHOWNAT] = {k_fchownat, "fchownat"},
     [SYS_FCHOWN] = {k_fchown, "fchown"},
     [SYS_LCHOWN] = {k_lchown, "lchown"},
     [SYS_GETRUSAGE] = {k_getrusage, "getrusage"},
@@ -8239,6 +8820,35 @@ static const syscall_entry_t linux_table[] = {
     [SYS_STATX] = {k_statx, "statx"}, // 332
     [SYS_UNLINKAT] = {k_unlinkat, "unlinkat"},
     [SYS_RENAMEAT] = {k_renameat, "renameat"},
+    [27] = {k_mincore, "mincore"},
+    [29] = {k_shmget, "shmget"},
+    [30] = {k_shmat, "shmat"},
+    [31] = {k_shmctl, "shmctl"},
+    [67] = {k_shmdt, "shmdt"},
+    [75] = {k_fdatasync, "fdatasync"},
+    [129] = {k_rt_sigqueueinfo, "rt_sigqueueinfo"},
+    [135] = {k_personality, "personality"},
+    [142] = {k_sched_setparam, "sched_setparam"},
+    [144] = {k_sched_setscheduler, "sched_setscheduler"},
+    [146] = {k_sched_get_priority_max, "sched_get_priority_max"},
+    [147] = {k_sched_get_priority_min, "sched_get_priority_min"},
+    [148] = {k_sched_rr_get_interval, "sched_rr_get_interval"},
+    [149] = {k_mlock, "mlock"},
+    [150] = {k_mlock, "munlock"},
+    [151] = {k_mlockall, "mlockall"},
+    [152] = {k_munlockall, "munlockall"},
+    [187] = {k_readahead, "readahead"},
+    [251] = {k_ioprio_set, "ioprio_set"},
+    [252] = {k_ioprio_get, "ioprio_get"},
+    [295] = {k_preadv, "preadv"},
+    [296] = {k_pwritev, "pwritev"},
+    [297] = {k_rt_tgsigqueueinfo, "rt_tgsigqueueinfo"},
+    [306] = {k_syncfs, "syncfs"},
+    [316] = {k_renameat2, "renameat2"},
+    [325] = {k_mlock, "mlock2"},
+    [327] = {k_preadv2, "preadv2"},
+    [328] = {k_pwritev2, "pwritev2"},
+    [436] = {k_close_range, "close_range"},
     [SYS_SET_ROBUST_LIST] = {k_set_robust_list, "set_robust_list"},
     [SYS_PRLIMIT64] = {k_prlimit64, "prlimit64"},
     [SYS_GETRLIMIT] = {k_getrlimit, "getrlimit"},
@@ -8337,6 +8947,9 @@ static const syscall_entry_t aurora_table[] = {
         ASYS_BASE] = {a_win_register_console, "asys_win_register_console"},
     [ASYS_WIN_SET_ICON - ASYS_BASE] = {a_win_set_icon, "asys_win_set_icon"},
     [ASYS_THEME_GET - ASYS_BASE] = {a_theme_get, "asys_theme_get"},
+    [ASYS_THEME_SET - ASYS_BASE] = {a_theme_set, "asys_theme_set"},
+    [ASYS_WALLPAPER_SET - ASYS_BASE] = {a_wallpaper_set, "asys_wallpaper_set"},
+    [ASYS_WALLPAPER_GET - ASYS_BASE] = {a_wallpaper_get, "asys_wallpaper_get"},
     [ASYS_SYSINFO - ASYS_BASE] = {a_sysinfo, "asys_sysinfo"},
     [ASYS_PROCLIST - ASYS_BASE] = {a_proclist, "asys_proclist"},
     [ASYS_SCREEN_SIZE - ASYS_BASE] = {a_screen_size, "asys_screen_size"},
@@ -8417,6 +9030,16 @@ static void strace_msg_dump(const char *what, uint64_t msg, int64_t ret) {
            w[6], w[7]);
 }
 
+// Perfil de syscalls (/proc/aurora-prof): ciclos TSC y llamadas por numero.
+// Incluye el tiempo bloqueado (read de un pipe vacio, futex...).
+#define PROF_NSYS 512
+uint64_t g_prof_sys_cyc[PROF_NSYS], g_prof_sys_cnt[PROF_NSYS];
+static inline uint64_t prof_rdtsc(void) {
+  uint32_t lo, hi;
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  return ((uint64_t)hi << 32) | lo;
+}
+
 uint64_t syscall_handler_c(registers_t *regs) {
   uint64_t num = regs->rax;
   uint64_t arg1 = regs->rdi;
@@ -8462,7 +9085,12 @@ uint64_t syscall_handler_c(registers_t *regs) {
   }
 
   int pc_entry = cur ? cur->preempt_count : 0;
+  uint64_t prof_t0 = prof_rdtsc();
   uint64_t ret = (uint64_t)fn(arg1, arg2, arg3, arg4, arg5);
+  if (num < PROF_NSYS) {
+    __atomic_fetch_add(&g_prof_sys_cyc[num], prof_rdtsc() - prof_t0, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_prof_sys_cnt[num], 1, __ATOMIC_RELAXED);
+  }
   if (cur && cur->preempt_count != pc_entry) {
     // Una syscall no puede volver con la expulsion cambiada: lo corregimos y
     // decimos cual es (solo la primera vez por numero).
@@ -8513,6 +9141,28 @@ uint64_t syscall_handler_c(registers_t *regs) {
       break;
     }
   }
+  // Errores que Linux tambien devuelve a diario y que los programas
+  // esperan (Wine los provoca a miles al arrancar): readlink de algo que no
+  // es enlace (EINVAL), xattr sin soporte (EOPNOTSUPP/ENODATA), ioctl de
+  // terminal sobre lo que no lo es (ENOTTY), close(-1) (EBADF), kill a un
+  // pid que ya no existe (ESRCH). Cada linea por serie cuesta ~3 ms: con
+  // ellas Wine tardaba decenas de segundos mas en abrir una ventana.
+  {
+    int64_t r = (int64_t)ret;
+    if (((num == SYS_READLINK || num == SYS_READLINKAT) && r == -22) ||
+        (num >= 188 && num <= 199 && (r == -95 || r == -61)) ||
+        (num == SYS_IOCTL && r == -25) || (num == SYS_CLOSE && r == -9) ||
+        (num == SYS_KILL && r == -3) ||
+        // rt_sigreturn devuelve el rax restaurado del contexto: no es error.
+        num == SYS_RT_SIGRETURN ||
+        // futex: plazo vencido / valor cambiado son resultados normales.
+        (num == SYS_FUTEX && (r == -110 || r == -11)) ||
+        // mmap con pista alta: Wine sondea el tope del espacio de usuario.
+        (num == SYS_MMAP && r == -22 && arg1 >= 0x800000000000ULL) ||
+        // pread/read sobre un directorio (EISDIR): sondas de existencia.
+        ((num == SYS_PREAD64 || num == SYS_READ) && r == -21))
+      boring_enoent = 1;
+  }
   int expected_would_block = 0;
   if ((int64_t)ret == -11 /* EAGAIN */) {
     switch ((int)num) {
@@ -8529,7 +9179,9 @@ uint64_t syscall_handler_c(registers_t *regs) {
               (void *)arg1, (unsigned long)arg2, (long)ret);
   } else if (!boring_enoent && !expected_would_block && (int64_t)ret < 0 &&
              (int64_t)ret > -4096 && (int64_t)ret != -4 /* EINTR: ruido */) {
-    LOG_INFO("[SYSCALL-ERR] num=%lu ret=%ld", (unsigned long)num, (long)ret);
+    LOG_INFO("[SYSCALL-ERR] num=%lu ret=%ld a1=%lx a2=%lx a3=%lx a4=%lx",
+             (unsigned long)num, (long)ret, (unsigned long)arg1,
+             (unsigned long)arg2, (unsigned long)arg3, (unsigned long)arg4);
   }
 
   // Devolvemos regs->rax (que pudo cambiar si k_rt_sigreturn restauró

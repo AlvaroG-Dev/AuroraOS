@@ -10,6 +10,7 @@
 // resto.
 
 #include "vfs.h"
+#include "pipe.h"
 #include "part.h"
 #include "block.h" // [FIX] devfs: blk_lookup, blk_count, blk_get_by_index
 #include "cpu.h"
@@ -649,6 +650,11 @@ static int resolve_symlink_target(const char *symlink_path, const char *target,
 // Recorre la mount table buscando el mount más específico, delega el
 // path relativo al FS, y sigue symlinks si no estamos en no_follow.
 static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow);
+// Perfil (/proc/aurora-prof): lookups por FS (0 tarfs, 1 tmpfs, 2 ext2,
+// 3 otros; +4 los que no encuentran nada) y 8 = vfs_lookup completo.
+uint64_t g_prof_lk_cyc[9], g_prof_lk_cnt[9];
+static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
+                                int expand);
 
 // Symlinks en componentes INTERMEDIOS (sysfs: /sys/class/input/event0/dev, con
 // event0 -> ../../devices/...). Solo se intenta cuando el lookup directo falla,
@@ -657,12 +663,32 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow);
 static int expand_mid_symlink(const char *norm, char *out, size_t outlen) {
   size_t len = strlen(norm);
   char prefix[VFS_PATH_MAX];
+  // Atajo: si el directorio padre se resuelve directamente y no es un
+  // symlink, ningun componente intermedio lo es: el ultimo simplemente no
+  // existe (lo normal en las sondas ENOENT de Wine/glibc). Antes se
+  // buscaba cada prefijo, y cada prefijo que fallaba repetia lo mismo.
+  size_t last = len;
+  while (last > 0 && norm[last] != '/')
+    last--;
+  if (last > 0 && last < sizeof(prefix)) {
+    memcpy(prefix, norm, last);
+    prefix[last] = 0;
+    vfs_node_t *pn = vfs_lookup_x(prefix, 1, 1, 0);
+    if (pn) {
+      int sym = pn->is_symlink;
+      vfs_node_free(pn);
+      if (!sym)
+        return 0;
+    }
+  }
   for (size_t i = 1; i < len; i++) {
     if (norm[i] != '/')
       continue;
     memcpy(prefix, norm, i);
     prefix[i] = 0;
-    vfs_node_t *n = vfs_lookup_rec(prefix, 1, 1);
+    // Sin expandir: los prefijos anteriores ya se comprobaron en orden, asi
+    // que si este falla es que de verdad no existe.
+    vfs_node_t *n = vfs_lookup_x(prefix, 1, 1, 0);
     if (!n)
       return 0;
     if (n->is_symlink) {
@@ -685,6 +711,18 @@ static int expand_mid_symlink(const char *norm, char *out, size_t outlen) {
 }
 
 static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
+  uint64_t t0 = __builtin_ia32_rdtsc();
+  vfs_node_t *n = vfs_lookup_x(path, depth, no_follow, 1);
+  if (depth == 0) {
+    __atomic_fetch_add(&g_prof_lk_cyc[8], __builtin_ia32_rdtsc() - t0,
+                       __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_prof_lk_cnt[8], 1, __ATOMIC_RELAXED);
+  }
+  return n;
+}
+
+static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
+                                int expand) {
   if (depth > 8)
     return NULL;
   if (!path)
@@ -757,8 +795,24 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
   }
 
   vfs_node_t *node = NULL;
-  if (ops->lookup)
+  if (ops->lookup) {
+    uint64_t t0 = __builtin_ia32_rdtsc();
     node = ops->lookup(fs_priv, rel);
+    int k = 3;
+    if (ops->name) {
+      if (ops->name[0] == 't' && ops->name[1] == 'a')
+        k = 0; // tarfs
+      else if (ops->name[0] == 't' && ops->name[1] == 'm')
+        k = 1; // tmpfs
+      else if (ops->name[0] == 'e')
+        k = 2; // ext2
+    }
+    if (!node)
+      k += 4; // fallidos aparte
+    __atomic_fetch_add(&g_prof_lk_cyc[k], __builtin_ia32_rdtsc() - t0,
+                       __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_prof_lk_cnt[k], 1, __ATOMIC_RELAXED);
+  }
 
   // [3.3.c] El nodo debe llevar el path COMPLETO...
   if (node) {
@@ -775,8 +829,9 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
     node->ref_count = 1;
   }
 
-  if (!node && ops->name &&
-      (strcmp(ops->name, "sysfs") == 0 || strcmp(ops->name, "ext2") == 0)) {
+  // Symlinks en medio de la ruta en cualquier FS (antes solo sysfs y ext2:
+  // en tmpfs fallaba p. ej. el z: -> / de los prefijos de Wine).
+  if (!node && expand && strcmp(norm, "/") != 0) {
     char expanded[VFS_PATH_MAX];
     if (expand_mid_symlink(norm, expanded, sizeof(expanded)))
       return vfs_lookup_rec(expanded, depth + 1, no_follow);
@@ -1073,11 +1128,13 @@ static size_t collect_child_mounts(const char *norm,
     if (has_slash)
       continue;
 
-    size_t bl = strlen(base);
-    if (bl >= VFS_PATH_MAX)
-      bl = VFS_PATH_MAX - 1;
-    memcpy(out_names[count], base, bl);
-    out_names[count][bl] = '\0';
+    if (out_names) { // NULL: solo contar
+      size_t bl = strlen(base);
+      if (bl >= VFS_PATH_MAX)
+        bl = VFS_PATH_MAX - 1;
+      memcpy(out_names[count], base, bl);
+      out_names[count][bl] = '\0';
+    }
     count++;
   }
   spin_unlock_irqrestore(&g_mounts_lock, flags);
@@ -1134,6 +1191,18 @@ int vfs_readdir_node_c(vfs_node_t *node, uint64_t index, vfs_rd_cursor_t *cur,
     return -EINVAL;
   if (!(node->flags & VFS_DIRECTORY))
     return -ENOTDIR;
+
+  // Lo normal (sin mounts hijas): delegar sin reservar 8 KiB del heap por
+  // cada entrada, que era lo que hacia lento getdents64.
+  if (collect_child_mounts(node->name, NULL, MAX_SYNTH_MOUNTS) == 0) {
+    if (!node->ops || !node->ops->readdir) {
+      out->name[0] = '\0';
+      out->type = 0;
+      out->size = 0;
+      return 0;
+    }
+    return node->ops->readdir(node, index, out);
+  }
 
   char (*mount_names)[VFS_PATH_MAX] =
       (char (*)[VFS_PATH_MAX])kmalloc(MAX_SYNTH_MOUNTS * VFS_PATH_MAX);
@@ -3129,14 +3198,16 @@ static void fd_put(file_descriptor_t *f) {
 
 int vfs_close_for_proc(void *proc_ptr, int fd) {
   process_t *proc = (process_t *)proc_ptr;
+  // close() de un fd invalido es EBADF (antes -1 = EPERM, que no es lo que
+  // Linux devuelve y que glibc/Wine no esperan).
   if (!proc || fd < 0 || fd >= MAX_PROCESS_FDS)
-    return -1;
+    return -EBADF;
 
   mutex_lock(&proc->fd_lock);
   file_descriptor_t *f = proc->fds[fd];
   if (!f) {
     mutex_unlock(&proc->fd_lock);
-    return -1;
+    return -EBADF;
   }
   proc->fds[fd] = NULL;
   mutex_unlock(&proc->fd_lock);
@@ -3321,8 +3392,29 @@ int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
 
     // O_APPEND: dos fds sobre el mismo fichero deben añadir al final real,
     // no a su copia del tamaño. ext2 acepta (uint64_t)-1 como "al final".
-    int append_ext2 = (f->flags & VFS_O_APPEND) && f->node->fs &&
-                      f->node->fs->name && strcmp(f->node->fs->name, "ext2") == 0;
+    // ext2 y tmpfs aceptan (uint64_t)-1 como "al final" (bajo su cerrojo).
+    int append_ext2 = (f->flags & VFS_O_APPEND) && f->node->fs && f->node->fs->name &&
+                      (strcmp(f->node->fs->name, "ext2") == 0 ||
+                       strcmp(f->node->fs->name, "tmpfs") == 0);
+    // El resto (tmpfs, FAT...): al final según el tamaño de ahora, no el que
+    // había al abrir (dos procesos añadiendo al mismo log se pisaban).
+    if ((f->flags & VFS_O_APPEND) && !append_ext2 && (f->node->flags & VFS_FILE))
+      f->offset = f->node->size;
+    // O_NONBLOCK en un pipe lleno: EAGAIN en vez de dormir. Solo pipes: otros
+    // nodos (tty...) no siempre saben contestar POLLOUT en su poll.
+    if ((f->flags & 0x800 /* O_NONBLOCK */) && vfs_node_is_pipe(f->node) &&
+        f->node->ops->poll) {
+      int rev = f->node->ops->poll(f->node, 4 /* POLLOUT */);
+      if (!(rev & (4 | 0x8 | 0x10))) {
+        if (total == 0) {
+          kfree(kbuf);
+          mutex_unlock(&f->lock);
+          fd_put(f);
+          return -EAGAIN;
+        }
+        break;
+      }
+    }
     int64_t bytes = f->node->ops->write(
         f->node, append_ext2 ? (uint64_t)-1 : f->offset, chunk, kbuf);
     if (bytes < 0) {
@@ -3556,6 +3648,7 @@ int64_t vfs_seek_for_proc(void *proc_ptr, int fd, int64_t offset, int whence) {
     }
     new_off = f->offset + offset;
   } else if (whence == SEEK_END) {
+    tmpfs_refresh_node(f->node); // el final real, no el de cuando se abrió
     // [dmesg] Para /dev/kmsg (offset_is_index), END = fin del ring.
     if (f->node->offset_is_index) {
       extern uint64_t klog_line_count(void);
@@ -3632,6 +3725,7 @@ int vfs_fstat_for_proc(void *proc_ptr, int fd, vfs_stat_t *st) {
   file_descriptor_t *f = proc->fds[fd];
   if (!f->node)
     return -1;
+  tmpfs_refresh_node(f->node); // tamaño real si otro fd lo ha cambiado
 
   stac();
   st->flags = f->node->flags;

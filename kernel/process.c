@@ -2,6 +2,7 @@
 #include "process.h"
 #include "aur_loader.h"   // [FASE 4.2] struct aur_module_info + parse
 #include "cpu.h"
+#include "gdt.h"
 #include "elf.h"
 #include "futex.h"
 #include "gfx/winsrv.h"
@@ -34,6 +35,7 @@
 
 #define USER_HEAP_BASE 0x0000000040000000ULL
 #define USER_HEAP_MAX 0x0000000048000000ULL // 128 MB max
+#define USER_MMAP_BASE 0x00007e0000000000ULL
 
 static uint32_t next_pid = 1;
 static process_t *process_list = NULL;
@@ -585,6 +587,23 @@ static void process_init_creds(process_t *proc) {
 // Si no hay ninguno, deja 0. Se usa para /proc/<pid>/stat campos 26/27
 // y 45/46.
 // ---------------------------------------------------------------------------
+// Como Linux: el brk empieza justo detrás del ejecutable (antes era fijo en
+// 0x40000000, dentro de los 4 GiB bajos que Wine reserva para Windows) y
+// los mmap sin dirección van altos (USER_MMAP_BASE).
+static void set_brk_after_exe(process_t *proc, const elf_segment_t *segs,
+                              int n) {
+  uint64_t end = 0;
+  for (int i = 0; i < n; i++)
+    if (segs[i].vaddr_end > end)
+      end = segs[i].vaddr_end;
+  if (!end)
+    return;
+  end = (end + 0xFFFULL) & ~0xFFFULL;
+  proc->heap_start = end;
+  proc->heap_end = end;
+  proc->heap_max = end + (USER_HEAP_MAX - USER_HEAP_BASE);
+}
+
 static void calc_elf_code_data_ranges(const elf_segment_t *segs, int n,
                                       uint64_t *sc, uint64_t *ec, uint64_t *sd,
                                       uint64_t *ed) {
@@ -705,6 +724,7 @@ static process_t *process_spawn_with_ppid(const char *name,
   proc->heap_max = USER_HEAP_MAX;
 
   proc->vma_list = NULL;
+  proc->vma_cache = NULL;
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -816,6 +836,8 @@ static process_t *process_spawn_with_ppid(const char *name,
   fd_cloexec_clear_all(proc);
 
   mutex_init(&proc->mm_lock);
+  proc->mm_owner = NULL;
+  proc->mm_depth = 0;
   mutex_init(&proc->fd_lock);
   wait_queue_init(&proc->child_wq);
 
@@ -1024,9 +1046,10 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   proc->heap_start = USER_HEAP_BASE;
   proc->heap_end = USER_HEAP_BASE;
   proc->heap_max = USER_HEAP_MAX;
-  proc->next_mmap_addr = 0x0000000060000000ULL;
+  proc->next_mmap_addr = USER_MMAP_BASE;
 
   proc->vma_list = NULL;
+  proc->vma_cache = NULL;
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -1156,6 +1179,8 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   }
 
   mutex_init(&proc->mm_lock);
+  proc->mm_owner = NULL;
+  proc->mm_depth = 0;
   mutex_init(&proc->fd_lock);
   wait_queue_init(&proc->child_wq);
 
@@ -1168,6 +1193,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   calc_elf_code_data_ranges(exe_segs, n_exe_segs, &proc->start_code,
                             &proc->end_code, &proc->start_data,
                             &proc->end_data);
+  set_brk_after_exe(proc, exe_segs, n_exe_segs);
 
   // [2.3] arg/env en el stack: layout de setup_arg_block.
   //   +0                    argc
@@ -1722,6 +1748,9 @@ void process_exit(process_t *proc, int exit_code) {
   const uint32_t my_ppid = proc->ppid;
 
   int reparented = 0;
+  // prctl(PR_SET_PDEATHSIG): hijos a avisar, fuera del cerrojo.
+  uint32_t pdeath_pid[16];
+  int pdeath_sig[16], npdeath = 0;
   process_t *p = process_list;
   while (p) {
     if (p->pid == my_ppid) {
@@ -1735,6 +1764,10 @@ void process_exit(process_t *proc, int exit_code) {
     if (my_pid != 1 && p->ppid == my_pid && p->pid != my_pid) {
       p->ppid = 1;
       reparented = 1;
+      if (p->pdeath_sig > 0 && !p->is_zombie && npdeath < 16) {
+        pdeath_pid[npdeath] = p->pid;
+        pdeath_sig[npdeath++] = p->pdeath_sig;
+      }
     }
     p = p->next;
   }
@@ -1756,6 +1789,9 @@ void process_exit(process_t *proc, int exit_code) {
   }
 
   spin_unlock_irqrestore(&process_lock, flags);
+
+  for (int i = 0; i < npdeath; i++)
+    signal_send_tid(pdeath_pid[i], pdeath_sig[i]);
 
   pidfd_notify_exit();
 
@@ -1869,52 +1905,31 @@ void *process_sbrk(process_t *proc, int64_t increment) {
   if (!proc)
     return (void *)-1;
 
-  mutex_lock(&proc->mm_lock);
+  mm_lock(proc);
   uint64_t old_brk = proc->heap_end;
   if (increment == 0) {
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return (void *)old_brk;
   }
 
   if (increment > 0) {
     uint64_t new_brk = old_brk + (uint64_t)increment;
     if (new_brk > proc->heap_max || new_brk < old_brk) {
-      mutex_unlock(&proc->mm_lock);
+      mm_unlock(proc);
       return (void *)-1;
     }
 
-    uint64_t start_page = (old_brk + PAGE_SIZE - 1) & ~0xFFFULL;
-    uint64_t end_page = (new_brk + PAGE_SIZE - 1) & ~0xFFFULL;
-    uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
-
-    for (uint64_t page = start_page; page < end_page; page += PAGE_SIZE) {
-      if (!paging_get_phys_in(pml4, page)) {
-        uint64_t phys = pmm_alloc_page();
-        if (!phys) {
-          LOG_ERR("[PROC] sbrk: sin memoria física libre");
-          mutex_unlock(&proc->mm_lock);
-          return (void *)-1;
-        }
-        if (paging_map_page_in(pml4, page, phys,
-                               PTE_USER | PTE_WRITABLE | PTE_PRESENT |
-                                   PTE_NX) != 0) {
-          pmm_free_page(phys);
-          LOG_ERR("[PROC] sbrk: error mapeando página");
-          mutex_unlock(&proc->mm_lock);
-          return (void *)-1;
-        }
-        memset(phys_to_virt(phys), 0, PAGE_SIZE);
-      }
-    }
-
+    // Las paginas nuevas se asignan al primer acceso (try_heap_demand en
+    // pf.c): antes se reservaban y ponian a cero aqui, y cada brk de glibc o
+    // Wine costaba decenas de ms aunque no se tocara la memoria.
     proc->heap_end = new_brk;
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return (void *)old_brk;
   }
 
   uint64_t decr = (uint64_t)(-(increment + 1)) + 1;
   if (decr > (old_brk - proc->heap_start)) {
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return (void *)-1;
   }
 
@@ -1930,7 +1945,7 @@ void *process_sbrk(process_t *proc, int64_t increment) {
   }
 
   proc->heap_end = new_brk;
-  mutex_unlock(&proc->mm_lock);
+  mm_unlock(proc);
   return (void *)old_brk;
 }
 
@@ -2081,6 +2096,7 @@ static int clone_user_space(uint64_t *parent_pml4, uint64_t *child_pml4) {
 // ---------------------------------------------------------------------------
 static int clone_vmas(process_t *parent, process_t *child) {
   child->vma_list = NULL;
+  child->vma_cache = NULL;
   vma_t **tail = &child->vma_list;
 
   for (vma_t *v = parent->vma_list; v; v = v->next) {
@@ -2100,7 +2116,7 @@ static int clone_vmas(process_t *parent, process_t *child) {
     nv->end = v->end;
     nv->flags = v->flags;
     nv->type = v->type;
-    nv->pad = 0;
+    nv->pad = v->pad;
     nv->next = NULL;
 
     // [2.4] Hereda file_fd + file_node con refs propias.
@@ -2173,13 +2189,13 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
 
   // 1. Freeze the parent's address space while its page tables and VMA list
   // are cloned. The lock is sleepable because swapped pages may need I/O.
-  mutex_lock(&parent->mm_lock);
+  mm_lock(parent);
 
   // 2. Clonar PML4 (kernel half compartido).
   uint64_t child_pml4_phys = paging_clone_kernel_space();
   if (!child_pml4_phys) {
     LOG_ERR("[FORK] paging_clone_kernel_space falló");
-    mutex_unlock(&parent->mm_lock);
+    mm_unlock(parent);
     return -ENOMEM;
   }
   uint64_t *parent_pml4 = (uint64_t *)phys_to_virt(parent->pml4_phys);
@@ -2193,7 +2209,7 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   paging_invalidate_tlb_global(0);
   if (cu_rc != 0) {
     paging_free_user_space(child_pml4_phys);
-    mutex_unlock(&parent->mm_lock);
+    mm_unlock(parent);
     return -ENOMEM;
   }
 
@@ -2207,10 +2223,30 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   if (!child_task) {
     LOG_ERR("[FORK] sched_create_forked_user_task falló");
     paging_free_user_space(child_pml4_phys);
-    mutex_unlock(&parent->mm_lock);
+    mm_unlock(parent);
     return -ENOMEM;
   }
-  child_task->fs_base = parent->fs_base;
+  {
+    // TLS del hilo que llama a fork (puede no ser el principal: el hijo es
+    // una copia de ESE hilo) y su %gs de usuario (Wine: el TEB).
+    task_t *ct = sched_current();
+    child_task->fs_base = (ct && ct->proc == parent) ? ct->fs_base : parent->fs_base;
+    child_task->gs_base = (ct && ct->proc == parent) ? ct->gs_base : 0;
+    if (ct && ct->proc == parent) {
+      // TLS de 32 bits, %fs y altstack: del hilo que hace fork.
+      uint16_t fsel;
+      __asm__ volatile("mov %%fs, %0" : "=r"(fsel));
+      child_task->fs_sel = fsel;
+      if (fsel) {
+        child_task->fs_base = rdmsr(0xC0000100);
+      }
+      for (int i = 0; i < 3; i++)
+        child_task->tls_desc[i] = ct->tls_desc[i];
+      child_task->ss_sp = ct->ss_sp;
+      child_task->ss_size = ct->ss_size;
+      child_task->ss_flags = ct->ss_flags;
+    }
+  }
 
   // 4. process_t del hijo.
   process_t *child = (process_t *)kzalloc(sizeof(process_t));
@@ -2220,12 +2256,13 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
-    mutex_unlock(&parent->mm_lock);
+    mm_unlock(parent);
     return -ENOMEM;
   }
 
   child->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
   child->ppid = parent->pid;
+  memcpy(child->comm, parent->comm, sizeof(child->comm)); // pdeath_sig no se hereda
   child->pgid = parent->pgid;
   child->sid = parent->sid;
   child->exit_code = 0;
@@ -2327,7 +2364,7 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
       kfree(child_task->stack);
     kfree(child_task);
     kfree(child);
-    mutex_unlock(&parent->mm_lock);
+    mm_unlock(parent);
     return -ENOMEM;
   }
 
@@ -2339,7 +2376,7 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
       kfree(child_task->stack);
     kfree(child_task);
     kfree(child);
-    mutex_unlock(&parent->mm_lock);
+    mm_unlock(parent);
     return -ENOMEM;
   }
 
@@ -2353,11 +2390,11 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
       kfree(child_task->stack);
     kfree(child_task);
     kfree(child);
-    mutex_unlock(&parent->mm_lock);
+    mm_unlock(parent);
     return -ENOMEM;
   }
 
-  mutex_unlock(&parent->mm_lock);
+  mm_unlock(parent);
 
   for (int f = 0; f < MAX_PROCESS_FDS; f++) {
     child->fds[f] = parent->fds[f];
@@ -2367,6 +2404,8 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   child->fd_cloexec_mask = parent->fd_cloexec_mask;
 
   mutex_init(&child->mm_lock);
+  child->mm_owner = NULL;
+  child->mm_depth = 0;
   mutex_init(&child->fd_lock);
   wait_queue_init(&child->child_wq);
   child_task->proc = child;
@@ -2399,7 +2438,19 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
     return NULL;
   }
 
-  child_task->fs_base = tls ? tls : parent->fs_base;
+  {
+    task_t *ct = sched_current();
+    uint64_t cur_fs = (ct && ct->proc == parent) ? ct->fs_base : parent->fs_base;
+    child_task->fs_base = tls ? tls : cur_fs;
+    // %gs de usuario: el hilo nuevo hereda la del que lo crea (Wine pone la
+    // suya en cuanto arranca el hilo).
+    child_task->gs_base = (ct && ct->proc == parent) ? ct->gs_base : 0;
+    // Entradas TLS de 32 bits: se copian (Linux copia tls_array en clone).
+    // La altstack no: un hilo nuevo empieza sin ella.
+    if (ct && ct->proc == parent)
+      for (int i = 0; i < 3; i++)
+        child_task->tls_desc[i] = ct->tls_desc[i];
+  }
   child_task->cpu_affinity = smp_processor_id();
 
   task_get(child_task);
@@ -2674,7 +2725,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   proc->heap_start = USER_HEAP_BASE;
   proc->heap_end = USER_HEAP_BASE;
   proc->heap_max = USER_HEAP_MAX;
-  proc->next_mmap_addr = 0x0000000060000000ULL;
+  proc->next_mmap_addr = USER_MMAP_BASE;
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -2713,6 +2764,27 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   proc->fs_base = 0;
   if (proc->task)
     proc->task->fs_base = 0;
+  {
+    // execve: sin %gs de usuario (la del programa anterior no vale).
+    task_t *ct = sched_current();
+    if (ct && ct->proc == proc) {
+      ct->gs_base = 0;
+      wrmsr(MSR_KERNEL_GS_BASE, 0);
+      // Ni TLS de 32 bits ni altstack del programa anterior.
+      __asm__ volatile("mov %0, %%fs" ::"r"((uint32_t)0));
+      wrmsr(0xC0000100, 0);
+      ct->fs_sel = 0;
+      ct->fs_base = 0;
+      for (int i = 0; i < 3; i++)
+        ct->tls_desc[i] = 0;
+      gdt_load_tls(ct);
+      ct->ss_sp = 0;
+      ct->ss_size = 0;
+      ct->ss_flags = 2;
+    }
+    if (proc->task)
+      proc->task->gs_base = 0;
+  }
 
   {
     const char *base = path;
@@ -2725,6 +2797,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
       n++;
     }
     proc->name[n] = '\0';
+    proc->comm[0] = '\0'; // execve: el comm vuelve a ser el del binario
   }
 
   // [2.4] Un VMA_ELF por PT_LOAD del binario y del intérprete.
@@ -2790,6 +2863,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   calc_elf_code_data_ranges(exe_segs, n_exe_segs, &proc->start_code,
                             &proc->end_code, &proc->start_data,
                             &proc->end_data);
+  set_brk_after_exe(proc, exe_segs, n_exe_segs);
   proc->arg_start = user_rsp + 8;
   proc->arg_end = user_rsp + 8 + 8ULL * (uint64_t)(argc + 1);
   proc->env_start = proc->arg_end;

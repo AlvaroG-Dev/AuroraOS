@@ -10,6 +10,8 @@ if len(sys.argv) < 3:
 ttf_path = sys.argv[1]
 font_size = int(sys.argv[2])
 style_arg = sys.argv[3].lower() if len(sys.argv) > 3 else "regular"
+# TNUM=1: cifras de ancho fijo (la hora no "baila" al cambiar).
+tnum = os.environ.get("TNUM") == "1"
 
 is_bold = style_arg in ["bold", "700", "b"]
 weight_num = 700 if is_bold else 400
@@ -35,6 +37,7 @@ except Exception:
 print('#pragma once\n#include "../font_aa.h"\n')
 
 glyphs_data = []
+digit_adv = max(font.getlength(str(d)) for d in range(10))
 
 for c in range(128):
     char = chr(c)
@@ -47,10 +50,16 @@ for c in range(128):
 
     bbox = font.getbbox(char)
     advance = font.getlength(char)
+    # Avance redondeado (truncarlo apretaba las letras de forma irregular).
+    if tnum and char.isdigit():
+        shift = round((digit_adv - advance) / 2)
+        advance = digit_adv
+    else:
+        shift = 0
 
     if not bbox or bbox[2] - bbox[0] == 0 or bbox[3] - bbox[1] == 0:
         print(f"static const uint8_t {bmp_var}[] = {{ 0 }};")
-        glyphs_data.append((0, 0, 0, 0, int(advance), bmp_var))
+        glyphs_data.append((0, 0, 0, 0, round(advance), bmp_var))
         continue
 
     w = bbox[2] - bbox[0]
@@ -68,9 +77,9 @@ for c in range(128):
         print("    " + ", ".join(f"0x{p:02X}" for p in chunk) + ",")
     print("};")
 
-    bearing_x = bbox[0]
+    bearing_x = bbox[0] + shift
     bearing_y = font_size - bbox[1]
-    glyphs_data.append((w, h, bearing_x, bearing_y, int(advance), bmp_var))
+    glyphs_data.append((w, h, bearing_x, bearing_y, round(advance), bmp_var))
 
 print(f"\nstatic const font_aa_t {struct_var_name} = {{")
 print(f"    .height = {font_size},")

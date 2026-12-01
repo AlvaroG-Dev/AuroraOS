@@ -42,6 +42,7 @@ typedef enum {
   AML_BUFFFIELD,
   AML_REFERENCE,
   AML_ALIAS,
+  AML_INDEXREF, // resultado de Index(): elemento de package/buffer
 } aml_type_t;
 
 struct aml_object {
@@ -70,8 +71,19 @@ struct aml_object {
     struct {
       uint64_t base;
       uint32_t len;
-      uint8_t *buf;
+      uint8_t *buf;   // SystemMemory mapeada (perezoso)
+      uint8_t space;  // 0 memoria, 1 E/S, 2 PCI, 3 EC, ...
     } opregion;
+    struct {
+      aml_node_t *region; // nodo de la OperationRegion
+      uint32_t bit_off;
+      uint32_t bit_len;
+      uint8_t access; // AccessType: 0 Any, 1 Byte, 2 Word, 3 DWord, 4 QWord
+    } field;
+    struct {
+      aml_object_t *target; // package o buffer
+      uint32_t index;
+    } idxref;
     aml_node_t *reference;
   };
 };
@@ -118,6 +130,19 @@ typedef struct {
   int power_q_count;
 } aml_ec_info_t;
 int aml_find_ec(aml_ec_info_t *out);
+// Controlador embebido: lectura/escritura de un registro (RD_EC/WR_EC). Las
+// transacciones se serializan con un cerrojo que también toma el sondeo del
+// botón de encendido. 0 si OK.
+int aml_ec_read(uint8_t addr, uint8_t *val);
+int aml_ec_write(uint8_t addr, uint8_t val);
+void aml_ec_lock(void);
+void aml_ec_unlock(void);
+// Evaluaciones periódicas (batería): los objetos temporales van a un arena
+// que se vacía en aml_scratch_end(). Copiar los resultados antes.
+void aml_scratch_begin(void);
+void aml_scratch_end(void);
+// Batería de control (PNP0C0A): ruta del dispositivo en `path`. 0 si existe.
+int aml_find_battery(char *path, size_t cap);
 
 // 1 si `path` existe y es un metodo.
 int aml_method_exists(const char *path);

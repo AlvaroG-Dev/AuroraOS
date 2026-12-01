@@ -8,6 +8,7 @@
 #include "../tty.h"
 #include "../uaccess.h"
 #include "../vfs.h"
+#include "../process.h"
 #include "compositor.h"
 #include "cursor.h"
 #include "theme.h"
@@ -163,6 +164,26 @@ int winsrv_create_window_ex(task_t *owner, int x, int y, int w, int h,
   // eventos FOCUS/BLUR se perderían.
   if (!(wflags & WIN_FLAGS_POPUP))
     compositor_focus_window(win);
+
+  /* Apps nativas de /usr/bin: app_id "aurora.<ejecutable>", para que su
+   * ventana cuelgue del icono fijado en el Dock aunque la abra otra app
+   * (Aplicaciones, el menú Ir...). Si la app pone el suyo, ese manda. */
+  if (!(wflags & WIN_FLAGS_POPUP)) {
+    process_t *p = process_current();
+    if (p && p->task == owner && strncmp(p->exe_path, "/usr/bin/", 9) == 0) {
+      const char *b = p->exe_path + 9;
+      static const char *const k_native[] = {
+          "archivos", "terminal", "notas", "imagenes", "configuracion",
+          "calculadora", "taskmgr", "aplicaciones"};
+      for (size_t i = 0; i < sizeof(k_native) / sizeof(k_native[0]); i++)
+        if (strcmp(b, k_native[i]) == 0) {
+          char id[48] = "aurora.";
+          strncpy(id + 7, b, sizeof(id) - 8);
+          compositor_set_app_id(win, id);
+          break;
+        }
+    }
+  }
 
   LOG_INFO("[WINSRV] ventana %d creada para task %u (%dx%d '%s')", slot,
            owner->id, w, h, ktitle);

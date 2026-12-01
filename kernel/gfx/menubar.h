@@ -16,11 +16,18 @@ typedef enum {
   MENU_ACT_THEME,
   MENU_ACT_LAUNCH_TERMINAL,
   MENU_ACT_LAUNCH_TASKMGR,
+  MENU_ACT_LAUNCH_CALC,
+  MENU_ACT_LAUNCH_NOTAS,
+  MENU_ACT_LAUNCH_ARCHIVOS,
+  MENU_ACT_LAUNCH_CONFIG,
+  MENU_ACT_LAUNCH_IMAGENES,
+  MENU_ACT_LAUNCH_APLICACIONES,
   MENU_ACT_RESTART,
   MENU_ACT_SHUTDOWN,
   MENU_ACT_MINIMIZE,
   MENU_ACT_ZOOM,
   MENU_ACT_CLOSE,
+  MENU_ACT_WIFI_PASSWORD, /* abrir Terminal para la clave de menubar_wifi_ssid() */
   MENU_ACT_FOCUS_BASE = 100 /* + índice de ventana */
 } menu_action_t;
 
@@ -43,6 +50,8 @@ void menubar_set_app_name(const char *name);
 void menubar_clock_changed(void);
 
 // Si hay algo pendiente de repintar, devuelve 1 y rellena `out`.
+/* Avanza el fundido de menús/paneles; 1 mientras anima. */
+int menubar_tick(int dt_ms);
 int menubar_take_damage(rect_t *out);
 
 // Barra (+ menú desplegable si está abierto). El compositor repinta todo
@@ -55,6 +64,9 @@ void menubar_render(uint32_t *dst, int dst_stride, rect_t clip);
 int menubar_glass_rects(glass_rect_t *out, int max);
 
 int menubar_is_open(void);
+
+// SSID elegido en el panel de red que necesita clave (MENU_ACT_WIFI_PASSWORD).
+const char *menubar_wifi_ssid(void);
 void menubar_close(void);
 
 // Hover. Devuelve 1 si el cursor está sobre la barra o el menú abierto.

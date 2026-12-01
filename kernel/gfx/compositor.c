@@ -35,6 +35,7 @@
 #include "../simd.h"
 #include "../spinlock.h"
 #include "../tarfs.h"
+#include "../uaccess.h" /* códigos de error */
 #include "../time.h"
 #include "../wait.h"
 #include "about.h"
@@ -44,6 +45,7 @@
 #include "gfx.h"
 #include "gfx_filter.h"
 #include "menubar.h"
+#include "sysstatus.h"
 #include "taskbar.h"
 #include "theme.h"
 #include "window.h"
@@ -64,6 +66,13 @@ extern void fb_flush_rect(const uint32_t *src, uint32_t src_pitch, uint32_t x,
 #define SH AURORA_SHADOW_SIZE
 
 static uint32_t *backbuffer = NULL;
+/* Cristal de ventanas y barra de menús: desenfoque en vivo de lo que hay
+ * debajo (dos pasadas de box blur ~ gaussiana). */
+#define GLASS_WIN_BLUR 8
+#define GLASS_WIN_PASSES 3
+#define GLASS_WIN_SAT 330
+static uint32_t *glass_tmp = NULL;
+static size_t glass_tmp_px = 0;
 static uint32_t *wallpaper_cache = NULL;
 static window_t *window_stack = NULL; /* solo hilo del compositor */
 static task_t *compositor_task_ref = NULL;
@@ -223,7 +232,9 @@ typedef enum {
   CMD_WIN_RESIZE, /* win + value = (ancho << 16) | alto exteriores (peticion del
                      cliente) */
   CMD_WIN_CURSOR, /* win + value = cursor_shape_t sobre el area de cliente */
-  CMD_THEME_SET   /* value: 1 = claro, 0 = oscuro (restaurado de /data) */
+  CMD_THEME_SET,  /* value: 1 = claro, 0 = oscuro (restaurado de /data) */
+  CMD_WALLPAPER   /* node: BMP en memoria (kmalloc, lo libera el compositor) o
+                     NULL = el del modo; title: ruta (para recordarla) */
 } cmd_type_t;
 
 typedef struct {
@@ -401,6 +412,7 @@ static void do_minimize_window(window_t *win);
 static void do_close_begin(window_t *win);
 static void do_toggle_maximize(window_t *win);
 static void open_about_window(void);
+static void launch_app(const char *path);
 
 /* Clic en un icono del Dock, como en macOS: activa la app (trae su ventana
  * al frente) o la restaura si estaba minimizada. Nunca minimiza. */
@@ -442,6 +454,12 @@ static void taskbar_item_on_click(taskbar_item_t *item) {
     }
   }
   /* Lanzador fijado sin ventanas: abrir la app. */
+  if (item->pinned && item->launch_path && !item->launching) {
+    item->launching = 8000;
+    launch_app(item->launch_path);
+    dock_bounce(item);
+    return;
+  }
   if (item->pinned && item->launch_id && !item->launching) {
     item->launching = 8000; /* hasta que aparezca su ventana (o 8 s) */
     launch_request(item->launch_id);
@@ -514,22 +532,100 @@ static void reload_wallpaper(void);
  * tarde (USB): un hilo de arranque reintenta durante ~2 min hasta que haya
  * fichero. cmdline `theme=light|dark` manda sobre el fichero. */
 #define THEME_FILE "/data/aurora-theme"
+#define HOSTNAME_FILE "/data/aurora-hostname"
 
-static void theme_save(void) {
-  const char *txt = theme_is_light() ? "light\n" : "dark\n";
-  vfs_node_t *n = vfs_lookup(THEME_FILE);
+/* Escribe un fichero de ajuste pequeño en /data (lo crea o lo trunca). */
+static void setting_save(const char *path, const char *txt) {
+  vfs_node_t *n = vfs_lookup(path);
   if (!n) {
-    if (vfs_create(THEME_FILE, 0644) != 0)
-      return; /* sin /data: el modo solo dura esta sesion */
-    n = vfs_lookup(THEME_FILE);
+    if (vfs_create(path, 0644) != 0)
+      return; /* sin /data: el ajuste solo dura esta sesion */
+    n = vfs_lookup(path);
     if (!n)
       return;
+  } else {
+    vfs_truncate(path, 0);
   }
   if (n->ops && n->ops->write)
     n->ops->write(n, 0, strlen(txt), (void *)txt);
   if (n->ops && n->ops->fsync)
     n->ops->fsync(n);
   vfs_node_free(n);
+}
+
+static void theme_save(void) {
+  setting_save(THEME_FILE, theme_is_light() ? "light\n" : "dark\n");
+}
+
+/* ---- Fondo de escritorio elegido (Configuracion / Imagenes) ------------
+ * /data/aurora-wallpaper guarda la ruta de un BMP (24/32 bits) o queda vacio
+ * para el fondo del modo (alba claro / noche oscuro). */
+#define WALLPAPER_FILE "/data/aurora-wallpaper"
+static tar_node_t *custom_wall;   /* BMP elegido, en memoria; NULL = del modo */
+static char custom_wall_path[192];
+static spinlock_t wall_path_lock;
+
+/* Lee y valida el BMP de `path` (contexto de proceso: puede bloquear). */
+static tar_node_t *wallpaper_load(const char *path) {
+  void *buf = NULL;
+  size_t len = 0;
+  if (vfs_read_all(path, &buf, &len) != 0 || !buf)
+    return NULL;
+  const uint8_t *d = (const uint8_t *)buf;
+  int bpp = len >= 30 ? (d[28] | (d[29] << 8)) : 0;
+  if (len < 54 || d[0] != 'B' || d[1] != 'M' || (bpp != 24 && bpp != 32)) {
+    kfree(buf);
+    return NULL;
+  }
+  tar_node_t *n = (tar_node_t *)kmalloc(sizeof(*n));
+  if (!n) {
+    kfree(buf);
+    return NULL;
+  }
+  memset(n, 0, sizeof(*n));
+  strncpy(n->name, path, sizeof(n->name) - 1);
+  n->data = (uint8_t *)buf;
+  n->size = len;
+  return n;
+}
+
+static void wallpaper_free(tar_node_t *n) {
+  if (!n)
+    return;
+  kfree(n->data);
+  kfree(n);
+}
+
+int compositor_set_wallpaper(const char *path) {
+  tar_node_t *n = NULL;
+  if (path && path[0]) {
+    n = wallpaper_load(path);
+    if (!n)
+      return -EINVAL;
+  }
+  comp_cmd_t c = {.type = CMD_WALLPAPER, .node = n};
+  if (path)
+    strncpy(c.title, path, sizeof(c.title) - 1);
+  cmd_post(&c);
+  /* Recordarlo (aquí, en el proceso que lo pide, no en el compositor). */
+  char line[200];
+  snprintf(line, sizeof(line), "%s\n", path && path[0] ? path : "");
+  setting_save(WALLPAPER_FILE, line);
+  unsigned long f = spin_lock_irqsave(&wall_path_lock);
+  strncpy(custom_wall_path, path ? path : "", sizeof(custom_wall_path) - 1);
+  custom_wall_path[sizeof(custom_wall_path) - 1] = 0;
+  spin_unlock_irqrestore(&wall_path_lock, f);
+  return 0;
+}
+
+int compositor_get_wallpaper(char *out, size_t cap) {
+  if (!cap)
+    return -EINVAL;
+  unsigned long f = spin_lock_irqsave(&wall_path_lock);
+  strncpy(out, custom_wall_path, cap - 1);
+  out[cap - 1] = 0;
+  spin_unlock_irqrestore(&wall_path_lock, f);
+  return 0;
 }
 
 /* Hilo de arranque: espera a /data (hasta ~2 min) y pide al compositor el
@@ -540,21 +636,67 @@ static int theme_restore_thread(void *arg) {
   completion_init(&never);
   char val[16] = {0};
   int have = cmdline_get("theme", val, sizeof(val));
-  for (int i = 0; !have && i < 120; i++) {
+  int got_host = 0;
+  for (int i = 0; i < 120 && (!have || !got_host); i++) {
     void *buf = NULL;
     size_t len = 0;
-    if (vfs_read_all(THEME_FILE, &buf, &len) == 0 && buf) {
+    if (!have && vfs_read_all(THEME_FILE, &buf, &len) == 0 && buf) {
       size_t n = len < sizeof(val) - 1 ? len : sizeof(val) - 1;
       memcpy(val, buf, n);
       kfree(buf);
       have = 1;
-      break;
     }
+    /* Nombre del equipo elegido en Configuracion (/data/aurora-hostname). */
+    buf = NULL;
+    if (!got_host && vfs_read_all(HOSTNAME_FILE, &buf, &len) == 0 && buf) {
+      extern char g_hostname[64];
+      size_t n = 0;
+      const char *h = (const char *)buf;
+      while (n < len && n < 63 && h[n] != '\n' && h[n] != '\r' && h[n])
+        n++;
+      if (n) {
+        memcpy(g_hostname, h, n);
+        g_hostname[n] = 0;
+      }
+      kfree(buf);
+      got_host = 1;
+    }
+    if (have && got_host)
+      break;
+    /* Con /data ya montado (se ve el tema o el nombre) no hace falta esperar
+     * al que falte: no existe. */
+    if ((have || got_host) && i > 0)
+      break;
+    if (have || got_host)
+      continue;
     wait_for_completion_timeout(&never, 1000);
   }
   if (have) {
     comp_cmd_t c = {.type = CMD_THEME_SET, .value = !strncmp(val, "light", 5)};
     cmd_post(&c);
+  }
+  /* Fondo elegido en Configuracion. */
+  void *wb = NULL;
+  size_t wl = 0;
+  if ((have || got_host) && vfs_read_all(WALLPAPER_FILE, &wb, &wl) == 0 && wb) {
+    char wp[192];
+    size_t n = 0;
+    const char *t = (const char *)wb;
+    while (n < wl && n < sizeof(wp) - 1 && t[n] != '\n' && t[n] != '\r' && t[n])
+      n++;
+    memcpy(wp, t, n);
+    wp[n] = 0;
+    kfree(wb);
+    if (wp[0]) {
+      tar_node_t *node = wallpaper_load(wp);
+      if (node) {
+        comp_cmd_t c = {.type = CMD_WALLPAPER, .node = node};
+        cmd_post(&c);
+        unsigned long f = spin_lock_irqsave(&wall_path_lock);
+        strncpy(custom_wall_path, wp, sizeof(custom_wall_path) - 1);
+        spin_unlock_irqrestore(&wall_path_lock, f);
+      }
+    }
   }
   return 0;
 }
@@ -573,6 +715,29 @@ static int launch_thread(void *arg) {
 static void launch_app(const char *path) {
   kthread_run(launch_thread, (void *)path, "launch");
 }
+
+/* Panel de red: una red con clave abre la Terminal con
+ * `aurora-wifi connect 'SSID'`, que pide la clave. */
+static char wifi_cmd[96];
+static int wifi_launch_thread(void *arg) {
+  (void)arg;
+  const char *argv[] = {"/usr/bin/terminal", "-e", wifi_cmd};
+  process_load_args("/usr/bin/terminal", 3, argv);
+  return 0;
+}
+static void launch_wifi_password(const char *ssid) {
+  const char *pre = "aurora-wifi connect '";
+  size_t n = 0;
+  while (*pre && n < sizeof(wifi_cmd) - 3)
+    wifi_cmd[n++] = *pre++;
+  for (; ssid && *ssid && n < sizeof(wifi_cmd) - 3; ssid++)
+    if (*ssid != '\'')
+      wifi_cmd[n++] = *ssid;
+  wifi_cmd[n++] = '\'';
+  wifi_cmd[n] = '\0';
+  kthread_run(wifi_launch_thread, NULL, "launch");
+}
+#define APLICACIONES_APP_ID "aurora.aplicaciones"
 
 /* Aplica el modo (claro/oscuro) a todo lo que dibuja el kernel y avisa a los
  * clientes (la terminal consulta theme_generation() por syscall). */
@@ -618,6 +783,27 @@ static void run_menu_action(menu_action_t act) {
     break;
   case MENU_ACT_LAUNCH_TASKMGR:
     launch_app("/usr/bin/taskmgr");
+    break;
+  case MENU_ACT_LAUNCH_CALC:
+    launch_app("/usr/bin/calculadora");
+    break;
+  case MENU_ACT_LAUNCH_ARCHIVOS:
+    launch_app("/usr/bin/archivos");
+    break;
+  case MENU_ACT_LAUNCH_CONFIG:
+    launch_app("/usr/bin/configuracion");
+    break;
+  case MENU_ACT_LAUNCH_APLICACIONES:
+    launch_app("/usr/bin/aplicaciones");
+    break;
+  case MENU_ACT_LAUNCH_IMAGENES:
+    launch_app("/usr/bin/imagenes");
+    break;
+  case MENU_ACT_LAUNCH_NOTAS:
+    launch_app("/usr/bin/notas");
+    break;
+  case MENU_ACT_WIFI_PASSWORD:
+    launch_wifi_password(menubar_wifi_ssid());
     break;
   case MENU_ACT_RESTART:
     kthread_run(power_thread, (void *)(uintptr_t)POWER_ACTION_RESTART,
@@ -914,6 +1100,8 @@ static void do_dock_pin(const comp_cmd_t *c) {
       it = i;
       break;
     }
+  if (it && it->fixed)
+    return; /* los lanzadores del sistema no se tocan desde userspace */
   if (!it) {
     it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, c->title, c->symbol, c->color,
                           taskbar_item_on_click);
@@ -1006,11 +1194,23 @@ static void exec_cmd(const comp_cmd_t *c) {
     do_dock_pin(c);
     break;
   case CMD_THEME_SET:
-    if (!!c->value != theme_is_light()) {
-      theme_set_light(c->value);
+    if (!!(c->value & 1) != theme_is_light()) {
+      theme_set_light(c->value & 1);
       apply_theme_change();
     }
+    if (c->value & 2) /* pedido por una app (Configuracion): recordarlo */
+      theme_save();
     break;
+  case CMD_WALLPAPER: {
+    tar_node_t *old_wall = custom_wall;
+    custom_wall = c->node;
+    reload_wallpaper();
+    if (bg_wallpaper_node == old_wall)
+      bg_wallpaper_node = NULL;
+    wallpaper_free(old_wall);
+    compositor_invalidate_rect(screen_rect());
+    break;
+  }
   case CMD_WIN_APP:
     if (stack_contains(c->win))
       do_win_app(c->win, c->app_id);
@@ -1108,6 +1308,10 @@ void compositor_dock_pin(const char *name, const char *app_id,
   strncpy(c.title, name, sizeof(c.title) - 1);
   strncpy(c.app_id, app_id, sizeof(c.app_id) - 1);
   strncpy(c.symbol, symbol, sizeof(c.symbol) - 1);
+  cmd_post(&c);
+}
+void compositor_request_theme(int light) {
+  comp_cmd_t c = {.type = CMD_THEME_SET, .value = (light ? 1 : 0) | 2};
   cmd_post(&c);
 }
 void compositor_set_app_id(window_t *win, const char *app_id) {
@@ -1655,6 +1859,28 @@ static void compositor_process_events(void) {
 /* Fondo + ventanas de atrás hacia delante en `e`. Si una ventana opaca tapa
  * `e` entero, se empieza por ella: ni el fondo ni lo que hay debajo se ven
  * (p. ej. el cursor del terminal parpadeando solo recompone el terminal). */
+/* Rectángulo en pantalla del cuerpo de una ventana de cristal, o vacío si no
+ * lleva cristal (oculta, sin decoración o animándose). */
+static rect_t glass_win_rect(const window_t *w) {
+  if ((w->flags & (WIN_FLAGS_HIDDEN | WIN_FLAGS_NODECORATION)) ||
+      w->anim_state != WIN_ANIM_NONE || w->anim_alpha < 255 ||
+      w->anim_scale < 256)
+    return (rect_t){0, 0, 0, 0};
+  return rect_clip((rect_t){w->x, w->y + w->anim_dy, w->width, w->height},
+                   screen_rect());
+}
+
+static void glass_blur(rect_t clip, rect_t r, int radius) {
+  if (!glass_tmp || r.w <= 0 || r.h <= 0 || !rect_intersects(clip, r))
+    return;
+  /* Tres pasadas: el box blur triple se parece a una gaussiana (sin los
+   * cuadrados que deja una sola pasada sobre puntos brillantes). */
+  for (int i = 0; i < GLASS_WIN_PASSES; i++)
+    gfx_backdrop_blur_sat(backbuffer, fb_width, clip, r, radius, GLASS_WIN_BLUR,
+                          i == 0 ? GLASS_WIN_SAT : 256, glass_tmp,
+                          glass_tmp_px);
+}
+
 static void compose_scene(rect_t e) {
   window_t *cover = NULL;
   for (window_t *w = window_stack; w; w = w->next) {
@@ -1680,8 +1906,10 @@ static void compose_scene(rect_t e) {
   }
   for (; curr; curr = curr->prev) {
     if (!(curr->flags & WIN_FLAGS_HIDDEN) &&
-        rect_intersects(e, window_visual_rect(curr)))
+        rect_intersects(e, window_visual_rect(curr))) {
+      glass_blur(e, glass_win_rect(curr), AURORA_CORNER_RADIUS);
       window_render_frame(curr, backbuffer, fb_width, e);
+    }
   }
 }
 
@@ -1858,6 +2086,21 @@ static void render_rect(rect_t clip) {
     if (s.w > 0 && s.h > 0)
       e = rect_bounding_box(e, s);
   }
+  /* Ventanas y barra de menús de cristal: lo mismo, dentro de su rectángulo
+   * (el desenfoque solo lee píxeles de dentro) con el alcance de las dos
+   * pasadas. */
+  {
+    rect_t bar = {0, 0, (int)fb_width, MBAR_H};
+    rect_t s0 = gfx_glass_source_rect(clip, bar, GLASS_WIN_PASSES * GLASS_WIN_BLUR);
+    if (s0.w > 0 && s0.h > 0)
+      e = rect_bounding_box(e, s0);
+    for (window_t *w = window_stack; w; w = w->next) {
+      rect_t s1 = gfx_glass_source_rect(clip, glass_win_rect(w),
+                                        GLASS_WIN_PASSES * GLASS_WIN_BLUR);
+      if (s1.w > 0 && s1.h > 0)
+        e = rect_bounding_box(e, s1);
+    }
+  }
   e = rect_clip(e, screen_rect());
 
   /* 1-2. Fondo y ventanas */
@@ -1867,6 +2110,7 @@ static void render_rect(rect_t clip) {
 
   /* 3. Dock, barra de menús y marco de resize */
   if (!aurora_kiosk()) {
+    glass_blur(clip, (rect_t){0, 0, (int)fb_width, MBAR_H}, 0);
     dock_render(backbuffer, fb_width, clip);
     menubar_render(backbuffer, fb_width, clip);
   }
@@ -2041,6 +2285,9 @@ void compositor_init(void) {
     return;
   }
 
+  glass_tmp = (uint32_t *)kmalloc(size);
+  glass_tmp_px = glass_tmp ? (size_t)fb_width * fb_height : 0;
+
   if (fb_bpp == 32) {
     front_shadow = (uint32_t *)kmalloc(size);
     present_line = (uint32_t *)kmalloc((size_t)fb_width * sizeof(uint32_t));
@@ -2058,6 +2305,50 @@ void compositor_init(void) {
   dock_init((int)fb_width, (int)fb_height);
   menubar_init((int)fb_width, (int)fb_height);
   menubar_set_provider(&k_menu_provider);
+  /* Aplicaciones: primer icono del Dock, fijo (no se puede quitar). Abre la
+   * app que muestra y lanza todas las apps instaladas; su ventana se agrupa
+   * en este icono por el app_id. */
+  {
+    taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, "Aplicaciones",
+                                          "::", 0xFFD63FA8, taskbar_item_on_click);
+    if (it) {
+      it->pinned = 1;
+      it->fixed = 1;
+      it->launch_path = "/usr/bin/aplicaciones";
+      strncpy(it->app_id, APLICACIONES_APP_ID, sizeof(it->app_id) - 1);
+      it->icon_bmp_node = tar_find_file("system/icons/app-aplicaciones.bmp");
+    }
+  }
+  /* Apps nativas fijadas tras Aplicaciones. Sus ventanas se agrupan en el
+   * icono por el app_id "aurora.<ejecutable>" (winsrv lo pone al crearlas). */
+  {
+    static const struct {
+      const char *name, *sym, *path, *id, *icon;
+      uint32_t color;
+    } k_pins[] = {
+        {"Archivos", "Ar", "/usr/bin/archivos", "aurora.archivos",
+         "system/icons/app-archivos.bmp", 0xFF3B82F6},
+        {"Terminal", ">_", "/usr/bin/terminal", "aurora.terminal",
+         "system/icons/app-terminal.bmp", 0xFF1C1C1E},
+        {"Notas", "No", "/usr/bin/notas", "aurora.notas",
+         "system/icons/app-notas.bmp", 0xFFF5C518},
+        {"Imágenes", "Im", "/usr/bin/imagenes", "aurora.imagenes",
+         "system/icons/app-imagenes.bmp", 0xFFF2545B},
+        {"Configuración", "Cf", "/usr/bin/configuracion", "aurora.configuracion",
+         "system/icons/app-configuracion.bmp", 0xFF5A5F6A},
+    };
+    for (size_t i = 0; i < sizeof(k_pins) / sizeof(k_pins[0]); i++) {
+      taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, k_pins[i].name,
+                                            k_pins[i].sym, k_pins[i].color,
+                                            taskbar_item_on_click);
+      if (!it)
+        continue;
+      it->pinned = 1;
+      it->launch_path = k_pins[i].path;
+      strncpy(it->app_id, k_pins[i].id, sizeof(it->app_id) - 1);
+      it->icon_bmp_node = tar_find_file(k_pins[i].icon);
+    }
+  }
   taskbar_refresh_clock();
   kthread_run(theme_restore_thread, NULL, "theme-restore");
 
@@ -2141,9 +2432,22 @@ void compositor_init(void) {
   compositor_invalidate_rect(screen_rect());
 }
 
+
+static void reload_wallpaper_inner(void);
 /* Vuelve a pintar el fondo según el modo actual. Si falta el BMP se deja el
  * anterior. */
 static void reload_wallpaper(void) {
+  reload_wallpaper_inner();
+}
+
+static void reload_wallpaper_inner(void) {
+  rect_t clip = {0, 0, (int)fb_width, (int)fb_height};
+  if (custom_wall && wallpaper_cache &&
+      bmp_draw_scaled(custom_wall, wallpaper_cache, fb_width, clip, 0, 0,
+                      fb_width, fb_height) == 0) {
+    bg_wallpaper_node = custom_wall;
+    return;
+  }
   tar_node_t *n = tar_find_file(theme_is_light()
                                     ? "system/wallpapers/aurora-alba.bmp"
                                     : "system/wallpapers/aurora-noche.bmp");
@@ -2158,6 +2462,7 @@ static void reload_wallpaper(void) {
 void compositor_thread(void) {
   compositor_task_ref = sched_current();
   LOG_INFO("[COMP] Compositor thread started");
+  sysstatus_start(); /* red y batería para la barra de menús */
 
   uint64_t tsc_freq = klog_get_tsc_freq();
   uint64_t last_tsc = comp_rdtsc();
@@ -2208,6 +2513,7 @@ void compositor_thread(void) {
      * compara por puntero). */
     int win_anim = compositor_tick_animations(dt);
     int dock_anim = dock_update(dt);
+    int menu_anim = menubar_tick(dt);
 
     rect_t r;
     if (dock_take_damage(&r))
@@ -2218,7 +2524,7 @@ void compositor_thread(void) {
     /* 6. Render */
     int rendered = compositor_render();
 
-    compositor_animating = (win_anim || dock_anim) ? 1 : 0;
+    compositor_animating = (win_anim || dock_anim || menu_anim) ? 1 : 0;
 
     /* Ritmo de frames (~62 fps). Sin esto, con un ratón a 1000 Hz cada
      * evento provoca un volcado a VRAM y, si el frame tarda, el compositor

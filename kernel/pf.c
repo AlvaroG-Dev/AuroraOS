@@ -11,6 +11,7 @@
 #include "sched.h"
 #include "serial.h"
 #include "signal.h"
+#include "memfd.h"
 #include "string.h"
 #include "swap.h"
 #include "uaccess.h"
@@ -102,10 +103,18 @@ static void vma_release_backing(vma_t *v) {
 vma_t *vma_find(struct process *proc, uint64_t addr) {
   if (!proc)
     return NULL;
+  // Wine tiene miles de VMAs y la lista no esta ordenada por uso: casi todos
+  // los fallos seguidos caen en el mismo VMA (cargar una DLL, recorrer un
+  // buffer). Se prueba primero el ultimo encontrado.
+  vma_t *c = proc->vma_cache;
+  if (c && addr >= c->start && addr < c->end)
+    return c;
   vma_t *v = proc->vma_list;
   while (v) {
-    if (addr >= v->start && addr < v->end)
+    if (addr >= v->start && addr < v->end) {
+      proc->vma_cache = v;
       return v;
+    }
     v = v->next;
   }
   return NULL;
@@ -203,6 +212,7 @@ void vma_destroy_all(struct process *proc) {
     v = next;
   }
   proc->vma_list = NULL;
+  proc->vma_cache = NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -257,10 +267,49 @@ static int try_stack_growth(struct process *proc, uint64_t fault_addr,
 }
 
 // ---------------------------------------------------------------------------
+// Heap de brk bajo demanda: process_sbrk ya no reserva ni pone a cero las
+// paginas al crecer (glibc pide de 132 KiB en 132 KiB y Wine mucho mas, y
+// cada brk costaba decenas de ms); se asignan al primer acceso.
+// ---------------------------------------------------------------------------
+static int try_heap_demand(struct process *proc, uint64_t fault_addr) {
+  if (!proc || fault_addr < proc->heap_start || fault_addr >= proc->heap_end)
+    return 0;
+  uint64_t page = fault_addr & ~0xFFFULL;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+  if (paging_get_phys_in(pml4, page))
+    return 0; // presente: no es un fallo de demanda (permisos)
+  uint64_t phys = alloc_user_page_zeroed();
+  if (!phys)
+    return 0;
+  if (paging_map_page_in(pml4, page, phys,
+                         PTE_USER | PTE_WRITABLE | PTE_PRESENT | PTE_NX) != 0) {
+    pmm_free_page(phys);
+    return 0;
+  }
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
 // Demanda paging sobre una VMA existente
 // ---------------------------------------------------------------------------
+// Perfil de fallos de pagina por tipo de VMA (/proc/aurora-prof).
+uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
+static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_addr,
+                               uint64_t err_code);
 static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
                           uint64_t err_code) {
+  uint32_t lo, hi;
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  uint64_t t0 = ((uint64_t)hi << 32) | lo;
+  int r = try_vma_demand_impl(proc, vma, fault_addr, err_code);
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  unsigned t = (unsigned)vma->type & 7;
+  __atomic_fetch_add(&g_prof_pf_cyc[t], (((uint64_t)hi << 32) | lo) - t0, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&g_prof_pf_cnt[t], 1, __ATOMIC_RELAXED);
+  return r;
+}
+static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_addr,
+                               uint64_t err_code) {
   // [FASE 4.3] VMA_MMIO: las páginas ya están mapeadas por ops->mmap.
   // Un #PF aquí significa acceso fuera del rango o munmap del usuario.
   if (vma->type == VMA_MMIO)
@@ -283,8 +332,35 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
     uint64_t spage = fault_addr & ~0xFFFULL;
     uint64_t pgoff = (vma->file_offset + (spage - vma->start)) / PAGE_SIZE;
     uint64_t sphys = 0;
-    if (sf->node->ops->get_page(sf->node, pgoff, &sphys) != 0 || !sphys)
-      return 0;
+    if (sf->node->ops->get_page(sf->node, pgoff, &sphys) != 0 || !sphys) {
+      // MAP_PRIVATE: sin pagina compartible (tras el final del fichero, o la
+      // cache de tarfs sin memoria) se hace una copia propia como antes.
+      if (!(vma->pad & VMA_F_PRIVRO) || !sf->node->ops->read)
+        return 0;
+      goto private_copy;
+    }
+    if (vma->pad & VMA_F_PRIVRO) {
+      // MAP_PRIVATE de fichero: leer comparte la pagina del fichero (sin
+      // escritura); escribir la copia (COW, como la page cache de Linux).
+      if (is_write) {
+        uint64_t np = pmm_alloc_page();
+        if (!np)
+          return 0;
+        memcpy(phys_to_virt(np), phys_to_virt(sphys), PAGE_SIZE);
+        if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), spage,
+                               np, vma->flags | PTE_PRESENT) != 0) {
+          pmm_free_page(np);
+          return 0;
+        }
+        return 1;
+      }
+      if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), spage,
+                             sphys,
+                             (vma->flags & ~(uint64_t)PTE_WRITABLE) |
+                                 PTE_PRESENT | PTE_SPECIAL | PTE_SHARED_OBJ) != 0)
+        return 0;
+      return 1;
+    }
     if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), spage,
                            sphys,
                            vma->flags | PTE_PRESENT | PTE_SPECIAL |
@@ -293,6 +369,7 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
     return 1;
   }
 
+private_copy:;
   uint64_t page = fault_addr & ~0xFFFULL;
   uint32_t lo, hi;
   uint64_t freq = klog_get_tsc_freq();
@@ -312,7 +389,9 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
   uint64_t t2 = ((uint64_t)hi << 32) | lo;
 
-  if (vma->type == VMA_FILE && vma->file_fd) {
+  if ((vma->type == VMA_FILE ||
+       (vma->type == VMA_SHARED && (vma->pad & VMA_F_PRIVRO))) &&
+      vma->file_fd) {
     file_descriptor_t *f = vma->file_fd;
     if (!f->node || !f->node->ops || !f->node->ops->read) {
       pmm_free_page(phys);
@@ -367,14 +446,14 @@ static int pf_try_demand_paging(struct process *proc, uint64_t cr2,
   if (!proc)
     return 0;
 
-  if (try_stack_growth(proc, cr2, err))
-    return 1;
-
-  vma_t *vma = vma_find(proc, cr2);
-  if (vma && try_vma_demand(proc, vma, cr2, err))
-    return 1;
-
-  return 0;
+  mm_lock(proc);
+  int ok = try_stack_growth(proc, cr2, err) || try_heap_demand(proc, cr2);
+  if (!ok) {
+    vma_t *vma = vma_find(proc, cr2);
+    ok = vma && try_vma_demand(proc, vma, cr2, err);
+  }
+  mm_unlock(proc);
+  return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -389,32 +468,71 @@ static int pf_try_demand_paging(struct process *proc, uint64_t cr2,
 // Tambien cubre el fallo "espurio" de un TLB viejo: el PTE ya es escribible
 // y solo hay que invalidar la entrada local.
 // ---------------------------------------------------------------------------
+// Escritura sobre una pagina de fichero compartida en un MAP_PRIVATE
+// (VMA_SHARED + VMA_F_PRIVRO): se copia a una pagina propia del proceso.
+// 1 resuelto, 0 no es el caso, -1 sin memoria.
+static int pf_privfile_cow(struct process *proc, uint64_t cr2) {
+  uint64_t page_va = cr2 & ~0xFFFULL;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+  uint64_t pte;
+  mm_lock(proc);
+  vma_t *vma = vma_find(proc, page_va);
+  if (!vma || vma->type != VMA_SHARED || !(vma->pad & VMA_F_PRIVRO) ||
+      !(vma->flags & PTE_WRITABLE) || !paging_get_pte_in(pml4, page_va, &pte) ||
+      !(pte & PTE_PRESENT)) {
+    mm_unlock(proc);
+    return 0;
+  }
+  if (pte & PTE_WRITABLE) { // otro hilo ya la copio
+    mm_unlock(proc);
+    paging_invalidate_tlb(page_va);
+    return 1;
+  }
+  if (!(pte & PTE_SHARED_OBJ)) {
+    mm_unlock(proc);
+    return 0;
+  }
+  uint64_t np = pmm_alloc_page();
+  if (!np) {
+    mm_unlock(proc);
+    return -1;
+  }
+  memcpy(phys_to_virt(np), phys_to_virt(pte & PTE_FRAME), PAGE_SIZE);
+  paging_map_page_in(pml4, page_va, np, vma->flags | PTE_PRESENT);
+  mm_unlock(proc);
+  if (proc->team_size > 1)
+    paging_invalidate_tlb_global(page_va);
+  else
+    paging_invalidate_tlb(page_va);
+  return 1;
+}
+
 static int pf_handle_cow(struct process *proc, uint64_t cr2) {
   uint64_t page_va = cr2 & ~0xFFFULL;
   uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
   uint64_t pte;
 
-  mutex_lock(&proc->mm_lock);
+  mm_lock(proc);
   if (!paging_get_pte_in(pml4, page_va, &pte) || !(pte & PTE_PRESENT) ||
       !(pte & PTE_USER)) {
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return 0;
   }
   if (pte & PTE_WRITABLE) {
     // Otra CPU (u otro hilo) ya resolvio este COW: TLB desfasado.
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     paging_invalidate_tlb(page_va);
     return 1;
   }
   if (!(pte & PTE_COW)) {
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return 0;
   }
   // Una pagina COW solo se hace escribible si el VMA lo permite. Sin VMA
   // (region brk, pila) las paginas siempre fueron de lectura/escritura.
   vma_t *vma = vma_find(proc, page_va);
   if (vma && !(vma->flags & PTE_WRITABLE)) {
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return 0;
   }
 
@@ -424,18 +542,18 @@ static int pf_handle_cow(struct process *proc, uint64_t cr2) {
   if (!pmm_page_is_shared(old_phys)) {
     // Ultimo dueño: sin copia.
     paging_set_pte_in(pml4, page_va, keep | old_phys | PTE_WRITABLE);
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return 1;
   }
 
   uint64_t new_phys = pmm_alloc_page();
   if (!new_phys) {
-    mutex_unlock(&proc->mm_lock);
+    mm_unlock(proc);
     return -1;
   }
   memcpy(phys_to_virt(new_phys), phys_to_virt(old_phys), PAGE_SIZE);
   paging_set_pte_in(pml4, page_va, keep | new_phys | PTE_WRITABLE);
-  mutex_unlock(&proc->mm_lock);
+  mm_unlock(proc);
   // Otro hilo del proceso en otra CPU puede conservar la traduccion vieja
   // (solo lectura, al frame viejo): hay que invalidarla en todas antes de
   // soltar el frame, o podria leer un frame ya reutilizado.
@@ -494,6 +612,15 @@ static int handle_page_fault_inner(registers_t *regs) {
       if ((err & 0x02) != 0) {
         struct process *cproc = process_current();
         if (cproc) {
+          int fcrc = pf_privfile_cow(cproc, cr2);
+          if (fcrc > 0) {
+            pf_resolved++;
+            return 1;
+          }
+          if (fcrc < 0) {
+            kill_current_process(regs, "out of memory (COW)");
+            return 1;
+          }
           int crc = pf_handle_cow(cproc, cr2);
           if (crc > 0) {
             pf_resolved++;
@@ -528,11 +655,19 @@ static int handle_page_fault_inner(registers_t *regs) {
       // Página presente + cualquier fallo = violación de permisos.
       {
         struct process *dp = process_current();
-        LOG_WARN("[PF] violacion de permisos: PID=%u rip=%p cr2=%p err=0x%lx",
+        vma_t *dv = dp ? vma_find(dp, cr2) : NULL;
+        uint64_t dpte = 0;
+        if (dp)
+          paging_get_pte_in((uint64_t *)phys_to_virt(dp->pml4_phys),
+                            cr2 & ~0xFFFULL, &dpte);
+        LOG_WARN("[PF] violacion de permisos: PID=%u rip=%p cr2=%p err=0x%lx "
+                 "pte=0x%lx vma=[%p-%p) flags=0x%lx",
                  dp ? dp->pid : 0, (void *)regs->rip, (void *)cr2,
-                 (unsigned long)err);
+                 (unsigned long)err, (unsigned long)dpte,
+                 dv ? (void *)dv->start : 0, dv ? (void *)dv->end : 0,
+                 dv ? (unsigned long)dv->flags : 0UL);
       }
-      signal_deliver_from_exception(SIGSEGV, regs);
+      signal_force_fault(SIGSEGV, 2 /* SEGV_ACCERR */, cr2, regs);
       pf_resolved++;
       return 1;
     }
@@ -547,7 +682,7 @@ static int handle_page_fault_inner(registers_t *regs) {
     // [SWAP] ¿La PTE es una swap entry?
     {
       uint64_t page_va = cr2 & ~0xFFFULL;
-      mutex_lock(&proc->mm_lock);
+      mm_lock(proc);
       uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
       uint64_t raw_pte;
 
@@ -557,14 +692,14 @@ static int handle_page_fault_inner(registers_t *regs) {
 
         uint64_t new_phys = pmm_alloc_page();
         if (!new_phys) {
-          mutex_unlock(&proc->mm_lock);
+          mm_unlock(proc);
           kill_current_process(regs, "swap-in: sin memoria física");
           return 1;
         }
 
         if (swap_read_page(sw_type, sw_slot, new_phys) != 0) {
           pmm_free_page(new_phys);
-          mutex_unlock(&proc->mm_lock);
+          mm_unlock(proc);
           kill_current_process(regs, "swap-in: error de E/S");
           return 1;
         }
@@ -572,7 +707,7 @@ static int handle_page_fault_inner(registers_t *regs) {
         vma_t *vma = vma_find(proc, page_va);
         if (!vma) {
           pmm_free_page(new_phys);
-          mutex_unlock(&proc->mm_lock);
+          mm_unlock(proc);
           kill_current_process(regs, "swap-in: VMA desaparecida");
           return 1;
         }
@@ -580,20 +715,24 @@ static int handle_page_fault_inner(registers_t *regs) {
 
         if (paging_map_page_in(pml4, page_va, new_phys, map_flags) != 0) {
           pmm_free_page(new_phys);
-          mutex_unlock(&proc->mm_lock);
+          mm_unlock(proc);
           kill_current_process(regs, "swap-in: fallo al mapear");
           return 1;
         }
 
         swap_free_slot(sw_type, sw_slot);
-        mutex_unlock(&proc->mm_lock);
+        mm_unlock(proc);
         pf_resolved++;
         return 1;
       }
-      mutex_unlock(&proc->mm_lock);
+      mm_unlock(proc);
     }
 
-    if (try_stack_growth(proc, cr2, err)) {
+    // Bajo mm_lock: otro hilo puede estar haciendo munmap/mmap del mismo
+    // rango a la vez y el VMA dejaria de existir mientras lo usamos.
+    mm_lock(proc);
+    if (try_stack_growth(proc, cr2, err) || try_heap_demand(proc, cr2)) {
+      mm_unlock(proc);
       pf_resolved++;
       return 1;
     }
@@ -601,21 +740,33 @@ static int handle_page_fault_inner(registers_t *regs) {
     vma_t *vma = vma_find(proc, cr2);
     if (vma) {
       if (try_vma_demand(proc, vma, cr2, err)) {
+        mm_unlock(proc);
         pf_resolved++;
         return 1;
       }
+      vma_t vcopy = *vma;
+      mm_unlock(proc);
+      vma = &vcopy;
       if (pmm_free_pages_count() < 64) {
         LOG_ERR("[PF] PID=%u addr=%p: OOM (sin páginas libres ni swap)",
                 proc->pid, (void *)cr2);
         kill_current_process(regs, "out of memory");
       } else {
-        kill_current_process(regs, "VMA permission violation");
+        LOG_WARN("[PF] PID=%u rip=%p cr2=%p err=0x%lx: acceso no permitido "
+                 "por el VMA [%p-%p) flags=0x%lx -> SIGSEGV",
+                 proc->pid, (void *)regs->rip, (void *)cr2,
+                 (unsigned long)err, (void *)vma->start, (void *)vma->end,
+                 (unsigned long)vma->flags);
+        signal_force_fault(SIGSEGV, 2 /* SEGV_ACCERR */, cr2, regs);
       }
       return 1;
     }
+    mm_unlock(proc);
 
     if (cr2 >= proc->stack_guard && cr2 < proc->stack_guard + PAGE_SIZE) {
-      kill_current_process(regs, "stack overflow (guard page)");
+      LOG_WARN("[PF] PID=%u: desbordamiento de pila (guarda) -> SIGSEGV",
+               proc->pid);
+      signal_force_fault(SIGSEGV, 1 /* SEGV_MAPERR */, cr2, regs);
       return 1;
     }
     LOG_ERR("[PF] PID=%u addr=%p rip=%p cr2=%p - not in any VMA",
@@ -628,8 +779,18 @@ static int handle_page_fault_inner(registers_t *regs) {
       LOG_ERR("[PF]   rsp=%p ret=%p rdi=%p rsi=%p rax=%p rdx=%p",
               (void *)regs->rsp, (void *)ret, (void *)regs->rdi,
               (void *)regs->rsi, (void *)regs->rax, (void *)regs->rdx);
+      // En que fichero estan rip y la direccion de retorno (biblioteca +
+      // offset dentro del fichero, para buscar el simbolo con nm/objdump).
+      uint64_t where[2] = {regs->rip, ret};
+      for (int i = 0; i < 2; i++) {
+        vma_t *cv = where[i] ? vma_find(proc, where[i]) : NULL;
+        if (cv && cv->file_node)
+          LOG_ERR("[PF]   %s en %s+0x%lx", i ? "ret" : "rip",
+                  cv->file_node->name,
+                  (unsigned long)(where[i] - cv->start + cv->file_offset));
+      }
     }
-    kill_current_process(regs, "address not in any VMA");
+    signal_force_fault(SIGSEGV, 1 /* SEGV_MAPERR */, cr2, regs);
     return 1;
   }
 
@@ -644,6 +805,11 @@ static int handle_page_fault_inner(registers_t *regs) {
 
   // [COW] El kernel (copy_to_user, etc.) escribio sobre una pagina compartida
   // por fork. Con CR0.WP llega aqui como fallo de proteccion.
+  if ((err & 0x03) == 0x03 && proc && proc->pml4_phys &&
+      pf_privfile_cow(proc, cr2) > 0) {
+    pf_resolved++;
+    return 1;
+  }
   if ((err & 0x03) == 0x03 && proc && proc->pml4_phys) {
     int crc = pf_handle_cow(proc, cr2);
     if (crc > 0) {
@@ -741,7 +907,7 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
       right->end = v->end;
       right->flags = v->flags;
       right->type = v->type;
-      right->pad = 0;
+      right->pad = v->pad;
       right->next = NULL;
       vma_inherit_backing(right, v, end - v->start);
       *new_vmas_tail = right;
@@ -773,15 +939,23 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
 
       uint64_t phys = paging_get_phys_in(pml4, p);
       if (phys) {
+        uint64_t praw = 0;
+        paging_get_pte_in(pml4, p, &praw);
         paging_unmap_page_in(pml4, p);
         // [FASE 4.3] No liberar física de VMA_MMIO (BAR PCI)
         if (v->type != VMA_MMIO && v->type != VMA_SHARED && v->type != VMA_DEV)
+          pmm_free_page(phys);
+        // MAP_PRIVATE de fichero: las copias propias (COW) si son del proceso.
+        else if (v->type == VMA_SHARED && (v->pad & VMA_F_PRIVRO) &&
+                 !(praw & (PTE_SPECIAL | PTE_SHARED_OBJ)))
           pmm_free_page(phys);
       }
     }
 
     if (start <= v->start && end >= v->end) {
       *pp = v->next;
+      if (proc->vma_cache == v)
+        proc->vma_cache = NULL;
       vma_release_backing(v);
       kfree(v);
       touched++;
@@ -829,7 +1003,16 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
 // caso: incorrecto y rompía el patrón "reserva con mmap, libera
 // parcialmente" que usa musl al final de algunas rutas.
 // ---------------------------------------------------------------------------
-int64_t sys_munmap(struct process *proc, uint64_t addr, uint64_t length) {
+// [MM] Todas las operaciones sobre el espacio de direcciones se serializan
+// con mm_lock (reentrante): sin esto, dos hilos haciendo mmap/munmap a la vez
+// corrompian la lista de VMAs y next_mmap_addr (Wine: fallos "not in any VMA").
+static int64_t sys_munmap_nolock(struct process *proc, uint64_t addr, uint64_t length);
+static int64_t sys_mprotect_nolock(struct process *proc, uint64_t addr, uint64_t length, uint64_t prot);
+static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, int fd, uint64_t offset);
+static int64_t sys_mremap_nolock(struct process *proc, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags, uint64_t new_addr);
+static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t len, uint64_t advice);
+
+static int64_t sys_munmap_nolock(struct process *proc, uint64_t addr, uint64_t length) {
   if (!proc || length == 0)
     return -EINVAL;
   if (length > UINT64_MAX - 0xFFFULL)
@@ -864,7 +1047,7 @@ int64_t sys_munmap(struct process *proc, uint64_t addr, uint64_t length) {
 // No crea páginas nuevas. Las páginas no presentes se demand-page-arán
 // con los flags del VMA cuando se toquen.
 // ---------------------------------------------------------------------------
-int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
+static int64_t sys_mprotect_nolock(struct process *proc, uint64_t addr, uint64_t length,
                      uint64_t prot) {
   if (!proc)
     return -EINVAL;
@@ -939,7 +1122,7 @@ int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
       right->end = v->end;
       right->flags = v->flags;
       right->type = v->type;
-      right->pad = 0;
+      right->pad = v->pad;
       right->next = v->next;
       vma_inherit_backing(right, v, end - v->start);
       vma_dev_inherit(right, v, proc);
@@ -955,7 +1138,7 @@ int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
       mid->end = v->end;
       mid->flags = new_flags;
       mid->type = v->type;
-      mid->pad = 0;
+      mid->pad = v->pad;
       mid->next = v->next;
       vma_inherit_backing(mid, v, addr - v->start);
       vma_dev_inherit(mid, v, proc);
@@ -973,7 +1156,7 @@ int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
       mid->end = end;
       mid->flags = new_flags;
       mid->type = v->type;
-      mid->pad = 0;
+      mid->pad = v->pad;
       mid->next = right;
       vma_inherit_backing(mid, v, addr - v->start);
       vma_dev_inherit(mid, v, proc);
@@ -982,7 +1165,7 @@ int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
       right->end = v->end;
       right->flags = v->flags;
       right->type = v->type;
-      right->pad = 0;
+      right->pad = v->pad;
       right->next = v->next;
       vma_inherit_backing(right, v, end - v->start);
       vma_dev_inherit(right, v, proc);
@@ -1015,6 +1198,13 @@ int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
       // escribible aqui: la primera escritura la copiara en pf_handle_cow.
       if (raw & PTE_COW)
         pflags &= ~(uint64_t)PTE_WRITABLE;
+      // Pagina del fichero en un MAP_PRIVATE: sigue de solo lectura, la
+      // primera escritura la copia (pf_privfile_cow).
+      if ((raw & PTE_SHARED_OBJ) && (pflags & PTE_WRITABLE)) {
+        vma_t *fv = vma_find(proc, p);
+        if (fv && fv->type == VMA_SHARED && (fv->pad & VMA_F_PRIVRO))
+          pflags &= ~(uint64_t)PTE_WRITABLE;
+      }
       paging_map_page_in(pml4, p, raw & PTE_FRAME, pflags);
       if (multi)
         need_global = 1;
@@ -1069,7 +1259,7 @@ int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
 // ---------------------------------------------------------------------------
 #define MMAP_MAP_FIXED_NOREPLACE 0x100000ULL
 
-int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length,
+static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t length,
                  uint64_t prot, uint64_t flags, int fd, uint64_t offset) {
   if (!proc || length == 0)
     return -EINVAL;
@@ -1134,8 +1324,11 @@ int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length,
     }
     if (base == 0) {
       uint64_t next = proc->next_mmap_addr;
-      if (next < 0x0000000040000000ULL)
-        next = 0x0000000060000000ULL;
+      int low32 = (flags & 0x40) != 0; // MAP_32BIT: por debajo de 2 GiB
+      if (low32)
+        next = 0x0000000040000000ULL;
+      else if (next < 0x0000000040000000ULL)
+        next = 0x00007e0000000000ULL;
       uint64_t candidate = (next + 0xFFFULL) & ~0xFFFULL;
       // Saltar los VMAs que ya ocupen el hueco (mapeos con hint, MAP_FIXED,
       // mremap...): la lista esta ordenada por direccion creciente.
@@ -1152,13 +1345,34 @@ int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length,
         candidate = (hit->end + 0xFFFULL) & ~0xFFFULL;
       }
       uint64_t end = candidate + len;
-      if (end < candidate || end > 0x00007F0000000000ULL)
+      if (end < candidate || end > 0x00007F0000000000ULL ||
+          (low32 && end > 0x0000000080000000ULL))
         return -ENOMEM;
       base = candidate;
-      proc->next_mmap_addr = end;
+      if (!low32)
+        proc->next_mmap_addr = end;
     }
   }
 
+  if (is_anon && (flags & MMAP_MAP_SHARED)) {
+    // MAP_SHARED|MAP_ANONYMOUS: memoria que fork comparte (no COW). Va sobre
+    // un memfd interno, como shmat (sysvshm.c), y hereda su MAP_SHARED.
+    file_descriptor_t *mf = memfd_new_kernel("dev/zero", len);
+    if (!mf)
+      return -ENOMEM;
+    int tfd = vfs_fd_install_ref(proc, mf, 1);
+    if (tfd < 0) {
+      vfs_fd_put_ref(mf);
+      return tfd;
+    }
+    int64_t r = sys_mmap(proc, base, len, prot,
+                         (flags & ~(uint64_t)(MMAP_MAP_ANONYMOUS |
+                                              MMAP_MAP_FIXED_NOREPLACE)) |
+                             MMAP_MAP_FIXED,
+                         tfd, 0);
+    vfs_close_for_proc(proc, tfd);
+    return r;
+  }
   if (is_anon) {
     vma_t *v = vma_create(proc, base, base + len, pte_flags, VMA_ANON);
     if (!v)
@@ -1211,6 +1425,14 @@ int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length,
         return -EINVAL;
       // ext2: MAP_SHARED + PROT_WRITE exige el fichero abierto en O_RDWR y un
       // montaje escribible (como Linux); si no, EACCES.
+      // tarfs (el initrd) es de solo lectura y sus paginas son el propio
+      // initrd: nunca escribibles; se mapea como MAP_PRIVATE (identico al
+      // leer, y un mprotect posterior a escritura copia en vez de escribir
+      // en el initrd).
+      int tarfs = f->node->fs && f->node->fs->name &&
+                  strcmp(f->node->fs->name, "tarfs") == 0;
+      if (tarfs && (prot & MMAP_PROT_WRITE))
+        return -EACCES;
       if ((prot & MMAP_PROT_WRITE) && f->node->fs && f->node->fs->name &&
           strcmp(f->node->fs->name, "ext2") == 0 &&
           ((f->flags & 3) != O_RDWR ||
@@ -1220,6 +1442,25 @@ int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length,
       if (!v)
         return -ENOMEM;
       v->type = VMA_SHARED;
+      if (tarfs)
+        v->pad = VMA_F_PRIVRO;
+      return (int64_t)base;
+    }
+    // MAP_PRIVATE de solo lectura sobre tmpfs/memfd: comparte las paginas del
+    // fichero (como la page cache de Linux), asi ve lo que otro proceso
+    // escribe despues. Wine mapea asi la memoria de sesion de wineserver
+    // (vistas PAGE_READONLY): con una copia al primer fallo los clientes
+    // leian objetos viejos ("Session object id doesn't match").
+    if (!(flags & MMAP_MAP_SHARED) &&
+        (f->node->flags & VFS_FILE) && f->node->ops && f->node->ops->get_page &&
+        !(f->node->fs && f->node->fs->name &&
+          strcmp(f->node->fs->name, "ext2") == 0) &&
+        !(offset & 0xFFFULL)) {
+      vma_t *v = vma_create_file(proc, base, base + len, pte_flags, f, offset);
+      if (!v)
+        return -ENOMEM;
+      v->type = VMA_SHARED;
+      v->pad = VMA_F_PRIVRO;
       return (int64_t)base;
     }
     // MAP_SHARED escribible sobre un FS sin get_page no se puede honrar. De
@@ -1250,7 +1491,7 @@ int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length,
 #define MREMAP_MAYMOVE 1
 #define MREMAP_FIXED 2
 
-int64_t sys_mremap(struct process *proc, uint64_t old_addr, uint64_t old_size,
+static int64_t sys_mremap_nolock(struct process *proc, uint64_t old_addr, uint64_t old_size,
                    uint64_t new_size, uint64_t flags, uint64_t new_addr) {
   if (!proc || old_size == 0)
     return -EINVAL;
@@ -1333,6 +1574,7 @@ int64_t sys_mremap(struct process *proc, uint64_t old_addr, uint64_t old_size,
     return -ENOMEM;
   }
   nv->type = v->type;
+  nv->pad = v->pad;
   nv->flags = v->flags;
   vma_inherit_backing(nv, v, old_addr - v->start);
 
@@ -1390,7 +1632,7 @@ int64_t sys_mremap(struct process *proc, uint64_t old_addr, uint64_t old_size,
 // tenemos presión de memoria diferida, lo tratamos igual que
 // DONTNEED. El observable (próximo acceso da 0 o re-lee) es idéntico.
 // ---------------------------------------------------------------------------
-int64_t sys_madvise(struct process *proc, uint64_t addr, uint64_t len,
+static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t len,
                     uint64_t advice) {
   if (!proc)
     return -EINVAL;
@@ -1490,4 +1732,49 @@ void vma_dev_zap(vma_t *vma, uint64_t start, uint64_t end) {
   // la traduccion en su TLB.
   if (any)
     paging_invalidate_tlb_global(0);
+}
+
+int64_t sys_munmap(struct process *proc, uint64_t addr, uint64_t length) {
+  if (!proc)
+    return -EINVAL;
+  mm_lock(proc);
+  int64_t r = sys_munmap_nolock(proc, addr, length);
+  mm_unlock(proc);
+  return r;
+}
+
+int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length, uint64_t prot) {
+  if (!proc)
+    return -EINVAL;
+  mm_lock(proc);
+  int64_t r = sys_mprotect_nolock(proc, addr, length, prot);
+  mm_unlock(proc);
+  return r;
+}
+
+int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, int fd, uint64_t offset) {
+  if (!proc)
+    return -EINVAL;
+  mm_lock(proc);
+  int64_t r = sys_mmap_nolock(proc, addr, length, prot, flags, fd, offset);
+  mm_unlock(proc);
+  return r;
+}
+
+int64_t sys_mremap(struct process *proc, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags, uint64_t new_addr) {
+  if (!proc)
+    return -EINVAL;
+  mm_lock(proc);
+  int64_t r = sys_mremap_nolock(proc, old_addr, old_size, new_size, flags, new_addr);
+  mm_unlock(proc);
+  return r;
+}
+
+int64_t sys_madvise(struct process *proc, uint64_t addr, uint64_t len, uint64_t advice) {
+  if (!proc)
+    return -EINVAL;
+  mm_lock(proc);
+  int64_t r = sys_madvise_nolock(proc, addr, len, advice);
+  mm_unlock(proc);
+  return r;
 }

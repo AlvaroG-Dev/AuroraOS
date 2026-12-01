@@ -1,0 +1,215 @@
+#!/bin/sh
+# aurora-wine — lanza un programa Windows con Wine y el aspecto de Aurora.
+#   aurora-wine programa.exe [args...]    (o un .msi, .lnk, .bat)
+#   aurora-wine --setup                   (solo preparar el prefijo)
+# Prefijo: $WINEPREFIX o ~/.wine. Un prefijo nuevo ya nace con la paleta de
+# Aurora (wine.inf); aquí se sigue el modo claro/oscuro del sistema
+# (/data/aurora-theme, el mismo que usan GTK y Qt) cada vez que se lanza.
+: "${WINEPREFIX:=${HOME:-/root}/.wine}"
+# Si el prefijo no se puede escribir (en el live, /data sin montar: HOME es de
+# solo lectura), Wine salía con código 1 sin decir nada. Entonces se usa un
+# prefijo en RAM, que se pierde al apagar.
+pfx_ok() {
+    if [ -d "$1" ]; then [ -w "$1" ]; else d=$(dirname "$1"); mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; fi
+}
+pfx_aviso=
+if ! pfx_ok "$WINEPREFIX"; then
+    pfx_aviso="$WINEPREFIX no se puede escribir; uso /tmp/aurora-wine/.wine (en RAM)"
+    WINEPREFIX=/tmp/aurora-wine/.wine
+    mkdir -p /tmp/aurora-wine
+fi
+export WINEPREFIX
+# Sin pantalla Wayland/X propia: la sesión de Aurora (aurora-wayland + Xwayland).
+[ -n "$DISPLAY" ] || export DISPLAY=:0
+[ -n "$XDG_RUNTIME_DIR" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u 2>/dev/null || echo 0)
+# Mono/Gecko no vienen en la ISO: que wineboot no pregunte por ellos.
+case ",$WINEDLLOVERRIDES," in *mscoree*) ;; *) export WINEDLLOVERRIDES="mscoree,mshtml=${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}" ;; esac
+# GPU. Al arrancar, win32u enumera los dispositivos EGL (EGL_EXT_device_
+# enumeration) y los inicializa. Si /dev/dri/card0 no tiene driver 3D de Mesa
+# (nvidia-drm, el DRM nativo de Aurora, bochs...), Mesa con
+# LIBGL_ALWAYS_SOFTWARE=1 toma el camino swrast sin loader de swrast y cae en
+# drisw_init_screen (puntero nulo); Wine se queda colgado. Con kms_swrast ese
+# dispositivo se abre bien. Las GPUs con driver de Mesa no cambian, y la
+# NVIDIA sigue sirviendo GLX/Vulkan por sus bibliotecas.
+drv=$(sed -n 's/^DRIVER=//p' /sys/class/drm/card0/device/uevent 2>/dev/null)
+case "$drv" in
+    i915|xe|amdgpu|radeon|nouveau) ;;
+    *) : "${MESA_LOADER_DRIVER_OVERRIDE:=kms_swrast}"; export MESA_LOADER_DRIVER_OVERRIDE ;;
+esac
+# GPU NVIDIA: con sus bibliotecas cargadas (GLX/EGL/Vulkan), los procesos de
+# Wine se quedan esperando para siempre al crear el prefijo (PC con RTX 4060,
+# 2026-11-20). Por omisión Wine va por software (Mesa) con una NVIDIA;
+# AURORA_WINE_GPU=1 la usa. AURORA_WINE_GPU=0 fuerza software con cualquier GPU.
+case "$drv" in nvidia*) gpu_def=0 ;; *) gpu_def=1 ;; esac
+wine_sw() {
+    export VK_LOADER_DRIVERS_DISABLE='*nvidia*'
+    export __GLX_VENDOR_LIBRARY_NAME=mesa
+    export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+    export LIBGL_ALWAYS_SOFTWARE=1
+    # Con una GPU con driver de Mesa (i915 en el Portege, 2026-11-28) win32u
+    # abre el dispositivo EGL de esa GPU; con LIBGL_ALWAYS_SOFTWARE=1 Mesa lo
+    # rechaza ("Not allowed to force software rendering...") y cae en
+    # drisw_init_screen (libgallium+0xf9c2f, NULL): wineboot no crea el prefijo.
+    # kms_swrast abre ese dispositivo por software, como con NVIDIA o bochs.
+    export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+}
+[ "${AURORA_WINE_GPU:-$gpu_def}" = 0 ] && wine_sw
+# Registro: errores de Wine en /data/aurora-wine.log, o en /tmp si /data no
+# se puede escribir.
+if [ -z "$AURORA_WINE_LOG" ]; then
+    AURORA_WINE_LOG=/dev/null
+    for f in /data/aurora-wine.log /tmp/aurora-wine.log; do
+        if [ -d "$(dirname $f)" ] && touch "$f" 2>/dev/null; then
+            AURORA_WINE_LOG=$f
+            : "${WINEDEBUG:=err+all,fixme-all}"
+            break
+        fi
+    done
+fi
+: "${WINEDEBUG:=-all}"
+export WINEDEBUG
+log() { echo "[$(date '+%F %T')] aurora-wine: $*" >>"$AURORA_WINE_LOG"; }
+
+SHARE=/usr/share/aurora/wine
+mode=dark
+[ "${AURORA_THEME:-$(cat /data/aurora-theme 2>/dev/null)}" = light ] && mode=light
+
+log "$* (GPU ${AURORA_WINE_GPU:-$gpu_def}, card0=${drv:-?}, prefijo $WINEPREFIX)"
+[ -n "$pfx_aviso" ] && log "$pfx_aviso" && echo "aurora-wine: $pfx_aviso" >&2
+
+# Dos lanzamientos a la vez (p. ej. dos iconos del Dock seguidos) creaban el
+# prefijo o aplicaban el tema los dos a la vez. Se hace uno detrás de otro.
+lock="$WINEPREFIX.aurora-lock"
+mkdir -p "$(dirname "$WINEPREFIX")" 2>/dev/null
+while ! mkdir "$lock" 2>/dev/null; do
+    # El cerrojo de una ejecución que ya no existe (o de antes de apagar) se quita.
+    dueno=$(cat "$lock/pid" 2>/dev/null)
+    if [ -z "$dueno" ] || ! kill -0 "$dueno" 2>/dev/null; then
+        sleep 1
+        [ "$(cat "$lock/pid" 2>/dev/null)" = "$dueno" ] && rm -rf "$lock"
+        continue
+    fi
+    sleep 1
+done
+echo $$ > "$lock/pid"
+trap 'rm -rf "$lock"' EXIT INT TERM
+# Prefijo completo: las DLL de sistema que casi todo programa importa
+# (comctl32 de winsxs, la de los controles comunes). Un prefijo a medias
+# (wineboot cortado por un apagado o un cuelgue) tiene system.reg pero no
+# estas, y todo falla con "Library comctl32.dll ... not found".
+pfx_completo() {
+    ls -d "$WINEPREFIX"/drive_c/windows/winsxs/amd64_microsoft.windows.common-controls_*/comctl32.dll >/dev/null 2>&1 &&
+    [ -e "$WINEPREFIX/drive_c/windows/system32/comdlg32.dll" ]
+}
+# wineboot sin GPU (siempre por software) y con tope de tiempo, para que un
+# proceso colgado no deje a Wine parado para siempre.
+wineboot_aurora() {  # $1 = -i (crear) o -u (actualizar/reparar)
+    wineserver -k 2>/dev/null
+    ( wine_sw; timeout 600 wineboot "$1" ) >>"$AURORA_WINE_LOG" 2>&1
+    rc=$?
+    # Si algo de wineboot se queda colgado (explorer, winedevice...), sigue
+    # siendo duenio del escritorio y el explorer de la app sale enseguida sin
+    # ventana (EXPLORER-SALIO). Se cierra la sesion de wineboot entera.
+    if ! timeout 60 wineserver -w 2>/dev/null; then
+        log "wineboot $1: quedaban procesos de Wine ($(cat /proc/[0-9]*/comm 2>/dev/null | grep -i 'exe\|wine' | tr '\n' ' ')); los cierro"
+        wineserver -k 2>/dev/null
+        timeout 20 wineserver -w 2>/dev/null
+    fi
+    # 124/137: el tope de tiempo lo paro.
+    if [ $rc = 124 ] || [ $rc = 137 ]; then
+        log "wineboot $1 no termino (rc=$rc)"
+        wineserver -k 2>/dev/null
+        return 1
+    fi
+    return 0
+}
+ok="$WINEPREFIX/.aurora-prefijo"
+if [ ! -f "$ok" ] || ! pfx_completo; then
+    if [ -f "$WINEPREFIX/system.reg" ] && ! pfx_completo; then
+        echo "aurora-wine: el prefijo de Wine esta incompleto; reparandolo (tarda un poco)..." >&2
+        log "prefijo incompleto: wineboot -u"
+        wineboot_aurora -u
+        if ! pfx_completo; then
+            viejo="$WINEPREFIX.roto-$(date +%Y%m%d-%H%M%S)"
+            log "sigue incompleto: lo aparto en $viejo y creo uno nuevo"
+            mv "$WINEPREFIX" "$viejo"
+            rm -f "$WINEPREFIX/.aurora-theme"
+        fi
+    fi
+    if [ ! -f "$WINEPREFIX/system.reg" ]; then
+        echo "aurora-wine: creando el prefijo de Wine en $WINEPREFIX (la primera vez tarda un poco)..." >&2
+        log "creando el prefijo"
+        wineboot_aurora -i
+    fi
+    if pfx_completo; then
+        touch "$ok"
+        log "prefijo listo"
+    else
+        log "no se pudo dejar el prefijo completo"
+        echo "aurora-wine: no se pudo preparar el prefijo de Wine; detalles en $AURORA_WINE_LOG" >&2
+        exit 1
+    fi
+fi
+# "-3": estilo visual aurora-*.msstyles e Inter suavizada a 120 ppp (los
+# prefijos anteriores se vuelven a importar).
+if [ "$(cat "$WINEPREFIX/.aurora-theme" 2>/dev/null)" != "$mode-3" ] && [ -f "$SHARE/aurora-$mode.reg" ]; then
+    # reg.exe (de consola) y no regedit: regedit es una app grafica y arranca
+    # su propio explorer.exe, que luego le quita el escritorio al de
+    # aurora-desktop.exe (EXPLORER-SALIO) y se cierra al acabar regedit.
+    wine reg import "$SHARE/aurora-$mode.reg" >>"$AURORA_WINE_LOG" 2>&1 && echo "$mode-3" > "$WINEPREFIX/.aurora-theme"
+fi
+# Wine cambia el nombre de sus procesos con prctl: explorer.exe sale en comm.
+hay_explorer() {
+    grep -qai 'explorer\.exe' /proc/[0-9]*/cmdline 2>/dev/null ||
+        cat /proc/[0-9]*/comm 2>/dev/null | grep -qi '^explorer'
+}
+rm -rf "$lock"; trap - EXIT INT TERM
+[ "$1" = "--setup" ] && exit 0
+[ $# -eq 0 ] && set -- winecfg
+# Escritorio de Wine (explorer.exe). La primera app lo arranca y solo le da un
+# momento para cargar el driver grafico; si aun no esta, la app falla con "The
+# explorer process failed to start" y no sale ninguna ventana (el icono del
+# Dock salta y nada mas). aurora-desktop.exe lo arranca, espera a que este
+# listo de verdad y lo mantiene vivo mientras arranca la app.
+# Si otro explorer (de wineboot, de una app que ya se cerro) todavia esta
+# arrancando o cerrandose, el nuestro sale enseguida (EXPLORER-SALIO): se
+# espera a que ese desaparezca y se vuelve a intentar.
+escritorio() {
+    listo=$(mktemp /tmp/aurora-desktop.XXXXXX)
+    wine "$SHARE/aurora-desktop.exe" >"$listo" 2>>"$AURORA_WINE_LOG" &
+    dpid=$!
+    t0=$(date +%s)
+    while [ $(( $(date +%s) - t0 )) -lt 310 ] && kill -0 $dpid 2>/dev/null && [ ! -s "$listo" ]; do
+        sleep 0.3
+    done
+    res=$(head -n 1 "$listo" 2>/dev/null)
+    log "escritorio: ${res:-sin respuesta} ($(( $(date +%s) - t0 )) s)"
+    rm -f "$listo"
+}
+if [ -f "$SHARE/aurora-desktop.exe" ] && ! hay_explorer; then
+    for intento in 1 2 3; do
+        escritorio
+        [ "$res" = EXPLORER-SALIO ] || break
+        t1=$(date +%s)
+        while hay_explorer && [ $(( $(date +%s) - t1 )) -lt 60 ]; do sleep 0.5; done
+        hay_explorer && { log "escritorio: hay otro explorer.exe vivo; sigo con el"; break; }
+        # Sin explorer vivo y aun asi el nuestro sale: el escritorio de esta
+        # sesion de Wine se quedo roto (sin explorer no hay ventanas). Se
+        # cierra la sesion y se empieza de cero.
+        log "escritorio: sesion de Wine sin escritorio ($(cat /proc/[0-9]*/comm 2>/dev/null | grep -i 'exe\|wine' | tr '\n' ' ')); wineserver -k"
+        wineserver -k 2>/dev/null
+        timeout 20 wineserver -w 2>/dev/null
+    done
+fi
+# Lanzado desde el Dock (sin terminal): la salida de Wine al registro, que si
+# no se pierde y no hay forma de saber por que no sale la ventana.
+log "lanzo: wine $*"
+# AURORA_WINE_APP_DEBUG: canales de depuracion solo para la app (no para el
+# escritorio ni wineboot).
+[ -n "$AURORA_WINE_APP_DEBUG" ] && export WINEDEBUG="$AURORA_WINE_APP_DEBUG"
+if [ ! -t 2 ] && [ "$AURORA_WINE_LOG" != /dev/null ]; then exec >>"$AURORA_WINE_LOG" 2>&1; fi
+case "$1" in
+    *.msi|*.MSI) exec wine msiexec /i "$@" ;;
+    *.lnk|*.LNK|*.bat|*.BAT|*.cmd|*.CMD) exec wine start /unix "$@" ;;
+esac
+exec wine "$@"

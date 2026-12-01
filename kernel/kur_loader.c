@@ -684,6 +684,22 @@ static int kur_load_internal(const void *data, size_t size, int slot,
     }
   }
 
+  // -- 7b. __this_module (referencias de try_module_get) -----------------
+  {
+    const Elf64_Sym *ts = sym_find(&e, KUR_SYM_THIS_MODULE);
+    if (ts && ts->st_shndx != SHN_UNDEF && ts->st_shndx < e.shnum &&
+        sec_off[ts->st_shndx] != KUR_NOT_LOADED &&
+        ts->st_size >= sizeof(struct kur_module_ref)) {
+      struct kur_module_ref *r =
+          (struct kur_module_ref *)(base + sec_off[ts->st_shndx] + ts->st_value);
+      r->refcnt = 0;
+      r->magic = KUR_REF_MAGIC;
+      for (int k = 0; k < KUR_MAX_NAME - 1 && mf->name[k]; k++)
+        r->name[k] = mf->name[k];
+      out->ref = r;
+    }
+  }
+
   // -- 8. Constructores y kur_init ----------------------------------------
   run_array_sections(&e, sec_off, base, SHT_PREINIT_ARRAY);
   run_array_sections(&e, sec_off, base, SHT_INIT_ARRAY);
@@ -928,6 +944,11 @@ int kur_loader_load_buffer(const void *data, size_t size,
   return 0;
 }
 
+// Aviso tras kur_exit de un modulo, con su codigo y sus simbolos aun
+// presentes (LinuxKPI lo usa con lkpi.slab_track=1 para listar lo que el
+// modulo dejo asignado).
+void (*kur_unload_hook)(const char *name, uint64_t base, uint64_t size);
+
 int kur_loader_unload(struct kur_module *mod) {
   if (!mod || !mod->in_use) return -EINVAL;
   if (__atomic_exchange_n(&g_load_in_progress, 1, __ATOMIC_ACQ_REL)) {
@@ -939,6 +960,17 @@ int kur_loader_unload(struct kur_module *mod) {
              mod->name, mod->n_dependents);
     __atomic_store_n(&g_load_in_progress, 0, __ATOMIC_RELEASE);
     return -EBUSY;
+  }
+
+  if (mod->ref) {
+    int32_t zero = 0;
+    if (!__atomic_compare_exchange_n(&mod->ref->refcnt, &zero, KUR_REF_GOING,
+                                     0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      LOG_WARN("[KUR] '%s' en uso (%d referencias: ficheros abiertos, dma-buf...)",
+               mod->name, zero);
+      __atomic_store_n(&g_load_in_progress, 0, __ATOMIC_RELEASE);
+      return -EBUSY;
+    }
   }
 
   LOG_INFO("[KUR] descargando '%s' (slot %d)", mod->name, mod->index);
@@ -958,6 +990,9 @@ int kur_loader_unload(struct kur_module *mod) {
     }
   }
 
+  if (kur_unload_hook)
+    kur_unload_hook(mod->name, mod->base_va, mod->base_size);
+
   // Eliminar dynsym entries de este módulo.
   int removed = dynsym_remove_owner(mod->index);
   fsyms_free(mod->index);
@@ -975,6 +1010,13 @@ int kur_loader_unload(struct kur_module *mod) {
     }
   }
 
+  // __this_module vive en las páginas del módulo: que nadie (p. ej.
+  // /proc/modules en otra CPU) lo lea después de liberarlas.
+  {
+    unsigned long fl = spin_lock_irqsave(&g_kur_lock);
+    mod->ref = NULL;
+    spin_unlock_irqrestore(&g_kur_lock, fl);
+  }
   uint64_t npages = (mod->base_size + PAGE_SIZE - 1) / PAGE_SIZE;
   vmm_free_pages(mod->base_va, npages);
   LOG_INFO("[KUR] '%s' descargado (%d exports removidos)", mod->name, removed);
@@ -1115,6 +1157,17 @@ int kur_loader_count(void) {
   for (int i = 0; i < KUR_MAX_MODULES; i++)
     if (g_modules[i].in_use) n++;
   return n;
+}
+
+int32_t kur_loader_refcnt(int index) {
+  if (index < 0 || index >= KUR_MAX_MODULES)
+    return 0;
+  int32_t r = 0;
+  unsigned long fl = spin_lock_irqsave(&g_kur_lock);
+  if (g_modules[index].in_use && g_modules[index].ref)
+    r = __atomic_load_n(&g_modules[index].ref->refcnt, __ATOMIC_RELAXED);
+  spin_unlock_irqrestore(&g_kur_lock, fl);
+  return r;
 }
 
 struct kur_module *kur_loader_get(int index) {

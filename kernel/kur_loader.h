@@ -24,6 +24,13 @@ struct kur_module {
   // `n_imports_from[b]`: cuántos símbolos de g_modules[b] usa este módulo.
   // En unload se resta de g_modules[b].n_dependents.
   uint32_t n_imports_from[KUR_MAX_MODULES];
+
+  // `__this_module` del propio módulo (NULL si no lo define): referencias
+  // de try_module_get(); unload devuelve -EBUSY mientras haya alguna.
+  struct kur_module_ref *ref;
+
+  // Cargado al arrancar por lkpi_boot (lkpi.load o autodeteccion).
+  int boot;
 };
 
 void kur_loader_init(void);
@@ -35,6 +42,9 @@ int kur_loader_unload(struct kur_module *mod);
 
 int kur_loader_count(void);
 struct kur_module *kur_loader_get(int index);
+// Referencias de try_module_get() del slot (0 si no hay módulo; < 0 si se
+// está descargando). Seguro frente a una descarga en otra CPU.
+int32_t kur_loader_refcnt(int index);
 struct kur_module *kur_loader_find_by_name(const char *name);
 
 // Introspección de la tabla dinámica de símbolos (para /proc y tests).

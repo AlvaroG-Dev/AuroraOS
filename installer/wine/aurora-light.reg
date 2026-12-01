@@ -1,0 +1,68 @@
+Windows Registry Editor Version 5.00
+
+; Aspecto de Aurora para Wine (installer/wine). Lo aplica aurora-wine.
+
+[HKEY_CURRENT_USER\Control Panel\Colors]
+"ActiveBorder"="230 235 233"
+"ActiveTitle"="230 235 233"
+"AppWorkSpace"="221 228 225"
+"Background"="244 247 245"
+"ButtonAlternateFace"="233 238 236"
+"ButtonDkShadow"="160 166 163"
+"ButtonFace"="244 247 245"
+"ButtonHilight"="255 255 255"
+"ButtonLight"="233 238 236"
+"ButtonShadow"="205 210 208"
+"ButtonText"="20 33 27"
+"GradientActiveTitle"="230 235 233"
+"GradientInactiveTitle"="244 247 245"
+"GrayText"="140 148 144"
+"Hilight"="62 232 155"
+"HilightText"="4 38 26"
+"HotTrackingColor"="28 138 92"
+"InactiveBorder"="244 247 245"
+"InactiveTitle"="244 247 245"
+"InactiveTitleText"="115 120 118"
+"InfoText"="255 255 255"
+"InfoWindow"="46 46 46"
+"Menu"="255 255 255"
+"MenuBar"="244 247 245"
+"MenuHilight"="62 232 155"
+"MenuText"="20 33 27"
+"Scrollbar"="233 238 236"
+"TitleText"="20 33 27"
+"Window"="255 255 255"
+"WindowFrame"="205 210 208"
+"WindowText"="20 33 27"
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize]
+"AppsUseLightTheme"=dword:00000001
+"SystemUsesLightTheme"=dword:00000001
+
+; Estilo visual de Aurora (tools/gen-wine-aurora-theme.py): controles con la
+; paleta de Aurora y el verde aurora en vez del azul de Wine.
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\ThemeManager]
+"ThemeActive"="1"
+"DllName"="Z:\\usr\\share\\aurora\\wine\\aurora-light.msstyles"
+"ColorName"="Aurora"
+"SizeName"="NormalSize"
+
+; Letra de Aurora: Inter suavizada (sin esto Wine pinta la letra sin
+; antialiasing, pixelada) y a 120 ppp, el tamano de la interfaz de Aurora.
+[HKEY_CURRENT_USER\Control Panel\Desktop]
+"FontSmoothing"="2"
+"FontSmoothingType"=dword:00000001
+"FontSmoothingGamma"=dword:00000578
+"FontSmoothingOrientation"=dword:00000001
+"LogPixels"=dword:00000078
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts]
+"LogPixels"=dword:00000078
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]
+"MS Shell Dlg"="Inter"
+"MS Shell Dlg 2"="Inter"
+"Tahoma"="Inter"
+"Segoe UI"="Inter"
+"Microsoft Sans Serif"="Inter"
+"MS Sans Serif"="Inter"

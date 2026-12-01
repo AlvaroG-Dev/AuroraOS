@@ -22,6 +22,7 @@
 #include "process.h"
 #include "pty.h"
 #include "sched.h"
+#include "smp_boot.h"
 #include "string.h"
 #include "swap.h"
 #include "sysctl.h"
@@ -264,9 +265,97 @@ static char *gen_uptime(size_t *out_len) {
   return buf;
 }
 
+// /proc/aurora-prof: syscalls con mas tiempo acumulado y fallos de pagina
+// por tipo de VMA, en microsegundos. Escribir no hace falta: se compara
+// leyendo antes y despues.
+extern uint64_t g_prof_sys_cyc[512], g_prof_sys_cnt[512];
+extern uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
+static char *gen_aurora_prof(size_t *out_len) {
+  size_t cap = 32768, o = 0;
+  char *buf = (char *)kmalloc(cap);
+  if (!buf)
+    return NULL;
+  uint64_t f = klog_get_tsc_freq();
+  if (!f)
+    f = 1;
+  o = kappend(buf, o, cap, "syscall llamadas us\n");
+  for (int i = 0; i < 512 && o < cap - 80; i++) {
+    if (!g_prof_sys_cnt[i])
+      continue;
+    o += kfmt_u64(buf + o, cap - o, (uint64_t)i);
+    o = kappend(buf, o, cap, " ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_sys_cnt[i]);
+    o = kappend(buf, o, cap, " ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_sys_cyc[i] / (f / 1000000 ? f / 1000000 : 1));
+    o = kappend(buf, o, cap, "\n");
+  }
+  {
+    extern uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle,
+        g_prof_ticks_kthread;
+    o = kappend(buf, o, cap, "ticks_usuario 1 ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_ticks_user);
+    o = kappend(buf, o, cap, "\nticks_syscall 1 ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_ticks_sys);
+    o = kappend(buf, o, cap, "\nticks_kthread 1 ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_ticks_kthread);
+    o = kappend(buf, o, cap, "\nticks_idle 1 ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_ticks_idle);
+    o = kappend(buf, o, cap, "\n");
+    // Ticks de CPU dentro de cada syscall (muestreo del temporizador): el
+    // tiempo que de verdad gasta el kernel, sin contar las esperas.
+    extern uint64_t g_prof_sys_ticks[512];
+    for (int i = 0; i < 512 && o < cap - 80; i++) {
+      if (!g_prof_sys_ticks[i])
+        continue;
+      o = kappend(buf, o, cap, "t");
+      o += kfmt_u64(buf + o, cap - o, (uint64_t)i);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_sys_ticks[i]);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_sys_ticks[i]);
+      o = kappend(buf, o, cap, "\n");
+    }
+  }
+  {
+    extern uint64_t g_prof_ep_cyc, g_prof_ep_cnt;
+    o = kappend(buf, o, cap, "epoll_eval ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_ep_cnt);
+    o = kappend(buf, o, cap, " ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_ep_cyc / (f / 1000000 ? f / 1000000 : 1));
+    o = kappend(buf, o, cap, "\n");
+    extern uint64_t g_prof_lk_cyc[9], g_prof_lk_cnt[9];
+    for (int i = 0; i < 9; i++) {
+      if (!g_prof_lk_cnt[i])
+        continue;
+      o = kappend(buf, o, cap, "lk");
+      o += kfmt_u64(buf + o, cap - o, (uint64_t)i);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_lk_cnt[i]);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_lk_cyc[i] / (f / 1000000 ? f / 1000000 : 1));
+      o = kappend(buf, o, cap, "\n");
+    }
+  }
+  o = kappend(buf, o, cap, "pf_tipo fallos us\n");
+  for (int i = 0; i < 8 && o < cap - 80; i++) {
+    if (!g_prof_pf_cnt[i])
+      continue;
+    o = kappend(buf, o, cap, "pf");
+    o += kfmt_u64(buf + o, cap - o, (uint64_t)i);
+    o = kappend(buf, o, cap, " ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_pf_cnt[i]);
+    o = kappend(buf, o, cap, " ");
+    o += kfmt_u64(buf + o, cap - o, g_prof_pf_cyc[i] / (f / 1000000 ? f / 1000000 : 1));
+    o = kappend(buf, o, cap, "\n");
+  }
+  buf[o] = '\0';
+  *out_len = o;
+  return buf;
+}
+
 static char *gen_version(size_t *out_len) {
   static const char v[] = "Aurora OS version 0.1.0 (x86_64) "
-                          "(built with aurora-gcc, musl userland)\n";
+                          "(built with aurora-gcc, glibc userland)\n";
   size_t n = sizeof(v) - 1;
   char *buf = (char *)kmalloc(n + 1);
   if (!buf)
@@ -274,6 +363,96 @@ static char *gen_version(size_t *out_len) {
   memcpy(buf, v, n);
   buf[n] = '\0';
   *out_len = n;
+  return buf;
+}
+
+// /proc/cpuinfo: un bloque por CPU en línea, con el formato de Linux (lo leen
+// lscpu, htop, neofetch, Python os.cpu_count() en algunos casos, Configuración).
+static char *gen_cpuinfo(size_t *out_len) {
+  uint32_t a, b, c, d;
+  char vendor[13];
+  cpuid(0, 0, &a, &b, &c, &d);
+  uint32_t max_leaf = a;
+  memcpy(vendor, &b, 4);
+  memcpy(vendor + 4, &d, 4);
+  memcpy(vendor + 8, &c, 4);
+  vendor[12] = 0;
+  uint32_t f1a = 0, f1b = 0, f1c = 0, f1d = 0, f7b = 0;
+  if (max_leaf >= 1)
+    cpuid(1, 0, &f1a, &f1b, &f1c, &f1d);
+  if (max_leaf >= 7)
+    cpuid(7, 0, &a, &f7b, &c, &d);
+  uint32_t family = (f1a >> 8) & 0xF, model = (f1a >> 4) & 0xF;
+  if (family == 0xF)
+    family += (f1a >> 20) & 0xFF;
+  if (family == 0x6 || family >= 0xF)
+    model |= ((f1a >> 16) & 0xF) << 4;
+  char brand[49] = "CPU x86_64";
+  cpuid(0x80000000u, 0, &a, &b, &c, &d);
+  if (a >= 0x80000004u) {
+    uint32_t r[12];
+    for (uint32_t i = 0; i < 3; i++)
+      cpuid(0x80000002u + i, 0, &r[i * 4], &r[i * 4 + 1], &r[i * 4 + 2],
+            &r[i * 4 + 3]);
+    memcpy(brand, r, 48);
+    brand[48] = 0;
+  }
+  const char *bp = brand;
+  while (*bp == ' ')
+    bp++;
+  uint64_t mhz = klog_get_tsc_freq() / 1000000ull;
+
+  // Banderas más consultadas (no la lista completa de Linux).
+  static const struct {
+    uint8_t reg, bit;
+    const char *name;
+  } fl[] = {{0, 0, "fpu"},     {0, 4, "tsc"},      {0, 5, "msr"},
+            {0, 6, "pae"},     {0, 8, "cx8"},      {0, 9, "apic"},
+            {0, 15, "cmov"},   {0, 19, "clflush"}, {0, 23, "mmx"},
+            {0, 24, "fxsr"},   {0, 25, "sse"},     {0, 26, "sse2"},
+            {0, 28, "ht"},     {1, 0, "pni"},      {1, 1, "pclmulqdq"},
+            {1, 9, "ssse3"},   {1, 12, "fma"},     {1, 13, "cx16"},
+            {1, 19, "sse4_1"}, {1, 20, "sse4_2"},  {1, 22, "movbe"},
+            {1, 23, "popcnt"}, {1, 25, "aes"},     {1, 26, "xsave"},
+            {1, 28, "avx"},    {1, 29, "f16c"},    {1, 30, "rdrand"},
+            {1, 31, "hypervisor"}, {2, 3, "bmi1"}, {2, 5, "avx2"},
+            {2, 8, "bmi2"},    {2, 9, "erms"},     {2, 16, "avx512f"},
+            {2, 18, "rdseed"}, {2, 19, "adx"},     {2, 29, "sha_ni"}};
+  char flags[400];
+  size_t fo = 0;
+  flags[0] = 0;
+  for (unsigned i = 0; i < sizeof(fl) / sizeof(fl[0]); i++) {
+    uint32_t reg = fl[i].reg == 0 ? f1d : fl[i].reg == 1 ? f1c : f7b;
+    if (reg & (1u << fl[i].bit))
+      fo += (size_t)snprintf(flags + fo, sizeof(flags) - fo, "%s%s",
+                             fo ? " " : "", fl[i].name);
+    if (fo >= sizeof(flags) - 1)
+      break;
+  }
+
+  int ncpu = smp_online_cpus();
+  if (ncpu < 1)
+    ncpu = 1;
+  size_t cap = (size_t)ncpu * 900 + 64;
+  char *buf = (char *)kmalloc(cap);
+  if (!buf)
+    return NULL;
+  size_t o = 0;
+  for (int i = 0; i < ncpu && o < cap; i++)
+    o += (size_t)snprintf(
+        buf + o, cap - o,
+        "processor\t: %d\nvendor_id\t: %s\ncpu family\t: %u\nmodel\t\t: %u\n"
+        "model name\t: %s\nstepping\t: %u\ncpu MHz\t\t: %lu.000\n"
+        "physical id\t: 0\nsiblings\t: %d\ncore id\t\t: %d\ncpu cores\t: %d\n"
+        "apicid\t\t: %d\nfpu\t\t: yes\nwp\t\t: yes\nflags\t\t: %s\n"
+        "bogomips\t: %lu.00\nclflush size\t: 64\ncache_alignment\t: 64\n"
+        "address sizes\t: 48 bits physical, 48 bits virtual\n\n",
+        i, vendor, family, model, bp, f1a & 0xF, (unsigned long)mhz, ncpu, i,
+        ncpu, i, flags, (unsigned long)(mhz * 2));
+  if (o >= cap)
+    o = cap - 1;
+  buf[o] = 0;
+  *out_len = o;
   return buf;
 }
 
@@ -532,11 +711,12 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
 
   // ---- 2. comm ----
   buf[o++] = '(';
-  size_t nl = strlen(p->name);
+  const char *cm = p->comm[0] ? p->comm : p->name; // prctl(PR_SET_NAME)
+  size_t nl = strlen(cm);
   if (nl > 15)
     nl = 15;
   for (size_t i = 0; i < nl && o + 2 < cap; i++)
-    buf[o++] = p->name[i];
+    buf[o++] = cm[i];
   buf[o++] = ')';
   o = kappend(buf, o, cap, " ");
 
@@ -971,7 +1151,7 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
 
   // ===== Name / Umask =====
   o = kappend(buf, o, cap, "Name:\t");
-  o = kappend(buf, o, cap, p->name);
+  o = kappend(buf, o, cap, p->comm[0] ? p->comm : p->name);
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "Umask:\t");
@@ -1194,12 +1374,13 @@ static int gen_pid_comm_cb(process_t *p, void *arg) {
   if (p->pid != c->target_pid)
     return 0;
 
-  size_t n = strlen(p->name);
+  const char *nm = p->comm[0] ? p->comm : p->name; // prctl(PR_SET_NAME)
+  size_t n = strlen(nm);
   if (n > 15)
     n = 15;
   if (n + 1 > c->cap)
     n = c->cap - 1;
-  memcpy(c->buf, p->name, n);
+  memcpy(c->buf, nm, n);
   c->buf[n] = '\n';
   c->len = n + 1;
   c->found = 1;
@@ -1436,7 +1617,7 @@ static int gen_pid_maps_cb(process_t *p, void *arg) {
     buf[o++] = 'r';
     buf[o++] = (v->flags & PTE_WRITABLE) ? 'w' : '-';
     buf[o++] = (v->flags & PTE_NX) ? '-' : 'x';
-    buf[o++] = (v->type == VMA_SHARED || v->type == VMA_DEV) ? 's' : 'p';
+    buf[o++] = ((v->type == VMA_SHARED && !(v->pad & VMA_F_PRIVRO)) || v->type == VMA_DEV) ? 's' : 'p';
     buf[o++] = ' ';
 
     // offset dentro del fichero
@@ -1520,7 +1701,7 @@ static int gen_pid_smaps_cb(process_t *p, void *arg) {
     buf[o++] = 'r';
     buf[o++] = (v->flags & PTE_WRITABLE) ? 'w' : '-';
     buf[o++] = (v->flags & PTE_NX) ? '-' : 'x';
-    buf[o++] = (v->type == VMA_SHARED || v->type == VMA_DEV) ? 's' : 'p';
+    buf[o++] = ((v->type == VMA_SHARED && !(v->pad & VMA_F_PRIVRO)) || v->type == VMA_DEV) ? 's' : 'p';
     buf[o++] = ' ';
 
     uint64_t off = (v->type == VMA_FILE || v->type == VMA_DEV) ? v->file_offset : 0;
@@ -2183,10 +2364,10 @@ static char *gen_mounts(size_t *out_len) {
 // readdir: /proc raíz, /proc/bus/*, /proc/<pid>/ y /proc/<pid>/fd/.
 // ===========================================================================
 static const char *procfs_root_entries[] = {
-    "uptime", "version", "meminfo",     "stat",       "self",
+    "uptime", "version", "cpuinfo", "meminfo",     "stat",       "self",
     "mounts", "loadavg", "bus",         "partitions", "swaps",
     "sys",    "vmstat",  "filesystems", "net", // ← AÑADIR
-    "modules", "cmdline", "last_kmsg",
+    "modules", "cmdline", "last_kmsg", "aurora-prof",
 };
 #define PROCFS_N_ROOT_ENTRIES                                                  \
   (sizeof(procfs_root_entries) / sizeof(procfs_root_entries[0]))
@@ -2958,6 +3139,11 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     char *b = gen_uptime(&len);
     return make_file_node("uptime", b, len);
   }
+  if (strcmp(name, "cpuinfo") == 0) {
+    size_t len = 0;
+    char *b = gen_cpuinfo(&len);
+    return make_file_node("cpuinfo", b, len);
+  }
   if (strcmp(name, "version") == 0) {
     size_t len = 0;
     char *b = gen_version(&len);
@@ -2992,6 +3178,11 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     size_t len = 0;
     char *b = gen_mounts(&len);
     return make_file_node("mounts", b, len);
+  }
+  if (strcmp(name, "aurora-prof") == 0) {
+    size_t len = 0;
+    char *b = gen_aurora_prof(&len);
+    return make_file_node("aurora-prof", b, len);
   }
   if (strcmp(name, "loadavg") == 0) {
     size_t len = 0;

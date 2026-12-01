@@ -17,6 +17,8 @@
 #include "klog.h"
 #include "paging.h"
 #include "string.h"
+#include "sched.h"
+#include "cmdline.h"
 
 // ===========================================================================
 // Opcodes AML — referencias: ACPI 6.4 §20.2
@@ -174,8 +176,55 @@ static aml_node_t *alloc_node(void) {
   return n;
 }
 
+// Arena de evaluación (aml_scratch_begin/end): los temporales de una
+// evaluación periódica no se acumulan en el heap.
+#define AML_ARENA_SIZE (256 * 1024)
+static uint8_t *g_arena;
+static size_t g_arena_used;
+static int g_arena_on;
+static task_t *g_arena_owner; // solo el hilo que abrió el arena lo usa
+static volatile int g_arena_busy;
+
+static void *aml_alloc(size_t n) {
+  n = (n + 15) & ~(size_t)15;
+  if (g_arena_on && g_arena && g_arena_owner == sched_current() &&
+      g_arena_used + n <= AML_ARENA_SIZE) {
+    void *p = g_arena + g_arena_used;
+    g_arena_used += n;
+    return p;
+  }
+  return kmalloc(n);
+}
+
+static int in_arena(const void *p) {
+  return g_arena && (const uint8_t *)p >= g_arena &&
+         (const uint8_t *)p < g_arena + AML_ARENA_SIZE;
+}
+
+static void aml_free(void *p) {
+  if (p && !in_arena(p))
+    kfree(p);
+}
+
+void aml_scratch_begin(void) {
+  while (__sync_lock_test_and_set(&g_arena_busy, 1))
+    sched_yield();
+  if (!g_arena)
+    g_arena = (uint8_t *)kmalloc(AML_ARENA_SIZE);
+  g_arena_used = 0;
+  g_arena_owner = sched_current();
+  g_arena_on = g_arena != NULL;
+}
+
+void aml_scratch_end(void) {
+  g_arena_on = 0;
+  g_arena_used = 0;
+  g_arena_owner = NULL;
+  __sync_lock_release(&g_arena_busy);
+}
+
 static aml_object_t *alloc_obj(aml_type_t type) {
-  aml_object_t *o = (aml_object_t *)kmalloc(sizeof(aml_object_t));
+  aml_object_t *o = (aml_object_t *)aml_alloc(sizeof(aml_object_t));
   if (!o)
     return NULL;
   memset(o, 0, sizeof(*o));
@@ -194,9 +243,9 @@ static aml_object_t *make_string(const char *s, uint32_t len) {
   aml_object_t *o = alloc_obj(AML_STRING);
   if (!o)
     return NULL;
-  o->string.data = (char *)kmalloc(len + 1);
+  o->string.data = (char *)aml_alloc(len + 1);
   if (!o->string.data) {
-    kfree(o);
+    aml_free(o);
     return NULL;
   }
   memcpy(o->string.data, s, len);
@@ -209,9 +258,9 @@ static aml_object_t *make_buffer(const uint8_t *data, uint32_t len) {
   aml_object_t *o = alloc_obj(AML_BUFFER);
   if (!o)
     return NULL;
-  o->buffer.data = (uint8_t *)kmalloc(len ? len : 1);
+  o->buffer.data = (uint8_t *)aml_alloc(len ? len : 1);
   if (!o->buffer.data) {
-    kfree(o);
+    aml_free(o);
     return NULL;
   }
   if (len && data)
@@ -229,9 +278,10 @@ static aml_object_t *make_package(uint32_t count) {
     o->package.elems = NULL;
     return o;
   }
-  o->package.elems = (aml_object_t **)kmalloc(sizeof(aml_object_t *) * count);
+  o->package.elems =
+      (aml_object_t **)aml_alloc(sizeof(aml_object_t *) * count);
   if (!o->package.elems) {
-    kfree(o);
+    aml_free(o);
     return NULL;
   }
   memset(o->package.elems, 0, sizeof(aml_object_t *) * count);
@@ -531,7 +581,8 @@ typedef struct {
 
 static aml_object_t *parse_term_arg(parse_ctx_t *c);
 static void parse_term_list(parse_ctx_t *c, size_t end_pos);
-static void parse_field_list(parse_ctx_t *c, size_t end_pos);
+static void parse_field_list(parse_ctx_t *c, size_t end_pos,
+                             aml_node_t *region, uint8_t flags);
 
 // ===========================================================================
 // Parseo de elementos sueltos (data objects)
@@ -752,13 +803,20 @@ static aml_object_t *parse_term_arg(parse_ctx_t *c) {
 //   AccessField   := 0x01 AccessType AccessAttrib
 //   ConnectField  := 0x02 NameString | 0x02 BufferData
 //   ExtendedAccess:= 0x03 AccessType ExtendedAccessAttrib AccessLength
-static void parse_field_list(parse_ctx_t *c, size_t end_pos) {
+// Con `region` (Field normal) cada NamedField crea un nodo AML_FIELD con su
+// desplazamiento en bits; sin región (IndexField/BankField) solo se salta.
+static void parse_field_list(parse_ctx_t *c, size_t end_pos,
+                             aml_node_t *region, uint8_t flags) {
+  uint32_t bit = 0;
+  uint8_t access = flags & 0x0F;
   while (c->pos < end_pos && c->pos < c->len) {
     uint8_t b = c->data[c->pos];
     if (b == 0x00) {
       c->pos++;
-      decode_pkglength(c->data, c->len, &c->pos);
+      bit += decode_pkglength(c->data, c->len, &c->pos);
     } else if (b == 0x01) {
+      if (c->pos + 1 < c->len)
+        access = c->data[c->pos + 1] & 0x0F;
       c->pos += 3; // AccessType + AccessAttrib
     } else if (b == 0x02) {
       c->pos++;
@@ -775,8 +833,27 @@ static void parse_field_list(parse_ctx_t *c, size_t end_pos) {
       // NamedField: NameSeg + PkgLength
       if (c->pos + 4 > c->len)
         return;
+      char nm[5];
+      memcpy(nm, c->data + c->pos, 4);
+      nm[4] = 0;
       c->pos += 4;
-      decode_pkglength(c->data, c->len, &c->pos);
+      uint32_t bits = decode_pkglength(c->data, c->len, &c->pos);
+      if (region) {
+        char resolved[512];
+        resolve_name(c->scope, nm, resolved, sizeof(resolved));
+        aml_node_t *n = ensure_path(resolved);
+        if (n) {
+          aml_object_t *o = alloc_obj(AML_FIELD);
+          if (o) {
+            o->field.region = region;
+            o->field.bit_off = bit;
+            o->field.bit_len = bits;
+            o->field.access = access;
+            n->value = o;
+          }
+        }
+      }
+      bit += bits;
     }
   }
   if (c->pos > end_pos)
@@ -1221,7 +1298,8 @@ static void parse_term_list(parse_ctx_t *c, size_t end_pos) {
           if (o) {
             o->opregion.base = off ? aml_to_integer(off) : 0;
             o->opregion.len = len ? (uint32_t)aml_to_integer(len) : 0;
-            o->opregion.buf = (space == 0) ? (uint8_t *)o->opregion.base : NULL;
+            o->opregion.buf = NULL; // SystemMemory: se mapea al usarla
+            o->opregion.space = space;
             n->value = o;
           }
         }
@@ -1234,9 +1312,12 @@ static void parse_term_list(parse_ctx_t *c, size_t end_pos) {
         size_t obj_end = pkg_start + pkglen;
         char rname[256];
         read_namestring(c->data, c->len, &c->pos, rname, sizeof(rname));
+        uint8_t fflags = 0;
         if (c->pos < obj_end)
-          c->pos++; // FieldFlags
-        parse_field_list(c, obj_end);
+          fflags = c->data[c->pos++]; // FieldFlags
+        char rres[512];
+        resolve_name(c->scope, rname, rres, sizeof(rres));
+        parse_field_list(c, obj_end, ensure_path(rres), fflags);
         c->pos = obj_end;
         break;
       }
@@ -1255,7 +1336,7 @@ static void parse_term_list(parse_ctx_t *c, size_t end_pos) {
         }
         if (c->pos < obj_end)
           c->pos++; // FieldFlags
-        parse_field_list(c, obj_end);
+        parse_field_list(c, obj_end, NULL, 0);
         c->pos = obj_end;
         break;
       }
@@ -1423,6 +1504,423 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
 static aml_object_t *eval_method(aml_object_t *m, aml_object_t **args,
                                  int nargs, int depth);
 
+// ===========================================================================
+// Acceso a OperationRegions (campos): memoria, E/S y controlador embebido
+// ===========================================================================
+static volatile int g_ec_busy;
+static int g_ec_state = -1; // -1 sin mirar, 0 no hay EC, 1 listo
+static uint16_t g_ec_data = 0x62, g_ec_cmd = 0x66;
+
+void aml_ec_lock(void) {
+  while (__sync_lock_test_and_set(&g_ec_busy, 1))
+    sched_yield();
+}
+void aml_ec_unlock(void) { __sync_lock_release(&g_ec_busy); }
+
+static const aml_node_t *find_kind(const aml_node_t *n, const char *prefix,
+                                   int depth);
+static void diag_path(const aml_node_t *n, char *out, size_t cap);
+
+static void ec_setup(void) {
+  if (g_ec_state >= 0)
+    return;
+  g_ec_state = 0;
+  char opt[8];
+  if (cmdline_get("acpi.ec", opt, sizeof(opt)) && !strcmp(opt, "0"))
+    return;
+  aml_ec_info_t info;
+  if (aml_find_ec(&info) != 0 || !info.found)
+    return;
+  g_ec_data = info.data_port;
+  g_ec_cmd = info.cmd_port;
+  g_ec_state = 1;
+  /* Como haría el SO: avisar al firmware de que el espacio del EC ya está
+   * disponible (_REG(3, 1)); muchos DSDT no leen la batería sin esto. */
+  const aml_node_t *ec = find_kind(g_root, "PNP0C09", 0);
+  if (ec) {
+    char path[110];
+    diag_path(ec, path, sizeof(path) - 6);
+    size_t l = strlen(path);
+    memcpy(path + l, "._REG", 6);
+    if (aml_method_exists(path)) {
+      uint64_t a[2] = {3, 1};
+      aml_eval_int_args(path, a, 2);
+    }
+  }
+}
+
+static int ec_wait(uint8_t mask, int want_set) {
+  for (int i = 0; i < 20000; i++) {
+    uint8_t st = inb(g_ec_cmd);
+    if (st == 0xFF)
+      return -1; // bus flotante: no hay EC
+    if (!!(st & mask) == want_set)
+      return 0;
+    inb(0x80); // ~1 us
+  }
+  return -1;
+}
+
+int aml_ec_read(uint8_t addr, uint8_t *val) {
+  ec_setup();
+  if (g_ec_state != 1)
+    return -1;
+  int r = -1;
+  aml_ec_lock();
+  if (!ec_wait(0x02, 0)) {
+    outb(g_ec_cmd, 0x80); // RD_EC
+    if (!ec_wait(0x02, 0)) {
+      outb(g_ec_data, addr);
+      if (!ec_wait(0x01, 1)) {
+        *val = inb(g_ec_data);
+        r = 0;
+      }
+    }
+  }
+  aml_ec_unlock();
+  return r;
+}
+
+int aml_ec_write(uint8_t addr, uint8_t val) {
+  ec_setup();
+  if (g_ec_state != 1)
+    return -1;
+  int r = -1;
+  aml_ec_lock();
+  if (!ec_wait(0x02, 0)) {
+    outb(g_ec_cmd, 0x81); // WR_EC
+    if (!ec_wait(0x02, 0)) {
+      outb(g_ec_data, addr);
+      if (!ec_wait(0x02, 0)) {
+        outb(g_ec_data, val);
+        r = ec_wait(0x02, 0);
+      }
+    }
+  }
+  aml_ec_unlock();
+  return r;
+}
+
+// Lee/escribe `w` bytes (1, 2, 4 u 8) en el desplazamiento `off` de la región.
+static int region_rw(aml_node_t *rn, uint64_t off, int w, uint64_t *val,
+                     int write) {
+  aml_object_t *rg = rn ? rn->value : NULL;
+  if (!rg || rg->type != AML_OPREGION)
+    return -1;
+  if (off + (uint64_t)w > rg->opregion.len)
+    return -1;
+  uint64_t v = write ? *val : 0;
+  switch (rg->opregion.space) {
+  case 0: { // SystemMemory
+    if (!rg->opregion.buf) {
+      uint64_t pb = rg->opregion.base & ~0xFFFULL;
+      uint64_t sz = ((rg->opregion.base + rg->opregion.len + 0xFFF) & ~0xFFFULL) - pb;
+      uint8_t *m = (uint8_t *)mmio_map(pb, sz, PTE_WRITABLE | PTE_NOCACHE | PTE_NX);
+      if (!m)
+        return -1;
+      rg->opregion.buf = m + (rg->opregion.base - pb);
+    }
+    volatile uint8_t *p = rg->opregion.buf + off;
+    if (write) {
+      if (w == 1) *(volatile uint8_t *)p = (uint8_t)v;
+      else if (w == 2) *(volatile uint16_t *)p = (uint16_t)v;
+      else if (w == 4) *(volatile uint32_t *)p = (uint32_t)v;
+      else *(volatile uint64_t *)p = v;
+    } else {
+      if (w == 1) v = *(volatile uint8_t *)p;
+      else if (w == 2) v = *(volatile uint16_t *)p;
+      else if (w == 4) v = *(volatile uint32_t *)p;
+      else v = *(volatile uint64_t *)p;
+    }
+    break;
+  }
+  case 1: { // SystemIO
+    uint16_t port = (uint16_t)(rg->opregion.base + off);
+    if (write) {
+      if (w == 1) outb(port, (uint8_t)v);
+      else if (w == 2) outw(port, (uint16_t)v);
+      else if (w == 4) outl(port, (uint32_t)v);
+      else { outl(port, (uint32_t)v); outl(port + 4, (uint32_t)(v >> 32)); }
+    } else {
+      if (w == 1) v = inb(port);
+      else if (w == 2) v = inw(port);
+      else if (w == 4) v = inl(port);
+      else v = inl(port) | ((uint64_t)inl(port + 4) << 32);
+    }
+    break;
+  }
+  case 3: { // EmbeddedControl: siempre byte a byte
+    for (int i = 0; i < w; i++) {
+      uint8_t addr = (uint8_t)(rg->opregion.base + off + i);
+      if (write) {
+        if (aml_ec_write(addr, (uint8_t)(v >> (8 * i))))
+          return -1;
+      } else {
+        uint8_t b;
+        if (aml_ec_read(addr, &b))
+          return -1;
+        v |= (uint64_t)b << (8 * i);
+      }
+    }
+    break;
+  }
+  default: // PCI_Config, SMBus, CMOS... sin soporte: lee 0
+    break;
+  }
+  if (!write)
+    *val = v;
+  return 0;
+}
+
+static int field_width(const aml_object_t *f) {
+  aml_object_t *rg = f->field.region ? f->field.region->value : NULL;
+  if (rg && rg->type == AML_OPREGION && rg->opregion.space == 3)
+    return 1;
+  switch (f->field.access) {
+  case 2: return 2;
+  case 3: return 4;
+  case 4: return 8;
+  default: return 1;
+  }
+}
+
+#define AML_FIELD_MAX_BYTES 256
+
+// Lee los bytes que cubren el campo, alineados a su anchura de acceso.
+static int field_bytes(aml_object_t *f, uint8_t *out, uint32_t *nbytes) {
+  int w = field_width(f);
+  uint32_t first = f->field.bit_off / 8;
+  uint32_t last = (f->field.bit_off + f->field.bit_len + 7) / 8; // excl.
+  uint32_t a0 = first / w * w;
+  uint32_t a1 = (last + w - 1) / w * w;
+  if (a1 - a0 > AML_FIELD_MAX_BYTES + 16)
+    return -1;
+  uint8_t raw[AML_FIELD_MAX_BYTES + 32];
+  for (uint32_t o = a0; o < a1; o += w) {
+    uint64_t v;
+    if (region_rw(f->field.region, o, w, &v, 0))
+      return -1;
+    for (int i = 0; i < w; i++)
+      raw[o - a0 + i] = (uint8_t)(v >> (8 * i));
+  }
+  // Desplazar al bit 0 del campo.
+  uint32_t sh = f->field.bit_off - a0 * 8;
+  uint32_t nb = (f->field.bit_len + 7) / 8;
+  if (nb > AML_FIELD_MAX_BYTES)
+    nb = AML_FIELD_MAX_BYTES;
+  for (uint32_t i = 0; i < nb; i++) {
+    uint32_t bi = sh + i * 8;
+    uint16_t two = raw[bi / 8] | ((uint16_t)raw[bi / 8 + 1] << 8);
+    out[i] = (uint8_t)(two >> (bi % 8));
+  }
+  if (f->field.bit_len % 8)
+    out[nb - 1] &= (uint8_t)((1u << (f->field.bit_len % 8)) - 1);
+  *nbytes = nb;
+  return 0;
+}
+
+static aml_object_t *field_read(aml_object_t *f) {
+  uint8_t b[AML_FIELD_MAX_BYTES];
+  uint32_t n = 0;
+  if (field_bytes(f, b, &n))
+    return make_integer(0);
+  if (f->field.bit_len <= 64) {
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < n; i++)
+      v |= (uint64_t)b[i] << (8 * i);
+    return make_integer(v);
+  }
+  return make_buffer(b, n);
+}
+
+// Escritura con lectura-modificación-escritura de las unidades que toca.
+static void field_write(aml_object_t *f, aml_object_t *val) {
+  int w = field_width(f);
+  uint8_t src[AML_FIELD_MAX_BYTES];
+  memset(src, 0, sizeof(src));
+  uint32_t nb = (f->field.bit_len + 7) / 8;
+  if (nb > AML_FIELD_MAX_BYTES)
+    nb = AML_FIELD_MAX_BYTES;
+  if (val && val->type == AML_BUFFER) {
+    for (uint32_t i = 0; i < nb && i < val->buffer.len; i++)
+      src[i] = val->buffer.data[i];
+  } else {
+    uint64_t v = aml_to_integer(val);
+    for (uint32_t i = 0; i < nb && i < 8; i++)
+      src[i] = (uint8_t)(v >> (8 * i));
+  }
+  uint32_t first = f->field.bit_off / 8;
+  uint32_t last = (f->field.bit_off + f->field.bit_len + 7) / 8;
+  uint32_t a0 = first / w * w;
+  uint32_t a1 = (last + w - 1) / w * w;
+  for (uint32_t o = a0; o < a1; o += w) {
+    uint64_t cur = 0;
+    // Unidad completamente cubierta: no hace falta leerla.
+    uint64_t ub0 = (uint64_t)o * 8, ub1 = ub0 + 8 * w;
+    int full = ub0 >= f->field.bit_off &&
+               ub1 <= (uint64_t)f->field.bit_off + f->field.bit_len;
+    if (!full && region_rw(f->field.region, o, w, &cur, 0))
+      return;
+    for (uint64_t bit = ub0; bit < ub1; bit++) {
+      if (bit < f->field.bit_off ||
+          bit >= (uint64_t)f->field.bit_off + f->field.bit_len)
+        continue;
+      uint64_t fb = bit - f->field.bit_off;
+      int set = (src[fb / 8] >> (fb % 8)) & 1;
+      uint64_t m = 1ULL << (bit - ub0);
+      cur = set ? (cur | m) : (cur & ~m);
+    }
+    region_rw(f->field.region, o, w, &cur, 1);
+  }
+}
+
+// Copia profunda al heap (para guardar en el namespace desde el arena).
+static aml_object_t *clone_heap(aml_object_t *v, int depth) {
+  if (!v || !in_arena(v) || depth > 8)
+    return v;
+  int was = g_arena_on;
+  g_arena_on = 0;
+  aml_object_t *r = v;
+  switch (v->type) {
+  case AML_INTEGER: r = make_integer(v->integer); break;
+  case AML_STRING: r = make_string(v->string.data, v->string.len); break;
+  case AML_BUFFER: r = make_buffer(v->buffer.data, v->buffer.len); break;
+  case AML_PACKAGE:
+    r = make_package(v->package.count);
+    g_arena_on = was;
+    for (uint32_t i = 0; r && i < v->package.count; i++)
+      r->package.elems[i] = clone_heap(v->package.elems[i], depth + 1);
+    g_arena_on = 0;
+    break;
+  default: break;
+  }
+  g_arena_on = was;
+  return r;
+}
+
+// Valor de un objeto leído como operando (campos → hardware, Index → elemento).
+static aml_object_t *obj_value(aml_object_t *o) {
+  if (!o)
+    return NULL;
+  if (o->type == AML_FIELD)
+    return field_read(o);
+  if (o->type == AML_INDEXREF) {
+    aml_object_t *t = o->idxref.target;
+    if (t && t->type == AML_PACKAGE && o->idxref.index < t->package.count)
+      return obj_value(t->package.elems[o->idxref.index]);
+    if (t && t->type == AML_BUFFER && o->idxref.index < t->buffer.len)
+      return make_integer(t->buffer.data[o->idxref.index]);
+    if (t && t->type == AML_STRING && o->idxref.index < t->string.len)
+      return make_integer((uint8_t)t->string.data[o->idxref.index]);
+    return make_integer(0);
+  }
+  return o;
+}
+
+// Guarda v en el objeto con nombre `n` (campo → hardware).
+static void node_store(aml_node_t *n, aml_object_t *v) {
+  if (!n)
+    return;
+  if (n->value && n->value->type == AML_FIELD) {
+    field_write(n->value, v);
+    return;
+  }
+  n->value = clone_heap(v, 0);
+}
+
+// Guarda v en el elemento al que apunta una referencia de Index().
+static void indexref_store(aml_object_t *r, aml_object_t *v) {
+  if (!r || r->type != AML_INDEXREF)
+    return;
+  aml_object_t *t = r->idxref.target;
+  uint32_t i = r->idxref.index;
+  if (t && t->type == AML_PACKAGE && i < t->package.count)
+    t->package.elems[i] = in_arena(t) ? v : clone_heap(v, 0);
+  else if (t && t->type == AML_BUFFER && i < t->buffer.len)
+    t->buffer.data[i] = (uint8_t)aml_to_integer(v);
+}
+
+// Busca un nombre desde `scope`. Un NameSeg suelto (sin '\\', '^' ni '.')
+// sigue la regla de búsqueda de ACPI: si no está en el scope actual, se
+// prueba en cada ancestro hasta la raíz.
+static aml_node_t *lookup_scoped(aml_node_t *scope, const char *name) {
+  char resolved[512];
+  resolve_name(scope, name, resolved, sizeof(resolved));
+  aml_node_t *n = lookup_path_abs(resolved);
+  if (n || name[0] == '\\' || name[0] == '^' || strlen(name) != 4)
+    return n;
+  for (aml_node_t *a = scope ? scope->parent : NULL; a; a = a->parent) {
+    n = find_child(a, name);
+    if (n)
+      return n;
+  }
+  return NULL;
+}
+
+static int is_name_lead(uint8_t c) {
+  return (c >= 'A' && c <= 'Z') || c == '_' || c == '\\' || c == '^' ||
+         c == 0x2E || c == 0x2F;
+}
+
+// Escribe v en el Target/SuperName que empieza en *pos (y lo consume):
+// NullName (0x00), LocalX, ArgX, nombre, Index(), DerefOf() o Debug.
+static void store_target(eval_ctx_t *e, const uint8_t *code, size_t code_len,
+                         size_t *pos, aml_object_t *v) {
+  if (*pos >= code_len)
+    return;
+  if (!v)
+    v = make_integer(0);
+  uint8_t tk = code[*pos];
+  if (tk == 0x00) {
+    (*pos)++;
+    return;
+  }
+  if (tk >= AML_LOCAL0_OP && tk <= AML_LOCAL7_OP) {
+    (*pos)++;
+    e->locals[tk - AML_LOCAL0_OP] = v;
+    return;
+  }
+  if (tk >= AML_ARG0_OP && tk <= AML_ARG6_OP) {
+    (*pos)++;
+    aml_object_t *cur = e->args[tk - AML_ARG0_OP];
+    if (cur && cur->type == AML_INDEXREF)
+      indexref_store(cur, obj_value(v));
+    else
+      e->args[tk - AML_ARG0_OP] = v;
+    return;
+  }
+  if (tk == AML_EXT_OP_PREFIX && *pos + 1 < code_len &&
+      code[*pos + 1] == AML_EXT_DEBUG) {
+    *pos += 2;
+    return;
+  }
+  if (is_name_lead(tk)) {
+    char nm[256];
+    if (read_namestring(code, code_len, pos, nm, sizeof(nm)) < 0)
+      return;
+    int simple = nm[4] == '\0' && nm[0] != '\\' && nm[0] != '^';
+    if (simple) {
+      for (local_var_t *lv = e->method_locals; lv; lv = lv->next)
+        if (memcmp(lv->name, nm, 4) == 0) {
+          lv->val = v;
+          return;
+        }
+    }
+    aml_node_t *n = lookup_scoped(e->scope, nm);
+    if (n)
+      node_store(n, obj_value(v));
+    else if (simple)
+      local_set(e, nm, v);
+    return;
+  }
+  // Index(...), DerefOf(...) u otra expresión que dé una referencia.
+  aml_object_t *r = eval_term(e, code, code_len, pos);
+  if (r && r->type == AML_INDEXREF)
+    indexref_store(r, obj_value(v));
+  else if (r && r->type == AML_FIELD)
+    field_write(r, obj_value(v));
+}
+
 // Resuelve un NameString dentro del scope actual, consultando primero
 // las locales del método y luego el namespace global.
 static aml_object_t *resolve_and_read(eval_ctx_t *e, const char *name) {
@@ -1437,25 +1935,11 @@ static aml_object_t *resolve_and_read(eval_ctx_t *e, const char *name) {
         return lv;
     }
   }
-  char resolved[512];
-  resolve_name(e->scope, name, resolved, sizeof(resolved));
-  aml_node_t *n = lookup_path_abs(resolved);
+  aml_node_t *n = lookup_scoped(e->scope, name);
   if (!n || !n->value)
     return NULL;
   return n->value;
 }
-
-// Parser de un campo Index (para Store a un buffer local). Usamos una
-// representación simple: una referencia a un buffer + offset.
-typedef struct {
-  aml_object_t *target;
-  uint64_t index;
-} aml_ref_t;
-
-// Dado un término, si es un Index() reciente, devolvemos el objeto
-// "referenciado". Simplificación: si target es buffer, indexamos bytes.
-// Los Store a buffer se manejan aparte en eval_term.
-static aml_object_t *deref(aml_object_t *o) { return o; }
 
 // Evalúa un término. Devuelve:
 //   - aml_object_t*  valor
@@ -1550,51 +2034,28 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
   case AML_STORE_OP: {
     // Orden: TermArg (valor) + SuperName (target)
     aml_object_t *v = eval_term(e, code, code_len, pos);
-    // Leer el target
-    if (*pos >= code_len)
-      break;
-    uint8_t tk = code[*pos];
-    if (tk >= AML_LOCAL0_OP && tk <= AML_LOCAL7_OP) {
-      (*pos)++;
-      e->locals[tk - AML_LOCAL0_OP] = v;
-    } else if (tk >= AML_ARG0_OP && tk <= AML_ARG6_OP) {
-      (*pos)++;
-      e->args[tk - AML_ARG0_OP] = v;
-    } else if ((tk >= 'A' && tk <= 'Z') || tk == '_' || tk == '\\' ||
-               tk == '^') {
-      char nm[256];
-      read_namestring(code, code_len, pos, nm, sizeof(nm));
-      if (nm[4] == '\0' && !(nm[0] == '\\' || nm[0] == '^')) {
-        local_set(e, nm, v);
-      } else {
-        char resolved[512];
-        resolve_name(e->scope, nm, resolved, sizeof(resolved));
-        aml_node_t *n = lookup_path_abs(resolved);
-        if (n)
-          n->value = v;
-      }
-    } else {
-      // Otro tipo (Index, etc.). Consumir y descartar.
-      eval_term(e, code, code_len, pos);
-    }
+    if (v && v->type == AML_FIELD)
+      v = field_read(v);
+    store_target(e, code, code_len, pos, v);
     ret = v;
     break;
   }
 
   case AML_COPY_OBJECT_OP: {
-    aml_object_t *v = eval_term(e, code, code_len, pos);
-    uint8_t tk = code[(*pos)++];
-    if (tk >= AML_LOCAL0_OP && tk <= AML_LOCAL7_OP) {
-      e->locals[tk - AML_LOCAL0_OP] = v;
-    } else if ((tk >= 'A' && tk <= 'Z') || tk == '_') {
-      // Consumido en la rama anterior por namestring.
-      (*pos)--;
-      char nm[256];
-      read_namestring(code, code_len, pos, nm, sizeof(nm));
-      if (nm[4] == '\0')
-        local_set(e, nm, v);
-    }
+    aml_object_t *v = obj_value(eval_term(e, code, code_len, pos));
+    store_target(e, code, code_len, pos, v);
     ret = v;
+    break;
+  }
+
+  case AML_INCREMENT_OP:
+  case AML_DECREMENT_OP: {
+    size_t tpos = *pos;
+    aml_object_t *a = eval_term(e, code, code_len, pos);
+    uint64_t r = aml_to_integer(a) + (op == AML_INCREMENT_OP ? 1 : (uint64_t)-1);
+    ret = make_integer(r);
+    *pos = tpos;
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
@@ -1653,24 +2114,12 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
       r = ~(av | bv);
       break;
     }
-    // Tercer argumento: Target (opcional)
-    if (*pos < code_len) {
-      uint8_t tk = code[*pos];
-      if (tk >= AML_LOCAL0_OP && tk <= AML_LOCAL7_OP) {
-        (*pos)++;
-        e->locals[tk - AML_LOCAL0_OP] = make_integer(r);
-      } else if (tk == AML_DIVIDE_OP || tk == AML_MOD_OP) {
-        // no aplica
-      } else if ((tk >= 'A' && tk <= 'Z') || tk == '_' || tk == '\\' ||
-                 tk == '^') {
-        char nm[256];
-        read_namestring(code, code_len, pos, nm, sizeof(nm));
-        if (nm[4] == '\0' && nm[0] != '\\' && nm[0] != '^') {
-          local_set(e, nm, make_integer(r));
-        }
-      }
-    }
     ret = make_integer(r);
+    if (op == AML_DIVIDE_OP) {
+      // Divide (Dividendo, Divisor, Resto, Cociente)
+      store_target(e, code, code_len, pos, make_integer(bv ? av % bv : 0));
+    }
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
@@ -1678,19 +2127,8 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
     aml_object_t *a = eval_term(e, code, code_len, pos);
     uint64_t av = a ? aml_to_integer(a) : 0;
     uint64_t r = ~av;
-    if (*pos < code_len) {
-      uint8_t tk = code[*pos];
-      if (tk >= AML_LOCAL0_OP && tk <= AML_LOCAL7_OP) {
-        (*pos)++;
-        e->locals[tk - AML_LOCAL0_OP] = make_integer(r);
-      } else if ((tk >= 'A' && tk <= 'Z') || tk == '_') {
-        char nm[256];
-        read_namestring(code, code_len, pos, nm, sizeof(nm));
-        if (nm[4] == '\0')
-          local_set(e, nm, make_integer(r));
-      }
-    }
     ret = make_integer(r);
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
@@ -1736,7 +2174,7 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
   }
 
   case AML_SIZE_OF_OP: {
-    aml_object_t *a = eval_term(e, code, code_len, pos);
+    aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
     uint64_t n = 0;
     if (a) {
       if (a->type == AML_BUFFER)
@@ -1753,26 +2191,42 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
   case AML_TO_INTEGER_OP: {
     aml_object_t *a = eval_term(e, code, code_len, pos);
     ret = make_integer(a ? aml_to_integer(a) : 0);
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
   case AML_TO_BUFFER_OP: {
-    aml_object_t *a = eval_term(e, code, code_len, pos);
-    uint64_t n = a ? aml_to_integer(a) : 0;
-    (void)n;
+    aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
     if (a && a->type == AML_BUFFER)
       ret = a;
+    else if (a && a->type == AML_STRING)
+      ret = make_buffer((const uint8_t *)a->string.data, a->string.len + 1);
     else {
-      uint8_t b = (uint8_t)(a ? aml_to_integer(a) : 0);
-      ret = make_buffer(&b, 1);
+      uint64_t v = a ? aml_to_integer(a) : 0;
+      uint8_t b[8];
+      for (int k = 0; k < 8; k++)
+        b[k] = (uint8_t)(v >> (8 * k));
+      ret = make_buffer(b, 8);
     }
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
   case AML_TO_STRING_OP: {
-    aml_object_t *a = eval_term(e, code, code_len, pos);
-    (void)a;
-    ret = make_string("", 0);
+    // ToString (Buffer, Length, Target)
+    aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
+    uint64_t lim = aml_to_integer(eval_term(e, code, code_len, pos));
+    if (a && a->type == AML_BUFFER) {
+      uint32_t n = 0;
+      while (n < a->buffer.len && a->buffer.data[n] && n < lim)
+        n++;
+      ret = make_string((const char *)a->buffer.data, n);
+    } else if (a && a->type == AML_STRING) {
+      ret = a;
+    } else {
+      ret = make_string("", 0);
+    }
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
@@ -1809,12 +2263,13 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
         buf[n++] = tmp[--t];
     }
     ret = make_string(buf, (uint32_t)n);
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
   case AML_CONCAT_OP: {
-    aml_object_t *a = eval_term(e, code, code_len, pos);
-    aml_object_t *b = eval_term(e, code, code_len, pos);
+    aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
+    aml_object_t *b = obj_value(eval_term(e, code, code_len, pos));
     if (a && b && a->type == AML_STRING && b->type == AML_STRING) {
       uint32_t n = a->string.len + b->string.len;
       char *s = (char *)kmalloc(n + 1);
@@ -1836,18 +2291,12 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
         buf[i++] = (uint8_t)(bv >> (k * 8));
       ret = make_buffer(buf, 16);
     }
-    if (*pos < code_len) {
-      uint8_t tk = code[*pos];
-      if (tk >= AML_LOCAL0_OP && tk <= AML_LOCAL7_OP) {
-        (*pos)++;
-        e->locals[tk - AML_LOCAL0_OP] = ret;
-      }
-    }
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
   case AML_MID_OP: {
-    aml_object_t *a = eval_term(e, code, code_len, pos);
+    aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
     aml_object_t *idx = eval_term(e, code, code_len, pos);
     aml_object_t *len = eval_term(e, code, code_len, pos);
     uint64_t i = idx ? aml_to_integer(idx) : 0;
@@ -1869,20 +2318,21 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
     } else {
       ret = make_integer(0);
     }
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
   case AML_INDEX_OP: {
-    // Index (Object, IndexValue) → Reference. Lo simplificamos:
-    // devolvemos un package [obj, idx] que Store sabe manejar.
-    aml_object_t *a = eval_term(e, code, code_len, pos);
+    // Index (Objeto, Índice, Target) → referencia a un elemento.
+    aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
     aml_object_t *b = eval_term(e, code, code_len, pos);
-    aml_object_t *pkg = make_package(2);
-    if (pkg) {
-      pkg->package.elems[0] = a ? a : make_integer(0);
-      pkg->package.elems[1] = b ? b : make_integer(0);
+    aml_object_t *r = alloc_obj(AML_INDEXREF);
+    if (r) {
+      r->idxref.target = a;
+      r->idxref.index = (uint32_t)aml_to_integer(b);
     }
-    ret = pkg;
+    ret = r ? r : make_integer(0);
+    store_target(e, code, code_len, pos, ret);
     break;
   }
 
@@ -1894,7 +2344,7 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
 
   case AML_DEREF_OF_OP: {
     aml_object_t *a = eval_term(e, code, code_len, pos);
-    ret = deref(a);
+    ret = obj_value(a);
     break;
   }
 
@@ -2003,19 +2453,40 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
       uint8_t ext = code[(*pos)++];
       switch (ext) {
       case AML_EXT_MUTEX_OP: {
-        // No hacer nada, pero consumir los args si los hay.
-        // (Aquí se llama a Acquire, no a definir Mutex.)
+        // Mutex (Nombre, SyncLevel) dentro de un método.
+        char nm[256];
+        read_namestring(code, code_len, pos, nm, sizeof(nm));
+        if (*pos < code_len)
+          (*pos)++;
         break;
       }
       case AML_EXT_RELEASE: {
-        if (*pos < code_len)
-          (*pos)++; // SuperName? normalmente Local
+        // Release (Mutex). El intérprete es de un solo hilo por llamada:
+        // los mutex de AML no se modelan.
+        if (*pos < code_len && is_name_lead(code[*pos])) {
+          char nm[256];
+          read_namestring(code, code_len, pos, nm, sizeof(nm));
+        } else {
+          eval_term(e, code, code_len, pos);
+        }
         break;
       }
       case AML_EXT_ACQUIRE: {
-        eval_term(e, code, code_len, pos); // Mutex
-        if (*pos < code_len)
-          (*pos)++; // Timeout
+        // Acquire (Mutex, WordData timeout) → 0 = conseguido.
+        if (*pos < code_len && is_name_lead(code[*pos])) {
+          char nm[256];
+          read_namestring(code, code_len, pos, nm, sizeof(nm));
+        } else {
+          eval_term(e, code, code_len, pos);
+        }
+        *pos += 2;
+        if (*pos > code_len)
+          *pos = code_len;
+        ret = make_integer(0);
+        break;
+      }
+      case AML_EXT_DEBUG: {
+        ret = make_integer(0);
         break;
       }
       case AML_EXT_STALL: {
@@ -2040,22 +2511,16 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
       }
       case AML_EXT_COND_REF_OF: {
         // CondRefOf (Object, Target). Devolvemos 1 si existe.
-        aml_object_t *a = eval_term(e, code, code_len, pos);
-        ret = make_integer(a != NULL ? 1 : 0);
-        // Consumir el Target (un SuperName).
-        if (*pos < code_len) {
-          uint8_t tk = code[*pos];
-          if (tk >= AML_LOCAL0_OP && tk <= AML_LOCAL7_OP) {
-            (*pos)++;
-            e->locals[tk - AML_LOCAL0_OP] = ret;
-          } else if ((tk >= 'A' && tk <= 'Z') || tk == '_' || tk == '\\' ||
-                     tk == '^') {
-            char nm[256];
-            read_namestring(code, code_len, pos, nm, sizeof(nm));
-            if (nm[4] == '\0' && nm[0] != '\\' && nm[0] != '^')
-              local_set(e, nm, ret);
-          }
+        aml_object_t *a = NULL;
+        if (*pos < code_len && is_name_lead(code[*pos])) {
+          char nm[256];
+          if (read_namestring(code, code_len, pos, nm, sizeof(nm)) >= 0)
+            a = resolve_and_read(e, nm); // sin invocar métodos
+        } else {
+          a = eval_term(e, code, code_len, pos);
         }
+        ret = make_integer(a != NULL ? 1 : 0);
+        store_target(e, code, code_len, pos, a);
         break;
       }
       default:
@@ -2133,7 +2598,7 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
       resolve_name(e->scope, nm, resolved, sizeof(resolved));
       aml_node_t *n = lookup_path_abs(resolved);
       if (n)
-        n->value = v;
+        n->value = clone_heap(v, 0);
     }
     ret = v;
     break;
@@ -2182,7 +2647,7 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
         }
         ret = eval_method(v, argbuf, nargs, e->depth + 1);
       } else if (v) {
-        ret = v;
+        ret = v->type == AML_FIELD ? field_read(v) : v;
       } else {
         ret = make_integer(0);
       }
@@ -2300,6 +2765,7 @@ static int diag_hid_kind(const aml_node_t *n, const char **kind) {
       case 0x0E0CD041: *kind = "PNP0C0E (boton de suspension)"; return 1;
       case 0x0D0CD041: *kind = "PNP0C0D (tapa)"; return 1;
       case 0x090CD041: *kind = "PNP0C09 (EC)"; return 1;
+      case 0x0A0CD041: *kind = "PNP0C0A (bateria)"; return 1;
       }
     } else if (c->value->type == AML_STRING && c->value->string.data) {
       const char *s = c->value->string.data;
@@ -2307,6 +2773,7 @@ static int diag_hid_kind(const aml_node_t *n, const char **kind) {
       if (!strcmp(s, "PNP0C0E")) { *kind = "PNP0C0E (boton de suspension)"; return 1; }
       if (!strcmp(s, "PNP0C0D")) { *kind = "PNP0C0D (tapa)"; return 1; }
       if (!strcmp(s, "PNP0C09")) { *kind = "PNP0C09 (EC)"; return 1; }
+      if (!strcmp(s, "PNP0C0A")) { *kind = "PNP0C0A (bateria)"; return 1; }
     }
   }
   return 0;
@@ -2464,6 +2931,16 @@ static int body_notifies_button(const uint8_t *code, uint32_t len,
   return 0;
 }
 
+int aml_find_battery(char *path, size_t cap) {
+  if (!path || cap < 8 || !g_ready || !g_root)
+    return -1;
+  const aml_node_t *b = find_kind(g_root, "PNP0C0A", 0);
+  if (!b)
+    return -1;
+  diag_path(b, path, cap);
+  return 0;
+}
+
 int aml_find_ec(aml_ec_info_t *out) {
   if (!out)
     return -1;
@@ -2518,6 +2995,8 @@ int aml_method_exists(const char *path) {
 }
 
 uint64_t aml_to_integer(aml_object_t *obj) {
+  if (obj && (obj->type == AML_FIELD || obj->type == AML_INDEXREF))
+    obj = obj_value(obj);
   if (!obj)
     return 0;
   switch (obj->type) {
@@ -2683,6 +3162,10 @@ int aml_init(void) {
   g_ready = 1;
   LOG_INFO("[AML] Namespace construido (%d nodos, %d/%d SSDTs)",
            g_node_pool_used, ssdt_ok, ssdt_count);
+  ec_setup(); // _REG del controlador embebido (batería en portátiles)
+  if (g_ec_state == 1)
+    LOG_INFO("[AML] EC en 0x%x/0x%x: espacio EmbeddedControl activo",
+             g_ec_data, g_ec_cmd);
   return 0;
 }
 
