@@ -91,3 +91,10 @@ build/installer_vars.fd
 
 # Wine descargado por scripts/fetch-wine.sh
 build/wine/
+
+# Artefactos de la ISO con raiz en el medio (make iso)
+build/aurora-live.conf
+build/boot-initrd.tar
+build/root.img
+build/mbr_part_root.*
+build/mbr_sig.*
