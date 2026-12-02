@@ -79,19 +79,35 @@ log "$* (GPU ${AURORA_WINE_GPU:-$gpu_def}, card0=${drv:-?}, prefijo $WINEPREFIX)
 
 # Dos lanzamientos a la vez (p. ej. dos iconos del Dock seguidos) creaban el
 # prefijo o aplicaban el tema los dos a la vez. Se hace uno detrás de otro.
-lock="$WINEPREFIX.aurora-lock"
+# El cerrojo va en /tmp (en RAM): antes estaba junto al prefijo, en /data, y
+# si se apagaba con Wine trabajando sobrevivia al reinicio; su PID lo tenia
+# luego otro proceso y aurora-wine esperaba para siempre, lanzando mkdir/cat/
+# sleep sin parar (Portege, 2026-12-02: PIDs de 455000 y "Cannot allocate
+# memory"). Ademas se guarda el arranque (boot_id) y el bucle usa solo
+# ordenes internas del shell salvo mkdir y sleep.
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+lock="/tmp/aurora-wine-lock$(printf '%s' "$WINEPREFIX" | tr '/' '_')"
+rm -rf "$WINEPREFIX.aurora-lock" 2>/dev/null  # el de versiones anteriores
 mkdir -p "$(dirname "$WINEPREFIX")" 2>/dev/null
+espera=0
 while ! mkdir "$lock" 2>/dev/null; do
-    # El cerrojo de una ejecución que ya no existe (o de antes de apagar) se quita.
-    dueno=$(cat "$lock/pid" 2>/dev/null)
-    if [ -z "$dueno" ] || ! kill -0 "$dueno" 2>/dev/null; then
-        sleep 1
-        [ "$(cat "$lock/pid" 2>/dev/null)" = "$dueno" ] && rm -rf "$lock"
+    dueno=; dboot=
+    { read -r dueno; read -r dboot; } 2>/dev/null < "$lock/pid"
+    if [ -z "$dueno" ] || [ "$dboot" != "$boot" ] || ! kill -0 "$dueno" 2>/dev/null; then
+        # Sin dueno vivo: se quita (tras 1 s, por si lo estaba creando).
+        sleep 1 || exit 1
+        d2=; { read -r d2; } 2>/dev/null < "$lock/pid"
+        [ "$d2" = "$dueno" ] && rm -rf "$lock"
         continue
     fi
-    sleep 1
+    espera=$((espera + 1))
+    if [ $espera -gt 900 ]; then
+        log "llevo 15 min esperando a otro aurora-wine (pid $dueno); lo dejo"
+        exit 1
+    fi
+    sleep 1 || exit 1
 done
-echo $$ > "$lock/pid"
+printf '%s\n%s\n' "$$" "$boot" > "$lock/pid"
 trap 'rm -rf "$lock"' EXIT INT TERM
 # Prefijo completo: las DLL de sistema que casi todo programa importa
 # (comctl32 de winsxs, la de los controles comunes). Un prefijo a medias
