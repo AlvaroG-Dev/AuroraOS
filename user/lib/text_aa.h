@@ -165,7 +165,7 @@ static inline int ui_draw_text_n(uint32_t *buf, int stride, int bw, int bh, int 
                       g->bitmap[sr * g->width + (flip ? g->width - 1 - i : i)]);
       }
       if (acc != UI_ACC_NONE && acc != UI_ACC_RAISE && !flip) {
-        int cx = dx + g->width / 2, t = dotless ? dy + stem - 1 : dy;
+        int cx = dx + g->width / 2 - (dotless ? 1 : 0), t = dotless ? dy + stem : dy;
         uint32_t a = 230;
 #define UIP(px, py) ui_blend_px(buf, stride, bw, bh, cx + (px), t + (py), rgb, a)
         switch (acc) {

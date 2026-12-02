@@ -193,7 +193,7 @@ void gfx_draw_string_aa(uint32_t *dst, int stride, rect_t clip, int x, int y,
       }
 
       if (acc != ACC_NONE && acc != ACC_FLIP && acc != ACC_RAISE)
-        draw_accent(dst, stride, clip, draw_x + g->width / 2, draw_y + (dotless ? stem - 1 : 0), acc, rgb,
+        draw_accent(dst, stride, clip, draw_x + g->width / 2 - (dotless ? 1 : 0), draw_y + (dotless ? stem : 0), acc, rgb,
                     (base_alpha * 230) / 255);
     }
     cur_x += g->advance;

@@ -204,6 +204,33 @@ static inline void aui_icon(aui_canvas_t *c, int x, int y, int size, int kind) {
   }
 }
 
+// Símbolos de botón (flechas, +, -) dibujados con trazo: más limpios que "<" o "^".
+enum { AUI_SYM_LEFT, AUI_SYM_RIGHT, AUI_SYM_UP, AUI_SYM_PLUS, AUI_SYM_MINUS };
+static inline void aui_symbol(aui_canvas_t *c, int kind, float cx, float cy,
+                              float r, uint32_t rgb) {
+  const float th = 1.8f;
+  switch (kind) {
+  case AUI_SYM_LEFT:
+    aui_line(c, cx + r * .4f, cy - r, cx - r * .4f, cy, th, rgb);
+    aui_line(c, cx - r * .4f, cy, cx + r * .4f, cy + r, th, rgb);
+    break;
+  case AUI_SYM_RIGHT:
+    aui_line(c, cx - r * .4f, cy - r, cx + r * .4f, cy, th, rgb);
+    aui_line(c, cx + r * .4f, cy, cx - r * .4f, cy + r, th, rgb);
+    break;
+  case AUI_SYM_UP:
+    aui_line(c, cx - r, cy + r * .4f, cx, cy - r * .4f, th, rgb);
+    aui_line(c, cx, cy - r * .4f, cx + r, cy + r * .4f, th, rgb);
+    break;
+  case AUI_SYM_PLUS:
+    aui_line(c, cx, cy - r, cx, cy + r, th, rgb);
+    /* fallthrough */
+  case AUI_SYM_MINUS:
+    aui_line(c, cx - r, cy, cx + r, cy, th, rgb);
+    break;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Texto
 // ---------------------------------------------------------------------------

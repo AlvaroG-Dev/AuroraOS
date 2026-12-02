@@ -513,8 +513,15 @@ static void redraw(void) {
     if (on)
       bg = P->line;
     fill_round(g_btn_x[i], bty, g_btn_w[i], 28, 7, bg);
-    int tw = ui_text_width(g_font, k_btn_label[i]);
-    text(g_btn_x[i] + (g_btn_w[i] - tw) / 2, bty + (28 - fh) / 2, k_btn_label[i], fg);
+    int sym = i == B_ZIN ? AUI_SYM_PLUS : i == B_ZOUT ? AUI_SYM_MINUS
+            : i == B_NEXT ? AUI_SYM_RIGHT : i == B_PREV ? AUI_SYM_LEFT : -1;
+    if (sym >= 0) {
+      aui_canvas_t cv = {g_px, g_cw, g_ch};
+      aui_symbol(&cv, sym, g_btn_x[i] + g_btn_w[i] / 2.0f, bty + 14.0f, 5, fg);
+    } else {
+      int tw = ui_text_width(g_font, k_btn_label[i]);
+      text(g_btn_x[i] + (g_btn_w[i] - tw) / 2, bty + (28 - fh) / 2, k_btn_label[i], fg);
+    }
   }
   char info[200];
   int left_max = g_btn_x[B_COUNT - 1] - 28;

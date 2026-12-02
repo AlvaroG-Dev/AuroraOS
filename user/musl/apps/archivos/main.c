@@ -427,9 +427,12 @@ static void redraw(void) {
   fill(0, 0, SIDE_W, WIN_H, P->side);
   fill(SIDE_W - 1, 0, 1, WIN_H, P->line);
   text(16, 14, "Lugares", P->dim);
+  int found = 0; // si dos lugares coinciden (Inicio = /data), solo el primero
   for (int i = 0; i < NPLACES; i++) {
     int y = 40 + i * 30;
-    int active = g_places[i].path[0] && !strcmp(g_places[i].path, g_cwd);
+    int active = !found && g_places[i].path[0] && !strcmp(g_places[i].path, g_cwd);
+    if (active)
+      found = 1;
     if (active)
       fill_round(8, y - 4, SIDE_W - 16, 26, 7, P->sel);
     icon_folder(18, y + (fh - 14) / 2, P->accent);
@@ -440,8 +443,13 @@ static void redraw(void) {
   fill(SIDE_W, TOP_H - 1, WIN_W - SIDE_W, 1, P->line);
   fill_round(BTN_BACK_X, BTN_Y, BTN_S, BTN_S, 7, P->side);
   fill_round(BTN_UP_X, BTN_Y, BTN_S, BTN_S, 7, P->side);
-  text(BTN_BACK_X + 10, BTN_Y + (BTN_S - fh) / 2, "<", g_nback ? P->text : P->dim);
-  text(BTN_UP_X + 10, BTN_Y + (BTN_S - fh) / 2, "^", strcmp(g_cwd, "/") ? P->text : P->dim);
+  {
+    aui_canvas_t cv = {g_px, WIN_W, WIN_H};
+    aui_symbol(&cv, AUI_SYM_LEFT, BTN_BACK_X + BTN_S / 2.0f, BTN_Y + BTN_S / 2.0f, 5,
+               g_nback ? P->text : P->dim);
+    aui_symbol(&cv, AUI_SYM_UP, BTN_UP_X + BTN_S / 2.0f, BTN_Y + BTN_S / 2.0f, 5,
+               strcmp(g_cwd, "/") ? P->text : P->dim);
+  }
   text_fit(BTN_UP_X + BTN_S + 14, BTN_Y + (BTN_S - fh) / 2, g_cwd,
            WIN_W - (BTN_UP_X + BTN_S + 14) - 16, P->text);
 
