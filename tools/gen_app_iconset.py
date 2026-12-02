@@ -31,112 +31,29 @@ def tile(col):
     return im, d
 
 
-def archivos(d):
-    # carpeta: pestana + cuerpo
-    d.rounded_rectangle((196, 300, 520, 420), radius=44, fill=W)
-    d.rounded_rectangle((196, 360, 828, 724), radius=64, fill=W)
-    d.rounded_rectangle((196, 360, 828, 440), radius=40, fill=STEEL_L + (255,))
+# Glifos: Fluent UI System Icons (Microsoft, MIT), el mismo grupo para todos:
+# assets/brand/appicons/fluent/. Se pintan en blanco sobre la baldosa comun.
+FLUENT = {"archivos": "folder_48_filled", "notas": "note_48_filled",
+          "configuracion": "settings_48_filled", "calculadora": "calculator_24_filled",
+          "monitor": "data_bar_vertical_32_filled", "imagenes": "image_48_filled",
+          "terminal": "window_console_20_filled", "aplicaciones": "apps_48_filled",
+          "generic": "app_generic_48_filled"}
 
 
-def notas(d):
-    # hoja con lineas y esquina doblada
-    d.rounded_rectangle((250, 190, 774, 834), radius=72, fill=W)
-    ink = STEEL + (255,)
-    for i, y in enumerate((330, 440, 550, 660)):
-        d.rounded_rectangle((330, y, 694 if i < 3 else 560, y + 36), radius=18, fill=ink)
-
-
-def configuracion(d):
-    import math
-    cx = cy = S // 2
-    pts = []
-    n = 8
-    for i in range(n):
-        a0 = 2 * math.pi * i / n
-        for da, r in ((-0.20, 250), (-0.14, 322), (0.14, 322), (0.20, 250)):
-            a = a0 + da
-            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-    d.polygon(pts, fill=W)
-    d.ellipse((cx - 250, cy - 250, cx + 250, cy + 250), fill=W)
-    d.ellipse((cx - 110, cy - 110, cx + 110, cy + 110), fill=TILE + (255,))
-
-
-def calculadora(d):
-    c = STEEL + (255,)
-    d.rounded_rectangle((240, 190, 784, 834), radius=76, fill=W)
-    d.rounded_rectangle((290, 240, 734, 380), radius=34, fill=STEEL_L + (255,))
-    for r in range(3):
-        for k in range(3):
-            x = 290 + k * 154
-            y = 430 + r * 130
-            d.rounded_rectangle((x, y, x + 136, y + 110), radius=30, fill=(0xE9, 0xEC, 0xF0, 255))
-    d.rounded_rectangle((290 + 2 * 154, 430 + 2 * 130, 290 + 2 * 154 + 136, 430 + 2 * 130 + 110), radius=30, fill=c)
-
-
-def monitor(d):
-    base = 760
-    vals = (0.40, 0.62, 0.50, 0.82, 0.58, 0.95)
-    bw, gap = 78, 30
-    x0 = (S - (len(vals) * bw + (len(vals) - 1) * gap)) // 2
-    for i, v in enumerate(vals):
-        h = int(520 * v)
-        x = x0 + i * (bw + gap)
-        d.rounded_rectangle((x, base - h, x + bw, base), radius=24, fill=W)
-    d.rounded_rectangle((x0 - 6, base + 40, S - x0 + 6, base + 56), radius=8, fill=STEEL + (255,))
-
-
-def imagenes(d):
-    # marco con sol y dos montanas
-    d.rounded_rectangle((196, 240, 828, 784), radius=70, fill=W)
-    c = STEEL + (255,)
-    d.ellipse((600, 330, 710, 440), fill=STEEL_L + (255,))
-    d.polygon([(196, 784), (196, 700), (400, 480), (560, 650), (640, 570), (828, 740), (828, 784)], fill=c)
-    # recorte redondeado inferior
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((196, 240, 828, 784), radius=70, fill=255)
-    return mask
-
-
-def terminal(d):
-    g = STEEL_L + (255,)
-    d.line([(300, 380), (470, 512), (300, 644)], fill=g, width=64, joint="curve")
-    d.rounded_rectangle((520, 620, 740, 664), radius=22, fill=W)
-
-
-def aplicaciones(d):
-    # rejilla 3x3 de puntos
-    for r in range(3):
-        for k in range(3):
-            x = 292 + k * 160
-            y = 292 + r * 160
-            d.rounded_rectangle((x, y, x + 120, y + 120), radius=34, fill=W if (r + k) % 2 == 0 else STEEL + (255,))
-
-
-def generic(d):
-    # ventana generica: marco con barra
-    d.rounded_rectangle((230, 250, 794, 774), radius=70, fill=W)
-    d.rounded_rectangle((230, 250, 794, 360), radius=60, fill=STEEL_L + (255,))
-    d.rectangle((230, 320, 794, 360), fill=STEEL_L + (255,))
-    for i in range(3):
-        d.ellipse((276 + i * 48, 292, 300 + i * 48, 316), fill=STEEL + (255,))
-
-
-DRAW = {"aplicaciones": aplicaciones, "generic": generic, "archivos": archivos, "notas": notas, "configuracion": configuracion,
-        "calculadora": calculadora, "monitor": monitor, "imagenes": imagenes,
-        "terminal": terminal}
+def glyph(name):
+    import subprocess, io
+    svg = open(os.path.join(ROOT, "assets/brand/appicons/fluent", FLUENT[name] + ".svg")).read()
+    svg = svg.replace("<path ", '<path fill="#FFFFFF" ', 1) if 'fill=' not in svg else svg
+    size = 560
+    png = subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size)], input=svg.encode(),
+                         capture_output=True, check=True).stdout
+    return Image.open(io.BytesIO(png)).convert("RGBA")
 
 
 def build(name):
     im, d = tile(PAL[name])
-    if name == "imagenes":
-        # dibujar el glifo sobre capa aparte para recortarlo a su marco
-        layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
-        mask = imagenes(ld)
-        layer.putalpha(Image.composite(layer.getchannel("A"), Image.new("L", (S, S), 0), mask))
-        im.alpha_composite(layer)
-    else:
-        DRAW[name](d)
+    g = glyph(name)
+    im.alpha_composite(g, ((S - g.width) // 2, (S - g.height) // 2))
     return im.resize((512, 512), Image.LANCZOS)
 
 
