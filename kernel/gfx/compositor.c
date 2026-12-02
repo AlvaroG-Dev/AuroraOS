@@ -46,6 +46,7 @@
 #include "gfx_filter.h"
 #include "menubar.h"
 #include "notify.h"
+#include "../evdev.h"
 #include "sysstatus.h"
 #include "taskbar.h"
 #include "theme.h"
@@ -767,6 +768,199 @@ static void apply_theme_change(void) {
   dock_theme_changed();
   menubar_close();
   compositor_invalidate_rect(screen_rect());
+}
+
+
+/* =========================================================================
+ * Atajos del escritorio: Alt+Tab (selector de apps) y Super (Aplicaciones)
+ *
+ * evdev llama a shortcut_key() desde la interrupción del teclado con cada
+ * cambio de tecla (códigos KEY_* de Linux, igual para PS/2 y USB). Aquí solo
+ * se anotan peticiones; el hilo del compositor las atiende en switcher_tick().
+ * =======================================================================*/
+#define K_TAB 15
+#define K_ESC 1
+#define K_LALT 56
+#define K_RALT 100
+#define K_LSHIFT 42
+#define K_RSHIFT 54
+#define K_LMETA 125
+#define K_RMETA 126
+#define SW_MAX 12
+#define SW_ICON 72
+#define SW_CELL 96
+#define SW_PAD 16
+
+static taskbar_item_t *g_apps_item;
+static volatile int g_sw_steps;  /* Tabs pendientes (+1 adelante, -1 atrás) */
+static volatile int g_sw_commit; /* se soltó Alt */
+static volatile int g_sw_cancel; /* Esc */
+static volatile int g_super_tap; /* Super pulsada y soltada sola */
+static int g_super_down, g_super_clean;
+
+static struct {
+  int open;
+  int n, sel;
+  taskbar_item_t *items[SW_MAX];
+  rect_t r;
+} g_sw;
+
+static void shortcut_key(uint16_t key, int value) {
+  int alt = evdev_key_down(K_LALT) || evdev_key_down(K_RALT);
+  int wake = 0;
+  if (key == K_LMETA || key == K_RMETA) {
+    if (value) {
+      if (!g_super_down)
+        g_super_clean = 1;
+      g_super_down = 1;
+    } else {
+      if (g_super_down && g_super_clean) {
+        g_super_tap = 1;
+        wake = 1;
+      }
+      g_super_down = 0;
+    }
+  } else if (value && g_super_down) {
+    g_super_clean = 0; /* Super+tecla: no es un toque de Super */
+  }
+  if (key == K_TAB && value && alt) {
+    int back = evdev_key_down(K_LSHIFT) || evdev_key_down(K_RSHIFT);
+    g_sw_steps += back ? -1 : 1;
+    wake = 1;
+  } else if ((key == K_LALT || key == K_RALT) && !value) {
+    g_sw_commit = 1;
+    wake = 1;
+  } else if (key == K_ESC && value && alt) {
+    g_sw_cancel = 1;
+    wake = 1;
+  }
+  if (wake)
+    compositor_invalidate_rect((rect_t){0, 0, 1, 1});
+}
+
+static rect_t switcher_rect(int n) {
+  int w = SW_PAD * 2 + n * SW_CELL, h = SW_PAD * 2 + SW_CELL + 26;
+  return (rect_t){((int)fb_width - w) / 2, ((int)fb_height - h) / 2, w, h};
+}
+
+/* Apps con ventanas, en el orden de uso (la del frente primero). */
+static int switcher_collect(taskbar_item_t **out) {
+  int n = 0;
+  for (window_t *w = window_stack; w && n < SW_MAX; w = w->next) {
+    taskbar_item_t *it = w->taskbar_item;
+    if (!it || (w->flags & WIN_FLAGS_POPUP) || w->pending_destroy ||
+        w->anim_state == WIN_ANIM_CLOSING)
+      continue;
+    int dup = 0;
+    for (int i = 0; i < n; i++)
+      dup |= out[i] == it;
+    if (!dup)
+      out[n++] = it;
+  }
+  return n;
+}
+
+static void switcher_close(void) {
+  if (!g_sw.open)
+    return;
+  g_sw.open = 0;
+  compositor_invalidate_rect(g_sw.r);
+}
+
+/* 1 mientras el selector está abierto (hay que seguir mirando el teclado). */
+static int switcher_tick(void) {
+  if (g_super_tap) {
+    g_super_tap = 0;
+    if (g_apps_item && !g_sw.open) {
+      window_t *f = focused_window();
+      if (f && f->taskbar_item == g_apps_item)
+        do_minimize_window(f); /* segunda pulsación: se va */
+      else
+        taskbar_item_on_click(g_apps_item);
+    }
+  }
+  if (g_sw_cancel) {
+    g_sw_cancel = 0;
+    g_sw_steps = 0;
+    g_sw_commit = 0;
+    switcher_close();
+  }
+  int steps = g_sw_steps;
+  if (steps) {
+    g_sw_steps -= steps;
+    if (!g_sw.open) {
+      g_sw.n = switcher_collect(g_sw.items);
+      if (g_sw.n > 0) {
+        g_sw.open = 1;
+        g_sw.sel = 0;
+        g_sw.r = switcher_rect(g_sw.n);
+        g_sw_commit = 0; /* el Alt de esta pulsación aún está abajo */
+      }
+    }
+    if (g_sw.open) {
+      g_sw.sel = ((g_sw.sel + steps) % g_sw.n + g_sw.n) % g_sw.n;
+      compositor_invalidate_rect(g_sw.r);
+    }
+  }
+  if (g_sw.open && (g_sw_commit ||
+                    !(evdev_key_down(K_LALT) || evdev_key_down(K_RALT)))) {
+    g_sw_commit = 0;
+    taskbar_item_t *it = g_sw.items[g_sw.sel];
+    switcher_close();
+    /* El item puede haber desaparecido mientras tanto. */
+    for (window_t *w = window_stack; w; w = w->next)
+      if (w->taskbar_item == it) {
+        do_focus_window(w);
+        break;
+      }
+  }
+  g_sw_commit = 0;
+  return g_sw.open;
+}
+
+static int switcher_glass_rects(glass_rect_t *out, int max) {
+  if (!g_sw.open || max < 1)
+    return 0;
+  out[0] = (glass_rect_t){g_sw.r, AURORA_GLASS_BLUR};
+  return 1;
+}
+
+static void switcher_render(uint32_t *d, int st, rect_t clip) {
+  if (!g_sw.open)
+    return;
+  rect_t r = g_sw.r;
+  if (r.x >= clip.x + clip.w || r.y >= clip.y + clip.h || r.x + r.w <= clip.x ||
+      r.y + r.h <= clip.y)
+    return;
+  static uint32_t *scratch;
+  static size_t scratch_px;
+  size_t need = (size_t)r.w * r.h;
+  if (need > scratch_px) {
+    if (scratch)
+      kfree(scratch);
+    scratch = (uint32_t *)kmalloc(need * sizeof(uint32_t));
+    scratch_px = scratch ? need : 0;
+  }
+  gfx_glass_panel(d, st, clip, r, 22, AURORA_MENU_TINT, AURORA_GLASS_BLUR,
+                  AURORA_GLASS_SAT, scratch, scratch_px);
+  for (int i = 0; i < g_sw.n; i++) {
+    taskbar_item_t *it = g_sw.items[i];
+    int cx = r.x + SW_PAD + i * SW_CELL, cy = r.y + SW_PAD;
+    if (i == g_sw.sel)
+      gfx_fill_rounded_rect(d, st, clip, (rect_t){cx, cy, SW_CELL, SW_CELL}, 18,
+                            g_theme->menubar_pill);
+    int ix = cx + (SW_CELL - SW_ICON) / 2, iy = cy + (SW_CELL - SW_ICON) / 2;
+    if (it->dock_icon && it->dock_icon_state == 1)
+      gfx_blit_scaled_premul(d, st, clip, ix, iy, SW_ICON, SW_ICON, it->dock_icon,
+                             DOCK_ICON_SRC, DOCK_ICON_SRC);
+  }
+  /* Nombre de la app elegida, centrado bajo los iconos. */
+  const char *name = g_sw.items[g_sw.sel]->label;
+  int tw = gfx_text_width(name, FONT_ID_MENUBAR);
+  int ty = r.y + SW_PAD + SW_CELL + 4;
+  gfx_draw_string(d, st, clip, r.x + (r.w - tw) / 2,
+                  gfx_text_center_y(FONT_ID_MENUBAR, ty, 22), name,
+                  AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR);
 }
 
 static void run_menu_action(menu_action_t act) {
@@ -1612,6 +1806,11 @@ static void compositor_handle_key(uint8_t scancode, int pressed) {
     compositor_invalidate_rect(screen_rect());
     return;
   }
+  /* Alt+Tab, y todo mientras el selector de apps está abierto, es del
+   * escritorio. (PS/2 manda Tab como 0x0F y USB como 0x2B.) */
+  int alt = evdev_key_down(K_LALT) || evdev_key_down(K_RALT);
+  if (g_sw.open || g_sw_steps || (alt && (scancode == 0x0F || scancode == 0x2B)))
+    return;
   window_t *w = focused_window();
   if (w)
     winsrv_post_event(w, WINSRV_EV_KEY, (int32_t)scancode, 1, 0);
@@ -2230,6 +2429,7 @@ static void render_rect(rect_t clip) {
   int ng = dock_glass_rects(glass, 4);
   ng += menubar_glass_rects(glass + ng, 8 - ng);
   ng += notify_glass_rects(glass + ng, 8 - ng);
+  ng += switcher_glass_rects(glass + ng, 8 - ng);
   rect_t e = clip;
   for (int i = 0; i < ng; i++) {
     rect_t s = gfx_glass_source_rect(clip, glass[i].r, glass[i].blur);
@@ -2264,6 +2464,7 @@ static void render_rect(rect_t clip) {
     dock_render(backbuffer, fb_width, clip);
     menubar_render(backbuffer, fb_width, clip);
     notify_render(backbuffer, fb_width, clip);
+    switcher_render(backbuffer, fb_width, clip);
   }
   if (resize_window)
     draw_resize_outline(backbuffer, fb_width, clip);
@@ -2469,8 +2670,10 @@ void compositor_init(void) {
       it->launch_path = "/usr/bin/aplicaciones";
       strncpy(it->app_id, APLICACIONES_APP_ID, sizeof(it->app_id) - 1);
       it->icon_bmp_node = tar_find_file("system/icons/app-aplicaciones.bmp");
+      g_apps_item = it;
     }
   }
+  evdev_shortcut_hook = shortcut_key;
   /* Apps nativas fijadas tras Aplicaciones. Sus ventanas se agrupan en el
    * icono por el app_id "aurora.<ejecutable>" (winsrv lo pone al crearlas). */
   {
@@ -2667,6 +2870,7 @@ void compositor_thread(void) {
     int dock_anim = dock_update(dt);
     int menu_anim = menubar_tick(dt);
     int notif_anim = notify_tick(dt);
+    int sw_open = switcher_tick();
 
     rect_t r;
     if (dock_take_damage(&r))
@@ -2677,7 +2881,7 @@ void compositor_thread(void) {
     /* 6. Render */
     int rendered = compositor_render();
 
-    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim) ? 1 : 0;
+    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim || sw_open) ? 1 : 0;
 
     /* Ritmo de frames (~62 fps). Sin esto, con un ratón a 1000 Hz cada
      * evento provoca un volcado a VRAM y, si el frame tarda, el compositor

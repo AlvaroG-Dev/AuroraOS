@@ -136,9 +136,34 @@ static void make_ev(struct linux_input_event *e, uint16_t type, uint16_t code,
 // ---------------------------------------------------------------------------
 // API para drivers
 // ---------------------------------------------------------------------------
+void (*evdev_shortcut_hook)(uint16_t linux_key, int value);
+
+int evdev_key_down(uint16_t key) {
+  if (key == 0 || key >= KEY_BITS_BYTES * 8)
+    return 0;
+  return bit_get(g_kbd.keystate, key);
+}
+
+static volatile int g_switching; /* Alt+Tab en curso (hasta soltar Alt) */
+
+int evdev_key_is_shortcut(uint16_t key) {
+  int alt = evdev_key_down(56) || evdev_key_down(100);
+  if (key == 15 /* TAB */ && alt)
+    return 1;
+  if (g_switching && (key == 1 /* ESC */ || key == 15))
+    return 1;
+  return 0;
+}
+
 void evdev_kbd_key(uint16_t key, int value) {
   if (key == 0 || key >= KEY_BITS_BYTES * 8)
     return;
+  if (key == 15 && value && (evdev_key_down(56) || evdev_key_down(100)))
+    g_switching = 1;
+  if ((key == 56 || key == 100) && !value)
+    g_switching = 0;
+  if (evdev_shortcut_hook)
+    evdev_shortcut_hook(key, value);
   evdev_dev_t *d = &g_kbd;
   unsigned long fl = spin_lock_irqsave(&d->lock);
   int down = bit_get(d->keystate, key);
@@ -197,7 +222,11 @@ static const uint8_t hid2key[0x74] = {
 static const uint8_t hid_mod2key[8] = {29, 42, 56, 125, 97, 54, 100, 126};
 
 void evdev_hid_keys_sync(uint8_t prev[32], const uint8_t cur[32]) {
-  for (int u = 1; u < 256; u++) {
+  /* Modificadores primero: Alt+Tab en el mismo informe debe ver Alt pulsada. */
+  for (int k = 0; k < 256; k++) {
+    int u = k < 8 ? 0xE0 + k : k - 8;
+    if (u == 0 || (k >= 8 && u >= 0xE0 && u <= 0xE7))
+      continue;
     int was = bit_get(prev, u), now = bit_get(cur, u);
     if (was == now)
       continue;

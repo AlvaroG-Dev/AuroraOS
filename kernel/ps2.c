@@ -306,6 +306,11 @@ static void process_keyboard_byte(uint8_t sc) {
     return;
   }
 
+  // Alt+Tab y Esc del selector de apps son del escritorio, no del TTY.
+  if (!extended_pending && evdev_key_is_shortcut(code)) {
+    return;
+  }
+
   tty_t *tty = tty_console();
   if (!tty) {
     extended_pending = 0;

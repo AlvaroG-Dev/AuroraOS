@@ -258,6 +258,11 @@ static void usb_hid_kbd_emit_key(usb_hid_dev_t *h, uint32_t usage) {
   // El input subsystem recibe siempre la tecla (usage HID).
   usb_hid_emit(h, (uint8_t)usage, 1, 0);
 
+  // Alt+Tab y Esc del selector de apps son del escritorio, no del TTY.
+  if ((usage == 0x2B && evdev_key_is_shortcut(15)) ||
+      (usage == 0x29 && evdev_key_is_shortcut(1)))
+    return;
+
   // Teclas extendidas: secuencia ANSI al TTY.
   const char *seq = hid_usage_ansi(usage);
   if (seq) {
