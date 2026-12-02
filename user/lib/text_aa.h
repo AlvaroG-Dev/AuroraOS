@@ -72,6 +72,7 @@ static inline const glyph_aa_t *ui_resolve_glyph(const font_aa_t *f, uint32_t cp
       {0xF1, 'n', UI_ACC_TILDE}, {0xD1, 'N', UI_ACC_TILDE}, {0xBF, '?', UI_ACC_FLIP},
       {0xA1, '!', UI_ACC_FLIP},  {0xE7, 'c', UI_ACC_NONE},  {0xC7, 'C', UI_ACC_NONE},
       {0xBA, 'o', UI_ACC_NONE},  {0xAA, 'a', UI_ACC_NONE},  {0x20AC, 'E', UI_ACC_NONE},
+      {0xAB, '"', UI_ACC_NONE}, {0xBB, '"', UI_ACC_NONE},
       {0x2018, '\'', UI_ACC_NONE}, {0x2019, '\'', UI_ACC_NONE},
       {0x201C, '"', UI_ACC_NONE},  {0x201D, '"', UI_ACC_NONE},
       {0x2013, '-', UI_ACC_NONE},  {0x2014, '-', UI_ACC_NONE},
@@ -88,15 +89,33 @@ static inline const glyph_aa_t *ui_resolve_glyph(const font_aa_t *f, uint32_t cp
   return &f->glyphs[(unsigned char)'?'];
 }
 
+// "src over dst" con alfa recto. Con destino opaco (lo habitual) es la mezcla de
+// siempre; con destino translúcido (paneles superpuestos con WIN_FLAGS_OVERLAY)
+// conserva la transparencia en vez de sellar el píxel como opaco.
+static inline uint32_t ui_over(uint32_t d, uint32_t rgb, uint32_t a) {
+  uint32_t da = d >> 24;
+  if (a >= 255)
+    return 0xFF000000u | (rgb & 0xFFFFFF);
+  if (da == 255) {
+    uint32_t r = (((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * (255 - a)) / 255;
+    uint32_t g = (((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * (255 - a)) / 255;
+    uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * (255 - a)) / 255;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+  }
+  uint32_t wd = da * (255 - a) / 255, oa = a + wd;
+  if (!oa)
+    return 0;
+  uint32_t r = (((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * wd) / oa;
+  uint32_t g = (((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * wd) / oa;
+  uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * wd) / oa;
+  return (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
 static inline void ui_blend_px(uint32_t *buf, int stride, int bw, int bh, int x,
                                int y, uint32_t rgb, uint32_t a) {
   if (x < 0 || y < 0 || x >= bw || y >= bh || !a)
     return;
-  uint32_t d = buf[y * stride + x];
-  uint32_t r = (((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * (255 - a)) / 255;
-  uint32_t g = (((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * (255 - a)) / 255;
-  uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * (255 - a)) / 255;
-  buf[y * stride + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+  buf[y * stride + x] = ui_over(buf[y * stride + x], rgb, a);
 }
 
 static inline int ui_text_width(const font_aa_t *f, const char *s) {

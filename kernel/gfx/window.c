@@ -1011,7 +1011,7 @@ void window_advance_animation(window_t *win, int dt_ms) {
     break;
   }
   int delta = imax(2, (256 * dt_ms) / imax(duration, 1));
-  if (win->flags & WIN_FLAGS_LOCK) {
+  if (win->flags & (WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY)) {
     /* Solo fundido: sin escalar la pantalla de bloqueo al abrir o cerrar. */
     if (win->anim_state == WIN_ANIM_OPENING || win->anim_state == WIN_ANIM_CLOSING) {
       int up = win->anim_state == WIN_ANIM_OPENING;

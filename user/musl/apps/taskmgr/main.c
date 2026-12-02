@@ -25,7 +25,9 @@
 #undef puts
 #undef printf
 
+#include "../../../lib/text_aa.h"
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 
@@ -42,12 +44,14 @@ typedef struct {
   uint32_t bg, card, line, text, dim, accent, accent_text, graph, danger;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF0E1412, 0xFF16201C, 0xFF263530,
-                                   0xFFE8F2EE, 0xFF8FA39B, 0xFF3EE89B,
-                                   0xFF04261A, 0xFF3EE89B, 0xFFFF6A3D};
-static const palette_t PAL_LIGHT = {0xFFF4F8F6, 0xFFFFFFFF, 0xFFD2E0D9,
-                                    0xFF14201B, 0xFF5B6E66, 0xFF3EE89B,
-                                    0xFF04261A, 0xFF1FA56F, 0xFFD9481F};
+// Neutros comunes de Aurora (aurora_ui.h); el violeta es el color propio del
+// Monitor (el verde aurora queda para la identidad del sistema).
+static const palette_t PAL_DARK = {0xFF16181B, 0xFF1E2024, 0xFF2C2F35,
+                                   0xFFF3F4F6, 0xFF9AA0AA, 0xFF8A63E8,
+                                   0xFFFFFFFF, 0xFF8A63E8, 0xFFFF6A3D};
+static const palette_t PAL_LIGHT = {0xFFF2F3F5, 0xFFFFFFFF, 0xFFDDE0E5,
+                                    0xFF16181B, 0xFF5E6573, 0xFF6D45D1,
+                                    0xFFFFFFFF, 0xFF6D45D1, 0xFFD9481F};
 static const palette_t *P = &PAL_DARK;
 
 static uint32_t g_px[WIN_W * WIN_H];
@@ -113,47 +117,13 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   }
 }
 
-static int text_w(const char *s) {
-  int w = 0, adv = g_font ? g_font->glyphs['M'].advance : 8;
-  for (; *s; s++)
-    w += adv;
-  return w;
-}
+static int text_w(const char *s) { return g_font ? ui_text_width(g_font, s) : 0; }
 
+// Texto en Inter, la tipografía de interfaz de todas las apps de Aurora.
 static void text(int x, int y, const char *s, uint32_t col) {
   if (!g_font)
     return;
-  int adv = g_font->glyphs['M'].advance;
-  int baseline = y + g_font->height - 3;
-  uint32_t sr = (col >> 16) & 0xFF, sg = (col >> 8) & 0xFF, sb = col & 0xFF;
-  for (; *s; s++, x += adv) {
-    unsigned char ch = (unsigned char)*s;
-    if (ch >= 128)
-      continue;
-    const glyph_aa_t *g = &g_font->glyphs[ch];
-    if (!g->bitmap || !g->width || !g->height)
-      continue;
-    int gx = x + (adv - g->width) / 2 + g->bearing_x;
-    int gy = baseline - g->bearing_y;
-    for (int j = 0; j < g->height; j++) {
-      int yy = gy + j;
-      if (yy < 0 || yy >= WIN_H)
-        continue;
-      for (int i = 0; i < g->width; i++) {
-        int xx = gx + i;
-        if (xx < 0 || xx >= WIN_W)
-          continue;
-        uint32_t a = g->bitmap[j * g->width + i];
-        if (!a)
-          continue;
-        uint32_t d = g_px[yy * WIN_W + xx];
-        uint32_t r = (sr * a + ((d >> 16) & 0xFF) * (255 - a)) / 255;
-        uint32_t gg = (sg * a + ((d >> 8) & 0xFF) * (255 - a)) / 255;
-        uint32_t b = (sb * a + (d & 0xFF) * (255 - a)) / 255;
-        g_px[yy * WIN_W + xx] = 0xFF000000u | (r << 16) | (gg << 8) | b;
-      }
-    }
-  }
+  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_font);
 }
 
 static void text_right(int xr, int y, const char *s, uint32_t col) {
@@ -420,7 +390,7 @@ static void on_click(int x, int y) {
 }
 
 int main(void) {
-  g_font = font_system_mono();
+  g_font = font_system_ui();
   if (!g_font)
     return 1;
   g_win = sys_win_create(140, 90, WIN_W, WIN_H + TITLEBAR_H,

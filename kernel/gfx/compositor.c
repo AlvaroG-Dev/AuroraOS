@@ -498,12 +498,17 @@ uint32_t compositor_pop_launch(void) {
   return id;
 }
 
+static void request_close(window_t *win);
 static void taskbar_item_on_click(taskbar_item_t *item) {
   if (!item)
     return;
   for (window_t *win = window_stack; win; win = win->next) {
     if (win->taskbar_item == item) {
-      do_focus_window(win);
+      /* El panel Aplicaciones se abre y se cierra con su icono. */
+      if ((win->flags & WIN_FLAGS_OVERLAY) && (win->flags & WIN_FLAGS_FOCUSED))
+        request_close(win);
+      else
+        do_focus_window(win);
       return;
     }
   }
@@ -933,7 +938,7 @@ static int switcher_tick(void) {
     if (g_apps_item && !g_sw.open) {
       window_t *f = focused_window();
       if (f && f->taskbar_item == g_apps_item)
-        do_minimize_window(f); /* segunda pulsación: se va */
+        request_close(f); /* segunda pulsación: el panel se va */
       else
         taskbar_item_on_click(g_apps_item);
     }
@@ -1098,7 +1103,10 @@ static void run_menu_action(menu_action_t act) {
     launch_app("/usr/bin/configuracion");
     break;
   case MENU_ACT_LAUNCH_APLICACIONES:
-    launch_app("/usr/bin/aplicaciones");
+    if (g_apps_item) /* abre o cierra el panel (nunca dos a la vez) */
+      taskbar_item_on_click(g_apps_item);
+    else
+      launch_app("/usr/bin/aplicaciones");
     break;
   case MENU_ACT_LAUNCH_IMAGENES:
     launch_app("/usr/bin/imagenes");
@@ -1746,6 +1754,10 @@ window_t *compositor_create_window(int x, int y, int w, int h,
   if (flags & WIN_FLAGS_LOCK) { /* pantalla de bloqueo: sin marco, en (0,0) */
     flags |= WIN_FLAGS_NODECORATION;
     x = y = 0;
+  } else if (flags & WIN_FLAGS_OVERLAY) { /* panel: bajo la barra, sin marco */
+    flags |= WIN_FLAGS_NODECORATION;
+    x = 0;
+    y = MBAR_H;
   } else if (aurora_kiosk()) { /* instalador: sin marco, centrada en la pantalla */
     flags |= WIN_FLAGS_NODECORATION;
     x = ((int)fb_width - w) / 2;
@@ -2397,6 +2409,8 @@ static void compositor_process_events(void) {
 /* Rectángulo en pantalla del cuerpo de una ventana de cristal, o vacío si no
  * lleva cristal (oculta, sin decoración o animándose). */
 static rect_t glass_win_rect(const window_t *w) {
+  if ((w->flags & WIN_FLAGS_OVERLAY) && !(w->flags & WIN_FLAGS_HIDDEN))
+    return rect_clip((rect_t){w->x, w->y, w->width, w->height}, screen_rect());
   if ((w->flags & (WIN_FLAGS_HIDDEN | WIN_FLAGS_NODECORATION)) ||
       w->anim_state != WIN_ANIM_NONE || w->anim_alpha < 255 ||
       w->anim_scale < 256)
@@ -2444,7 +2458,8 @@ static void compose_scene(rect_t e) {
       continue; /* bloqueado: del escritorio solo se ve el fondo */
     if (!(curr->flags & WIN_FLAGS_HIDDEN) &&
         rect_intersects(e, window_visual_rect(curr))) {
-      glass_blur(e, glass_win_rect(curr), AURORA_CORNER_RADIUS);
+      glass_blur(e, glass_win_rect(curr),
+                 (curr->flags & WIN_FLAGS_OVERLAY) ? 0 : AURORA_CORNER_RADIUS);
       window_render_frame(curr, backbuffer, fb_width, e);
     }
   }

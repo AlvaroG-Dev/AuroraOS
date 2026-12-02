@@ -1,0 +1,507 @@
+// user/lib/aurora_ui.h — biblioteca de interfaz común de las apps nativas.
+//
+// Solo cabecera (static inline), para las apps de user/musl/apps que se
+// compilan de un solo fichero. Ponla DESPUÉS de syscall.h, font_system.h y
+// text_aa.h. Reúne lo que antes cada app llevaba copiado:
+//
+//   * Tipografía: Inter 14 (font_system_ui / font_system_ui_bold) para todo
+//     el texto de interfaz. La mono queda para terminal y editor.
+//   * Colores: paleta común (claro/oscuro) y los colores semánticos de los
+//     avisos (error, advertencia, información, pregunta, correcto).
+//   * Iconos: la familia de iconos de los diálogos, dibujados como vectores
+//     antialiasados (baldosa redondeada de color + glifo blanco, mismo
+//     lenguaje que los iconos de las apps). Valen a cualquier tamaño.
+//   * Diálogos estándar modales: aui_error, aui_warning, aui_info,
+//     aui_confirm, aui_ask. Cada uno abre una ventana fija, centrada, con el
+//     icono de su tipo, un título en negrita, el detalle y los botones.
+//
+// Diseño: colores sólidos, sin degradados; el verde aurora solo es identidad.
+#pragma once
+#include "font_aa.h"
+#include "font_system.h"
+#include "text_aa.h"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define AUI_TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
+
+// ---------------------------------------------------------------------------
+// Paleta común
+// ---------------------------------------------------------------------------
+typedef struct {
+  uint32_t bg;      // fondo de ventana
+  uint32_t panel;   // tarjetas / barras
+  uint32_t line;    // filetes
+  uint32_t text;    // texto principal
+  uint32_t dim;     // texto secundario
+  uint32_t field;   // campos y botones neutros
+  uint32_t hover;   // botón neutro con el puntero encima
+  uint32_t press;   // botón neutro pulsado
+} aui_pal_t;
+
+static const aui_pal_t AUI_PAL_DARK = {0xFF16181B, 0xFF1E2024, 0xFF2C2F35,
+                                       0xFFF3F4F6, 0xFF9AA0AA, 0xFF2C3036,
+                                       0xFF383D45, 0xFF474C54};
+static const aui_pal_t AUI_PAL_LIGHT = {0xFFF2F3F5, 0xFFFFFFFF, 0xFFDDE0E5,
+                                        0xFF16181B, 0xFF5E6573, 0xFFE4E6EA,
+                                        0xFFD6D9DF, 0xFFC3C8D0};
+
+static inline const aui_pal_t *aui_pal(void) {
+  return (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
+}
+
+// Colores semánticos (los mismos en claro y oscuro, glifo siempre blanco).
+enum { AUI_ERROR = 0, AUI_WARNING, AUI_INFO, AUI_QUESTION, AUI_OK };
+static inline uint32_t aui_kind_color(int kind) {
+  switch (kind) {
+  case AUI_ERROR:    return 0xFFE5533A; // = cerrar del semáforo, un punto más hondo
+  case AUI_WARNING:  return 0xFFE59A12;
+  case AUI_INFO:     return 0xFF3B8FEA; // = minimizar del semáforo
+  case AUI_QUESTION: return 0xFF17A3A8; // turquesa de la identidad
+  default:           return 0xFF2DA66B;
+  }
+}
+static inline const char *aui_kind_title(int kind) {
+  switch (kind) {
+  case AUI_ERROR:    return "Error";
+  case AUI_WARNING:  return "Advertencia";
+  case AUI_INFO:     return "Información";
+  case AUI_QUESTION: return "Pregunta";
+  default:           return "Listo";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lienzo y primitivas
+// ---------------------------------------------------------------------------
+typedef struct {
+  uint32_t *px;
+  int w, h;
+} aui_canvas_t;
+
+static inline void aui_blend(aui_canvas_t *c, int x, int y, uint32_t rgb,
+                             uint32_t a) {
+  if (x < 0 || y < 0 || x >= c->w || y >= c->h || !a)
+    return;
+  if (a >= 255) {
+    c->px[y * c->w + x] = 0xFF000000u | (rgb & 0xFFFFFF);
+    return;
+  }
+  uint32_t d = c->px[y * c->w + x];
+  uint32_t r = (((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * (255 - a)) / 255;
+  uint32_t g = (((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * (255 - a)) / 255;
+  uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * (255 - a)) / 255;
+  c->px[y * c->w + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static inline void aui_fill(aui_canvas_t *c, int x, int y, int w, int h,
+                            uint32_t rgb) {
+  int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+  int x1 = x + w > c->w ? c->w : x + w, y1 = y + h > c->h ? c->h : y + h;
+  for (int j = y0; j < y1; j++)
+    for (int i = x0; i < x1; i++)
+      c->px[j * c->w + i] = 0xFF000000u | (rgb & 0xFFFFFF);
+}
+
+static inline float aui_sqrt(float v) { return __builtin_sqrtf(v); }
+static inline float aui_clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+
+// Rectángulo con esquinas redondeadas antialiasadas (radio r).
+static inline void aui_fill_round(aui_canvas_t *c, int x, int y, int w, int h,
+                                  int r, uint32_t rgb) {
+  if (r * 2 > w) r = w / 2;
+  if (r * 2 > h) r = h / 2;
+  if (r <= 0) {
+    aui_fill(c, x, y, w, h, rgb);
+    return;
+  }
+  aui_fill(c, x + r, y, w - 2 * r, h, rgb);
+  aui_fill(c, x, y + r, r, h - 2 * r, rgb);
+  aui_fill(c, x + w - r, y + r, r, h - 2 * r, rgb);
+  for (int j = 0; j < r; j++)
+    for (int i = 0; i < r; i++) {
+      float dx = (float)(r - i) - 0.5f, dy = (float)(r - j) - 0.5f;
+      float cov = aui_clamp01((float)r + 0.5f - aui_sqrt(dx * dx + dy * dy));
+      uint32_t a = (uint32_t)(cov * 255.0f);
+      aui_blend(c, x + i, y + j, rgb, a);
+      aui_blend(c, x + w - 1 - i, y + j, rgb, a);
+      aui_blend(c, x + i, y + h - 1 - j, rgb, a);
+      aui_blend(c, x + w - 1 - i, y + h - 1 - j, rgb, a);
+    }
+}
+
+// Segmento con extremos redondos y grosor th (en píxeles), antialiasado.
+static inline void aui_line(aui_canvas_t *c, float x0, float y0, float x1,
+                            float y1, float th, uint32_t rgb) {
+  float hw = th * 0.5f;
+  int bx0 = (int)(x0 < x1 ? x0 : x1) - (int)hw - 2;
+  int bx1 = (int)(x0 > x1 ? x0 : x1) + (int)hw + 3;
+  int by0 = (int)(y0 < y1 ? y0 : y1) - (int)hw - 2;
+  int by1 = (int)(y0 > y1 ? y0 : y1) + (int)hw + 3;
+  float vx = x1 - x0, vy = y1 - y0, len2 = vx * vx + vy * vy;
+  for (int j = by0; j < by1; j++)
+    for (int i = bx0; i < bx1; i++) {
+      float px = (float)i + 0.5f - x0, py = (float)j + 0.5f - y0;
+      float t = len2 > 0 ? (px * vx + py * vy) / len2 : 0;
+      t = aui_clamp01(t);
+      float dx = px - t * vx, dy = py - t * vy;
+      float cov = aui_clamp01(hw + 0.5f - aui_sqrt(dx * dx + dy * dy));
+      if (cov > 0)
+        aui_blend(c, i, j, rgb, (uint32_t)(cov * 255.0f));
+    }
+}
+
+// Círculo relleno antialiasado.
+static inline void aui_disc(aui_canvas_t *c, float cx, float cy, float r,
+                            uint32_t rgb) {
+  aui_line(c, cx, cy, cx, cy, r * 2.0f, rgb);
+}
+
+// ---------------------------------------------------------------------------
+// Iconos de la familia de diálogos
+// ---------------------------------------------------------------------------
+// Baldosa de `size` px con su esquina superior izquierda en (x, y): fondo del
+// color del tipo y glifo blanco (✕, !, i, ?, ✓).
+static inline void aui_icon(aui_canvas_t *c, int x, int y, int size, int kind) {
+  const uint32_t W = 0xFFFFFFFF;
+  float s = (float)size;
+  aui_fill_round(c, x, y, size, size, size * 30 / 100, aui_kind_color(kind));
+  float ox = (float)x, oy = (float)y;
+  float th = s * 0.105f; // grosor del trazo
+  switch (kind) {
+  case AUI_ERROR:
+    aui_line(c, ox + s * .33f, oy + s * .33f, ox + s * .67f, oy + s * .67f, th, W);
+    aui_line(c, ox + s * .67f, oy + s * .33f, ox + s * .33f, oy + s * .67f, th, W);
+    break;
+  case AUI_WARNING:
+    aui_line(c, ox + s * .5f, oy + s * .27f, ox + s * .5f, oy + s * .56f, th * 1.05f, W);
+    aui_disc(c, ox + s * .5f, oy + s * .72f, th * .62f, W);
+    break;
+  case AUI_INFO:
+    aui_disc(c, ox + s * .5f, oy + s * .28f, th * .62f, W);
+    aui_line(c, ox + s * .5f, oy + s * .44f, ox + s * .5f, oy + s * .73f, th * 1.05f, W);
+    break;
+  case AUI_QUESTION: {
+    // Gancho del interrogante: arco de 270 grados + rabillo, y el punto.
+    float cx = ox + s * .5f, cy = oy + s * .40f, rr = s * .135f;
+    float px = cx - rr, py = cy;
+    for (int k = 1; k <= 14; k++) {
+      float a = 3.14159265f + (float)k * (3.14159265f * 1.55f / 14.0f);
+      float nx = cx + rr * __builtin_cosf(a), ny = cy + rr * __builtin_sinf(a);
+      aui_line(c, px, py, nx, ny, th, W);
+      px = nx;
+      py = ny;
+    }
+    aui_line(c, px, py, ox + s * .5f, oy + s * .60f, th, W);
+    aui_disc(c, ox + s * .5f, oy + s * .75f, th * .62f, W);
+    break;
+  }
+  default: // AUI_OK
+    aui_line(c, ox + s * .30f, oy + s * .52f, ox + s * .45f, oy + s * .66f, th, W);
+    aui_line(c, ox + s * .45f, oy + s * .66f, ox + s * .71f, oy + s * .35f, th, W);
+    break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Texto
+// ---------------------------------------------------------------------------
+static inline int aui_text(aui_canvas_t *c, int x, int y, const char *s,
+                           uint32_t rgb, const font_aa_t *f) {
+  return ui_draw_text(c->px, c->w, c->w, c->h, x, y, s, rgb & 0xFFFFFF, f);
+}
+
+// Texto "en negrita": el sistema aún no trae Inter Bold propia (la tabla
+// font_inter_bold_14 repite los glifos de la regular), así que se engorda
+// pintándolo dos veces con 1 px de desfase.
+static inline void aui_text_bold(aui_canvas_t *c, int x, int y, const char *s,
+                                 uint32_t rgb, const font_aa_t *f) {
+  aui_text(c, x, y, s, rgb, f);
+  aui_text(c, x + 1, y, s, rgb, f);
+}
+
+// Parte `s` en líneas de a lo sumo `maxw` px (por palabras; respeta '\n').
+// Devuelve las líneas escritas en starts/lens (máx. `max`).
+static inline int aui_wrap(const font_aa_t *f, const char *s, int maxw,
+                           const char **starts, int *lens, int max) {
+  int n = 0;
+  const char *p = s;
+  while (*p && n < max) {
+    const char *line = p, *last_break = NULL;
+    int w = 0;
+    while (*p && *p != '\n') {
+      const char *q = p;
+      int acc;
+      uint32_t cp = ui_utf8_next(&q);
+      int adv = ui_resolve_glyph(f, cp, &acc)->advance;
+      if (w + adv > maxw && p > line) {
+        if (last_break)
+          p = last_break;
+        break;
+      }
+      w += adv;
+      if (cp == ' ')
+        last_break = q;
+      p = q;
+    }
+    int len = (int)(p - line);
+    // Quita el espacio sobrante al final de la línea.
+    int vis = len;
+    while (vis > 0 && line[vis - 1] == ' ')
+      vis--;
+    starts[n] = line;
+    lens[n++] = vis;
+    if (*p == '\n')
+      p++;
+    else
+      while (*p == ' ')
+        p++;
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------------------
+// Diálogo modal estándar
+// ---------------------------------------------------------------------------
+#define AUI_DLG_W 440
+#define AUI_DLG_PAD 24
+#define AUI_DLG_ICON 52
+#define AUI_DLG_MAXBTN 4
+#define AUI_DLG_MAXLINES 12
+
+static inline int aui__create_fixed_window(int w, int h, const char *title) {
+  struct {
+    uint32_t flags;
+    char title[64];
+  } req;
+  memset(&req, 0, sizeof(req));
+  req.flags = 1u << 5; // WIN_FLAGS_FIXED_SIZE
+  snprintf(req.title, sizeof(req.title), "%s", title);
+  uint32_t scr = sys_screen_size();
+  int sw = (int)(scr >> 16), sh = (int)(scr & 0xFFFF);
+  if (sw <= 0 || sh <= 0) {
+    sw = 1024;
+    sh = 768;
+  }
+  int x = (sw - w) / 2, y = (sh - h) / 3;
+  if (x < 0) x = 0;
+  if (y < 28) y = 28;
+  return (int)syscall(ASYS_WIN_CREATE_EX, (uint64_t)x, (uint64_t)y, (uint64_t)w,
+                      (uint64_t)h, (uint64_t)&req);
+}
+
+// Muestra un diálogo de tipo `kind` con título `heading` (negrita), detalle
+// `body` (puede ser NULL) y botones `buttons` separados por '|' (de izquierda
+// a derecha; el último es el principal por omisión). `def` = botón con Intro
+// (-1: el último). `cancel` = botón que cuenta Esc y cerrar la ventana (-1:
+// ninguno, se devuelve -1). Devuelve el índice del botón elegido.
+static inline int aui_dialog(int kind, const char *heading, const char *body,
+                             const char *buttons, int def, int cancel) {
+  const font_aa_t *fr = font_system_ui(), *fb = font_system_ui_bold();
+  if (!fr || !fb)
+    return cancel;
+
+  char blab[AUI_DLG_MAXBTN][40];
+  int nb = 0;
+  for (const char *p = buttons ? buttons : "Aceptar"; nb < AUI_DLG_MAXBTN;) {
+    const char *e = strchr(p, '|');
+    int len = e ? (int)(e - p) : (int)strlen(p);
+    if (len > 39) len = 39;
+    memcpy(blab[nb], p, (size_t)len);
+    blab[nb][len] = 0;
+    nb++;
+    if (!e)
+      break;
+    p = e + 1;
+  }
+  if (def < 0 || def >= nb)
+    def = nb - 1;
+
+  const int tx = AUI_DLG_PAD + AUI_DLG_ICON + 18;
+  const int tw = AUI_DLG_W - tx - AUI_DLG_PAD;
+  const char *hs[AUI_DLG_MAXLINES], *bs[AUI_DLG_MAXLINES];
+  int hl[AUI_DLG_MAXLINES], bl[AUI_DLG_MAXLINES];
+  int nh = aui_wrap(fr, heading ? heading : "", tw, hs, hl, 4);
+  int nbody = body && body[0] ? aui_wrap(fr, body, tw, bs, bl, AUI_DLG_MAXLINES) : 0;
+  const int lh = fr->height + 5;
+  int text_h = nh * (fb->height + 4) + (nbody ? 8 + nbody * lh : 0);
+  int top_h = text_h > AUI_DLG_ICON ? text_h : AUI_DLG_ICON;
+  const int btn_h = 34, btn_gap = 10;
+  int ch = AUI_DLG_PAD + top_h + 24 + btn_h + 20; // alto del contenido
+  int H = ch + AUI_TITLEBAR_H;
+
+  uint32_t *px = (uint32_t *)malloc((size_t)AUI_DLG_W * ch * 4);
+  if (!px)
+    return cancel;
+  int win = aui__create_fixed_window(AUI_DLG_W, H, aui_kind_title(kind));
+  if (win < 0) {
+    free(px);
+    return cancel;
+  }
+  aui_canvas_t cv = {px, AUI_DLG_W, ch};
+
+  // Geometría de los botones, alineados a la derecha.
+  int bx[AUI_DLG_MAXBTN], bw[AUI_DLG_MAXBTN];
+  int by = ch - 20 - btn_h;
+  int total = 0;
+  for (int i = 0; i < nb; i++) {
+    bw[i] = ui_text_width(fr, blab[i]) + 36;
+    if (bw[i] < 92) bw[i] = 92;
+    total += bw[i] + (i ? btn_gap : 0);
+  }
+  int x = AUI_DLG_W - AUI_DLG_PAD - total;
+  for (int i = 0; i < nb; i++) {
+    bx[i] = x;
+    x += bw[i] + btn_gap;
+  }
+
+  int hover = -1, pressed = -1, focus = def, dirty = 1, result = cancel;
+  uint32_t theme_seen = sys_theme_get();
+  for (;;) {
+    if (dirty) {
+      const aui_pal_t *P = (theme_seen & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
+      aui_fill(&cv, 0, 0, AUI_DLG_W, ch, P->bg);
+      aui_icon(&cv, AUI_DLG_PAD, AUI_DLG_PAD, AUI_DLG_ICON, kind);
+      int ty = AUI_DLG_PAD + (top_h - text_h) / 2;
+      for (int i = 0; i < nh; i++) {
+        char tmp[256];
+        int l = hl[i] < 255 ? hl[i] : 255;
+        memcpy(tmp, hs[i], (size_t)l);
+        tmp[l] = 0;
+        aui_text_bold(&cv, tx, ty, tmp, P->text, fb);
+        ty += fb->height + 4;
+      }
+      if (nbody)
+        ty += 8;
+      for (int i = 0; i < nbody; i++) {
+        char tmp[256];
+        int l = bl[i] < 255 ? bl[i] : 255;
+        memcpy(tmp, bs[i], (size_t)l);
+        tmp[l] = 0;
+        aui_text(&cv, tx, ty, tmp, P->dim, fr);
+        ty += lh;
+      }
+      for (int i = 0; i < nb; i++) {
+        int primary = i == def;
+        uint32_t bg = primary ? aui_kind_color(kind)
+                              : (pressed == i ? P->press : hover == i ? P->hover : P->field);
+        if (primary && pressed == i)
+          bg = (bg & 0xFFFFFF) - 0x181818;
+        else if (primary && hover == i)
+          bg = (bg & 0xFFFFFF) + 0x101010;
+        aui_fill_round(&cv, bx[i], by, bw[i], btn_h, 9, bg);
+        if (focus == i && !primary) // anillo de foco para Tab
+          for (int k = 0; k < 2; k++) {
+            aui_fill(&cv, bx[i] + 9, by + k, bw[i] - 18, 1, aui_kind_color(kind));
+            aui_fill(&cv, bx[i] + 9, by + btn_h - 1 - k, bw[i] - 18, 1, aui_kind_color(kind));
+          }
+        int lw = ui_text_width(fr, blab[i]);
+        aui_text(&cv, bx[i] + (bw[i] - lw) / 2, by + (btn_h - fr->height) / 2 + 1,
+                 blab[i], primary ? 0xFFFFFFFF : P->text, fr);
+      }
+      sys_win_blit(win, 0, 0, AUI_DLG_W, ch, 0, 0, AUI_DLG_W, px);
+      dirty = 0;
+    }
+
+    winsrv_event_t ev;
+    if (sys_win_poll_event(win, &ev, 1) <= 0)
+      continue;
+    if (ev.type == WINSRV_EV_CLOSE) {
+      result = cancel;
+      break;
+    } else if (ev.type == WINSRV_EV_MOUSE) {
+      int btn = (int)(ev.data & 0xFF);
+      int released = (ev.data >> 8) & 1;
+      int motion = (int)((ev.data >> 9) & 1);
+      int hit = -1;
+      for (int i = 0; i < nb; i++)
+        if (ev.x >= bx[i] && ev.x < bx[i] + bw[i] && ev.y >= by && ev.y < by + btn_h)
+          hit = i;
+      if (motion || btn != 0) {
+        if (hit != hover) {
+          hover = hit;
+          dirty = 1;
+        }
+        continue;
+      }
+      if (!released) {
+        pressed = hit;
+        dirty = 1;
+      } else {
+        if (hit >= 0 && hit == pressed) {
+          result = hit;
+          break;
+        }
+        pressed = -1;
+        dirty = 1;
+      }
+    } else if (ev.type == WINSRV_EV_TTY_INPUT) {
+      if (ev.x == 0x1B) { // Esc
+        result = cancel;
+        break;
+      } else if (ev.x == '\r' || ev.x == '\n' || ev.x == ' ') {
+        result = ev.x == ' ' ? focus : def;
+        break;
+      } else if (ev.x == '\t') {
+        focus = (focus + 1) % nb;
+        def = focus; // el botón con foco pasa a ser el de Intro
+        dirty = 1;
+      } else {
+        // Inicial del botón: "S" abre "Sí", etc.
+        int ch0 = ev.x | 0x20;
+        for (int i = 0; i < nb; i++)
+          if (((unsigned char)blab[i][0] | 0x20) == ch0) {
+            result = i;
+            goto done;
+          }
+      }
+    } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
+      pressed = -1;
+      dirty = 1;
+    }
+    uint32_t th = sys_theme_get();
+    if (th != theme_seen) {
+      theme_seen = th;
+      dirty = 1;
+    }
+  }
+done:
+  sys_win_destroy(win);
+  free(px);
+  return result;
+}
+
+// Atajos. Todos bloquean hasta que el usuario responde.
+static inline void aui_error(const char *heading, const char *body) {
+  aui_dialog(AUI_ERROR, heading, body, "Aceptar", 0, 0);
+}
+static inline void aui_warning(const char *heading, const char *body) {
+  aui_dialog(AUI_WARNING, heading, body, "Aceptar", 0, 0);
+}
+static inline void aui_info(const char *heading, const char *body) {
+  aui_dialog(AUI_INFO, heading, body, "Aceptar", 0, 0);
+}
+static inline void aui_ok(const char *heading, const char *body) {
+  aui_dialog(AUI_OK, heading, body, "Aceptar", 0, 0);
+}
+// Pregunta de sí/no con botones propios: devuelve 1 si el usuario acepta.
+static inline int aui_confirm(const char *heading, const char *body,
+                              const char *cancel_label, const char *ok_label) {
+  char b[96];
+  snprintf(b, sizeof(b), "%s|%s", cancel_label ? cancel_label : "Cancelar",
+           ok_label ? ok_label : "Aceptar");
+  return aui_dialog(AUI_QUESTION, heading, body, b, 1, 0) == 1;
+}
+// Advertencia con confirmación (acciones que no se pueden deshacer).
+static inline int aui_confirm_warning(const char *heading, const char *body,
+                                      const char *ok_label) {
+  char b[96];
+  snprintf(b, sizeof(b), "Cancelar|%s", ok_label ? ok_label : "Continuar");
+  return aui_dialog(AUI_WARNING, heading, body, b, 1, 0) == 1;
+}
+// Pregunta con varias salidas (p. ej. "No guardar|Cancelar|Guardar").
+static inline int aui_ask(const char *heading, const char *body,
+                          const char *buttons, int def, int cancel) {
+  return aui_dialog(AUI_QUESTION, heading, body, buttons, def, cancel);
+}
