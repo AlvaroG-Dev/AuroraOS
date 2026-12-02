@@ -152,6 +152,8 @@ static const struct { uint16_t vendor, device; uint8_t native; const char *modul
     {0x14c3, 0x0608, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7921e"},
     {0x14c3, 0x0616, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7921e"},
     {0x14c3, 0x0717, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7925e"},
+    {0x14c3, 0x7906, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7915e"},
+    {0x14c3, 0x7915, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7915e"},
     {0x14c3, 0x7920, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7921e"},
     {0x14c3, 0x7922, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7921e"},
     {0x14c3, 0x7925, 0, "lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7925e"},

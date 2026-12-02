@@ -12,4 +12,8 @@ struct sensor_device_attribute {
 	{ .dev_attr = __ATTR(_name, 0444, _func##_show, NULL), .index = _index }
 #define SENSOR_DEVICE_ATTR_RO(_name, _func, _index) \
 	struct sensor_device_attribute sensor_dev_attr_##_name = SENSOR_ATTR_RO(_name, _func, _index)
+#define SENSOR_ATTR_RW(_name, _func, _index) \
+	{ .dev_attr = __ATTR(_name, 0644, _func##_show, _func##_store), .index = _index }
+#define SENSOR_DEVICE_ATTR_RW(_name, _func, _index) \
+	struct sensor_device_attribute sensor_dev_attr_##_name = SENSOR_ATTR_RW(_name, _func, _index)
 #endif
