@@ -967,11 +967,15 @@ static void rescan(void) {
 }
 
 // ---- Dibujo ----
+// Recorte vertical opcional (la rejilla desplazada no pisa las barras).
+static int g_clip_y0 = 0, g_clip_y1 = 1 << 30;
+
 static void fill(int x, int y, int w, int h, uint32_t c) {
   if (x < 0) { w += x; x = 0; }
-  if (y < 0) { h += y; y = 0; }
+  if (y < g_clip_y0) { h -= g_clip_y0 - y; y = g_clip_y0; }
   if (x + w > g_cw) w = g_cw - x;
   if (y + h > g_ch) h = g_ch - y;
+  if (y + h > g_clip_y1) h = g_clip_y1 - y;
   for (int j = 0; j < h; j++) {
     uint32_t *r = &g_px[(y + j) * g_cw + x];
     for (int i = 0; i < w; i++)
@@ -1215,17 +1219,16 @@ static void redraw(void) {
         continue;
       app_t *a = &g_apps[g_vis[k]];
       int sel = k == g_sel, pr = k == g_pressed;
-      if (sel || pr) {
-        // Recortar a la vista: dibujar solo si cabe entera la parte visible.
-        int ry = sy + 4, rh = CELL_H - 8;
-        int cy0 = ry < top ? top : ry, cy1 = ry + rh > bottom ? bottom : ry + rh;
-        if (cy1 > cy0)
-          fill_round(x + 6, cy0, CELL_W - 12, cy1 - cy0, cy0 == ry && cy1 == ry + rh ? 12 : 0,
-                     pr ? P->line : P->sel);
-      }
+      // Lo que queda medio fuera al desplazar se recorta con su forma.
+      g_clip_y0 = top;
+      g_clip_y1 = bottom;
+      if (sel || pr)
+        fill_round(x + 6, sy + 4, CELL_W - 12, CELL_H - 8, 12, pr ? P->line : P->sel);
       int ix = x + (CELL_W - ICON) / 2, iy = sy + 14;
-      if (a->pix && a->backing && iy >= top && iy + ICON <= bottom)
+      if (a->pix && a->backing)
         fill_round(ix, iy, ICON, ICON, 14, a->backing == 2 ? 0xFFE9EAEE : P->field);
+      g_clip_y0 = 0;
+      g_clip_y1 = 1 << 30;
       if (a->pix) {
         blit_icon(a->pix, ix, iy, top, bottom);
         tile_ring(ix, iy, top, bottom);
@@ -1266,9 +1269,10 @@ static void redraw(void) {
     if ((now_ms() / 500) & 1)
       fill(ex + 1, ty, 2, fh, P->accent);
   } else {
-    text(tx, ty, "Buscar", P->dim);
+    // El cursor va antes del texto de ayuda, con aire entre los dos.
+    text(tx + 6, ty, "Buscar", P->dim);
     if ((now_ms() / 500) & 1)
-      fill(tx - 2, ty, 2, fh, P->accent);
+      fill(tx, ty, 2, fh, P->accent);
   }
 
   // Pie: mensaje, o la descripción de la seleccionada, o el total.
