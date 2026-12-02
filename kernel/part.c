@@ -429,6 +429,17 @@ static int part_scan_mbr(block_device_t *disk, struct mbr_sector *mbr) {
     uint64_t start = e->lba_first;
     uint64_t nsect = e->num_sectors;
 
+    // Unidad optica (2048 B/sector): una ISO hibrida lleva una tabla MBR con
+    // LBAs en sectores de 512 B. Las particiones alineadas a 2048 B (la raiz
+    // y la ESP dentro de la ISO) se exponen en sectores de la unidad.
+    if (disk->sector_size == 2048) {
+      if ((start & 3) != 0 || e->type == 0x05 || e->type == 0x0F ||
+          e->type == 0x85)
+        continue;
+      start /= 4;
+      nsect /= 4;
+    }
+
     // Extended partition: no se registra, se recorre el EBR chain.
     if (e->type == 0x05 || e->type == 0x0F || e->type == 0x85) {
       if (validate_range(disk, start, nsect) == 0) {
@@ -589,7 +600,12 @@ static int part_scan_gpt(block_device_t *disk) {
 // API pública
 // ===========================================================================
 int part_scan(block_device_t *disk) {
-  if (!disk || disk->is_partition || disk->is_read_only)
+  if (!disk || disk->is_partition)
+    return 0;
+  // Los discos de solo lectura no se escanean, salvo las unidades opticas
+  // (2048 B/sector) con ISO hibrida: la raiz del sistema vivo va como
+  // "particion" MBR dentro de la ISO (ver Makefile, root.img).
+  if (disk->is_read_only && disk->sector_size != 2048)
     return 0;
 
   // Idempotencia: si ya hay particiones registradas para este disco, no
@@ -661,7 +677,7 @@ void part_scan_all(void) {
   int n = blk_count(); // snapshot: los registros añaden al final
   for (int i = 0; i < n; i++) {
     block_device_t *b = blk_get_by_index(i);
-    if (!b || b->is_partition || b->is_read_only)
+    if (!b || b->is_partition || (b->is_read_only && b->sector_size != 2048))
       continue;
     disks++;
     total += part_scan(b);

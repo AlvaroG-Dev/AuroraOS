@@ -204,6 +204,19 @@ python-stdlib:
 # INSTALLER=1: initrd de la ISO instaladora en vivo (sin Qt/GTK/Python/Perl...;
 # ver installer/initrd-exclude.txt y docs del instalador). Usar `make installer-iso`.
 INSTALLER ?= 0
+
+# ROOT_ON_MEDIA=1 (por omision): el initrd que carga el cargador en RAM es solo el
+# MINIMO (aurora-boot + drivers + firmware, ~50 MB; scripts/mk-boot-initrd.sh) y
+# la raiz completa va como ext2 de solo lectura (etiqueta AURORALIVE) en el propio
+# medio: una particion MBR de la ISO/USB (build/root.img). aurora-boot la monta y
+# hace pivot_root; el resto se lee bajo demanda. Asi arrancar ya no exige RAM para
+# un initrd de ~2 GB (ni un hueco contiguo de ese tamano por debajo de 4 GiB).
+# ROOT_ON_MEDIA=0 vuelve al initrd monolitico (todo el sysroot en RAM).
+ROOT_ON_MEDIA ?= 1
+ROOT_IMG      ?= build/root.img
+ROOT_LABEL    ?= AURORALIVE
+BOOT_INITRD   ?= build/boot-initrd.tar
+ROOT_ISO_PATH := /aurora-root.img
 INITRD_TAR_OPTS := $(if $(filter 1,$(INSTALLER)),--exclude-from=installer/initrd-exclude.txt)
 
 NVIDIA_DEP := $(if $(filter 1,$(WITH_NVIDIA)),nvidia)
@@ -593,8 +606,14 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	fi
 
 	@scripts/check-sysroot-libc.sh
+ifeq ($(ROOT_ON_MEDIA),1)
+	@mkdir -p build
+	scripts/mk-boot-initrd.sh sysroot $(BOOT_INITRD)
+	scripts/mk-root-img.sh sysroot $(ROOT_IMG) $(ROOT_LABEL) $(if $(filter 1,$(INSTALLER)),installer/initrd-exclude.txt)
+else
 	tar --format=ustar --owner=0 --group=0 $(INITRD_TAR_OPTS) -cf kernel/initrd.tar -C sysroot .
 	@ls -lh kernel/initrd.tar
+endif
 
 kernel: initrd.tar
 	$(MAKE) -C kernel
@@ -606,10 +625,21 @@ kernel: initrd.tar
 #     sepa leer ISO9660: solo FAT, que es lo único garantizado por UEFI.
 # ===========================================================================
 
+ifeq ($(ROOT_ON_MEDIA),1)
+ESP_INITRD := $(BOOT_INITRD)
+else
+ESP_INITRD := kernel/initrd.tar
+endif
+
 $(EFI_IMG): kernel initrd.tar $(BOOTX64_EFI) $(BIOS_IMG) $(AURORA_CONF)
 	@mkdir -p build
-	@bs=$$(stat -c%s $(KERNEL_ELF)); \
-	 is=$$(stat -c%s kernel/initrd.tar); \
+	@conf=$(AURORA_CONF); \
+	 if [ "$(ROOT_ON_MEDIA)" = "1" ]; then \
+	   awk -v add="root=LABEL=$(ROOT_LABEL) rootwait=60" 'BEGIN{d=0} /^cmdline=/{ if ($$0 !~ /(^| )root=/) $$0=$$0" "add; d=1 } {print} END{ if(!d) print "cmdline=" add }' $(AURORA_CONF) > build/aurora-live.conf; \
+	   conf=build/aurora-live.conf; \
+	 fi; \
+	 bs=$$(stat -c%s $(KERNEL_ELF)); \
+	 is=$$(stat -c%s $(ESP_INITRD)); \
 	 total=$$((bs + is)); \
 	 size_mb=$$(awk "BEGIN { print int($$total/1048576) + 32 }"); \
 	 if [ $$size_mb -lt 64 ]; then size_mb=64; fi; \
@@ -622,8 +652,8 @@ $(EFI_IMG): kernel initrd.tar $(BOOTX64_EFI) $(BIOS_IMG) $(AURORA_CONF)
 	 mmd -i $(EFI_IMG) ::/aurora; \
 	 mcopy -i $(EFI_IMG) $(BOOTX64_EFI)      ::/EFI/BOOT/BOOTX64.EFI; \
 	 mcopy -i $(EFI_IMG) $(KERNEL_ELF)       ::/aurora/kernel.elf; \
-	 mcopy -i $(EFI_IMG) kernel/initrd.tar   ::/aurora/initrd.tar; \
-	 mcopy -i $(EFI_IMG) $(AURORA_CONF)      ::/aurora/aurora.conf; \
+	 mcopy -i $(EFI_IMG) $(ESP_INITRD)       ::/aurora/initrd.tar; \
+	 mcopy -i $(EFI_IMG) $$conf              ::/aurora/aurora.conf; \
 	 echo "[ISO] $(EFI_IMG) listo:"; \
 	 ls -lh $(EFI_IMG)
 
@@ -654,14 +684,17 @@ USB_DATA_FS ?= ext2
 # ---------------------------------------------------------------------------
 $(ISO_OUT): iso_root
 	@echo "[ISO] Generando $(ISO_OUT) con xorriso (BIOS + UEFI)..."
+	@# ROOT_ON_MEDIA=1: la raiz ext2 (root.img) va como fichero de la ISO y se
+	@# anuncia ademas como particion MBR (mas abajo) para que el kernel la vea
+	@# como disco tanto en un USB (volcado de la ISO) como en un CD.
 	@xorriso -as mkisofs \
 		-V "AURORA_OS" \
-		-R -J -joliet-long \
+		-R -J -joliet-long -iso-level 3 \
 		-b boot/bios.img -no-emul-boot -boot-load-size 128 \
 		-eltorito-alt-boot \
 		-e efi.img -no-emul-boot \
 		-o $(ISO_OUT) \
-		$(ISO_ROOT)
+		$(if $(filter 1,$(ROOT_ON_MEDIA)),-graft-points /=$(ISO_ROOT) $(ROOT_ISO_PATH)=$(ROOT_IMG),$(ISO_ROOT))
 
 	@echo "[ISO] Convirtiendo en ISO híbrida (BIOS desde USB)..."
 	@mkdir -p build
@@ -697,6 +730,24 @@ $(ISO_OUT): iso_root
 	 \
 	 echo "  [ISO] Inyectando stage2.bin en LBA 1"; \
 	 dd if=bootloader/bios/stage2.bin of=$(ISO_OUT) bs=512 seek=1 conv=notrunc status=none
+
+	@# ROOT_ON_MEDIA=1: particion 2 = root.img (ext2, tipo 0x83) dentro de la ISO, y
+	@# firma de disco MBR aleatoria (bytes 440..443): el cargador la pasa al kernel
+	@# (kernel_boot_info.boot_dev_*) para reconocer el disco del que se arranco.
+	@if [ "$(ROOT_ON_MEDIA)" = "1" ]; then \
+	 lba2k=$$(xorriso -indev $(ISO_OUT) -find $(ROOT_ISO_PATH) -exec report_lba 2>/dev/null | awk -F' *, *' '/^File data lba:/ {print $$2; exit}'); \
+	 [ -n "$$lba2k" ] || { echo "[ISO] ERROR: no se encuentra $(ROOT_ISO_PATH) en la ISO"; exit 1; }; \
+	 rlba=$$((lba2k * 4)); rsec=$$(( $$(stat -c%s $(ROOT_IMG)) / 512 )); \
+	 echo "  [ISO] raiz $(ROOT_LABEL): LBA $$lba2k (2048B) -> $$rlba (512B), $$rsec sectores (particion 2)"; \
+	 printf "00 fe ff ff 83 fe ff ff" > build/mbr_part_root.hex; \
+	 printf " %02x%02x%02x%02x" $$((rlba & 255)) $$(((rlba >> 8) & 255)) $$(((rlba >> 16) & 255)) $$(((rlba >> 24) & 255)) >> build/mbr_part_root.hex; \
+	 printf " %02x%02x%02x%02x\n" $$((rsec & 255)) $$(((rsec >> 8) & 255)) $$(((rsec >> 16) & 255)) $$(((rsec >> 24) & 255)) >> build/mbr_part_root.hex; \
+	 xxd -r -p build/mbr_part_root.hex build/mbr_part_root.bin; \
+	 dd if=build/mbr_part_root.bin of=$(ISO_OUT) bs=1 seek=462 conv=notrunc status=none; \
+	 head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n' > build/mbr_sig.hex; \
+	 xxd -r -p build/mbr_sig.hex build/mbr_sig.bin; \
+	 dd if=build/mbr_sig.bin of=$(ISO_OUT) bs=1 seek=440 conv=notrunc status=none; \
+	fi
 
 	@# Particion 2 (FAT32 "AURORADATA") al final de la imagen: al volcar la ISO
 	@# a un USB el kernel la monta en /data y ahi escribe el log en vivo
@@ -737,7 +788,7 @@ $(ISO_OUT): iso_root
 	 printf " %02x%02x%02x%02x" $$((start_lba & 255)) $$(((start_lba >> 8) & 255)) $$(((start_lba >> 16) & 255)) $$(((start_lba >> 24) & 255)) >> build/mbr_part2.hex; \
 	 printf " %02x%02x%02x%02x\n" $$((n_sec & 255)) $$(((n_sec >> 8) & 255)) $$(((n_sec >> 16) & 255)) $$(((n_sec >> 24) & 255)) >> build/mbr_part2.hex; \
 	 xxd -r -p build/mbr_part2.hex build/mbr_part2.bin; \
-	 dd if=build/mbr_part2.bin of=$(ISO_OUT) bs=1 seek=462 conv=notrunc status=none; \
+	 dd if=build/mbr_part2.bin of=$(ISO_OUT) bs=1 seek=$(if $(filter 1,$(ROOT_ON_MEDIA)),478,462) conv=notrunc status=none; \
 	 fi
 
 	@echo "[ISO] $(ISO_OUT) listo para CD/USB:"
@@ -813,9 +864,9 @@ image: $(ISO_OUT)
 # QEMU
 # ===========================================================================
 
-# RAM del guest: el initrd (~500 MB) se carga entero en memoria; con 512M el
-# firmware devuelve EFI_OUT_OF_RESOURCES ("initrd no cargado"), no hay init y
-# no arranca ni el dock ni las apps. Con Mesa (por defecto) subir a 3G.
+# RAM del guest. Con ROOT_ON_MEDIA=1 (por omision) el initrd es de ~50 MB y
+# basta con 2G (la raiz se lee de la ISO bajo demanda); con ROOT_ON_MEDIA=0 el
+# initrd (~2 GB) se carga entero en memoria y hacen falta ~6G.
 QEMU_MEM ?= 3G
 
 # Aceleracion para 'run' / 'run-smp': KVM si /dev/kvm es accesible (el
