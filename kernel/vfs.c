@@ -274,6 +274,50 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
   return 0;
 }
 
+// Un modulo .kur que se descarga no puede dejar mounts cuyas ops viven en sus
+// paginas (p. ej. debugfs de LinuxKPI): tras el pivot_root el mount real puede
+// haber quedado en /oldroot/... y el umount del test solo quita el bind, asi
+// que /proc/mounts leia ops liberadas y el kernel entraba en panico. Se
+// retiran esos mounts y los binds cuyo origen cuelga de ellos.
+int vfs_drop_mounts_in_range(uint64_t base, uint64_t size) {
+  int dropped = 0;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  for (int again = 1; again;) {
+    again = 0;
+    struct vfs_mount **pp = &g_mounts;
+    while (*pp) {
+      struct vfs_mount *m = *pp;
+      int kill = 0;
+      if (!m->is_bind && m->ops && (uint64_t)(uintptr_t)m->ops >= base &&
+          (uint64_t)(uintptr_t)m->ops < base + size)
+        kill = 1;
+      else if (m->is_bind) {
+        for (struct vfs_mount *o = g_mounts; o && !kill; o = o->next) {
+          if (o == m || o->is_bind || !o->ops)
+            continue;
+          if ((uint64_t)(uintptr_t)o->ops < base || (uint64_t)(uintptr_t)o->ops >= base + size)
+            continue;
+          size_t ol = strlen(o->path);
+          if (strncmp(m->bind_source, o->path, ol) == 0 &&
+              (m->bind_source[ol] == '\0' || m->bind_source[ol] == '/'))
+            kill = 1;
+        }
+      }
+      if (kill) {
+        LOG_WARN("[VFS] mount '%s' retirado: su sistema de ficheros se descargo", m->path);
+        *pp = m->next;
+        kfree(m);
+        dropped++;
+        again = 1;
+        break;
+      }
+      pp = &m->next;
+    }
+  }
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  return dropped;
+}
+
 int vfs_umount(const char *path) {
   if (!path)
     return -EINVAL;

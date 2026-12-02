@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -321,6 +322,67 @@ static int lock_wanted(void) {
   return !strstr(cl, "aur.lock=0") && access(LOCK_PATH, X_OK) == 0;
 }
 
+// Precarga: mientras se ve el bloqueo se leen las apps y bibliotecas del
+// escritorio para que la cache de bloques las tenga (el medio puede ser una ISO
+// fria: cada fallo de pagina costaba decenas de ms). Hijo con prioridad minima;
+// aur.preload=0 lo desactiva. Tope de 256 MiB.
+static void preload_file(const char *path, long long *budget) {
+  static char buf[1 << 20];
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (12 << 20) ||
+      st.st_size > *budget)
+    return;
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return;
+  while (read(fd, buf, sizeof(buf)) > 0)
+    ;
+  close(fd);
+  *budget -= st.st_size;
+}
+
+static void preload_dir(const char *dir, long long *budget) {
+  DIR *d = opendir(dir);
+  if (!d)
+    return;
+  struct dirent *e;
+  while ((e = readdir(d)) && *budget > 0) {
+    if (!strstr(e->d_name, ".so"))
+      continue;
+    char p[512];
+    snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+    preload_file(p, budget);
+  }
+  closedir(d);
+}
+
+static void spawn_preload(void) {
+  char cl[2048] = "";
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd >= 0) {
+    ssize_t n = read(fd, cl, sizeof(cl) - 1);
+    close(fd);
+    cl[n > 0 ? n : 0] = 0;
+  }
+  if (strstr(cl, "aur.preload=0"))
+    return;
+  if (fork() != 0)
+    return;
+  nice(19);
+  long long budget = 256LL << 20;
+  static const char *bins[] = {
+      "/usr/bin/aurora-wayland", "/usr/bin/Xwayland", "/usr/bin/xkbcomp",
+      "/usr/bin/terminal", "/usr/bin/bash", "/bin/sh", "/usr/bin/ls",
+      "/usr/bin/aplicaciones", "/usr/bin/archivos", "/usr/bin/notas",
+      "/usr/bin/configuracion", "/usr/bin/calculadora", "/usr/bin/imagenes",
+      "/usr/bin/monitor", NULL};
+  for (int i = 0; bins[i]; i++)
+    preload_file(bins[i], &budget);
+  preload_dir("/lib/x86_64-linux-gnu", &budget);
+  preload_dir("/usr/lib/x86_64-linux-gnu", &budget);
+  _exit(0);
+}
+
 static pid_t spawn_lock(void) {
   pid_t pid = fork();
   if (pid < 0)
@@ -580,6 +642,12 @@ int main(void) {
   int testing = access("/system/boot-tests", F_OK) == 0 && !g_sess_ok;
   if (g_installer_mode)
     testing = 1; // sin Wayland ni pruebas: solo el instalador
+  // El bloqueo va el primero: el kernel tiene el escritorio tapado (cortina) hasta
+  // que su ventana existe, y fsck/fstab tardan; si no hay bloqueo se baja la cortina.
+  pid_t lck = (!testing && lock_wanted()) ? spawn_lock() : -1;
+  int lck_restarts = 0;
+  if (lck < 0)
+    syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
   run_fstab();
   run_bluetooth();
   run_wifi();
@@ -588,8 +656,8 @@ int main(void) {
   if (!testing)
     run_autofsck();
   run_boot_tests();
-  pid_t lck = (!testing && lock_wanted()) ? spawn_lock() : -1;
-  int lck_restarts = 0;
+  if (!testing)
+    spawn_preload();
   pid_t term = spawn_terminal();
   pid_t wl = testing ? -1 : spawn_wayland();
   int wl_restarts = 0;
@@ -653,6 +721,8 @@ int main(void) {
       lck = -1;
       if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0) && lck_restarts++ < 3)
         lck = spawn_lock();
+      if (lck < 0)
+        syscall(0x1000 + 0x7B); // sin bloqueo: que no quede la cortina
     } else if (pid == wl) {
       // El servidor Wayland nunca debe morir; si cae, se relanza (con tope).
       fprintf(stderr, "init: aurora-wayland termino (status=0x%x)\n", status);

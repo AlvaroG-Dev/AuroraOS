@@ -2419,6 +2419,12 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
       ext2_pg_sync_ino(fs, en->ip);
     // Lectura secuencial (o el comienzo del fichero): pedir más por adelantado.
     uint32_t extra = (offset == en->ip->ra_next || offset == 0) ? 31 : 0;
+    // Falta de pagina de un mmap (una pagina suelta, casi nunca secuencial): sin
+    // anticipacion cada fallo era una peticion al disco (~12 ms si el medio es un
+    // fichero frio del anfitrion) y arrancar bash/Xwayland/libs tardaba decenas
+    // de segundos. Se trae una ventana de 256 KiB a partir de la pagina.
+    if (size == 4096 && extra < 63)
+      extra = 63;
     rc = ext2_read_data_x(fs, &en->ip->di, en->ip->size, offset, size, buf, extra);
     if (rc > 0)
       en->ip->ra_next = offset + (uint64_t)rc;

@@ -992,6 +992,7 @@ int kur_loader_unload(struct kur_module *mod) {
 
   if (kur_unload_hook)
     kur_unload_hook(mod->name, mod->base_va, mod->base_size);
+  vfs_drop_mounts_in_range((uint64_t)mod->base_va, (uint64_t)mod->base_size);
 
   // Eliminar dynsym entries de este módulo.
   int removed = dynsym_remove_owner(mod->index);
