@@ -9,14 +9,27 @@
 # Si el prefijo no se puede escribir (en el live, /data sin montar: HOME es de
 # solo lectura), Wine salía con código 1 sin decir nada. Entonces se usa un
 # prefijo en RAM, que se pierde al apagar.
+# Se prueba a escribir de verdad: como root, [ -w ] dice que si aunque el
+# sistema de archivos sea de solo lectura (live con la raiz en el medio,
+# 2026-12-02: HOME=/root no se podia escribir y wine fallaba con "chdir to
+# /root/.wine"). Si HOME no vale se usa /data/.wine (persistente) y, si
+# tampoco, un prefijo en RAM que se pierde al apagar.
 pfx_ok() {
-    if [ -d "$1" ]; then [ -w "$1" ]; else d=$(dirname "$1"); mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; fi
+    mkdir -p "$1" 2>/dev/null || return 1
+    t="$1/.aurora-w$$"
+    : > "$t" 2>/dev/null || return 1
+    rm -f "$t"
 }
 pfx_aviso=
 if ! pfx_ok "$WINEPREFIX"; then
-    pfx_aviso="$WINEPREFIX no se puede escribir; uso /tmp/aurora-wine/.wine (en RAM)"
-    WINEPREFIX=/tmp/aurora-wine/.wine
-    mkdir -p /tmp/aurora-wine
+    viejo_pfx=$WINEPREFIX
+    if [ -d /data ] && pfx_ok /data/.wine; then
+        WINEPREFIX=/data/.wine
+    else
+        WINEPREFIX=/tmp/aurora-wine/.wine
+        mkdir -p "$WINEPREFIX"
+    fi
+    pfx_aviso="$viejo_pfx no se puede escribir; uso $WINEPREFIX"
 fi
 export WINEPREFIX
 # Sin pantalla Wayland/X propia: la sesión de Aurora (aurora-wayland + Xwayland).
