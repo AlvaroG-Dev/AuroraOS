@@ -890,6 +890,11 @@ QEMU_FLAGS_KVM = \
 	-enable-kvm \
 	-cpu host
 
+# En q35 el -cdrom cuelga del AHCI integrado como ATAPI, y ahci.aur solo sirve discos:
+# con la raiz en el medio (ROOT_ON_MEDIA=1) aurora-boot no la encontraba. La ISO es
+# hibrida (la raiz es su particion 2), asi que ademas se presenta como disco.
+QEMU_ISO_DISK = -drive if=none,id=isodisk,format=raw,snapshot=on,file=$(ISO_OUT) -device ide-hd,drive=isodisk,bus=ide.0
+
 QEMU_STORAGE_PC = \
 	-drive if=none,id=disk0,format=raw,file=aurora.iso \
 	-device ide-hd,drive=disk0,bus=ide.0,unit=0 \
@@ -1027,6 +1032,7 @@ run-smp-kvm-ahci: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \
@@ -1042,6 +1048,7 @@ run-smp-kvm-ahci-debug: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \
@@ -1084,6 +1091,7 @@ run-smp-kvm-xhci: iso
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0,port=1 \
 		-device usb-mouse,bus=xhci.0,port=2 \
@@ -1099,6 +1107,7 @@ run-smp-kvm-xhci-debug: iso
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0,port=1 \
 		-device usb-mouse,bus=xhci.0,port=2 \
@@ -1119,6 +1128,7 @@ run-smp-kvm-xhci-storage: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1136,6 +1146,7 @@ run-smp-kvm-xhci-storage-debug: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1155,6 +1166,7 @@ run-smp-kvm-xhci-cd: iso
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1171,6 +1183,7 @@ run-smp-kvm-xhci-hub: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-hub,bus=xhci.0,port=1 \
 		-device usb-kbd,bus=xhci.0,port=1.1 \
@@ -1189,6 +1202,7 @@ run-smp-kvm-xhci-hub-debug: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-hub,bus=xhci.0,port=1 \
 		-device usb-kbd,bus=xhci.0,port=1.1 \
@@ -1208,6 +1222,7 @@ run-smp-kvm-xhci-uas: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1224,6 +1239,7 @@ run-kvm-ahci: iso tests/test_disk.img
 		$(QEMU_FLAGS_KVM) \
 		$(QEMU_NET_SLIRP) \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \
@@ -1238,6 +1254,7 @@ run-smp-kvm-ahci-3disk: iso tests/test_disk.img tests/extra_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-drive if=none,id=extradisk,format=raw,file=tests/extra_disk.img \
 		-device ahci,id=ahci \
@@ -1254,6 +1271,7 @@ run-smp-kvm-ahci-tap: iso tests/test_disk.img
 		$(QEMU_NET_TAP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \

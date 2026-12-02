@@ -224,6 +224,8 @@ static rect_t all_rect(void) {
 }
 
 int notify_tick(int dt_ms) {
+  if (aurora_lock_or_curtain()) /* se quedan en la cola hasta que se entre al escritorio */
+    return 0;
   /* Recoger pendientes en huecos libres (y compactar). */
   unsigned long f = spin_lock_irqsave(&g_qlock);
   for (int i = 0; i < N_MAX && g_qn > 0; i++) {

@@ -360,6 +360,7 @@ int vfs_mount(const char *path, vfs_fs_ops_t *ops, void *fs_priv);
 // Desmonta el FS en `path`. Devuelve 0 si OK, -ENOENT si no existe,
 // -EBUSY si hay otro mount anidado bajo ese path.
 int vfs_umount(const char *path);
+int vfs_drop_mounts_in_range(uint64_t base, uint64_t size); // al descargar un .kur
 
 // [ext2 E0.1] Banderas de montaje (valores MS_* de Linux).
 #define VFS_MS_RDONLY 1

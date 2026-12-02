@@ -1,0 +1,6 @@
+Iconos de Fluent UI System Icons (@fluentui/svg-icons 1.1.347), Microsoft, licencia MIT.
+https://github.com/microsoft/fluentui-system-icons
+Copyright (c) Microsoft Corporation. Permission is hereby granted, free of charge,
+to any person obtaining a copy of these icons, to deal in them without restriction,
+subject to the MIT License conditions (the above copyright notice and this notice
+shall be included in all copies or substantial portions).

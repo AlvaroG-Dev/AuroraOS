@@ -455,7 +455,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
        * misma transparencia que el cuerpo. */
       if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
         tbc = win->content_buffer[win->content_w + 1];
-      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x6C : 0x4C) << 24);
+      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x88 : 0x66) << 24);
     }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
                               tbc);
@@ -507,7 +507,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
    * color) se quedan opacos; el antialiasing del texto pasa suave de uno a
    * otro. */
   if (mica && win->content_buffer && win->content_w > 2 && win->content_h > 2) {
-    const int k = g_theme->light ? 0x6C : 0x4C;
+    const int k = g_theme->light ? 0x88 : 0x66;
     /* Colores de fondo de la app: se muestrean en el margen izquierdo del
      * contenido (arriba, centro y abajo). Solo los píxeles casi iguales a uno
      * de ellos se vuelven translúcidos; un icono oscuro sobre fondo oscuro
@@ -671,6 +671,11 @@ rect_t window_visual_rect(const window_t *win) {
 }
 
 int window_covers(const window_t *win, rect_t r) {
+  /* Pantalla de bloqueo: opaca y a pantalla completa. */
+  if (win && (win->flags & WIN_FLAGS_LOCK))
+    return !(win->flags & WIN_FLAGS_HIDDEN) && win->anim_state == WIN_ANIM_NONE &&
+           win->anim_alpha >= 255 &&
+           rect_contains((rect_t){win->x, win->y, win->width, win->height}, r);
   /* Ventanas de cristal: siempre se ve lo de debajo (desenfocado). */
   if (!(win && (win->flags & WIN_FLAGS_NODECORATION)))
     return 0;
@@ -1006,6 +1011,20 @@ void window_advance_animation(window_t *win, int dt_ms) {
     break;
   }
   int delta = imax(2, (256 * dt_ms) / imax(duration, 1));
+  if (win->flags & WIN_FLAGS_LOCK) {
+    /* Solo fundido: sin escalar la pantalla de bloqueo al abrir o cerrar. */
+    if (win->anim_state == WIN_ANIM_OPENING || win->anim_state == WIN_ANIM_CLOSING) {
+      int up = win->anim_state == WIN_ANIM_OPENING;
+      win->anim_t = up ? imin(win->anim_t + delta, 256) : imax(win->anim_t - delta, 0);
+      win->anim_alpha = (win->anim_t * 255 + 128) / 256;
+      win->anim_scale = 256;
+      if (up ? win->anim_t >= 256 : win->anim_t <= 0) {
+        win->anim_state = WIN_ANIM_NONE;
+        win->anim_alpha = up ? 255 : 0;
+      }
+      return;
+    }
+  }
 
   switch (win->anim_state) {
   case WIN_ANIM_OPENING: {

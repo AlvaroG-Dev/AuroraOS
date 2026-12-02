@@ -9,6 +9,7 @@ void compositor_init(void);
 
 // Seguras desde cualquier contexto/CPU.
 void compositor_invalidate_rect(rect_t damage);
+void compositor_lock_release(void); /* baja la cortina de arranque */
 void compositor_invalidate_dock(void);
 
 // Modelo de propiedad: SOLO el hilo del compositor modifica la lista de

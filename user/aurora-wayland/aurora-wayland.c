@@ -4800,7 +4800,10 @@ static void xwm_ready(void) {
 
 static void xwm_spawn(void) {
   int sv[2];
-  int want_glamor = !g_x_glamor_failed && (getenv("AW_XGLAMOR") || access("/usr/share/aurora/xglamor", F_OK) == 0);
+  /* Sin GPU con EGL (QEMU/bochs: 0 modificadores) glamor no puede arrancar: Xwayland moria
+   con SIGSEGV antes del reintento con -shm. AW_XGLAMOR=1 lo fuerza. */
+  int want_glamor = !g_x_glamor_failed &&
+                    (getenv("AW_XGLAMOR") || (g_gpu_mods_n > 0 && access("/usr/share/aurora/xglamor", F_OK) == 0));
   g_x_glamor_cur = want_glamor;
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
     perror("[aurora-wayland] xwm socketpair");
