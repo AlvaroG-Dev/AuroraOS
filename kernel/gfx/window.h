@@ -16,6 +16,10 @@
 /* Menu/popup de un cliente: sin Dock, sin tomar el foco ni al crearse ni al
  * hacer clic (el cliente sigue recibiendo el puntero). */
 #define WIN_FLAGS_POPUP (1 << 7)
+/* Pantalla de bloqueo/inicio de sesion (solo root): ventana a pantalla
+ * completa y siempre arriba que esconde el Dock y la barra de menus y se
+ * queda con todo el teclado y el raton hasta que se cierra. */
+#define WIN_FLAGS_LOCK (1 << 8)
 
 #define ALIGN_LEFT (1 << 0)
 #define ALIGN_RIGHT (1 << 1)

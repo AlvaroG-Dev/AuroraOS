@@ -671,6 +671,11 @@ rect_t window_visual_rect(const window_t *win) {
 }
 
 int window_covers(const window_t *win, rect_t r) {
+  /* Pantalla de bloqueo: opaca y a pantalla completa. */
+  if (win && (win->flags & WIN_FLAGS_LOCK))
+    return !(win->flags & WIN_FLAGS_HIDDEN) && win->anim_state == WIN_ANIM_NONE &&
+           win->anim_alpha >= 255 &&
+           rect_contains((rect_t){win->x, win->y, win->width, win->height}, r);
   /* Ventanas de cristal: siempre se ve lo de debajo (desenfocado). */
   if (!(win && (win->flags & WIN_FLAGS_NODECORATION)))
     return 0;
@@ -1006,6 +1011,20 @@ void window_advance_animation(window_t *win, int dt_ms) {
     break;
   }
   int delta = imax(2, (256 * dt_ms) / imax(duration, 1));
+  if (win->flags & WIN_FLAGS_LOCK) {
+    /* Solo fundido: sin escalar la pantalla de bloqueo al abrir o cerrar. */
+    if (win->anim_state == WIN_ANIM_OPENING || win->anim_state == WIN_ANIM_CLOSING) {
+      int up = win->anim_state == WIN_ANIM_OPENING;
+      win->anim_t = up ? imin(win->anim_t + delta, 256) : imax(win->anim_t - delta, 0);
+      win->anim_alpha = (win->anim_t * 255 + 128) / 256;
+      win->anim_scale = 256;
+      if (up ? win->anim_t >= 256 : win->anim_t <= 0) {
+        win->anim_state = WIN_ANIM_NONE;
+        win->anim_alpha = up ? 255 : 0;
+      }
+      return;
+    }
+  }
 
   switch (win->anim_state) {
   case WIN_ANIM_OPENING: {

@@ -96,7 +96,7 @@ void winsrv_init(void) {
 // ---------------------------------------------------------------------------
 #define WINSRV_USER_FLAGS                                                      \
   (WIN_FLAGS_NODECORATION | WIN_FLAGS_FIXED_SIZE | WIN_FLAGS_POPUP |           \
-   WIN_FLAGS_RAW_INPUT)
+   WIN_FLAGS_RAW_INPUT | WIN_FLAGS_LOCK)
 
 int winsrv_create_window(task_t *owner, int x, int y, int w, int h,
                          const char *title) {
@@ -108,9 +108,16 @@ int winsrv_create_window_ex(task_t *owner, int x, int y, int w, int h,
   if (!g_ready || !owner)
     return -1;
   wflags &= WINSRV_USER_FLAGS;
+  if (wflags & WIN_FLAGS_LOCK) {
+    // Pantalla de bloqueo: solo root, y una sola a la vez.
+    process_t *lp = process_current();
+    if (!lp || lp->euid != 0 || aurora_locked())
+      return -1;
+  }
   // Un popup puede ser mas pequeno que una ventana normal (menus, tooltips).
   int min = (wflags & WIN_FLAGS_POPUP) ? 8 : 64;
-  if (w < min || h < min || w > (aurora_kiosk() ? 4096 : 2048) || h > (aurora_kiosk() ? 4096 : 2048))
+  int big = aurora_kiosk() || (wflags & WIN_FLAGS_LOCK);
+  if (w < min || h < min || w > (big ? 4096 : 2048) || h > (big ? 4096 : 2048))
     return -1;
 
   char ktitle[64];

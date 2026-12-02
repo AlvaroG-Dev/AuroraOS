@@ -306,6 +306,38 @@ static pid_t spawn_terminal(void) {
   return pid;
 }
 
+// Pantalla de bloqueo / inicio de sesion (root, siempre al arrancar). No bloquea
+// nada: el escritorio se sigue cargando por detras mientras se ve. aur.lock=0
+// la desactiva.
+#define LOCK_PATH "/usr/bin/bloqueo"
+static int lock_wanted(void) {
+  char cl[2048] = "";
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd >= 0) {
+    ssize_t n = read(fd, cl, sizeof(cl) - 1);
+    close(fd);
+    cl[n > 0 ? n : 0] = 0;
+  }
+  return !strstr(cl, "aur.lock=0") && access(LOCK_PATH, X_OK) == 0;
+}
+
+static pid_t spawn_lock(void) {
+  pid_t pid = fork();
+  if (pid < 0)
+    return -1;
+  if (pid == 0) {
+    int fd = open("/dev/kmsg", O_WRONLY);
+    if (fd >= 0) {
+      dup2(fd, 1);
+      dup2(fd, 2);
+    }
+    char *argv[] = {LOCK_PATH, NULL};
+    execve(LOCK_PATH, argv, default_envp);
+    _exit(127);
+  }
+  return pid;
+}
+
 // Servidor Wayland nativo: cada ventana Wayland es una ventana de Aurora.
 static pid_t spawn_wayland(void) {
   pid_t pid = fork();
@@ -530,6 +562,8 @@ int main(void) {
   if (!testing)
     run_autofsck();
   run_boot_tests();
+  pid_t lck = (!testing && lock_wanted()) ? spawn_lock() : -1;
+  int lck_restarts = 0;
   pid_t term = spawn_terminal();
   pid_t wl = testing ? -1 : spawn_wayland();
   int wl_restarts = 0;
@@ -589,7 +623,11 @@ int main(void) {
       continue;
     }
 
-    if (pid == wl) {
+    if (pid == lck) {
+      lck = -1;
+      if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0) && lck_restarts++ < 3)
+        lck = spawn_lock();
+    } else if (pid == wl) {
       // El servidor Wayland nunca debe morir; si cae, se relanza (con tope).
       fprintf(stderr, "init: aurora-wayland termino (status=0x%x)\n", status);
       wl = -1;

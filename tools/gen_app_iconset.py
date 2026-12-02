@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Set de iconos de las apps de Aurora (propuesta).
+"""Set de iconos de las apps de Aurora (familia neutra, estilo Windows 11/FlowOS).
 
-Reglas: baldosa redondeada (squircle) de color solido propio de cada app, sin
-degradados, glifo blanco. El verde aurora queda para la identidad del sistema
-(logo, acentos, Monitor no); cada app lleva otro tono para que el Dock no sea
-una pared verde.
+Reglas: todas las apps comparten la MISMA baldosa redondeada (grafito azulado,
+sin degradados) y el mismo lenguaje: glifo blanco con un unico tono secundario
+acero. Nada de un color distinto por app y nada de verde (el verde aurora es solo
+identidad: logo y acentos del sistema).
 Salida: assets/brand/appicons/<nombre>.png (512) y hoja de muestra; con --bmp
 tambien assets/system/icons/app-<nombre>.bmp (128, 32 bpp con alfa)."""
 import os, sys
@@ -17,15 +17,11 @@ SYS = os.path.join(ROOT, "assets/system/icons")
 S = 1024  # lienzo (se reduce a 512)
 W = (255, 255, 255, 255)
 
-PAL = {  # tono de cada app (solidos)
-    "archivos": (0x3D, 0x8B, 0xFF),
-    "notas": (0xFF, 0xC8, 0x2E),
-    "configuracion": (0x59, 0x60, 0x6B),
-    "calculadora": (0xFF, 0x8A, 0x3D),
-    "monitor": (0x7C, 0x6C, 0xFF),
-    "imagenes": (0xF2, 0x54, 0x5B),
-    "terminal": (0x14, 0x1B, 0x19),
-}
+TILE = (0x39, 0x41, 0x4E)   # baldosa comun
+STEEL = (0x9A, 0xA8, 0xBD)  # tono secundario comun
+STEEL_L = (0xD3, 0xDB, 0xE6)
+PAL = {n: TILE for n in ("archivos", "notas", "configuracion", "calculadora", "monitor",
+                         "imagenes", "terminal", "aplicaciones", "generic")}
 
 
 def tile(col):
@@ -39,13 +35,13 @@ def archivos(d):
     # carpeta: pestana + cuerpo
     d.rounded_rectangle((196, 300, 520, 420), radius=44, fill=W)
     d.rounded_rectangle((196, 360, 828, 724), radius=64, fill=W)
-    d.rounded_rectangle((196, 360, 828, 440), radius=40, fill=(0xE6, 0xEF, 0xFF, 255))
+    d.rounded_rectangle((196, 360, 828, 440), radius=40, fill=STEEL_L + (255,))
 
 
 def notas(d):
     # hoja con lineas y esquina doblada
     d.rounded_rectangle((250, 190, 774, 834), radius=72, fill=W)
-    ink = (0xB8, 0x86, 0x00, 255)
+    ink = STEEL + (255,)
     for i, y in enumerate((330, 440, 550, 660)):
         d.rounded_rectangle((330, y, 694 if i < 3 else 560, y + 36), radius=18, fill=ink)
 
@@ -62,13 +58,13 @@ def configuracion(d):
             pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
     d.polygon(pts, fill=W)
     d.ellipse((cx - 250, cy - 250, cx + 250, cy + 250), fill=W)
-    d.ellipse((cx - 110, cy - 110, cx + 110, cy + 110), fill=PAL["configuracion"] + (255,))
+    d.ellipse((cx - 110, cy - 110, cx + 110, cy + 110), fill=TILE + (255,))
 
 
 def calculadora(d):
-    c = PAL["calculadora"] + (255,)
+    c = STEEL + (255,)
     d.rounded_rectangle((240, 190, 784, 834), radius=76, fill=W)
-    d.rounded_rectangle((290, 240, 734, 380), radius=34, fill=(0xFF, 0xE6, 0xD2, 255))
+    d.rounded_rectangle((290, 240, 734, 380), radius=34, fill=STEEL_L + (255,))
     for r in range(3):
         for k in range(3):
             x = 290 + k * 154
@@ -86,14 +82,14 @@ def monitor(d):
         h = int(520 * v)
         x = x0 + i * (bw + gap)
         d.rounded_rectangle((x, base - h, x + bw, base), radius=24, fill=W)
-    d.rounded_rectangle((x0 - 6, base + 40, S - x0 + 6, base + 56), radius=8, fill=(0xD8, 0xD3, 0xFF, 255))
+    d.rounded_rectangle((x0 - 6, base + 40, S - x0 + 6, base + 56), radius=8, fill=STEEL + (255,))
 
 
 def imagenes(d):
     # marco con sol y dos montanas
     d.rounded_rectangle((196, 240, 828, 784), radius=70, fill=W)
-    c = PAL["imagenes"] + (255,)
-    d.ellipse((600, 330, 710, 440), fill=(0xFF, 0xC8, 0x2E, 255))
+    c = STEEL + (255,)
+    d.ellipse((600, 330, 710, 440), fill=STEEL_L + (255,))
     d.polygon([(196, 784), (196, 700), (400, 480), (560, 650), (640, 570), (828, 740), (828, 784)], fill=c)
     # recorte redondeado inferior
     mask = Image.new("L", (S, S), 0)
@@ -102,12 +98,30 @@ def imagenes(d):
 
 
 def terminal(d):
-    g = (0x3E, 0xE8, 0x9B, 255)
+    g = STEEL_L + (255,)
     d.line([(300, 380), (470, 512), (300, 644)], fill=g, width=64, joint="curve")
     d.rounded_rectangle((520, 620, 740, 664), radius=22, fill=W)
 
 
-DRAW = {"archivos": archivos, "notas": notas, "configuracion": configuracion,
+def aplicaciones(d):
+    # rejilla 3x3 de puntos
+    for r in range(3):
+        for k in range(3):
+            x = 292 + k * 160
+            y = 292 + r * 160
+            d.rounded_rectangle((x, y, x + 120, y + 120), radius=34, fill=W if (r + k) % 2 == 0 else STEEL + (255,))
+
+
+def generic(d):
+    # ventana generica: marco con barra
+    d.rounded_rectangle((230, 250, 794, 774), radius=70, fill=W)
+    d.rounded_rectangle((230, 250, 794, 360), radius=60, fill=STEEL_L + (255,))
+    d.rectangle((230, 320, 794, 360), fill=STEEL_L + (255,))
+    for i in range(3):
+        d.ellipse((276 + i * 48, 292, 300 + i * 48, 316), fill=STEEL + (255,))
+
+
+DRAW = {"aplicaciones": aplicaciones, "generic": generic, "archivos": archivos, "notas": notas, "configuracion": configuracion,
         "calculadora": calculadora, "monitor": monitor, "imagenes": imagenes,
         "terminal": terminal}
 

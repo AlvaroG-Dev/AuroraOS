@@ -386,6 +386,29 @@ static void draw_snap_preview(uint32_t *dst, int stride, rect_t clip) {
 /* =========================================================================
  * Zona útil
  * =======================================================================*/
+/* Pantalla de bloqueo activa (ventana WIN_FLAGS_LOCK): tapa todo, esconde el
+ * Dock y la barra de menus y se lleva el teclado y el raton. */
+static window_t *g_lock_win = NULL;
+
+int aurora_locked(void) { return g_lock_win != NULL; }
+
+/* La pantalla de bloqueo vuelve a la cima de la pila si algo la tapo. */
+static void lock_raise(void) {
+  window_t *w = g_lock_win;
+  if (!w || window_stack == w)
+    return;
+  if (w->prev)
+    w->prev->next = w->next;
+  if (w->next)
+    w->next->prev = w->prev;
+  w->next = window_stack;
+  w->prev = NULL;
+  if (window_stack)
+    window_stack->prev = w;
+  window_stack = w;
+  invalidate_window(w);
+}
+
 int aurora_kiosk(void) {
   static int v = -1;
   if (v < 0) {
@@ -883,6 +906,13 @@ static void switcher_close(void) {
 
 /* 1 mientras el selector está abierto (hay que seguir mirando el teclado). */
 static int switcher_tick(void) {
+  if (g_lock_win) { /* bloqueado: ni Super ni Alt+Tab */
+    g_super_tap = 0;
+    g_sw_steps = 0;
+    g_sw_commit = 0;
+    g_sw_cancel = 0;
+    return 0;
+  }
   if (g_super_tap) {
     g_super_tap = 0;
     if (g_apps_item && !g_sw.open) {
@@ -1105,7 +1135,7 @@ static void do_attach(window_t *win) {
   if (!win)
     return;
   /* La barra de título nunca debe quedar bajo la barra de menús. */
-  if (win->y < MBAR_H)
+  if (win->y < MBAR_H && !(win->flags & WIN_FLAGS_LOCK))
     win->y = MBAR_H;
 
   win->next = window_stack;
@@ -1114,13 +1144,16 @@ static void do_attach(window_t *win) {
     window_stack->prev = win;
   window_stack = win;
 
-  if (!(win->flags & WIN_FLAGS_POPUP))
+  if (win->flags & WIN_FLAGS_LOCK)
+    g_lock_win = win;
+  if (!(win->flags & (WIN_FLAGS_POPUP | WIN_FLAGS_LOCK)))
     win->taskbar_item =
         taskbar_add_item(TASKBAR_ITEM_APP_ICON, win->title, win->icon_symbol,
                          win->icon_bg_color, taskbar_item_on_click);
   if (win->taskbar_item && win->icon_bmp_node)
     win->taskbar_item->icon_bmp_node = win->icon_bmp_node;
 
+  lock_raise();
   invalidate_window(win);
   dock_invalidate_layout();
   dock_bounce(win->taskbar_item); /* la app "se abre" en el Dock */
@@ -1150,6 +1183,8 @@ static void open_about_window(void) {
 static void do_close_begin(window_t *win) {
   if (!win)
     return;
+  if (win == g_lock_win) /* el escritorio recupera el teclado y el raton ya */
+    g_lock_win = NULL;
   window_start_close_animation(win);
   win->pending_destroy = 1;
   drop_interaction(win);
@@ -1194,6 +1229,8 @@ static void do_focus_window(window_t *win) {
   if (!win)
     return;
   if (win->anim_state == WIN_ANIM_CLOSING || win->pending_destroy)
+    return;
+  if (g_lock_win && win != g_lock_win) /* con la pantalla de bloqueo, solo ella */
     return;
 
   if (win->minimized || (win->flags & WIN_FLAGS_HIDDEN)) {
@@ -1310,6 +1347,8 @@ static void do_destroy(window_t *win) {
   if (!win)
     return;
   int was_focused = (win->flags & WIN_FLAGS_FOCUSED) != 0;
+  if (win == g_lock_win)
+    g_lock_win = NULL;
   drop_interaction(win);
 
   if (win->prev)
@@ -1687,7 +1726,10 @@ static void exec_cmd(const comp_cmd_t *c) {
 /* API pública: encola y despierta. */
 window_t *compositor_create_window(int x, int y, int w, int h,
                                    const char *title, uint32_t flags) {
-  if (aurora_kiosk()) { /* instalador: sin marco, centrada en la pantalla */
+  if (flags & WIN_FLAGS_LOCK) { /* pantalla de bloqueo: sin marco, en (0,0) */
+    flags |= WIN_FLAGS_NODECORATION;
+    x = y = 0;
+  } else if (aurora_kiosk()) { /* instalador: sin marco, centrada en la pantalla */
     flags |= WIN_FLAGS_NODECORATION;
     x = ((int)fb_width - w) / 2;
     y = ((int)fb_height - h) / 2;
@@ -1892,6 +1934,10 @@ static void compositor_handle_key(uint8_t scancode, int pressed) {
     compositor_invalidate_rect(screen_rect());
     return;
   }
+  if (g_lock_win) { /* pantalla de bloqueo: todo el teclado es suyo */
+    winsrv_post_event(g_lock_win, WINSRV_EV_KEY, (int32_t)scancode, 1, 0);
+    return;
+  }
   /* Alt+Tab, y todo mientras el selector de apps está abierto, es del
    * escritorio. (PS/2 manda Tab como 0x0F y USB como 0x2B.) */
   int alt = evdev_key_down(K_LALT) || evdev_key_down(K_RALT);
@@ -2034,6 +2080,22 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   int mouse_moved = (dx != 0 || dy != 0);
   int pressed = buttons & 0x01;
   int released = (last_mouse_buttons & 0x01) && !pressed;
+
+  if (g_lock_win) { /* pantalla de bloqueo: el raton es solo suyo */
+    window_t *lw = g_lock_win;
+    if (pressed && !(last_mouse_buttons & 0x01))
+      post_client_mouse(lw, MOUSE_BUTTON_LEFT);
+    else if (released)
+      post_client_mouse(lw, MOUSE_BUTTON_LEFT | MOUSE_BIT_RELEASE);
+    else if (pressed && mouse_moved)
+      post_client_mouse(lw, MOUSE_BUTTON_LEFT | MOUSE_BIT_MOTION);
+    if (mouse_moved || buttons != (uint8_t)last_mouse_buttons)
+      winsrv_post_event(lw, WINSRV_EV_PTR, cursor_x - lw->x, cursor_y - lw->y,
+                        buttons & 7u);
+    last_mouse_buttons = buttons;
+    cursor_moved();
+    return;
+  }
 
   dock_set_cursor(cursor_x, cursor_y);
 
@@ -2560,7 +2622,7 @@ static void render_rect(rect_t clip) {
   uint64_t t2 = comp_rdtsc();
 
   /* 3. Dock, barra de menús y marco de resize */
-  if (!aurora_kiosk()) {
+  if (!aurora_kiosk() && !g_lock_win) {
     glass_blur(clip, (rect_t){0, 0, (int)fb_width, MBAR_H}, 0);
     dock_render(backbuffer, fb_width, clip);
     menubar_render(backbuffer, fb_width, clip);
@@ -2765,7 +2827,7 @@ void compositor_init(void) {
    * en este icono por el app_id. */
   {
     taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, "Aplicaciones",
-                                          "::", 0xFFD63FA8, taskbar_item_on_click);
+                                          "::", 0xFF39414E, taskbar_item_on_click);
     if (it) {
       it->pinned = 1;
       it->fixed = 1;
@@ -2784,15 +2846,15 @@ void compositor_init(void) {
       uint32_t color;
     } k_pins[] = {
         {"Archivos", "Ar", "/usr/bin/archivos", "aurora.archivos",
-         "system/icons/app-archivos.bmp", 0xFF3B82F6},
+         "system/icons/app-archivos.bmp", 0xFF39414E},
         {"Terminal", ">_", "/usr/bin/terminal", "aurora.terminal",
-         "system/icons/app-terminal.bmp", 0xFF1C1C1E},
+         "system/icons/app-terminal.bmp", 0xFF39414E},
         {"Notas", "No", "/usr/bin/notas", "aurora.notas",
-         "system/icons/app-notas.bmp", 0xFFF5C518},
+         "system/icons/app-notas.bmp", 0xFF39414E},
         {"Imágenes", "Im", "/usr/bin/imagenes", "aurora.imagenes",
-         "system/icons/app-imagenes.bmp", 0xFFF2545B},
+         "system/icons/app-imagenes.bmp", 0xFF39414E},
         {"Configuración", "Cf", "/usr/bin/configuracion", "aurora.configuracion",
-         "system/icons/app-configuracion.bmp", 0xFF5A5F6A},
+         "system/icons/app-configuracion.bmp", 0xFF39414E},
     };
     for (size_t i = 0; i < sizeof(k_pins) / sizeof(k_pins[0]); i++) {
       taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, k_pins[i].name,
