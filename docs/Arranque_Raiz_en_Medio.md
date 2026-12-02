@@ -44,3 +44,26 @@ debajo de 4 GiB si podía: hacían falta ~6 GB de RAM y un hueco contiguo enorme
 `make iso` y luego `scripts/qemu-live-test.sh 2G`: UEFI y BIOS × CD y USB (con
 un USB distractor), 2 GB de RAM. Resultado 2026-12-02: 4/4 OK (sin Wine ni NVIDIA).
 Pendiente: PC real y Portégé; ISO completa con Wine (+680 MB en root.img, no en RAM).
+
+## ADVERTENCIA (2026-12-02) — qué se cambió y qué no hay que deshacer
+* **No volver a meter el sysroot entero en `initrd.tar`/`efi.img`**: el cargador lo
+  copia a RAM (UEFI exigía hueco contiguo <4 GiB y ~6 GB de RAM; FAT16/xorriso
+  fallaban con efi.img >4 GiB). El initrd de la ESP es `build/boot-initrd.tar`
+  (~47 MB). Todo lo grande va a `root.img`.
+* Un fichero nuevo del sistema solo hay que ponerlo en `sysroot/`: `root.img` lo
+  recoge. Lo que el kernel necesite **antes** del `pivot_root` (drivers, firmware,
+  /etc semilla, /system) debe estar en `scripts/mk-boot-initrd.sh`.
+* La raíz del live es de **solo lectura** y `aurora-boot` no puede crear
+  directorios en ella: los puntos de montaje (`oldroot`, `proc`, `dev`…) los crea
+  `scripts/mk-root-img.sh`. Un montaje nuevo del kernel sobre `/algo` exige que
+  `/algo` exista en el sysroot.
+* La etiqueta `AURORALIVE` está reservada: nunca se monta como `/data`, y el
+  instalador no debe copiar `root=LABEL=AURORALIVE` a un disco instalado
+  (`aurora-install` usa el `aurora.conf` limpio de `/usr/share/aurora-installer`).
+* El layout MBR de la ISO es: p1 efi.img, p2 raíz, p3 AURORADATA (antes p2). Nada
+  debe depender de `sdX2` como datos: se monta por etiqueta/FS.
+* `kernel_boot_info` creció a 736 bytes; BIOS y UEFI y kernel deben recompilarse
+  juntos (hay `_Static_assert`).
+* Tests QEMU del repo que arman su propio initrd (`tests/*/run.sh`) siguen
+  funcionando: el kernel acepta un initrd con `/usr/bin/init` real (raíz = tarfs).
+* Las baterías que miden el sistema completo en QEMU ya no necesitan 6 GB: bastan 2 GB.
