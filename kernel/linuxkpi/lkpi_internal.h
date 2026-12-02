@@ -81,6 +81,13 @@ struct lkpi_irq_desc {
 struct lkpi_irq_desc *lkpi_irq_desc_alloc(unsigned int irq, const struct lkpi_irq_chip *chip,
 					  void *chip_data, int cpu, bool level);
 struct lkpi_irq_desc *lkpi_irq_desc_get_shared(unsigned int irq);
+int lkpi_pci_legacy_irq_for(unsigned int irq);
+struct device;
+void lkpi_netdev_probe_begin(struct device *parent);
+void lkpi_netdev_probe_end(struct device *parent);
+struct pci_dev;
+bool lkpi_pci_legacy_irqs(struct pci_dev *dev);
+int lkpi_pci_setup_legacy_irq(struct pci_dev *dev);
 void lkpi_irq_desc_free(struct lkpi_irq_desc *d);
 u64 lkpi_irq_count(unsigned int irq);
 

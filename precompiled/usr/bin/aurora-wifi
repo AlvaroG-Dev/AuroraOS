@@ -4,8 +4,29 @@
 #   aurora-wifi list                 redes vistas en el ultimo escaneo
 #   aurora-wifi status               estado de la conexion
 #   aurora-wifi connect SSID [CLAVE] conecta (abierta o WPA2-PSK; sin CLAVE la pide si hace falta)
-#   aurora-wifi disconnect
+#   aurora-wifi disconnect           desconecta (y no reconecta sola hasta el proximo connect)
+#   aurora-wifi known                redes guardadas (/data/aurora-wifi/known)
+#   aurora-wifi reconnect SSID       conecta a una red guardada
+#   aurora-wifi forget SSID          olvida una red guardada
+#   aurora-wifi auto                 conecta a la mejor red guardada que se vea
+#   aurora-wifi daemon               (init) reconecta solo a las redes guardadas
 D=/dev/aurora-wifi
+K=/data/aurora-wifi/known
+R=/run/aurora-wifi
+if [ "$1" = daemon ]; then
+    # espera al adaptador (el driver puede tardar), luego reintenta cada 20 s mientras no haya conexion
+    i=0
+    while [ ! -c "$D" ] && [ $i -lt 120 ]; do sleep 2; i=$((i+2)); done
+    [ -c "$D" ] || exit 0
+    while :; do
+        if [ -s "$K" ] && [ ! -e "$R/pause" ]; then
+            case "$(sed -n 's/^state //p' "$D")" in
+                idle|failed) "$0" auto >/dev/null 2>&1 ;;
+            esac
+        fi
+        sleep 20
+    done
+fi
 [ -c "$D" ] || { echo "aurora-wifi: no hay $D (no hay adaptador Wi-Fi con driver cargado)" >&2; exit 1; }
 
 state() { sed -n 's/^state //p' "$D"; }
@@ -58,13 +79,46 @@ connect)
         sleep 1; i=$((i+1))
     done
     cat "$D" | grep -v '^bss '
-    [ "$(state)" = connected ]
+    if [ "$(state)" = connected ]; then
+        rm -f "$R/pause" 2>/dev/null
+        if [ -n "$pass" ] || [ "$sec" = open ]; then # recuerda la red
+            mkdir -p /data/aurora-wifi 2>/dev/null
+            { grep -v "^$ssid	" "$K" 2>/dev/null; printf '%s\t%s\n' "$ssid" "$pass"; } > "$K.new" 2>/dev/null \
+                && mv "$K.new" "$K" && chmod 600 "$K" 2>/dev/null
+        fi
+        exit 0
+    fi
+    exit 1
     ;;
 disconnect)
+    mkdir -p "$R" 2>/dev/null; : > "$R/pause"
     printf 'disconnect\n' > "$D"
     ;;
+reconnect)
+    [ -n "$2" ] || { echo "uso: aurora-wifi reconnect SSID" >&2; exit 2; }
+    pass=$(grep "^$2	" "$K" 2>/dev/null | head -1 | cut -f2)
+    exec "$0" connect "$2" "$pass"
+    ;;
+known)
+    cut -f1 "$K" 2>/dev/null
+    ;;
+forget)
+    [ -n "$2" ] || { echo "uso: aurora-wifi forget SSID" >&2; exit 2; }
+    grep -v "^$2	" "$K" > "$K.new" 2>/dev/null; mv "$K.new" "$K" 2>/dev/null; chmod 600 "$K" 2>/dev/null
+    ;;
+auto)
+    [ -s "$K" ] || exit 1
+    printf 'scan\n' > "$D" 2>/dev/null || exit 1
+    sleep 1; wait_not scanning 15; sleep 1
+    # la guardada con mejor senal entre las vistas
+    best=$(sed -n 's/^bss //p' "$D" | sort -k3 -n -r | while read b f sg sc n; do
+        if cut -f1 "$K" | grep -qxF "$n"; then echo "$n"; break; fi; done)
+    [ -n "$best" ] || exit 1
+    pass=$(grep "^$best	" "$K" | head -1 | cut -f2)
+    exec "$0" connect "$best" "$pass"
+    ;;
 *)
-    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

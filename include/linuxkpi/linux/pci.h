@@ -117,12 +117,14 @@ struct pci_bus {
 	unsigned char number;
 	unsigned char primary;
 	int domain_nr;
+	struct { unsigned long start, end; } busn_res;	/* sin rellenar: solo lo lee tg3 (quirks de puentes antiguos) */
 };
 
 struct lkpi_pci_irqs;			/* vectores de la capa (pci/msi.c) */
 
 struct pci_dev {
 	unsigned int dev_flags;
+	unsigned int d3hot_delay;	/* ms tras D3hot->D0 (la capa no lo usa) */
 	struct list_head bus_list;
 	struct pci_bus *bus;
 	struct pci_bus *subordinate;
@@ -335,6 +337,11 @@ void lkpi_pci_iounmap(struct pci_dev *dev, void __iomem *addr);
 void __iomem *lkpi_pcim_iomap(struct pci_dev *pdev, int bar, unsigned long maxlen);
 void __iomem *lkpi_pcim_iomap_region(struct pci_dev *pdev, int bar, const char *name);
 void lkpi_pcim_iounmap(struct pci_dev *pdev, void __iomem *addr);
+/* pcim_iomap_regions()/pcim_iomap_table() (API antigua): mapa por BAR en lkpi_pcim_table() */
+void __iomem **lkpi_pcim_table(struct pci_dev *pdev);
+int lkpi_pcim_iomap_regions(struct pci_dev *pdev, int mask, const char *name);
+#define pcim_iomap_regions(d, m, n) lkpi_pcim_iomap_regions(d, m, n)
+#define pcim_iomap_table(d) lkpi_pcim_table(d)
 #define pci_enable_device(d) lkpi_pci_enable_device(d)
 #define pci_enable_device_mem(d) lkpi_pci_enable_device_mem(d)
 #define pcim_enable_device(d) lkpi_pcim_enable_device(d)
@@ -398,6 +405,7 @@ static inline void *pci_iov_get_pf_drvdata(struct pci_dev *dev, struct pci_drive
 {
 	return ERR_PTR(-EINVAL);
 }
+static inline bool pci_msi_enabled(void) { return true; }
 static inline bool pci_ari_enabled(struct pci_bus *bus) { return false; }
 
 /* Busqueda y referencias */
@@ -410,6 +418,15 @@ struct pci_dev *lkpi_pci_get_class(unsigned int class, struct pci_dev *from);
 struct pci_dev *lkpi_pci_get_domain_bus_and_slot(int domain, unsigned int bus,
 						 unsigned int devfn);
 struct pci_dev *lkpi_pci_dev_get(struct pci_dev *dev);
+/* VPD: la capa no lo implementa; tg3 cae a leer el VPD de su NVRAM. */
+#define PCI_VPD_RO_KEYWORD_PARTNO "PN"
+#define PCI_VPD_RO_KEYWORD_SERIALNO "SN"
+#define PCI_VPD_RO_KEYWORD_MFR_ID "MN"
+#define PCI_VPD_RO_KEYWORD_VENDOR0 "V0"
+#define PCI_VPD_RO_KEYWORD_CHKSUM "RV"
+static inline void *pci_vpd_alloc(struct pci_dev *dev, unsigned int *size) { return ERR_PTR(-ENODEV); }
+static inline int pci_vpd_check_csum(const void *buf, unsigned int len) { return -EINVAL; }
+static inline int pci_vpd_find_ro_info_keyword(const void *buf, unsigned int len, const char *kw, unsigned int *size) { return -ENOENT; }
 void lkpi_pci_dev_put(struct pci_dev *dev);
 const struct pci_device_id *lkpi_pci_match_id(const struct pci_device_id *ids,
 					      struct pci_dev *dev);
@@ -526,6 +543,13 @@ static inline void __iomem *pci_map_rom(struct pci_dev *pdev, size_t *size) { re
 static inline void pci_unmap_rom(struct pci_dev *pdev, void __iomem *rom) {}
 static inline int pci_assign_resource(struct pci_dev *dev, int i) { return -ENOSYS; }
 static inline bool pci_pme_capable(struct pci_dev *dev, int state) { return false; }
+static inline int pci_read_vpd_any(struct pci_dev *dev, loff_t pos, size_t count, void *buf) { return -ENODEV; }
+static inline int pci_write_vpd_any(struct pci_dev *dev, loff_t pos, size_t count, const void *buf) { return -ENODEV; }
+#ifndef PCI_STATUS_ERROR_BITS
+#define PCI_STATUS_ERROR_BITS (PCI_STATUS_DETECTED_PARITY | PCI_STATUS_SIG_SYSTEM_ERROR | PCI_STATUS_REC_MASTER_ABORT | PCI_STATUS_REC_TARGET_ABORT | PCI_STATUS_SIG_TARGET_ABORT | PCI_STATUS_PARITY)
+#endif
+static inline int pci_pme_active(struct pci_dev *dev, bool enable) { return 0; }
+static inline pci_power_t pci_choose_state(struct pci_dev *dev, pm_message_t state) { return PCI_D3hot; }
 static inline void pci_lock_rescan_remove(void) { }
 static inline void pci_unlock_rescan_remove(void) { }
 static inline struct pci_bus *pci_rescan_bus(struct pci_bus *bus) { return bus; }

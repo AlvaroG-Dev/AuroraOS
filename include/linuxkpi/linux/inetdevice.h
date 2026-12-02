@@ -9,6 +9,7 @@ struct in_device { struct in_ifaddr *ifa_list; };
 #define NETDEV_NOTIFY_IFA_UP 1
 #define NETDEV_NOTIFY_IFA_DOWN 2
 static inline struct in_device *__in_dev_get_rtnl(const struct net_device *dev) { return NULL; }
+static inline struct in_device *__in_dev_get_rcu(const struct net_device *dev) { return NULL; }
 static inline int register_inetaddr_notifier(struct notifier_block *nb) { return 0; }
 static inline int unregister_inetaddr_notifier(struct notifier_block *nb) { return 0; }
 #define NETDEV_UP_IFA NETDEV_UP

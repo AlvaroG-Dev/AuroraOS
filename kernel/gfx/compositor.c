@@ -786,25 +786,21 @@ static void launch_app(const char *path) {
   kthread_run(launch_thread, (void *)path, "launch");
 }
 
-/* Panel de red: una red con clave abre la Terminal con
- * `aurora-wifi connect 'SSID'`, que pide la clave. */
-static char wifi_cmd[96];
+/* Panel de red: una red con clave abre Configuración en la página Wi-Fi con
+ * esa red elegida y el campo de clave listo para escribir. */
+static char wifi_ssid_arg[40];
 static int wifi_launch_thread(void *arg) {
   (void)arg;
-  const char *argv[] = {"/usr/bin/terminal", "-e", wifi_cmd};
-  process_load_args("/usr/bin/terminal", 3, argv);
+  const char *argv[] = {"/usr/bin/configuracion", "Wi-Fi", "--ssid",
+                        wifi_ssid_arg};
+  process_load_args("/usr/bin/configuracion", 4, argv);
   return 0;
 }
 static void launch_wifi_password(const char *ssid) {
-  const char *pre = "aurora-wifi connect '";
   size_t n = 0;
-  while (*pre && n < sizeof(wifi_cmd) - 3)
-    wifi_cmd[n++] = *pre++;
-  for (; ssid && *ssid && n < sizeof(wifi_cmd) - 3; ssid++)
-    if (*ssid != '\'')
-      wifi_cmd[n++] = *ssid;
-  wifi_cmd[n++] = '\'';
-  wifi_cmd[n] = '\0';
+  for (; ssid && *ssid && n < sizeof(wifi_ssid_arg) - 1; ssid++)
+    wifi_ssid_arg[n++] = *ssid;
+  wifi_ssid_arg[n] = '\0';
   kthread_run(wifi_launch_thread, NULL, "launch");
 }
 #define APLICACIONES_APP_ID "aurora.aplicaciones"
