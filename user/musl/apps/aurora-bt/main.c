@@ -3,6 +3,8 @@
 //   aurora-bt [-d /dev/hci0] scan [seg]    busca dispositivos BR/EDR (inquiry) y LE; seg por omision 8
 //   aurora-bt [-d /dev/hci0] daemon        servicio: espera /dev/hci0, reconecta los dispositivos emparejados
 //                                          (los llama y acepta sus llamadas) y reenvia sus informes
+//   aurora-bt list                         dispositivos emparejados y cual esta conectado (lee /run/aurora-bt/state)
+//   aurora-bt forget AA:BB:CC:DD:EE:FF     olvida un dispositivo emparejado (borra su clave)
 //   aurora-bt [-d /dev/hci0] connect AA:BB:CC:DD:EE:FF [pin]
 //                                          empareja (SSP "just works" o PIN, 0000 por omision), abre los
 //                                          canales L2CAP de HID y reenvia teclado/raton a /dev/hidinject
@@ -293,6 +295,15 @@ static int parse_addr(const char *s, uint8_t *a) {
   return 0;
 }
 
+// /run/aurora-bt/state: "<direccion conectada o ->\n" para que Configuracion/barra lo lean.
+static void write_state(const char *addr) {
+  FILE *o = fopen("/run/aurora-bt/state.tmp", "w");
+  if (!o) return;
+  fprintf(o, "%s\n", addr && *addr ? addr : "-");
+  fclose(o);
+  rename("/run/aurora-bt/state.tmp", "/run/aurora-bt/state");
+}
+
 static void send_acl(uint16_t cid, const void *p, int n) {
   uint8_t b[1 + 4 + 4 + 1000];
   b[0] = 2;
@@ -429,11 +440,13 @@ static int hid_session(const char *addr_in, const char *pin, int incoming, int w
       case 0x08:  // Encryption Change
         if (e[2]) { fprintf(stderr, "cifrado falla (0x%02x)\n", e[2]); return 1; }
         printf("Enlace autenticado y cifrado\n");
+        write_state(addrs);
         step = 2;
         if (!incoming) l2_connect(0x11, &ctl, 1);
         break;
       case 0x05:  // Disconnection Complete
         printf("Desconectado (motivo 0x%02x)\n", e[5]);
+        write_state("-");
         return reports ? 0 : 1;
       }
     } else if (type == 2 && l >= 8) {
@@ -535,10 +548,43 @@ int main(int argc, char **argv) {
   mkdir("/run/aurora-bt", 0755);
   for (int i = a + 1; i < argc; i++)
     if (!strcmp(argv[i], "--once")) once = 1;
+  if (!strcmp(c, "list")) {
+    char ad[16][20], cur[32] = "-";
+    FILE *f = fopen("/run/aurora-bt/state", "r");
+    if (f) { if (fscanf(f, "%31s", cur) != 1) strcpy(cur, "-"); fclose(f); }
+    int n = known(ad, 16);
+    for (int i = 0; i < n; i++)
+      printf("%s  %s\n", ad[i], strcmp(ad[i], cur) ? "emparejado" : "conectado");
+    if (!n) printf("ningun dispositivo emparejado\n");
+    return 0;
+  }
+  if (!strcmp(c, "forget")) {
+    if (a + 1 >= argc) { fprintf(stderr, "uso: aurora-bt forget AA:BB:CC:DD:EE:FF\n"); return 2; }
+    int removed = 0;
+    for (int k = 0; k < 2; k++) {
+      const char *path = keyfile(k);
+      FILE *f = fopen(path, "r");
+      if (!f) continue;
+      char tmp[64], line[128], buf[8192] = "";
+      snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+      while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, argv[a + 1], strlen(argv[a + 1]))) { removed++; continue; }
+        if (strlen(buf) + strlen(line) < sizeof(buf)) strcat(buf, line);
+      }
+      fclose(f);
+      FILE *o = fopen(tmp, "w");
+      if (!o) continue;
+      fputs(buf, o);
+      if (fclose(o) == 0) rename(tmp, path);
+    }
+    printf(removed ? "Olvidado %s\n" : "%s no estaba emparejado\n", argv[a + 1]);
+    return removed ? 0 : 1;
+  }
   if (!strcmp(c, "daemon")) {
     // Sin controlador todavia: esperar a que aparezca el dispositivo (modulo cargado / dongle conectado).
     while ((fd = open(dev, O_RDWR)) < 0)
       sleep(5);
+    write_state("-");
     for (int tries = 0; setup_ctrl() && tries < 20; tries++)
       sleep(3);
     for (;;) {
