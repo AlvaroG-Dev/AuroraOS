@@ -40,6 +40,10 @@ static inline bool xdp_rxq_info_is_reg(struct xdp_rxq_info *r) { return false; }
 static inline int xdp_rxq_info_reg_mem_model(struct xdp_rxq_info *r, enum xdp_mem_type t, void *id) { return 0; }
 static inline void xdp_rxq_info_unreg_mem_model(struct xdp_rxq_info *r) { }
 static inline void xdp_return_frame(struct xdp_frame *f) { }
+struct xdp_frame_bulk { int count; };
+static inline void xdp_frame_bulk_init(struct xdp_frame_bulk *bq) { bq->count = 0; }
+static inline void xdp_return_frame_bulk(struct xdp_frame *f, struct xdp_frame_bulk *bq) { xdp_return_frame(f); }
+static inline void xdp_flush_frame_bulk(struct xdp_frame_bulk *bq) { }
 static inline bool xdp_frame_has_frags(struct xdp_frame *f) { return false; }
 static inline struct skb_shared_info *xdp_get_shared_info_from_frame(struct xdp_frame *f) { return NULL; }
 static inline unsigned int xdp_get_frame_len(struct xdp_frame *f) { return f->len; }

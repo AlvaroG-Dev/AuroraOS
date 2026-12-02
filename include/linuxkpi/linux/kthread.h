@@ -42,6 +42,9 @@ void *lkpi_kthread_data(struct task_struct *k);
 #define kthread_bind_mask(k, mask) do { (void)(k); (void)(mask); } while (0)
 #define kthread_should_park() false
 #define kthread_parkme() do { } while (0)
+/* sin aparcado real: mt76 lo usa solo para pausar su worker (se serializa por sus locks) */
+#define kthread_park(k) ({ (void)(k); 0; })
+#define kthread_unpark(k) do { (void)(k); } while (0)
 #define kthread_freezable_should_stop(was_frozen) lkpi_kthread_should_stop()
 #define kthread_use_mm(mm) do { (void)(mm); } while (0)
 #define kthread_unuse_mm(mm) do { (void)(mm); } while (0)

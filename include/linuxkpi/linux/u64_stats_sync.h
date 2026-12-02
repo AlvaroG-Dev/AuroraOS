@@ -5,6 +5,8 @@ struct u64_stats_sync { int dummy; };
 static inline void u64_stats_init(struct u64_stats_sync *s) { }
 static inline void u64_stats_update_begin(struct u64_stats_sync *s) { }
 static inline void u64_stats_update_end(struct u64_stats_sync *s) { }
+static inline unsigned long u64_stats_update_begin_irqsave(struct u64_stats_sync *s) { return 0; }
+static inline void u64_stats_update_end_irqrestore(struct u64_stats_sync *s, unsigned long flags) { }
 static inline unsigned int u64_stats_fetch_begin(const struct u64_stats_sync *s) { return 0; }
 static inline bool u64_stats_fetch_retry(const struct u64_stats_sync *s, unsigned int start) { return false; }
 typedef struct { u64 v; } u64_stats_t;

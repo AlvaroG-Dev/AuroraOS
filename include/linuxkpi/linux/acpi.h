@@ -18,6 +18,7 @@
 #include <linux/property.h>
 
 typedef void *acpi_handle;
+typedef char *acpi_string;
 typedef u32 acpi_status;
 typedef u32 acpi_object_type;
 typedef u64 acpi_integer;
@@ -35,6 +36,7 @@ typedef u64 acpi_integer;
 #define ACPI_TYPE_STRING	2
 #define ACPI_TYPE_BUFFER	3
 #define ACPI_TYPE_PACKAGE	4
+#define ACPI_TYPE_LOCAL_REFERENCE 0x14
 
 #define ACPI_FULL_PATHNAME	0
 #define ACPI_SINGLE_NAME	1
@@ -56,6 +58,7 @@ union acpi_object {
 	struct { acpi_object_type type; u32 length; char *pointer; } string;
 	struct { acpi_object_type type; u32 length; u8 *pointer; } buffer;
 	struct { acpi_object_type type; u32 count; union acpi_object *elements; } package;
+	struct { acpi_object_type type; u32 actual_type; acpi_handle handle; } reference;
 };
 
 struct acpi_device {
@@ -95,6 +98,10 @@ static inline acpi_status acpi_get_handle(acpi_handle parent, const char *pathna
 {
 	return AE_NOT_FOUND;
 }
+static inline acpi_status acpi_evaluate_object(acpi_handle handle, const char *pathname, void *args, struct acpi_buffer *ret)
+{
+	return AE_NOT_FOUND;
+}
 static inline acpi_status acpi_get_name(acpi_handle handle, u32 name_type, struct acpi_buffer *buffer)
 {
 	return AE_NOT_FOUND;
@@ -120,4 +127,6 @@ static inline int register_acpi_notifier(struct notifier_block *nb) { return 0; 
 static inline int unregister_acpi_notifier(struct notifier_block *nb) { return 0; }
 static inline u32 acpi_target_system_state(void) { return ACPI_STATE_S0; }
 
+static inline bool acpi_has_method(acpi_handle handle, const char *name) { return false; }
+static inline const char *acpi_format_exception(acpi_status s) { return "acpi"; }
 #endif

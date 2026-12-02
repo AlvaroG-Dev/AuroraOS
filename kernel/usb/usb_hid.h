@@ -22,4 +22,7 @@ int usb_hid_get_report_descriptor(usb_device_t *dev, uint8_t intf_num,
 
 int usb_hid_probe(usb_device_t *dev);
 
+// Inyecta un informe de Boot Protocol (mouse=0 teclado de 8 bytes, 1 raton de 3-4).
+void usb_hid_inject(int mouse, const uint8_t *data, int len);
+
 #endif
