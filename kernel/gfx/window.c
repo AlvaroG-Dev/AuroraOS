@@ -468,6 +468,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
        * misma transparencia que el cuerpo. */
       if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
         tbc = win->content_buffer[win->content_w + 1];
+      win->bar_ref = tbc;
       tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x88 : 0x66) << 24);
     }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
@@ -621,6 +622,14 @@ void window_redraw_surface(window_t *win) {
   win->content_dmg = (rect_t){0, 0, 0, 0};
   win->content_dirty = 0;
   spin_unlock_irqrestore(&win->content_lock, fl);
+
+  /* Si la app cambió su color de fondo (modo claro/oscuro), la barra de título
+   * y el cristal, que lo toman de ahí, se repintan enteros: un redibujado
+   * parcial de contenido los dejaría con el color anterior. */
+  if (content && !(win->flags & WIN_FLAGS_NODECORATION) && win->content_buffer &&
+      win->content_w > 2 && win->content_h > 2 &&
+      win->content_buffer[win->content_w + 1] != win->bar_ref)
+    win->dirty = 1;
 
   if (win->dirty) { /* completo */
     win->dirty = 0;

@@ -78,6 +78,7 @@ static inline int win_hit_is_resize(win_hit_t h) {
 }
 
 typedef struct window {
+  uint32_t bar_ref; /* color de fondo de la app con el que se pintó la barra de título */
   int x;
   int y;
   int width;

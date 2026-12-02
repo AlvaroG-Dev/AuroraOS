@@ -1315,7 +1315,7 @@ static void redraw(void) {
     g_msg[0] = 0;
     if (g_sel >= 0 && g_sel < g_nvis) {
       const app_t *a = &g_apps[g_vis[g_sel]];
-      snprintf(foot, sizeof(foot), "%s%s%s", a->name, a->comment[0] ? "  -  " : "", a->comment);
+      snprintf(foot, sizeof(foot), "%s%s%s", a->name, a->comment[0] ? "  ·  " : "", a->comment);
     } else {
       snprintf(foot, sizeof(foot), "%d apps instaladas", g_napps);
     }

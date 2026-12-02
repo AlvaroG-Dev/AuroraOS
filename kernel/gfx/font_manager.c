@@ -22,7 +22,7 @@ void font_manager_init(void) {
   // Interfaz: Inter. Terminal y texto técnico: JetBrains Mono.
   system_fonts[FONT_ID_MAIN_REGULAR] = &AURORA_FONT_UI_REGULAR;
   system_fonts[FONT_ID_MAIN_BOLD] = &AURORA_FONT_UI_BOLD;
-  system_fonts[FONT_ID_TITLEBAR] = &AURORA_FONT_UI_BOLD;
+  system_fonts[FONT_ID_TITLEBAR] = &AURORA_FONT_UI_REGULAR;
   system_fonts[FONT_ID_MONO] = &font_jetbrainsmono_regular_regular_14;
   system_fonts[FONT_ID_MONO_BOLD] = &font_jetbrainsmono_bold_bold_14;
   system_fonts[FONT_ID_MENUBAR] = &font_inter_medium_regular_13;

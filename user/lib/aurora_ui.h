@@ -212,22 +212,10 @@ static inline int aui_text(aui_canvas_t *c, int x, int y, const char *s,
   return ui_draw_text(c->px, c->w, c->w, c->h, x, y, s, rgb & 0xFFFFFF, f);
 }
 
-// Texto "en negrita": el sistema aún no trae Inter Bold propia (la tabla
-// font_inter_bold_14 repite los glifos de la regular), así que se engorda
-// pintándolo dos veces con 1 px de desfase.
+// Texto en negrita: la tabla Inter Bold real (font_system_ui_bold).
 static inline void aui_text_bold(aui_canvas_t *c, int x, int y, const char *s,
                                  uint32_t rgb, const font_aa_t *f) {
-  // Letra a letra con 1 px más de avance, para que el trazo engordado no se
-  // pegue a la siguiente.
-  while (*s) {
-    const char *q = s;
-    int acc;
-    const glyph_aa_t *g = ui_resolve_glyph(f, ui_utf8_next(&q), &acc);
-    ui_draw_text_n(c->px, c->w, c->w, c->h, x, y, s, (int)(q - s), rgb & 0xFFFFFF, f);
-    ui_draw_text_n(c->px, c->w, c->w, c->h, x + 1, y, s, (int)(q - s), rgb & 0xFFFFFF, f);
-    x += g->advance + 1;
-    s = q;
-  }
+  aui_text(c, x, y, s, rgb, f);
 }
 
 // Tinta real de `s`: x del primer píxel (respecto al origen del texto) y
@@ -442,9 +430,19 @@ static inline int aui_dialog(int kind, const char *heading, const char *body,
       dirty = 0;
     }
 
+    // Sin bloquear: así el diálogo también sigue el cambio claro/oscuro aunque
+    // nadie toque nada (el sondeo del tema va al final del bucle).
     winsrv_event_t ev;
-    if (sys_win_poll_event(win, &ev, 1) <= 0)
+    if (sys_win_poll_event(win, &ev, 0) <= 0) {
+      uint32_t th0 = sys_theme_get();
+      if (th0 != theme_seen) {
+        theme_seen = th0;
+        dirty = 1;
+      }
+      struct pollfd pfd = {-1, 0, 0};
+      poll(&pfd, 1, 30);
       continue;
+    }
     if (ev.type == WINSRV_EV_CLOSE) {
       result = cancel;
       break;

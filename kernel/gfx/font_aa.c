@@ -41,7 +41,7 @@ static uint32_t utf8_next(const char **ps) {
 // Composición de caracteres Latin-1 a partir de glifos ASCII.
 // ---------------------------------------------------------------------------
 enum { ACC_NONE = 0, ACC_ACUTE, ACC_GRAVE, ACC_CIRC, ACC_DIAER, ACC_TILDE,
-       ACC_FLIP };
+       ACC_FLIP, ACC_RAISE };
 
 typedef struct {
   uint16_t cp;
@@ -67,7 +67,7 @@ static const cpmap_t cpmap[] = {
     {0x2018, '\'', ACC_NONE}, {0x2019, '\'', ACC_NONE},
     {0x201C, '"', ACC_NONE},  {0x201D, '"', ACC_NONE},
     {0x2013, '-', ACC_NONE},  {0x2014, '-', ACC_NONE},
-    {0x00B7, '.', ACC_NONE},  {0x2022, '*', ACC_NONE},
+    {0x00B7, '.', ACC_RAISE},  {0x2022, '*', ACC_NONE},
 };
 
 static const cpmap_t *cpmap_find(uint32_t cp) {
@@ -101,6 +101,27 @@ static inline void put_px(uint32_t *dst, int stride, rect_t clip, int x, int y,
 
 // Marcas diacríticas de 2 px de grosor. `top` es la y del extremo superior
 // del glifo base; las marcas se dibujan por encima, con 1 px de separación.
+
+/* Fila donde empieza el fuste de una 'i' (tras el punto y el hueco). */
+static int fa_stem_row(const glyph_aa_t *g) {
+  int r = 0;
+  while (r < g->height) { /* filas del punto */
+    int m = 0;
+    for (int x = 0; x < g->width; x++)
+      if (g->bitmap[r * g->width + x] > m) m = g->bitmap[r * g->width + x];
+    if (m < 100) break;
+    r++;
+  }
+  while (r < g->height) { /* hueco entre punto y fuste */
+    int m = 0;
+    for (int x = 0; x < g->width; x++)
+      if (g->bitmap[r * g->width + x] > m) m = g->bitmap[r * g->width + x];
+    if (m >= 100) break;
+    r++;
+  }
+  return r < g->height ? r : 0;
+}
+
 static void draw_accent(uint32_t *dst, int stride, rect_t clip, int cx, int top,
                         int acc, uint32_t rgb, uint32_t a) {
 #define P(dx, dy) put_px(dst, stride, clip, cx + (dx), top + (dy), rgb, a)
@@ -146,9 +167,12 @@ void gfx_draw_string_aa(uint32_t *dst, int stride, rect_t clip, int x, int y,
     if (g->bitmap) {
       int flip = (acc == ACC_FLIP);
       int draw_x = cur_x + g->bearing_x;
-      int draw_y = y + (font->height - g->bearing_y) + (flip ? 2 : 0);
+      int draw_y = y + (font->height - g->bearing_y) + (flip ? 2 : 0) - (acc == ACC_RAISE ? 4 : 0);
+      int dotless = acc != ACC_NONE && acc != ACC_FLIP && acc != ACC_RAISE &&
+                    g == &font->glyphs[(unsigned char)'i'];
+      int stem = dotless ? fa_stem_row(g) : 0;
 
-      for (int gy = 0; gy < g->height; gy++) {
+      for (int gy = stem; gy < g->height; gy++) {
         int py = draw_y + gy;
         if (py < clip.y || py >= clip.y + clip.h)
           continue;
@@ -156,7 +180,7 @@ void gfx_draw_string_aa(uint32_t *dst, int stride, rect_t clip, int x, int y,
         const uint8_t *src = &g->bitmap[src_row * g->width];
 
         for (int gx = 0; gx < g->width; gx++) {
-          int px = draw_x + gx;
+          int px = draw_x + (flip ? g->width - 1 - gx : gx);
           if (px < clip.x || px >= clip.x + clip.w)
             continue;
           uint8_t fa = src[gx];
@@ -168,8 +192,8 @@ void gfx_draw_string_aa(uint32_t *dst, int stride, rect_t clip, int x, int y,
         }
       }
 
-      if (acc != ACC_NONE && acc != ACC_FLIP)
-        draw_accent(dst, stride, clip, draw_x + g->width / 2, draw_y, acc, rgb,
+      if (acc != ACC_NONE && acc != ACC_FLIP && acc != ACC_RAISE)
+        draw_accent(dst, stride, clip, draw_x + g->width / 2, draw_y + (dotless ? stem - 1 : 0), acc, rgb,
                     (base_alpha * 230) / 255);
     }
     cur_x += g->advance;
