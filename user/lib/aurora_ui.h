@@ -95,6 +95,14 @@ static inline void aui_blend(aui_canvas_t *c, int x, int y, uint32_t rgb,
   c->px[y * c->w + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
+// Mezcla opaca de dos colores: t = 0 devuelve `a`, 255 devuelve `b`.
+static inline uint32_t aui_mix(uint32_t a, uint32_t b, int t) {
+  uint32_t r = (((a >> 16) & 0xFF) * (255 - t) + ((b >> 16) & 0xFF) * t) / 255;
+  uint32_t g = (((a >> 8) & 0xFF) * (255 - t) + ((b >> 8) & 0xFF) * t) / 255;
+  uint32_t bl = ((a & 0xFF) * (255 - t) + (b & 0xFF) * t) / 255;
+  return 0xFF000000u | (r << 16) | (g << 8) | bl;
+}
+
 static inline void aui_fill(aui_canvas_t *c, int x, int y, int w, int h,
                             uint32_t rgb) {
   int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;

@@ -34,13 +34,14 @@
 
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_dialogs.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 
 #define WIN_W 680
 #define WIN_H 480
 #define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
-#define BAR_H 34
+#define BAR_H 48
 #define MARGIN_X 22
 #define MARGIN_Y 14
 #define TEXT_MAX (256 * 1024)
@@ -410,6 +411,84 @@ static void select_all(void) {
   g_dirty = 1;
 }
 
+// ---- Nuevo / Abrir / Guardar como ----
+static void doc_dir(char *out, size_t cap) {
+  snprintf(out, cap, "%s", g_path);
+  char *sl = strrchr(out, '/');
+  if (sl && sl != out)
+    *sl = 0;
+  else if (sl)
+    out[1] = 0;
+  else
+    snprintf(out, cap, "/");
+}
+
+static void flush_current(void) {
+  if (g_modified)
+    save();
+}
+
+static void new_doc(void) {
+  flush_current();
+  char dir[256], p[320];
+  doc_dir(dir, sizeof(dir));
+  for (int i = 1; i < 1000; i++) {
+    if (i == 1)
+      snprintf(p, sizeof(p), "%s/Sin título.txt", dir);
+    else
+      snprintf(p, sizeof(p), "%s/Sin título %d.txt", dir, i);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0)
+      break;
+    close(fd);
+  }
+  snprintf(g_path, sizeof(g_path), "%s", p);
+  g_len = 0;
+  g_text[0] = 0;
+  g_cur = 0;
+  g_anchor = -1;
+  g_scroll = 0;
+  g_modified = 0;
+  layout();
+  g_dirty = 1;
+  set_status("Nota nueva");
+}
+
+static void open_doc(void) {
+  flush_current();
+  char dir[256], out[512];
+  doc_dir(dir, sizeof(dir));
+  aui_dlg_accent = P->accent;
+  if (!aui_file_dialog(0, "Abrir nota", dir, "", out, sizeof(out))) {
+    g_dirty = 1;
+    return;
+  }
+  snprintf(g_path, sizeof(g_path), "%s", out);
+  load();
+  g_scroll = 0;
+  g_anchor = -1;
+  layout();
+  ensure_visible();
+  g_dirty = 1;
+  set_status("Abierto");
+}
+
+static void save_as(void) {
+  char dir[256], out[512];
+  doc_dir(dir, sizeof(dir));
+  const char *base = strrchr(g_path, '/');
+  base = base ? base + 1 : g_path;
+  aui_dlg_accent = P->accent;
+  if (!aui_file_dialog(1, "Guardar como", dir, base, out, sizeof(out))) {
+    g_dirty = 1;
+    return;
+  }
+  snprintf(g_path, sizeof(g_path), "%s", out);
+  g_save_err_shown = 0;
+  save();
+  g_dirty = 1;
+}
+
 static void menu_cmd(int cmd) {
   switch (cmd) {
   case MENU_CMD_UNDO: undo(); break;
@@ -418,6 +497,9 @@ static void menu_cmd(int cmd) {
   case MENU_CMD_PASTE: paste(); break;
   case MENU_CMD_SELALL: select_all(); break;
   case MENU_CMD_SAVE: save(); break;
+  case MENU_CMD_NEW: new_doc(); break;
+  case MENU_CMD_OPEN: open_doc(); break;
+  case MENU_CMD_SAVEAS: save_as(); break;
   }
 }
 
@@ -531,6 +613,10 @@ static void on_byte(unsigned char c) {
       delete_range(prev_char(g_cur), g_cur);
   } else if (c == 0x13) { // Ctrl+S
     save();
+  } else if (c == 0x0E) { // Ctrl+N
+    new_doc();
+  } else if (c == 0x0F) { // Ctrl+O
+    open_doc();
   } else if (c == 0x1A) { // Ctrl+Z
     undo();
   } else if (c == 0x18) { // Ctrl+X
@@ -572,7 +658,14 @@ static int off_at(int x, int y) {
   return off;
 }
 
+static int tb_hit(int x, int y);
+static int g_tb_down = -1, g_tb_hover = -1;
 static void click_at(int x, int y) {
+  if (y < BAR_H) {
+    g_tb_down = tb_hit(x, y);
+    g_dirty = 1;
+    return;
+  }
   if (y < BAR_H + MARGIN_Y - 4)
     return;
   move_to(off_at(x, y), 0);
@@ -608,25 +701,75 @@ static void text(int x, int y, const char *s, uint32_t col) {
   ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_ui);
 }
 
+// ---- Barra de herramientas ----
+enum { TB_NEW, TB_OPEN, TB_SAVE, TB_SAVEAS, TB_COUNT };
+static const char *k_tb_label[TB_COUNT] = {"Nuevo", "Abrir", "Guardar", "Guardar como"};
+static int g_tb_x[TB_COUNT], g_tb_w[TB_COUNT];
+#define TB_H 32
+
+static void tb_layout(void) {
+  int x = 12;
+  for (int i = 0; i < TB_COUNT; i++) {
+    g_tb_w[i] = 40 + ui_text_width(g_ui, k_tb_label[i]);
+    g_tb_x[i] = x;
+    x += g_tb_w[i] + 4;
+  }
+}
+
+static int tb_hit(int x, int y) {
+  if (y < (BAR_H - TB_H) / 2 || y >= (BAR_H + TB_H) / 2)
+    return -1;
+  for (int i = 0; i < TB_COUNT; i++)
+    if (x >= g_tb_x[i] && x < g_tb_x[i] + g_tb_w[i])
+      return i;
+  return -1;
+}
+
+static void tb_run(int i) {
+  if (i == TB_NEW) new_doc();
+  else if (i == TB_OPEN) open_doc();
+  else if (i == TB_SAVE) save();
+  else if (i == TB_SAVEAS) save_as();
+}
+
+static void tb_icon(aui_canvas_t *c, int i, int x, int y, uint32_t col, uint32_t bg) {
+  if (i == TB_NEW) {
+    aui_icon_file(c, x, y, col, bg);
+    aui_line(c, x + 14, y + 12, x + 14, y + 18, 1.6f, col);
+    aui_line(c, x + 11, y + 15, x + 17, y + 15, 1.6f, col);
+  } else if (i == TB_OPEN) {
+    aui_icon_folder(c, x, y, col);
+  } else { // disquete
+    aui_fill_round(c, x + 1, y, 16, 16, 3, col);
+    aui_fill(c, x + 5, y + 1, 8, 5, bg);
+    aui_fill(c, x + 4, y + 9, 10, 6, bg);
+    if (i == TB_SAVEAS)
+      aui_symbol(c, AUI_SYM_PLUS, x + 17, y + 14, 3, col);
+  }
+}
+
+static void tb_draw(void) {
+  aui_canvas_t cv = {g_px, WIN_W, WIN_H};
+  int by = (BAR_H - TB_H) / 2;
+  for (int i = 0; i < TB_COUNT; i++) {
+    int on = i == g_tb_down, hv = i == g_tb_hover;
+    if (on || hv)
+      aui_fill_round(&cv, g_tb_x[i], by, g_tb_w[i], TB_H, 8, on ? P->sel : P->line);
+    tb_icon(&cv, i, g_tb_x[i] + 10, by + (TB_H - 16) / 2, P->text, on || hv ? P->line : P->bar);
+    text(g_tb_x[i] + 34, by + (TB_H - g_ui->height) / 2, k_tb_label[i], P->text);
+  }
+}
+
 static void redraw(void) {
   fill(0, 0, WIN_W, WIN_H, P->bg);
   // Barra: nombre del fichero, estado y ayuda.
   fill(0, 0, WIN_W, BAR_H, P->bar);
   fill(0, BAR_H - 1, WIN_W, 1, P->line);
-  fill(MARGIN_X - 8, 10, 4, BAR_H - 20, P->accent);
+  tb_draw();
   const char *base = strrchr(g_path, '/');
   base = base ? base + 1 : g_path;
   int ty = (BAR_H - g_ui->height) / 2;
-  int x = ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, MARGIN_X, ty, base, P->text & 0xFFFFFF, g_ui);
-  char st[128];
-  uint64_t t = now_ms();
-  if (g_status[0] && t - g_status_ms < 2500)
-    snprintf(st, sizeof(st), "  %s", g_status);
-  else
-    snprintf(st, sizeof(st), "  %s", g_modified ? "Editado" : "");
-  text(x, ty, st, P->dim);
   char info[64];
-  snprintf(info, sizeof(info), "%d palabras   Ctrl+S guarda", 0);
   {
     int words = 0, in = 0;
     for (int i = 0; i < g_len; i++) {
@@ -637,7 +780,22 @@ static void redraw(void) {
     }
     snprintf(info, sizeof(info), "%d palabra%s", words, words == 1 ? "" : "s");
   }
-  text(WIN_W - MARGIN_X - ui_text_width(g_ui, info), ty, info, P->dim);
+  int iw = ui_text_width(g_ui, info);
+  text(WIN_W - MARGIN_X - iw, ty, info, P->dim);
+  // Nombre del fichero y estado, entre la barra de herramientas y el contador.
+  char st[128], head[300];
+  uint64_t t = now_ms();
+  if (g_status[0] && t - g_status_ms < 2500)
+    snprintf(st, sizeof(st), "%s", g_status);
+  else
+    snprintf(st, sizeof(st), "%s", g_modified ? "Editado" : "");
+  snprintf(head, sizeof(head), "%s", base);
+  int room = WIN_W - MARGIN_X - iw - 24 - (g_tb_x[TB_COUNT - 1] + g_tb_w[TB_COUNT - 1] + 24);
+  while (strlen(head) > 4 && ui_text_width(g_ui, head) + 10 + ui_text_width(g_ui, st) > room)
+    head[strlen(head) - 1] = 0;
+  int hx = g_tb_x[TB_COUNT - 1] + g_tb_w[TB_COUNT - 1] + 24;
+  int x = ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, hx, ty, head, P->text & 0xFFFFFF, g_ui);
+  text(x + 10, ty, st, P->accent);
 
   // Texto.
   int rows = text_rows();
@@ -688,6 +846,10 @@ int main(int argc, char **argv) {
     return 1;
   g_adv = g_font->glyphs['M'].advance;
   g_line_h = g_font->height + 6;
+  tb_layout();
+  int auto_open = argc > 1 && !strcmp(argv[1], "--abrir"); // pruebas: abre el diálogo al empezar
+  if (auto_open)
+    argc = 1;
   choose_path(argc, argv);
   load();
   layout();
@@ -699,10 +861,13 @@ int main(int argc, char **argv) {
   sys_win_set_icon(g_win, "/system/icons/app-notas.bmp");
   sys_win_set_menu(g_win, MENU_CAP(MENU_CMD_UNDO) | MENU_CAP(MENU_CMD_CUT) |
                               MENU_CAP(MENU_CMD_COPY) | MENU_CAP(MENU_CMD_PASTE) |
-                              MENU_CAP(MENU_CMD_SELALL) | MENU_CAP(MENU_CMD_SAVE));
+                              MENU_CAP(MENU_CMD_SELALL) | MENU_CAP(MENU_CMD_SAVE) | MENU_CAP(MENU_CMD_NEW) |
+                              MENU_CAP(MENU_CMD_OPEN) | MENU_CAP(MENU_CMD_SAVEAS));
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
   g_blink_ms = now_ms();
+  if (auto_open)
+    open_doc();
 
   for (;;) {
     winsrv_event_t ev;
@@ -735,6 +900,20 @@ int main(int argc, char **argv) {
         } else if (btn == 0 && released) {
           drag_to(ev.x, ev.y);
           g_dragging = 0;
+          if (g_tb_down >= 0) {
+            int h = tb_hit(ev.x, ev.y), d = g_tb_down;
+            g_tb_down = -1;
+            g_dirty = 1;
+            if (h == d)
+              tb_run(d);
+          }
+        }
+        if (motion || btn != 0) {
+          int h = tb_hit(ev.x, ev.y);
+          if (h != g_tb_hover) {
+            g_tb_hover = h;
+            g_dirty = 1;
+          }
         }
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_dirty = 1;
