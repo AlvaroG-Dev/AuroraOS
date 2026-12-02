@@ -401,7 +401,7 @@ static int port_cmd(struct port *p, uint8_t cmd, uint64_t lba, uint32_t count,
       goto fail;
     }
     if (p->ep >= 0 && spin > 20)
-      wait_irq(p->ep, 10); // el MSI despierta; el timeout cubre una pérdida
+      wait_irq(p->ep, 1); // el MSI despierta; el timeout (corto) cubre una pérdida
     else if (spin > 2000)
       usleep(100);
   }

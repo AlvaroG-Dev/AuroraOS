@@ -8310,6 +8310,16 @@ static int64_t a_wallpaper_set(uint64_t a1, uint64_t a2, uint64_t a3,
   return compositor_set_wallpaper(path);
 }
 
+static int64_t a_lock_release(uint64_t a1, uint64_t a2, uint64_t a3,
+                              uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  process_t *p = process_current();
+  if (!p || p->euid != 0)
+    return -EPERM;
+  compositor_lock_release();
+  return 0;
+}
+
 static int64_t a_wallpaper_get(uint64_t a1, uint64_t a2, uint64_t a3,
                                uint64_t a4, uint64_t a5) {
   (void)a3; (void)a4; (void)a5;
@@ -9059,6 +9069,7 @@ static const syscall_entry_t aurora_table[] = {
     [ASYS_THEME_SET - ASYS_BASE] = {a_theme_set, "asys_theme_set"},
     [ASYS_WALLPAPER_SET - ASYS_BASE] = {a_wallpaper_set, "asys_wallpaper_set"},
     [ASYS_WALLPAPER_GET - ASYS_BASE] = {a_wallpaper_get, "asys_wallpaper_get"},
+    [ASYS_LOCK_RELEASE - ASYS_BASE] = {a_lock_release, "asys_lock_release"},
     [ASYS_WIN_SET_MENU - ASYS_BASE] = {a_win_set_menu, "asys_win_set_menu"},
     [ASYS_CLIP_SET - ASYS_BASE] = {a_clip_set, "asys_clip_set"},
     [ASYS_CLIP_GET - ASYS_BASE] = {a_clip_get, "asys_clip_get"},

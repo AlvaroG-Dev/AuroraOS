@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -556,14 +557,18 @@ int main(void) {
   int testing = access("/system/boot-tests", F_OK) == 0 && !g_sess_ok;
   if (g_installer_mode)
     testing = 1; // sin Wayland ni pruebas: solo el instalador
+  // El bloqueo va el primero: el kernel tiene el escritorio tapado (cortina) hasta
+  // que su ventana existe, y fsck/fstab tardan; si no hay bloqueo se baja la cortina.
+  pid_t lck = (!testing && lock_wanted()) ? spawn_lock() : -1;
+  int lck_restarts = 0;
+  if (lck < 0)
+    syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
   run_fstab();
   if (!testing)
     run_firstboot_packages();
   if (!testing)
     run_autofsck();
   run_boot_tests();
-  pid_t lck = (!testing && lock_wanted()) ? spawn_lock() : -1;
-  int lck_restarts = 0;
   pid_t term = spawn_terminal();
   pid_t wl = testing ? -1 : spawn_wayland();
   int wl_restarts = 0;
@@ -627,6 +632,8 @@ int main(void) {
       lck = -1;
       if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0) && lck_restarts++ < 3)
         lck = spawn_lock();
+      if (lck < 0)
+        syscall(0x1000 + 0x7B); // sin bloqueo: que no quede la cortina
     } else if (pid == wl) {
       // El servidor Wayland nunca debe morir; si cae, se relanza (con tope).
       fprintf(stderr, "init: aurora-wayland termino (status=0x%x)\n", status);

@@ -390,7 +390,22 @@ static void draw_snap_preview(uint32_t *dst, int stride, rect_t clip) {
  * Dock y la barra de menus y se lleva el teclado y el raton. */
 static window_t *g_lock_win = NULL;
 
+/* Cortina de arranque: mientras init aun no ha puesto la pantalla de bloqueo
+ * (carga lenta del medio) el escritorio no se enseña: ni Dock, ni barra, ni
+ * ventanas, ni notificaciones. Se baja con la ventana de bloqueo, con
+ * ASYS_LOCK_RELEASE (init: sin bloqueo en esta sesion) o a los 60 s. */
+static int g_curtain = 0;
+static uint64_t g_curtain_deadline = 0;
+
 int aurora_locked(void) { return g_lock_win != NULL; }
+int aurora_lock_or_curtain(void) { return g_lock_win != NULL || g_curtain; }
+
+void compositor_lock_release(void) {
+  if (!g_curtain)
+    return;
+  g_curtain = 0;
+  compositor_invalidate_rect(screen_rect());
+}
 
 /* La pantalla de bloqueo vuelve a la cima de la pila si algo la tapo. */
 static void lock_raise(void) {
@@ -906,7 +921,7 @@ static void switcher_close(void) {
 
 /* 1 mientras el selector está abierto (hay que seguir mirando el teclado). */
 static int switcher_tick(void) {
-  if (g_lock_win) { /* bloqueado: ni Super ni Alt+Tab */
+  if (g_lock_win || g_curtain) { /* bloqueado: ni Super ni Alt+Tab */
     g_super_tap = 0;
     g_sw_steps = 0;
     g_sw_commit = 0;
@@ -1144,8 +1159,10 @@ static void do_attach(window_t *win) {
     window_stack->prev = win;
   window_stack = win;
 
-  if (win->flags & WIN_FLAGS_LOCK)
+  if (win->flags & WIN_FLAGS_LOCK) {
     g_lock_win = win;
+    g_curtain = 0;
+  }
   if (!(win->flags & (WIN_FLAGS_POPUP | WIN_FLAGS_LOCK)))
     win->taskbar_item =
         taskbar_add_item(TASKBAR_ITEM_APP_ICON, win->title, win->icon_symbol,
@@ -1230,8 +1247,8 @@ static void do_focus_window(window_t *win) {
     return;
   if (win->anim_state == WIN_ANIM_CLOSING || win->pending_destroy)
     return;
-  if (g_lock_win && win != g_lock_win) /* con la pantalla de bloqueo, solo ella */
-    return;
+  if ((g_lock_win && win != g_lock_win) || (g_curtain && !g_lock_win))
+    return; /* con la pantalla de bloqueo (o la cortina), solo ella */
 
   if (win->minimized || (win->flags & WIN_FLAGS_HIDDEN)) {
     /* Vuelve del Dock con el genie inverso. */
@@ -1938,6 +1955,8 @@ static void compositor_handle_key(uint8_t scancode, int pressed) {
     winsrv_post_event(g_lock_win, WINSRV_EV_KEY, (int32_t)scancode, 1, 0);
     return;
   }
+  if (g_curtain) /* cortina: aun no hay a quien darle el teclado */
+    return;
   /* Alt+Tab, y todo mientras el selector de apps está abierto, es del
    * escritorio. (PS/2 manda Tab como 0x0F y USB como 0x2B.) */
   int alt = evdev_key_down(K_LALT) || evdev_key_down(K_RALT);
@@ -2081,6 +2100,11 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   int pressed = buttons & 0x01;
   int released = (last_mouse_buttons & 0x01) && !pressed;
 
+  if (g_curtain && !g_lock_win) { /* cortina: el raton solo mueve el cursor */
+    last_mouse_buttons = buttons;
+    cursor_moved();
+    return;
+  }
   if (g_lock_win) { /* pantalla de bloqueo: el raton es solo suyo */
     window_t *lw = g_lock_win;
     if (pressed && !(last_mouse_buttons & 0x01))
@@ -2416,6 +2440,8 @@ static void compose_scene(rect_t e) {
       curr = curr->next;
   }
   for (; curr; curr = curr->prev) {
+    if ((g_curtain || g_lock_win) && curr != g_lock_win)
+      continue; /* bloqueado: del escritorio solo se ve el fondo */
     if (!(curr->flags & WIN_FLAGS_HIDDEN) &&
         rect_intersects(e, window_visual_rect(curr))) {
       glass_blur(e, glass_win_rect(curr), AURORA_CORNER_RADIUS);
@@ -2622,7 +2648,7 @@ static void render_rect(rect_t clip) {
   uint64_t t2 = comp_rdtsc();
 
   /* 3. Dock, barra de menús y marco de resize */
-  if (!aurora_kiosk() && !g_lock_win) {
+  if (!aurora_kiosk() && !g_lock_win && !g_curtain) {
     glass_blur(clip, (rect_t){0, 0, (int)fb_width, MBAR_H}, 0);
     dock_render(backbuffer, fb_width, clip);
     menubar_render(backbuffer, fb_width, clip);
@@ -2821,6 +2847,14 @@ void compositor_init(void) {
   dock_init((int)fb_width, (int)fb_height);
   menubar_init((int)fb_width, (int)fb_height);
   notify_init((int)fb_width, (int)fb_height);
+  {
+    char b[8];
+    /* Con la raiz en el medio (root=) init lanza el bloqueo; aur.lock=0 lo quita. */
+    if (cmdline_get("root", b, sizeof(b)) && !(cmdline_get("aur.lock", b, sizeof(b)) && b[0] == '0')) {
+      g_curtain = 1;
+      g_curtain_deadline = sched_get_ticks() + 60000;
+    }
+  }
   menubar_set_provider(&k_menu_provider);
   /* Aplicaciones: primer icono del Dock, fijo (no se puede quitar). Abre la
    * app que muestra y lanza todas las apps instaladas; su ventana se agrupa
@@ -3033,6 +3067,8 @@ void compositor_thread(void) {
     int win_anim = compositor_tick_animations(dt);
     int dock_anim = dock_update(dt);
     int menu_anim = menubar_tick(dt);
+    if (g_curtain && sched_get_ticks() > g_curtain_deadline)
+      compositor_lock_release();
     int notif_anim = notify_tick(dt);
     int sw_open = switcher_tick();
 
