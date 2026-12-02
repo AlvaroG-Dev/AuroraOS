@@ -618,7 +618,7 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
      * es la activa; tenue mientras un lanzador se está abriendo). Un lanzador
      * sin ventanas no lleva punto. */
     if ((!it->pinned && !it->recent) || it->win_count > 0 || it->launching > 0) {
-      uint32_t col = it->is_active ? 0xFF3EE89B : 0x90FFFFFF;
+      uint32_t col = it->is_active ? 0xFFFFFFFF : 0x90FFFFFF;
       if ((it->pinned || it->recent) && it->win_count == 0)
         col = 0x50FFFFFF;
       gfx_fill_circle(dst, stride, clip, (float)r.x + r.w / 2.0f,

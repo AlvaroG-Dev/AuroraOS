@@ -48,7 +48,7 @@ def glyph(name):
     import subprocess, io
     svg = open(os.path.join(ROOT, "assets/brand/appicons/fluent", FLUENT[name] + ".svg")).read()
     svg = svg.replace("<path ", '<path fill="#FFFFFF" ', 1) if 'fill=' not in svg else svg
-    size = 560
+    size = 640
     png = subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size)], input=svg.encode(),
                          capture_output=True, check=True).stdout
     return Image.open(io.BytesIO(png)).convert("RGBA")
