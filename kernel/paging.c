@@ -423,6 +423,15 @@ void paging_init(uint64_t *boot_pml4, uint64_t max_phys_addr) {
     if (pdpt)
       kernel_pml4[i] = ((uint64_t)pdpt & PTE_FRAME) | PTE_PRESENT | PTE_WRITABLE;
   }
+  // Igual para la region del SLAB (memlayout.h): una sola entrada PML4.
+  _Static_assert(PML4_INDEX(SLAB_VMA) == PML4_INDEX(SLAB_END - 1),
+                 "el SLAB debe caber en una entrada PML4");
+  if (!(kernel_pml4[PML4_INDEX(SLAB_VMA)] & PTE_PRESENT)) {
+    uint64_t *pdpt = alloc_page_table_early();
+    if (pdpt)
+      kernel_pml4[PML4_INDEX(SLAB_VMA)] =
+          ((uint64_t)pdpt & PTE_FRAME) | PTE_PRESENT | PTE_WRITABLE;
+  }
 }
 
 uint64_t *paging_get_pml4(void) { return kernel_pml4; }

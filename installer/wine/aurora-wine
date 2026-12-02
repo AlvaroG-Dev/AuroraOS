@@ -32,6 +32,14 @@ if ! pfx_ok "$WINEPREFIX"; then
     pfx_aviso="$viejo_pfx no se puede escribir; uso $WINEPREFIX"
 fi
 export WINEPREFIX
+# Lanzado desde una terminal con el entorno minimo (HOME=/root, sin
+# FONTCONFIG_FILE: "Fontconfig error: Cannot load default config file", Portege
+# 2026-12-02): lo que init da a la sesion, si falta.
+: "${FONTCONFIG_FILE:=/usr/share/fontconfig/fonts.conf}"
+: "${LANG:=C.UTF-8}"
+: "${XDG_DATA_DIRS:=/usr/share}"
+: "${TMPDIR:=/tmp}"
+export FONTCONFIG_FILE LANG XDG_DATA_DIRS TMPDIR
 # Sin pantalla Wayland/X propia: la sesión de Aurora (aurora-wayland + Xwayland).
 [ -n "$DISPLAY" ] || export DISPLAY=:0
 [ -n "$XDG_RUNTIME_DIR" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u 2>/dev/null || echo 0)
