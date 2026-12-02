@@ -71,6 +71,7 @@ static vfs_node_t *g_owner;
 static int g_ready;
 static uint32_t g_max_ports;
 static int g_thread_started;
+static uint64_t g_ready_tick; // tick en que el xhci.aur se declaro listo
 static volatile int g_hotplug_pending;
 static volatile int g_attach_busy;
 static uint32_t g_attached[8]; // bitmap de puertos raíz ya enumerados
@@ -600,11 +601,19 @@ static bool has_hotplug(void *arg) {
 static int uproxy_hotplug_task(void *arg) {
   (void)arg;
   for (;;) {
-    wait_event(&g_hub_wq, has_hotplug, NULL);
-    (void)__atomic_exchange_n(&g_hotplug_pending, 0, __ATOMIC_ACQ_REL);
+    // Durante los primeros 90 s tras arrancar el controlador se vuelve a
+    // mirar el root hub cada 2 s aunque no llegue ningun evento: en un PC real
+    // el enlace USB3 de un pendrive ya enchufado tarda en entrenar y el evento
+    // de conexion puede haberse perdido durante el reset del controlador.
+    if (g_ready && sched_get_ticks() - g_ready_tick < 90000)
+      wait_event_timeout(&g_hub_wq, has_hotplug, NULL, 2000);
+    else
+      wait_event(&g_hub_wq, has_hotplug, NULL);
+    int was_event = __atomic_exchange_n(&g_hotplug_pending, 0, __ATOMIC_ACQ_REL);
     if (g_open && g_ready) {
       static int retries;
-      LOG_INFO("[UPROXY] evento de puerto, re-escaneando root hub");
+      if (was_event)
+        LOG_INFO("[UPROXY] evento de puerto, re-escaneando root hub");
       int r = uproxy_attach_all();
       if (r == 0) {
         retries = 0;
@@ -635,6 +644,7 @@ static int64_t uproxy_hello(uint64_t arg) {
 
   unsigned long fl = spin_lock_irqsave(&g_lock);
   g_ready = 1;
+  g_ready_tick = sched_get_ticks();
   spin_unlock_irqrestore(&g_lock, fl);
 
   if (!g_thread_started) {

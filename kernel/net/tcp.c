@@ -45,6 +45,9 @@ static int tcp_send_segment(tcp_conn_t *c, uint16_t flags, uint32_t seq,
 static int tcp_send_segment_ex(tcp_conn_t *c, uint16_t flags, uint32_t seq,
                                uint32_t ack, const void *payload,
                                size_t payload_len, int do_enqueue);
+
+tcp_stats_t g_tcp_stats;
+#define TCP_STAT(f) __atomic_fetch_add(&g_tcp_stats.f, 1, __ATOMIC_RELAXED)
 static size_t tcp_rx_window(tcp_conn_t *c);
 static uint16_t tcp_rx_window_wire(tcp_conn_t *c, int is_syn);
 static bool tcp_handshake_done(void *arg);
@@ -579,6 +582,11 @@ static int tcp_send_segment_ex(tcp_conn_t *c, uint16_t flags, uint32_t seq,
     seg[12] |= 0x01;
 
   uint16_t wire_window = tcp_rx_window_wire(c, (flags & TCP_SYN) != 0);
+  if ((flags & TCP_ACK) && payload_len == 0 && !(flags & TCP_SYN)) {
+    TCP_STAT(ack_sent);
+    if (wire_window == 0)
+      TCP_STAT(zero_window);
+  }
   seg[14] = (uint8_t)(wire_window >> 8);
   seg[15] = (uint8_t)(wire_window & 0xFF);
 
@@ -817,6 +825,7 @@ static int tcp_rx_queue_payload(tcp_conn_t *c, skb_t *skb, uint32_t seq,
     size_t overlap = (size_t)(c->rcv_nxt - seq);
     if (overlap >= payload_len) {
       spin_unlock_irqrestore(&c->rx_lock, flags);
+      TCP_STAT(rx_dup);
       return 0;
     }
     skb_pull(skb, tcp_hdr_len + overlap);
@@ -831,6 +840,9 @@ static int tcp_rx_queue_payload(tcp_conn_t *c, skb_t *skb, uint32_t seq,
       c->rx_count + c->ooo_count >= TCP_RX_MAX_SKBS ||
       skb_pool_free_count() < TCP_SKB_RESERVE) {
     spin_unlock_irqrestore(&c->rx_lock, flags);
+    TCP_STAT(rx_dropped);
+    if (skb_pool_free_count() < TCP_SKB_RESERVE)
+      TCP_STAT(pool_low);
     return 0;
   }
 
@@ -847,6 +859,7 @@ static int tcp_rx_queue_payload(tcp_conn_t *c, skb_t *skb, uint32_t seq,
   uint32_t distance = seq - c->rcv_nxt;
   if (distance >= 65535u || c->ooo_count >= 64) {
     spin_unlock_irqrestore(&c->rx_lock, flags);
+    TCP_STAT(rx_dropped);
     return 0;
   }
 
@@ -1298,6 +1311,13 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
     if (payload_len > 0) {
       uint32_t rcv_before = c->rcv_nxt;
       queued = tcp_rx_queue_payload(c, skb, hdr.seq, payload_len, hdr.hdr_len);
+      TCP_STAT(rx_segs);
+      if (queued) {
+        if (hdr.seq == rcv_before)
+          TCP_STAT(rx_inorder);
+        else
+          TCP_STAT(rx_ooo);
+      }
       if (!__atomic_exchange_n(&c->trace_rx_payload_logged, 1,
                                __ATOMIC_RELAXED)) {
         LOG_INFO("[TCP] primer payload RX local=%u remote=%u seq=%u "
@@ -1319,6 +1339,8 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         c->ack_pending++;
         send_now = c->ack_pending >= 2;
         spin_unlock_irqrestore(&c->rx_lock, af);
+        if (!send_now)
+          TCP_STAT(ack_delayed);
       }
       if (send_now) {
         int ack_rc =
@@ -1806,6 +1828,7 @@ void tcp_timer_tick(void) {
       if (c->ack_pending && (c->state == TCP_STATE_ESTABLISHED ||
                              c->state == TCP_STATE_CLOSE_WAIT) &&
           now - c->ack_tick >= TCP_DELACK_MS) {
+        TCP_STAT(ack_timer);
         (void)tcp_send_segment(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL, 0);
       }
       if ((c->state == TCP_STATE_ESTABLISHED ||
@@ -1817,6 +1840,7 @@ void tcp_timer_tick(void) {
           unsigned long rf = spin_lock_irqsave(&c->rx_lock);
           skb_t *v = c->rtx_head;
           int cons = 0;
+          TCP_STAT(rtx_timeouts);
           if (v) {
             cons = ++c->rtx_consec_retries;
             c->rtx_total_retries++;

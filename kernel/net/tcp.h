@@ -246,4 +246,21 @@ int tcp_peer_closed(tcp_conn_t *c);
 
 void tcp_timer_tick(void);
 
+// Contadores globales de TCP para diagnosticar descargas lentas
+// (/proc/net/tcpstats).
+typedef struct {
+  uint64_t rx_segs;       // segmentos con datos recibidos
+  uint64_t rx_inorder;    // en orden y encolados
+  uint64_t rx_ooo;        // fuera de orden encolados
+  uint64_t rx_dropped;    // descartados (ventana, limite de skbs o pool)
+  uint64_t rx_dup;        // duplicados / ya recibidos
+  uint64_t ack_sent;      // ACK puros enviados
+  uint64_t ack_delayed;   // ACK que se retrasaron un segmento
+  uint64_t ack_timer;     // ACK enviados por el temporizador de ACK retrasado
+  uint64_t rtx_timeouts;  // retransmisiones por RTO (lado emisor)
+  uint64_t zero_window;   // ACK con ventana 0 enviados
+  uint64_t pool_low;      // datos descartados por pool de skbs bajo reserva
+} tcp_stats_t;
+extern tcp_stats_t g_tcp_stats;
+
 #endif
