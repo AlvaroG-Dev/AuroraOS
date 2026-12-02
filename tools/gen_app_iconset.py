@@ -20,8 +20,12 @@ W = (255, 255, 255, 255)
 TILE = (0x39, 0x41, 0x4E)   # baldosa comun
 STEEL = (0x9A, 0xA8, 0xBD)  # tono secundario comun
 STEEL_L = (0xD3, 0xDB, 0xE6)
-PAL = {n: TILE for n in ("archivos", "notas", "configuracion", "calculadora", "monitor",
-                         "imagenes", "terminal", "aplicaciones", "generic")}
+# Tonos apagados con la misma luminosidad y saturacion: color, pero una sola familia.
+PAL = {"archivos": (0x4A, 0x7C, 0xB8), "notas": (0xB0, 0x86, 0x3A),
+       "configuracion": (0x5C, 0x67, 0x7A), "calculadora": (0x3E, 0x8E, 0x88),
+       "monitor": (0x76, 0x6A, 0xB0), "imagenes": (0xB0, 0x60, 0x70),
+       "terminal": (0x32, 0x38, 0x43), "aplicaciones": (0x5A, 0x6E, 0xB0),
+       "generic": (0x5C, 0x67, 0x7A)}
 
 
 def tile(col):
