@@ -373,8 +373,9 @@ static void draw_window(window_t *win, rect_t s_clip) {
   int focused = (win->flags & WIN_FLAGS_FOCUSED) ? 1 : 0;
 
   /* 1. Sombra (más tenue en ventanas inactivas) */
-  gfx_draw_shadow_aurora_ex(win->surface, win->surface_w, sc, win_local, R,
-                            focused ? 256 : AURORA_SHADOW_INACTIVE);
+  if (!(win->flags & WIN_FLAGS_OVERLAY)) /* el panel no lleva sombra: taparía el cristal */
+    gfx_draw_shadow_aurora_ex(win->surface, win->surface_w, sc, win_local, R,
+                              focused ? 256 : AURORA_SHADOW_INACTIVE);
 
   if (win->flags & WIN_FLAGS_NODECORATION) {
     gfx_bit_blat(win->surface, win->surface_w, win->content_buffer,
