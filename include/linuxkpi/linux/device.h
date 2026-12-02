@@ -662,6 +662,13 @@ static inline void *devm_kmalloc_array(struct device *dev, size_t n, size_t size
 		return NULL;
 	return devm_kmalloc(dev, bytes, flags);
 }
+static inline void *devm_kmemdup_array(struct device *dev, const void *src, size_t n, size_t size, gfp_t flags)
+{
+	size_t bytes;
+	if (unlikely(check_mul_overflow(n, size, &bytes)))
+		return NULL;
+	return lkpi_devm_kmemdup(dev, src, bytes, flags);
+}
 static inline void *devm_kcalloc(struct device *dev, size_t n, size_t size, gfp_t flags)
 {
 	return devm_kmalloc_array(dev, n, size, flags | __GFP_ZERO);

@@ -11,6 +11,7 @@
 
 #include "vfs.h"
 #include "pipe.h"
+#include "usb/usb_hid.h"
 #include "part.h"
 #include "block.h" // [FIX] devfs: blk_lookup, blk_count, blk_get_by_index
 #include "cpu.h"
@@ -2367,7 +2368,26 @@ static vfs_ops_t dev_tty_ops = {
     .ioctl = dev_tty_ioctl,
 };
 
+// /dev/hidinject: informes HID de boot de dispositivos que no son USB (Bluetooth).
+// Cada write() = 'K' + 8 bytes (teclado) o 'M' + 3-4 bytes (raton).
+static int64_t dev_hidinject_write(vfs_node_t *node, uint64_t offset,
+                                   size_t size, const void *buf) {
+  (void)node;
+  (void)offset;
+  const uint8_t *b = buf;
+  if (size < 4 || size > 16 || (b[0] != 'K' && b[0] != 'M'))
+    return -EINVAL;
+  usb_hid_inject(b[0] == 'M', b + 1, (int)size - 1);
+  return (int64_t)size;
+}
+
+static vfs_ops_t dev_hidinject_ops = {
+    .read = dev_null_read,
+    .write = dev_hidinject_write,
+};
+
 static const devfs_entry_t devfs_entries[] = {
+    {"hidinject", &dev_hidinject_ops, VFS_CHARDEVICE, (10u << 8) | 206},
     {"null", &dev_null_ops, VFS_CHARDEVICE, (1u << 8) | 3},
     {"zero", &dev_zero_ops, VFS_CHARDEVICE, (1u << 8) | 5},
     {"kmsg", &dev_kmsg_ops, VFS_CHARDEVICE, (1u << 8) | 11},

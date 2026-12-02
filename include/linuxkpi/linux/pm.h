@@ -17,9 +17,12 @@ typedef struct pm_message {
 #define PM_EVENT_ON 0x0000
 #define PM_EVENT_FREEZE 0x0001
 #define PM_EVENT_SUSPEND 0x0002
+#define PM_EVENT_AUTO 0x0400
+#define PM_EVENT_AUTO_SUSPEND (PM_EVENT_AUTO | PM_EVENT_SUSPEND)
 #define PM_EVENT_HIBERNATE 0x0004
 #define PM_EVENT_QUIESCE 0x0008
 #define PM_EVENT_RESUME 0x0010
+#define PMSG_IS_AUTO(msg) (((msg).event & 0x0400) != 0)
 #define PMSG_ON ((struct pm_message){ .event = PM_EVENT_ON })
 #define PMSG_FREEZE ((struct pm_message){ .event = PM_EVENT_FREEZE })
 #define PMSG_SUSPEND ((struct pm_message){ .event = PM_EVENT_SUSPEND })

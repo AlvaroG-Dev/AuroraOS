@@ -25,7 +25,8 @@ enum { false = 0, true = 1 };
 #define struct_group_attr(NAME, ATTRS, MEMBERS...) __struct_group(, NAME, ATTRS, MEMBERS)
 #define struct_group_tagged(TAG, NAME, MEMBERS...) __struct_group(TAG, NAME, /* sin attrs */, MEMBERS)
 
-#define DECLARE_FLEX_ARRAY(TYPE, NAME) \
+#define __DECLARE_FLEX_ARRAY(TYPE, NAME) \
 	struct { struct { } __empty_##NAME; TYPE NAME[]; }
+#define DECLARE_FLEX_ARRAY(TYPE, NAME) __DECLARE_FLEX_ARRAY(TYPE, NAME)
 
 #endif

@@ -3,6 +3,10 @@
 #include <linux/types.h>
 typedef int __kernel_clockid_t;
 struct sockaddr { unsigned short sa_family; char sa_data[14]; };
+struct sockaddr_storage { unsigned short ss_family; char __data[126]; };
+#ifndef AF_UNSPEC
+#define AF_UNSPEC 0
+#endif
 #define SIOCGMIIPHY 0x8947
 #define SIOCGMIIREG 0x8948
 #define SIOCSMIIREG 0x8949
