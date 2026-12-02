@@ -684,7 +684,14 @@ int main(void) {
   if (fd_blk < 0) {
     if (errno != EBUSY)
       perror("[ahci.aur] open /dev/blkproxy");
-    return errno == EBUSY ? 0 : 1;
+    if (errno != EBUSY)
+      return 1;
+    // La instancia hermana ya sirve tambien este controlador. Si saliera, aur_bus
+    // apagaria el bus master de su BDF y el HBA dejaria de hacer DMA (en QEMU:
+    // "bad command list buffer address", lecturas con 20 s de timeout). Se queda
+    // dormida mientras viva el sistema.
+    for (;;)
+      sleep(3600);
   }
   printf("[ahci.aur] Iniciando driver AHCI en Ring 3...\n");
 
