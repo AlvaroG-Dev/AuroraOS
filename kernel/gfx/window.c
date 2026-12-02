@@ -377,6 +377,18 @@ static void draw_window(window_t *win, rect_t s_clip) {
     gfx_draw_shadow_aurora_ex(win->surface, win->surface_w, sc, win_local, R,
                               focused ? 256 : AURORA_SHADOW_INACTIVE);
 
+  if ((win->flags & WIN_FLAGS_NODECORATION) && (win->flags & WIN_FLAGS_OVERLAY)) {
+    /* Panel translúcido: el contenido se COPIA (alfa incluido) a la superficie;
+     * mezclarlo sobre la superficie vacía lo dejaría opaco y oscuro (el blend
+     * SIMD fija alfa 255). El compositor lo mezcla luego con lo de debajo. */
+    int x0 = imax(sc.x, SH), x1 = imin(sc.x + sc.w, SH + win->content_w);
+    int y0 = imax(sc.y, SH), y1 = imin(sc.y + sc.h, SH + win->content_h);
+    for (int y = y0; y < y1 && x1 > x0; y++)
+      simd_copy_normal(&win->surface[y * win->surface_w + x0],
+                       &win->content_buffer[(y - SH) * win->content_w + (x0 - SH)],
+                       (size_t)(x1 - x0));
+    return;
+  }
   if (win->flags & WIN_FLAGS_NODECORATION) {
     gfx_bit_blat(win->surface, win->surface_w, win->content_buffer,
                  win->content_w, sc, SH, SH, win->content_w, win->content_h);
