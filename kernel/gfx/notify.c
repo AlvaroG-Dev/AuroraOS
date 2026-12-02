@@ -381,19 +381,20 @@ void notify_render(uint32_t *d, int st, rect_t clip) {
     int ww = gfx_text_width(when, FONT_ID_MENUBAR);
     draw_fit(d, st, c, tx, gfx_text_center_y(FONT_ID_MENUBAR, top, lh), tw - ww - 10,
              s->n.app, AURORA_TEXT_SECONDARY, FONT_ID_MENUBAR);
-    gfx_draw_string(d, st, c, r.x + r.w - 14 - ww,
-                    gfx_text_center_y(FONT_ID_MENUBAR, top, lh), when,
-                    AURORA_TEXT_SECONDARY, FONT_ID_MENUBAR);
+    if (g_hover != i)
+      gfx_draw_string(d, st, c, r.x + r.w - 14 - ww,
+                      gfx_text_center_y(FONT_ID_MENUBAR, top, lh), when,
+                      AURORA_TEXT_SECONDARY, FONT_ID_MENUBAR);
     draw_fit(d, st, c, tx, gfx_text_center_y(FONT_ID_MENUBAR_BOLD, top + lh, lh), tw,
              s->n.title, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
     if (s->n.body[0])
       draw_fit(d, st, c, tx, gfx_text_center_y(FONT_ID_MENUBAR, top + 2 * lh, lh), tw,
                s->n.body, AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR);
-    if (g_hover == i) { /* cerrar: aspa pequeña arriba a la izquierda */
-      float cx = r.x + 10.0f, cy = r.y + 10.0f;
-      gfx_fill_circle(d, st, c, cx, cy, 8.0f, AURORA_MENU_HILITE);
-      gfx_draw_capsule(d, st, c, cx - 3, cy - 3, cx + 3, cy + 3, 0.8f, AURORA_TEXT_PRIMARY);
-      gfx_draw_capsule(d, st, c, cx - 3, cy + 3, cx + 3, cy - 3, 0.8f, AURORA_TEXT_PRIMARY);
+    if (g_hover == i) { /* cerrar: botón neutro arriba a la derecha, sobre "ahora" */
+      float cx = r.x + r.w - 24.0f, cy = r.y + 20.0f;
+      gfx_fill_circle(d, st, c, cx, cy, 11.0f, g_theme->light ? 0x26000000 : 0x38FFFFFF);
+      gfx_draw_capsule(d, st, c, cx - 4, cy - 4, cx + 4, cy + 4, 0.9f, AURORA_TEXT_PRIMARY);
+      gfx_draw_capsule(d, st, c, cx - 4, cy + 4, cx + 4, cy - 4, 0.9f, AURORA_TEXT_PRIMARY);
     }
   }
 }

@@ -43,6 +43,15 @@ int64_t k_shmget(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t k_shmat(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t k_shmdt(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t k_shmctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+// [SysV sem/msg] kernel/sysvipc.c
+int64_t k_semget(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_semop(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_semtimedop(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_semctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_msgget(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_msgsnd(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_msgrcv(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+int64_t k_msgctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #include "process.h"
 #include "rtc.h"
 #include "sched.h"
@@ -4681,6 +4690,10 @@ static int64_t do_statfs_path(const char *path, uint64_t buf_uptr) {
   ks.f_ffree = vs.f_ffree;
   ks.f_namelen = (int64_t)vs.f_namelen;
   ks.f_frsize = (int64_t)vs.f_frsize;
+  ks.f_fsid[0] = (int32_t)(vs.f_fsid & 0xffffffffu);
+  ks.f_fsid[1] = (int32_t)(vs.f_fsid >> 32);
+  // ST_* de Linux: RDONLY=1 NOSUID=2 NODEV=4 NOEXEC=8 SYNCHRONOUS=16 NOATIME=1024
+  ks.f_flags = (int64_t)vs.f_flags;
   if (copy_to_user((void *)buf_uptr, &ks, sizeof(ks)) < 0)
     return -EFAULT;
   return 0;
@@ -4711,7 +4724,24 @@ static int64_t k_fstatfs(uint64_t fd, uint64_t buf_uptr, uint64_t a3,
     return -EFAULT;
   if ((int)fd < 0 || (int)fd >= MAX_PROCESS_FDS || !proc->fds[fd])
     return -EBADF;
-  return do_statfs_path(proc->fds[fd]->node->name, buf_uptr);
+  const char *nm = proc->fds[fd]->node->name;
+  int64_t r = (nm && nm[0] == '/') ? do_statfs_path(nm, buf_uptr) : -ENOENT;
+  if (r == -ENOENT || r == -ENOSYS) {
+    // fd anonimo (pipe, socket, eventfd, memfd borrado...): Linux contesta con
+    // el magic del pseudo-FS en vez de fallar; asi fstatfs() nunca da ENOSYS.
+    if (!access_ok((void *)buf_uptr, sizeof(struct k_statfs)))
+      return -EFAULT;
+    struct k_statfs ks;
+    memset(&ks, 0, sizeof(ks));
+    ks.f_type = 0x01021994; // TMPFS_MAGIC (memfd/shm); pipefs y sockfs piden lo mismo
+    ks.f_bsize = 4096;
+    ks.f_frsize = 4096;
+    ks.f_namelen = 255;
+    if (copy_to_user((void *)buf_uptr, &ks, sizeof(ks)) < 0)
+      return -EFAULT;
+    return 0;
+  }
+  return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -5551,59 +5581,166 @@ static int64_t k_gettid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   return (int64_t)task_tid(t);
 }
 
+// Copia `count` bytes de `in` a `out` con un buffer del kernel. off_in/off_out
+// (si no son NULL) son posiciones explicitas: se usan y se avanzan en vez de
+// las del fd (que no cambian), como pide sendfile(off), copy_file_range y
+// splice. Devuelve los bytes copiados o -errno si no se copio ninguno.
+static int64_t fd_xfer(file_descriptor_t *in, uint64_t *off_in, file_descriptor_t *out,
+                       uint64_t *off_out, uint64_t count) {
+  if (!out->node || !out->node->ops || !out->node->ops->write)
+    return -EINVAL;
+  if (!in->node || !in->node->ops || !in->node->ops->read)
+    return -EINVAL;
+  const size_t CHUNK = 16384;
+  uint8_t *buf = (uint8_t *)kmalloc(CHUNK);
+  if (!buf)
+    return -ENOMEM;
+  uint64_t ipos = off_in ? *off_in : in->offset;
+  uint64_t opos = off_out ? *off_out : out->offset;
+  if (!off_out && (out->flags & VFS_O_APPEND) && out->node->size > opos)
+    opos = out->node->size;
+  uint64_t total = 0;
+  int64_t err_first = 0;
+  while (total < count) {
+    size_t chunk = count - total;
+    if (chunk > CHUNK)
+      chunk = CHUNK;
+    int64_t r = in->node->ops->read(in->node, ipos, chunk, buf);
+    if (r < 0) {
+      err_first = r;
+      break;
+    }
+    if (r == 0)
+      break;
+    int64_t w = out->node->ops->write(out->node, opos, (size_t)r, buf);
+    if (w < 0) {
+      err_first = w;
+      break;
+    }
+    ipos += (uint64_t)w;
+    opos += (uint64_t)w;
+    total += (uint64_t)w;
+    if (w < r || (size_t)r < chunk)
+      break;
+  }
+  kfree(buf);
+  if (total == 0 && err_first < 0)
+    return err_first;
+  if (off_in)
+    *off_in = ipos;
+  else
+    in->offset = ipos;
+  if (off_out)
+    *off_out = opos;
+  else
+    out->offset = opos;
+  return (int64_t)total;
+}
+
+static file_descriptor_t *xfer_fd(process_t *proc, uint64_t fd) {
+  if ((int)fd < 0 || (int)fd >= MAX_PROCESS_FDS)
+    return NULL;
+  return proc->fds[fd];
+}
+
 static int64_t k_sendfile(uint64_t out_fd, uint64_t in_fd, uint64_t offset_ptr,
                           uint64_t count, uint64_t a5) {
   (void)a5;
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  if ((int)out_fd < 0 || (int)out_fd >= MAX_PROCESS_FDS || !proc->fds[out_fd])
+  file_descriptor_t *out = xfer_fd(proc, out_fd);
+  file_descriptor_t *in = xfer_fd(proc, in_fd);
+  if (!out || !in)
     return -EBADF;
-  if ((int)in_fd < 0 || (int)in_fd >= MAX_PROCESS_FDS || !proc->fds[in_fd])
-    return -EBADF;
-
-  file_descriptor_t *out = proc->fds[out_fd];
-  file_descriptor_t *in = proc->fds[in_fd];
-  if (!out->node || !out->node->ops || !out->node->ops->write)
-    return -EINVAL;
-  if (!in->node || !in->node->ops || !in->node->ops->read)
-    return -EINVAL;
-
-  // Ignoramos offset_ptr por simplicidad: usamos el offset del fd de
-  // entrada (que es lo que hace sendfile con offset==NULL).
-  // [fix] kmalloc en vez de buffer de pila: 4 KB en el stack del
-  // kernel dispara -Wframe-larger-than=2048 y en SMP reduce el margen
-  // antes del overflow de la pila de la tarea.
-  const size_t CHUNK = 4096;
-  uint8_t *buf = (uint8_t *)kmalloc(CHUNK);
-  if (!buf)
-    return -ENOMEM;
-
-  size_t total = 0;
-  while (total < count) {
-    size_t chunk = count - total;
-    if (chunk > CHUNK)
-      chunk = CHUNK;
-    int64_t r = in->node->ops->read(in->node, in->offset, chunk, buf);
-    if (r <= 0)
-      break;
-    int64_t w = out->node->ops->write(out->node, out->offset, r, buf);
-    if (w < 0) {
-      if (total == 0) {
-        kfree(buf);
-        return w;
-      }
-      break;
-    }
-    in->offset += r;
-    out->offset += w;
-    total += w;
-    if (w < r)
-      break;
+  if (count > 0x7ffff000ULL)
+    count = 0x7ffff000ULL;
+  if (offset_ptr) {
+    uint64_t off;
+    if (get_user_u64(&off, (const uint64_t *)offset_ptr) < 0)
+      return -EFAULT;
+    if ((int64_t)off < 0)
+      return -EINVAL;
+    int64_t r = fd_xfer(in, &off, out, NULL, count);
+    if (r >= 0 && put_user_u64((uint64_t *)offset_ptr, off) < 0)
+      return -EFAULT;
+    return r;
   }
+  return fd_xfer(in, NULL, out, NULL, count);
+}
 
-  kfree(buf);
-  return (int64_t)total;
+// copy_file_range(fd_in, off_in*, fd_out, off_out*, len, flags). El 6o argumento
+// (flags, siempre 0) no llega a los handlers de 5 argumentos.
+static int64_t k_copy_file_range(uint64_t fd_in, uint64_t off_in_ptr, uint64_t fd_out,
+                                 uint64_t off_out_ptr, uint64_t len) {
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  file_descriptor_t *in = xfer_fd(proc, fd_in);
+  file_descriptor_t *out = xfer_fd(proc, fd_out);
+  if (!in || !out)
+    return -EBADF;
+  if ((in->node && (in->node->flags & VFS_DIRECTORY)) ||
+      (out->node && (out->node->flags & VFS_DIRECTORY)))
+    return -EISDIR;
+  uint64_t oi = 0, oo = 0;
+  if (off_in_ptr && get_user_u64(&oi, (const uint64_t *)off_in_ptr) < 0)
+    return -EFAULT;
+  if (off_out_ptr && get_user_u64(&oo, (const uint64_t *)off_out_ptr) < 0)
+    return -EFAULT;
+  if (len > 0x7ffff000ULL)
+    len = 0x7ffff000ULL;
+  int64_t r = fd_xfer(in, off_in_ptr ? &oi : NULL, out, off_out_ptr ? &oo : NULL, len);
+  if (r >= 0) {
+    if (off_in_ptr && put_user_u64((uint64_t *)off_in_ptr, oi) < 0)
+      return -EFAULT;
+    if (off_out_ptr && put_user_u64((uint64_t *)off_out_ptr, oo) < 0)
+      return -EFAULT;
+  }
+  return r;
+}
+
+// splice(fd_in, off_in*, fd_out, off_out*, len, flags): uno de los dos fds es
+// un pipe (el offset de un pipe debe ser NULL: ESPIPE). Se copia por el
+// kernel; los flags (MOVE/NONBLOCK/MORE) son pistas y no llegan (6o arg).
+static int64_t k_splice(uint64_t fd_in, uint64_t off_in_ptr, uint64_t fd_out,
+                        uint64_t off_out_ptr, uint64_t len) {
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  file_descriptor_t *in = xfer_fd(proc, fd_in);
+  file_descriptor_t *out = xfer_fd(proc, fd_out);
+  if (!in || !out)
+    return -EBADF;
+  return k_copy_file_range(fd_in, off_in_ptr, fd_out, off_out_ptr, len);
+}
+
+// tee(): duplicar sin consumir no esta soportado; los llamantes (GLib, systemd)
+// caen a read/write al ver EINVAL.
+static int64_t k_tee(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return -EINVAL;
+}
+
+// vmsplice(fd, iov, nr_segs, flags): equivale a writev sobre el pipe.
+static int64_t k_vmsplice(uint64_t fd, uint64_t iov, uint64_t nr, uint64_t flags, uint64_t a5) {
+  (void)flags;
+  return k_writev(fd, iov, nr, 0, a5);
+}
+
+// sync_file_range(fd, off, nbytes, flags): solo una pista de escritura; basta
+// validar el fd (dpkg la llama antes de fsync).
+static int64_t k_sync_file_range(uint64_t fd, uint64_t off, uint64_t nbytes, uint64_t flags,
+                                 uint64_t a5) {
+  (void)a5;
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  if (!xfer_fd(proc, fd))
+    return -EBADF;
+  if (flags & ~7ULL || (int64_t)off < 0 || (int64_t)nbytes < 0)
+    return -EINVAL;
+  return 0;
 }
 
 // ---------- [4.2] fsync / chmod / fchmod / chown / fchown ----------
@@ -5843,6 +5980,157 @@ static int64_t k_utimensat(uint64_t dfd, uint64_t path_uptr,
     }
   }
   return vfs_utimes(path, mtime_sec);
+}
+
+// ---------- utime / utimes / futimesat ----------
+// Variantes antiguas de utimensat con segundos (utime) o microsegundos
+// (utimes, futimesat). Solo se guarda el mtime, como en utimensat.
+static int64_t set_mtime_path(process_t *proc, int dfd, uint64_t path_uptr, int64_t mtime,
+                              int explicit_time) {
+  char path[VFS_PATH_MAX];
+  int rc = resolve_at_path(proc, dfd, (const char *)path_uptr, path, sizeof(path));
+  if (rc != 0)
+    return rc;
+  vfs_node_t *un = vfs_lookup(path);
+  if (un) {
+    int prc = utimes_permitted(proc, un, explicit_time);
+    vfs_node_free(un);
+    if (prc)
+      return prc;
+  }
+  return vfs_utimes(path, mtime);
+}
+
+static int64_t do_utimes_tv(int dfd, uint64_t path_uptr, uint64_t tv_uptr) {
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  int64_t mtime;
+  int ex = 0;
+  if (tv_uptr) {
+    int64_t tv[4]; // {atime_s, atime_us, mtime_s, mtime_us}
+    if (!access_ok((void *)tv_uptr, sizeof(tv)) ||
+        copy_from_user(tv, (void *)tv_uptr, sizeof(tv)) < 0)
+      return -EFAULT;
+    if (tv[1] < 0 || tv[1] >= 1000000 || tv[3] < 0 || tv[3] >= 1000000)
+      return -EINVAL;
+    mtime = tv[2];
+    ex = 1;
+  } else {
+    mtime = rtc_get_epoch();
+  }
+  if (!path_uptr)
+    return -EFAULT;
+  return set_mtime_path(proc, dfd, path_uptr, mtime, ex);
+}
+
+static int64_t k_utimes(uint64_t path, uint64_t tv, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  return do_utimes_tv(AT_FDCWD, path, tv);
+}
+
+static int64_t k_futimesat(uint64_t dfd, uint64_t path, uint64_t tv, uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  return do_utimes_tv((int)dfd, path, tv);
+}
+
+static int64_t k_utime(uint64_t path, uint64_t ut, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  process_t *proc = process_current();
+  if (!proc || !path)
+    return -EFAULT;
+  int64_t mtime;
+  int ex = 0;
+  if (ut) {
+    int64_t t[2]; // struct utimbuf {actime, modtime}
+    if (!access_ok((void *)ut, sizeof(t)) || copy_from_user(t, (void *)ut, sizeof(t)) < 0)
+      return -EFAULT;
+    mtime = t[1];
+    ex = 1;
+  } else {
+    mtime = rtc_get_epoch();
+  }
+  return set_mtime_path(proc, AT_FDCWD, path, mtime, ex);
+}
+
+// restart_syscall: Aurora no reinicia syscalls por si misma; si llegara aqui
+// la espera se da por interrumpida.
+static int64_t k_restart_syscall(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return -EINTR;
+}
+
+// vhangup(): agetty/login lo llaman al abrir la terminal; no hay nada que colgar.
+static int64_t k_vhangup(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  process_t *proc = process_current();
+  return (proc && proc->euid == 0) ? 0 : -EPERM;
+}
+
+// unshare(): los hilos comparten ya fs/ficheros segun CLONE_*; solo se admiten
+// los flags que no cambian nada visible. Los espacios de nombres no existen.
+static int64_t k_unshare(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  const uint64_t benign = 0x200ULL /*CLONE_FS*/ | 0x400ULL /*CLONE_FILES*/ |
+                          0x40000ULL /*CLONE_SYSVSEM*/;
+  if ((flags & ~benign) == 0)
+    return 0;
+  return -EPERM; // CLONE_NEW*: sin espacios de nombres
+}
+
+// NUMA: un solo nodo. libnuma/Mesa/jemalloc piden la politica y la ignoran.
+static int64_t k_mbind(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return 0;
+}
+static int64_t k_set_mempolicy(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return 0;
+}
+// get_mempolicy(int *mode, ulong *nodemask, ulong maxnode, addr, flags)
+static int64_t k_get_mempolicy(uint64_t mode_p, uint64_t mask_p, uint64_t maxnode, uint64_t addr,
+                               uint64_t flags) {
+  (void)addr; (void)flags;
+  if (mode_p) {
+    int32_t m = 0; // MPOL_DEFAULT
+    if (!access_ok((void *)mode_p, sizeof(m)) || copy_to_user((void *)mode_p, &m, sizeof(m)) < 0)
+      return -EFAULT;
+  }
+  if (mask_p && maxnode) {
+    uint64_t one = 1; // nodo 0
+    if (!access_ok((void *)mask_p, 8) || copy_to_user((void *)mask_p, &one, 8) < 0)
+      return -EFAULT;
+  }
+  return 0;
+}
+
+// openat2(dfd, path, struct open_how *how, size): how = {flags, mode, resolve}.
+// RESOLVE_* se acepta y no se aplica (las rutas ya se resuelven por proceso).
+static int64_t k_openat2(uint64_t dfd, uint64_t path, uint64_t how_p, uint64_t size, uint64_t a5) {
+  (void)a5;
+  if (size < 24 || size > 4096)
+    return -EINVAL;
+  uint64_t how[3];
+  if (!access_ok((void *)how_p, sizeof(how)) || copy_from_user(how, (void *)how_p, sizeof(how)) < 0)
+    return -EFAULT;
+  if (how[0] >> 32 || how[1] >> 32)
+    return -EINVAL;
+  return k_openat(dfd, path, how[0], how[1], 0);
+}
+
+// execveat(dirfd, path, argv, envp, flags): ruta absoluta o relativa al cwd.
+// Con fd real (fexecve) se devuelve ENOSYS: glibc cae a /proc/self/fd/N.
+static int64_t k_execveat(uint64_t dfd, uint64_t path, uint64_t argv, uint64_t envp,
+                          uint64_t flags) {
+  char c = 0;
+  if (!path || copy_from_user(&c, (void *)path, 1) < 0)
+    return -EFAULT;
+  if ((int)dfd == AT_FDCWD || c == '/') {
+    if (flags & 0x1000ULL && c == 0) // AT_EMPTY_PATH sobre el cwd: no es un fichero
+      return -EACCES;
+    return k_execve(path, argv, envp, 0, 0);
+  }
+  return -ENOSYS;
 }
 
 // ---------- [4.3] mprotect ----------
@@ -8809,6 +9097,30 @@ static const syscall_entry_t linux_table[] = {
     [SYS_MPROTECT] = {k_mprotect, "mprotect"},
     [SYS_MSYNC] = {k_msync, "msync"},
     [SYS_MADVISE] = {k_madvise, "madvise"},
+    [64] = {k_semget, "semget"},
+    [65] = {k_semop, "semop"},
+    [66] = {k_semctl, "semctl"},
+    [68] = {k_msgget, "msgget"},
+    [69] = {k_msgsnd, "msgsnd"},
+    [70] = {k_msgrcv, "msgrcv"},
+    [71] = {k_msgctl, "msgctl"},
+    [220] = {k_semtimedop, "semtimedop"},
+    [132] = {k_utime, "utime"},
+    [235] = {k_utimes, "utimes"},
+    [261] = {k_futimesat, "futimesat"},
+    [275] = {k_splice, "splice"},
+    [276] = {k_tee, "tee"},
+    [277] = {k_sync_file_range, "sync_file_range"},
+    [278] = {k_vmsplice, "vmsplice"},
+    [326] = {k_copy_file_range, "copy_file_range"},
+    [219] = {k_restart_syscall, "restart_syscall"},
+    [153] = {k_vhangup, "vhangup"},
+    [272] = {k_unshare, "unshare"},
+    [237] = {k_mbind, "mbind"},
+    [238] = {k_set_mempolicy, "set_mempolicy"},
+    [239] = {k_get_mempolicy, "get_mempolicy"},
+    [322] = {k_execveat, "execveat"},
+    [437] = {k_openat2, "openat2"},
     [SYS_FSTATFS] = {k_fstatfs, "fstatfs"},
     [SYS_STATFS] = {k_statfs, "statfs"},
     [SYS_FSYNC] = {k_fsync, "fsync"},
