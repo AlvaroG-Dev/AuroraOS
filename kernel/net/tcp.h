@@ -29,7 +29,7 @@
 
 // Buffer máximo del kernel por conexión. Techo que autotune puede alcanzar.
 #define TCP_RX_BUFFER_BYTES (4u * 1024u * 1024u) // 4 MB
-#define TCP_RX_MAX_SKBS 384                      // 384 × 1460 = 560 KB por conexion (el pool global es de 2048 skbs: un tope mayor dejaba a una sola conexion agotarlo)
+#define TCP_RX_MAX_SKBS 768 // 768 × 1460 = 1,1 MB por conexion (el pool global es de 4096 skbs; TCP_SKB_RESERVE protege al resto de la pila)
 #define TCP_SKB_RESERVE 192                      // skbs que RX de datos nunca toca: para ACK/TX y el resto de la pila
 
 // Autotune: ventana inicial pequeña para arrancar; crece en función del
@@ -184,6 +184,11 @@ struct tcp_conn {
   uint64_t last_ack_tick;
 
   int pending_window_update;
+
+  // ACK retrasado (RFC 1122 4.2.3.2) y SACK (RFC 2018, lado receptor).
+  uint8_t sack_ok;       // el peer ofreció SACK-permitted en el SYN
+  uint8_t ack_pending;   // segmentos en orden recibidos sin ACK enviado
+  uint64_t ack_tick;     // tick del primer segmento sin ACK
 
   // [AUTOTUNE] Ventana de recepción dinámica
   uint32_t rcv_window_target; // lo que anunciamos ahora

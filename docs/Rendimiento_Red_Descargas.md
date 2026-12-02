@@ -26,3 +26,26 @@ Resultado en QEMU (TCG): **1,2 MB/s → 5,5-8,8 MB/s** (varía entre ejecuciones
 
 ## Cómo medir en el PC real (un solo comando)
 `curl -o /dev/null -w '%{speed_download}\n' https://speed.cloudflare.com/__down?bytes=200000000` y justo después `cat /proc/net/dev` (columnas drop/errs) y `cat /proc/aurora-prof | grep ticks` (si `ticks_kthread` crece mucho, sigue siendo coste de CPU por paquete).
+
+
+## Segunda tanda (2026-12-02): sospechosos implementados
+
+Medido en QEMU TCG con `curl` a un servidor de la máquina anfitriona (la
+variación entre pasadas es grande, 5,5 a 8,8 MB/s con el mismo binario, así que
+solo cuentan las mejoras claras). Suite del kernel: 215 pasan, 2 fallan (los
+mismos que en main: devtmpfs readdir y un test de kthread/IRQ 15 que a veces
+recibe una IRQ real).
+
+| Sospechoso | Qué se hizo |
+|---|---|
+| Heap first-fit para buffers RX | Nueva clase `slab-4000` (1 objeto por página): los `kzalloc(2048+cabecera)` de los drivers e1000/igc ya no van al heap de lista. Un intento previo con cachés en `heap.c` rompió los tests de pty y se descartó. |
+| Un ACK por segmento | ACK retrasado (RFC 1122): se acusa uno de cada dos segmentos en orden, o a los 40 ms (`tcp_timer_tick`). Fuera de orden, duplicado, descartado o con FIN se acusa al instante. Un segmento con ACK propio (datos salientes) anula el pendiente. |
+| Sin SACK | SACK-permitted en el SYN y bloques SACK (hasta 3, fusionando contiguos) en los ACK cuando hay huecos. Solo lado receptor: ayuda a que el servidor recupere pérdidas en descargas. El uso de SACK al enviar (subidas) NO está hecho. |
+| Ventana RX de 560 KB | `TCP_RX_MAX_SKBS` 384 a 768 (1,1 MB) y pool de skbs 2048 a 4096 (8 MB en heap). `TCP_SKB_RESERVE` se mantiene. |
+| Doble copia en RX | Las tramas con páginas (igb/igc/e1000e) ya no se aplanan en un `kmalloc` antes de copiarlas: `lkpi_netif_rx_sg` copia los trozos una sola vez al skb del pool. |
+| Kernel a -O0 | Objetos de red (`checksum`, `tcp`, `ip`, `skb`, `netif`, `netif_lkpi`, `udp`) y `string.o` a -O2. Checksum con palabras de 64 bits (test nuevo contra la versión ingenua con todas las longitudes y alineaciones). |
+| `lkpi_softirqd` único | NO se cambió: con un solo hilo el orden de las tramas se conserva y no apareció como cuello de botella tras lo anterior; se mide en el PC real con `/proc/aurora-prof`. |
+| slirp sin window scale | Es una limitación de QEMU, no del kernel: en QEMU el techo es ~64 KB por RTT. Lo que de verdad dirá algo es el PC real. |
+
+No probado en este entorno: pérdida de paquetes real (QEMU no la simula), y
+ningún hardware real.

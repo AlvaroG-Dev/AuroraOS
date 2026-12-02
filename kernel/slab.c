@@ -48,7 +48,7 @@ _Static_assert(sizeof(struct slab_header) == HEADER_SIZE,
 // Estado global
 // ---------------------------------------------------------------------------
 const size_t slab_sizes[SLAB_NUM_CACHES] = {16,  32,  64,   128,
-                                            256, 512, 1024, 2048};
+                                            256, 512, 1024, 2048, 4000};
 
 static slab_cache_t caches[SLAB_NUM_CACHES];
 static uint64_t slab_top = SLAB_VMA;
@@ -125,7 +125,7 @@ void slab_init(void) {
 
   static const char *names[SLAB_NUM_CACHES] = {
       "slab-16",  "slab-32",  "slab-64",   "slab-128",
-      "slab-256", "slab-512", "slab-1024", "slab-2048",
+      "slab-256", "slab-512", "slab-1024", "slab-2048", "slab-4000",
   };
 
   for (int i = 0; i < SLAB_NUM_CACHES; i++) {

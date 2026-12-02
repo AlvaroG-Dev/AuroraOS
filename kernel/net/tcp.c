@@ -126,6 +126,29 @@ static void tcp_parse_syn_opts(const uint8_t *seg, const tcp_hdr_t *h,
   }
 }
 
+// 1 si el SYN/SYN-ACK lleva la opción SACK-permitted (kind 4).
+static int tcp_syn_has_sack_perm(const uint8_t *seg, const tcp_hdr_t *h) {
+  size_t i = TCP_HDR_MIN_LEN;
+  while (i < h->hdr_len) {
+    uint8_t kind = seg[i];
+    if (kind == 0)
+      break;
+    if (kind == 1) {
+      i++;
+      continue;
+    }
+    if (i + 1 >= h->hdr_len)
+      break;
+    uint8_t olen = seg[i + 1];
+    if (olen < 2 || i + olen > h->hdr_len)
+      break;
+    if (kind == 4 && olen == 2)
+      return 1;
+    i += olen;
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Checksum
 // ---------------------------------------------------------------------------
@@ -491,10 +514,41 @@ void tcp_flush(void) {
 // ---------------------------------------------------------------------------
 // Envío de segmento
 // ---------------------------------------------------------------------------
+// Bloques SACK (RFC 2018) a partir de la cola fuera de orden, que está
+// ordenada por seq. Se fusionan los contiguos. Devuelve cuántos bloques.
+static int tcp_collect_sack(tcp_conn_t *c, uint32_t *l, uint32_t *r, int max) {
+  int n = 0;
+  unsigned long f = spin_lock_irqsave(&c->rx_lock);
+  for (skb_t *s = c->ooo_head; s; s = s->next) {
+    uint32_t start = s->tcp_seq;
+    uint32_t end = start + (uint32_t)skb_len(s);
+    if (n > 0 && r[n - 1] == start) {
+      r[n - 1] = end;
+      continue;
+    }
+    if (n == max)
+      break;
+    l[n] = start;
+    r[n] = end;
+    n++;
+  }
+  spin_unlock_irqrestore(&c->rx_lock, f);
+  return n;
+}
+
 static int tcp_send_segment_ex(tcp_conn_t *c, uint16_t flags, uint32_t seq,
                                uint32_t ack, const void *payload,
                                size_t payload_len, int do_enqueue) {
-  size_t hdr_len = TCP_HDR_MIN_LEN + ((flags & TCP_SYN) ? 8 : 0);
+  // SYN: MSS(4) NOP WSCALE(3) SACK-perm(2) NOP NOP = 12 bytes. El SYN-ACK
+  // solo ofrece SACK si el peer lo ofreció antes.
+  int syn_sack = (flags & TCP_SYN) && (!(flags & TCP_ACK) || c->sack_ok);
+  // ACK puro con bloques SACK (hasta 3): NOP NOP kind len + 8 bytes/bloque.
+  uint32_t sack_l[3], sack_r[3];
+  int nsack = 0;
+  if (!(flags & TCP_SYN) && payload_len == 0 && c->sack_ok)
+    nsack = tcp_collect_sack(c, sack_l, sack_r, 3);
+  size_t opt_len = (flags & TCP_SYN) ? 12 : (nsack ? 4 + 8 * (size_t)nsack : 0);
+  size_t hdr_len = TCP_HDR_MIN_LEN + opt_len;
   size_t seg_len = hdr_len + payload_len;
   skb_t *sk = skb_alloc();
   if (!sk)
@@ -537,6 +591,31 @@ static int tcp_send_segment_ex(tcp_conn_t *c, uint16_t flags, uint32_t seq,
     seg[25] = 3;
     seg[26] = TCP_WSCALE_SHIFT;
     seg[27] = 1; // NOP
+    if (syn_sack) {
+      seg[28] = 4; // SACK permitted
+      seg[29] = 2;
+    } else {
+      seg[28] = 1;
+      seg[29] = 1;
+    }
+    seg[30] = 1;
+    seg[31] = 1;
+  } else if (nsack) {
+    seg[20] = 1; // NOP
+    seg[21] = 1; // NOP
+    seg[22] = 5; // SACK
+    seg[23] = (uint8_t)(2 + 8 * nsack);
+    for (int i = 0; i < nsack; i++) {
+      uint8_t *o = seg + 24 + 8 * i;
+      o[0] = (uint8_t)(sack_l[i] >> 24);
+      o[1] = (uint8_t)(sack_l[i] >> 16);
+      o[2] = (uint8_t)(sack_l[i] >> 8);
+      o[3] = (uint8_t)(sack_l[i]);
+      o[4] = (uint8_t)(sack_r[i] >> 24);
+      o[5] = (uint8_t)(sack_r[i] >> 16);
+      o[6] = (uint8_t)(sack_r[i] >> 8);
+      o[7] = (uint8_t)(sack_r[i]);
+    }
   }
 
   if (payload_len)
@@ -592,6 +671,8 @@ static int tcp_send_segment_ex(tcp_conn_t *c, uint16_t flags, uint32_t seq,
   unsigned long rx_flags = spin_lock_irqsave(&c->rx_lock);
   c->rcv_last_window = wire_window;
   c->pending_window_update = 0;
+  if (flags & TCP_ACK)
+    c->ack_pending = 0; // este segmento ya lleva el ACK
   spin_unlock_irqrestore(&c->rx_lock, rx_flags);
   return 0;
 }
@@ -834,6 +915,7 @@ static void tcp_handle_syn_sent(tcp_conn_t *c, skb_t *skb, const tcp_hdr_t *h,
     uint8_t wscale = 0;
     int has_ws = 0;
     tcp_parse_syn_opts(skb_data(skb), h, &mss, &wscale, &has_ws);
+    c->sack_ok = (uint8_t)tcp_syn_has_sack_perm(skb_data(skb), h);
     c->peer_mss = mss;
     c->peer_window = h->window;
     c->peer_window_tick = sched_get_ticks();
@@ -900,6 +982,7 @@ static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
   uint8_t wscale = 0;
   int has_ws = 0;
   tcp_parse_syn_opts(skb_data(skb), h, &mss, &wscale, &has_ws);
+  child->sack_ok = (uint8_t)tcp_syn_has_sack_perm(skb_data(skb), h);
   child->peer_mss = mss;
   child->peer_window = h->window;
   child->peer_window_tick = sched_get_ticks();
@@ -1213,6 +1296,7 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
     // Procesar payload.
     int queued = 0;
     if (payload_len > 0) {
+      uint32_t rcv_before = c->rcv_nxt;
       queued = tcp_rx_queue_payload(c, skb, hdr.seq, payload_len, hdr.hdr_len);
       if (!__atomic_exchange_n(&c->trace_rx_payload_logged, 1,
                                __ATOMIC_RELAXED)) {
@@ -1221,11 +1305,28 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
                  c->local_port, c->remote_port, hdr.seq,
                  (unsigned long)payload_len, c->rcv_nxt, queued);
       }
-      int ack_rc =
-          tcp_send_segment(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL, 0);
-      if (ack_rc != 0 && !__atomic_exchange_n(&c->trace_ack_error_logged, 1,
-                                              __ATOMIC_RELAXED)) {
-        LOG_WARN("[TCP] ACK TX falló rc=%d", ack_rc);
+      // ACK retrasado: en orden, sin huecos pendientes y sin FIN se acusa
+      // uno de cada dos segmentos (o a los TCP_DELACK_MS). Fuera de orden,
+      // duplicado o descartado se acusa ya, para que el emisor detecte la
+      // pérdida (dupacks / SACK).
+      int in_order = queued && hdr.seq == rcv_before && c->ooo_count == 0 &&
+                     !(hdr.flags & TCP_FIN);
+      int send_now = 1;
+      if (in_order) {
+        unsigned long af = spin_lock_irqsave(&c->rx_lock);
+        if (c->ack_pending == 0)
+          c->ack_tick = sched_get_ticks();
+        c->ack_pending++;
+        send_now = c->ack_pending >= 2;
+        spin_unlock_irqrestore(&c->rx_lock, af);
+      }
+      if (send_now) {
+        int ack_rc =
+            tcp_send_segment(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL, 0);
+        if (ack_rc != 0 && !__atomic_exchange_n(&c->trace_ack_error_logged, 1,
+                                                __ATOMIC_RELAXED)) {
+          LOG_WARN("[TCP] ACK TX falló rc=%d", ack_rc);
+        }
       }
       if (queued)
         wake_up_all(&c->rx_wq);
@@ -1301,6 +1402,8 @@ int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
   c->rtx_total_retries = 0;
   c->pending_window_update = 0;
   c->wscale_negotiated = 0;
+  c->sack_ok = 0;
+  c->ack_pending = 0;
   c->snd_wscale = 0;
   c->rcv_wscale = 0;
   c->syn_sent_tick = sched_get_ticks();
@@ -1689,6 +1792,8 @@ void tcp_close(tcp_conn_t *c) {
 // ---------------------------------------------------------------------------
 // Timer tick: RTO, retransmisión, autotune backoff
 // ---------------------------------------------------------------------------
+#define TCP_DELACK_MS 40
+
 void tcp_timer_tick(void) {
   uint64_t now = sched_get_ticks();
 
@@ -1697,6 +1802,12 @@ void tcp_timer_tick(void) {
     tcp_conn_t *c = g_tcp_buckets[i];
     while (c) {
       tcp_conn_t *next = c->next;
+      // ACK retrasado vencido.
+      if (c->ack_pending && (c->state == TCP_STATE_ESTABLISHED ||
+                             c->state == TCP_STATE_CLOSE_WAIT) &&
+          now - c->ack_tick >= TCP_DELACK_MS) {
+        (void)tcp_send_segment(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL, 0);
+      }
       if ((c->state == TCP_STATE_ESTABLISHED ||
            c->state == TCP_STATE_CLOSE_WAIT) &&
           c->snd_una != c->snd_nxt && c->last_ack_tick > 0) {

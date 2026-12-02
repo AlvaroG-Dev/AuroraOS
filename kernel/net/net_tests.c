@@ -363,3 +363,50 @@ static void test_netif_rx_short_drop(void) {
   mock_netif_teardown();
 }
 REGISTER_TEST("net: netif rx drops short frames", test_netif_rx_short_drop);
+// El checksum rapido (palabras de 64 bits) debe coincidir con la suma ingenua
+// de 16 bits para cualquier longitud y alineacion, incluida la mezcla con un
+// valor inicial (pseudo-cabecera).
+static uint32_t csum_ref(const uint8_t *p, size_t len, uint32_t init) {
+  uint32_t sum = init;
+  while (len >= 2) {
+    sum += (uint32_t)((p[0] << 8) | p[1]);
+    p += 2;
+    len -= 2;
+  }
+  if (len)
+    sum += (uint32_t)(p[0] << 8);
+  return sum;
+}
+
+static uint16_t csum_fold(uint32_t s) {
+  while (s >> 16)
+    s = (s & 0xFFFFu) + (s >> 16);
+  return (uint16_t)s;
+}
+
+static void test_csum_fast_matches_ref(void) {
+  static uint8_t buf[1600 + 16];
+  uint32_t seed = 0x12345678u;
+  for (size_t i = 0; i < sizeof(buf); i++) {
+    seed = seed * 1664525u + 1013904223u;
+    buf[i] = (uint8_t)(seed >> 24);
+  }
+  buf[100] = 0xFF; // fuerza acarreos
+  buf[101] = 0xFF;
+  for (size_t off = 0; off < 3; off++) {
+    for (size_t len = 0; len <= 1514; len += (len < 80 ? 1 : 37)) {
+      uint32_t init = (len * 2654435761u) & 0x3FFFFu;
+      uint16_t a = csum_fold(inet_csum_partial(buf + off, len, init));
+      uint16_t b = csum_fold(csum_ref(buf + off, len, init));
+      TEST_ASSERT(a == b, "csum off=%lu len=%lu: %x != %x", (unsigned long)off,
+                  (unsigned long)len, a, b);
+      if (a != b)
+        return;
+    }
+  }
+  memset(buf, 0xFF, 512); // todo unos: acarreo maximo
+  TEST_ASSERT(csum_fold(inet_csum_partial(buf, 512, 0)) ==
+                  csum_fold(csum_ref(buf, 512, 0)),
+              "csum de 0xFF");
+}
+REGISTER_TEST("net: checksum rapido == referencia", test_csum_fast_matches_ref);

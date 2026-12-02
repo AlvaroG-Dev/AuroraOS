@@ -106,6 +106,35 @@ int lkpi_netif_rx(void *handle, const void *frame, size_t len) {
   return 0;
 }
 
+int lkpi_netif_rx_sg(void *handle, const struct lkpi_rx_seg *seg, int nseg) {
+  lkpi_nic_t *nic = handle;
+  size_t len = 0;
+  for (int i = 0; i < nseg; i++)
+    len += seg[i].len;
+  if (!nic || len < 14 || len > SKB_BUF_SIZE - SKB_DEFAULT_HEADROOM) {
+    if (nic)
+      nic->netif.rx_dropped++;
+    return -1;
+  }
+  skb_t *sk = skb_alloc();
+  if (!sk) {
+    nic->netif.rx_dropped++;
+    return -1;
+  }
+  uint8_t *p = skb_put(sk, len);
+  if (!p) {
+    skb_free(sk);
+    return -1;
+  }
+  for (int i = 0; i < nseg; i++) {
+    memcpy(p, seg[i].p, seg[i].len);
+    p += seg[i].len;
+  }
+  sk->netif = &nic->netif;
+  netif_rx(sk);
+  return 0;
+}
+
 void lkpi_netif_carrier(void *handle, int up) {
   lkpi_nic_t *nic = handle;
   if (!nic)

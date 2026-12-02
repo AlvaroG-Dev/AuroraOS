@@ -85,6 +85,18 @@ gfx/%.o: gfx/%.c $(GFX_DEPS)
 simd.o: simd.c simd.h
 	$(CC) $(GFX_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
+# Camino caliente de red (checksum, IP, TCP, pool de skbs y copias): a -O0 la
+# suma de checksum y las copias por trama costaban mas que la propia NIC y
+# limitaban las descargas. -fno-tree-loop-distribute-patterns evita que GCC
+# convierta los bucles de string.c en llamadas a si mismos.
+NET_HOT_OBJS = net/checksum.o net/tcp.o net/ip.o net/skb.o net/netif.o \
+               net/netif_lkpi.o net/udp.o string.o
+NET_HOT_CFLAGS = $(CFLAGS) -O2 -fno-strict-aliasing \
+                 -fno-tree-loop-distribute-patterns
+
+$(NET_HOT_OBJS): %.o: %.c
+	$(CC) $(NET_HOT_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
 %.o: %.asm
 	$(AS) -f elf64 $< -o $@
 

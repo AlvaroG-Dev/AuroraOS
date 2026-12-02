@@ -7,9 +7,31 @@ uint32_t inet_csum_partial(const void *data, size_t len, uint32_t initial) {
   uint32_t sum = initial;
   const uint8_t *p = (const uint8_t *)data;
 
-  // Suma de palabras de 16 bits en network order (big-endian).
-  // x86 lee uint16_t en little-endian, así que leemos byte a byte
-  // (o ntohs).
+  // Camino rapido: palabras de 64 bits sumadas con acarreo. La suma de
+  // complemento a uno en little-endian es la misma salvo el orden de bytes,
+  // que se corrige al final con un intercambio (RFC 1071, seccion 2(B)).
+  // Solo si la direccion de inicio es par (el intercambio asume que los pares
+  // de bytes caen alineados con la palabra de 16 bits de red).
+  if (len >= 32 && (((uintptr_t)p & 1) == 0)) {
+    uint64_t acc = 0;
+    while (len >= 8) {
+      uint64_t w;
+      __builtin_memcpy(&w, p, 8);
+      uint64_t prev = acc;
+      acc += w;
+      acc += (acc < prev);
+      p += 8;
+      len -= 8;
+    }
+    // Plegar a 32 y luego a 16 bits, ya en orden little-endian.
+    uint64_t f = (acc & 0xFFFFFFFFull) + (acc >> 32);
+    f = (f & 0xFFFFFFFFull) + (f >> 32);
+    uint32_t g = (uint32_t)((f & 0xFFFFu) + (f >> 16));
+    g = (g & 0xFFFFu) + (g >> 16);
+    // Intercambio de bytes: de little-endian a orden de red.
+    sum += (uint32_t)(((g & 0xFFu) << 8) | ((g >> 8) & 0xFFu));
+  }
+
   while (len >= 2) {
     uint16_t w = (uint16_t)((p[0] << 8) | p[1]);
     sum += w;

@@ -7,8 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SLAB_MAX_SIZE 2048
-#define SLAB_NUM_CACHES 8
+// El ultimo cache (4000) guarda 1 objeto por pagina: sirve los buffers de RX de
+// la red (2 KB + cabeceras) sin pasar por el heap first-fit.
+#define SLAB_MAX_SIZE 4000
+#define SLAB_NUM_CACHES 9
 
 extern const size_t slab_sizes[SLAB_NUM_CACHES];
 
