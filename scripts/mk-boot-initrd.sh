@@ -30,6 +30,6 @@ for d in modules firmware; do [ -d "$SYS/lib/$d" ] && cp -a "$SYS/lib/$d" "$T/li
 # /system sin el catalogo completo de fondos (solo el de por defecto).
 (cd "$SYS" && tar --exclude='system/wallpapers/*' -cf - system) | tar -xf - -C "$T"
 mkdir -p "$T/system/wallpapers"
-cp -a "$SYS"/system/wallpapers/aurora-noche.bmp "$SYS"/system/wallpapers/*claro* "$T/system/wallpapers/" 2>/dev/null || true
+cp -a "$SYS"/system/wallpapers/aurora-sereno.bmp "$SYS"/system/wallpapers/aurora-claro.bmp "$T/system/wallpapers/" 2>/dev/null || true
 tar --format=ustar --owner=0 --group=0 -cf "$OUT" -C "$T" .
 ls -lh "$OUT"

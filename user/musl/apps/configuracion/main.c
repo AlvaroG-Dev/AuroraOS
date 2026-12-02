@@ -688,8 +688,8 @@ static void draw_fondo(void) {
     if (on)
       stroke_round(x - 4, y - 4, TH_W + 8, TH_H + 8, 10, 3, P->accent, P->bg);
     if (i == 0) {
-      // Automático: mitad claro (alba) y mitad oscuro (noche).
-      int a = wall_find("/aurora-alba.bmp"), b = wall_find("/aurora-noche.bmp");
+      // Automático: mitad claro y mitad oscuro (los fondos por defecto).
+      int a = wall_find("/aurora-claro.bmp"), b = wall_find("/aurora-sereno.bmp");
       if (a > 0 && g_wall[a].thumb)
         blit_thumb(g_wall[a].thumb, x, y, 0, TH_W / 2);
       else

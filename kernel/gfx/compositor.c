@@ -2810,8 +2810,8 @@ void compositor_init(void) {
   kthread_run(theme_restore_thread, NULL, "theme-restore");
 
   bg_wallpaper_node = tar_find_file(theme_is_light()
-                                        ? "system/wallpapers/aurora-alba.bmp"
-                                        : "system/wallpapers/aurora-noche.bmp");
+                                        ? "system/wallpapers/aurora-claro.bmp"
+                                        : "system/wallpapers/aurora-sereno.bmp");
 
   wallpaper_cache = (uint32_t *)kmalloc(size);
   if (wallpaper_cache) {
@@ -2906,8 +2906,8 @@ static void reload_wallpaper_inner(void) {
     return;
   }
   tar_node_t *n = tar_find_file(theme_is_light()
-                                    ? "system/wallpapers/aurora-alba.bmp"
-                                    : "system/wallpapers/aurora-noche.bmp");
+                                    ? "system/wallpapers/aurora-claro.bmp"
+                                    : "system/wallpapers/aurora-sereno.bmp");
   if (!n || !wallpaper_cache)
     return;
   rect_t full_clip = {0, 0, (int)fb_width, (int)fb_height};
