@@ -8,6 +8,8 @@
 //   - Pantalla: resolución actual del framebuffer.
 //   - Red: interfaces (/proc/net/dev) con su IPv4 (SIOCGIFADDR), estado y
 //     tráfico.
+//   - Bluetooth: dispositivos emparejados y conectados, busqueda y emparejado
+//     (servicio aurora-bt; ver Plan_Bluetooth.md).
 //   - Almacenamiento: sistemas de ficheros montados (/proc/mounts + statfs)
 //     con barra de uso.
 //   - Acerca de: nombre del equipo (editable: sethostname y
@@ -74,9 +76,9 @@ static int g_dirty = 1;
 static uint32_t g_theme_seen;
 static char g_msg[128];
 
-enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_ALMAC, S_ACERCA, S_COUNT };
+enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_BT, S_ALMAC, S_ACERCA, S_COUNT };
 static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Pantalla", "Red",
-                                          "Almacenamiento", "Acerca de"};
+                                          "Bluetooth", "Almacenamiento", "Acerca de"};
 #define HEAD_Y 22 // título de la sección
 #define BODY_Y 54 // primera tarjeta
 static int g_sec = S_APARIENCIA;
@@ -299,6 +301,111 @@ static void load_mounts(void) {
   }
 }
 
+// ---- Bluetooth (servicio aurora-bt: /run/aurora-bt, /data/aurora-bt) ----
+#define BT_MAX 24
+typedef struct {
+  char addr[20];
+  char name[48];
+  char kind[16];
+  int rssi;
+  int paired, connected;
+} bt_row_t;
+static bt_row_t g_bt[BT_MAX];
+static int g_nbt;
+static int g_bt_have_ctrl;
+static int g_bt_scan_pid, g_bt_pair_pid;
+static char g_bt_status[96];
+static char g_bt_passkey[16];
+
+static bt_row_t *bt_find(const char *addr) {
+  for (int i = 0; i < g_nbt; i++)
+    if (!strcmp(g_bt[i].addr, addr))
+      return &g_bt[i];
+  if (g_nbt == BT_MAX)
+    return NULL;
+  bt_row_t *r = &g_bt[g_nbt++];
+  memset(r, 0, sizeof(*r));
+  snprintf(r->addr, sizeof(r->addr), "%s", addr);
+  return r;
+}
+
+static void load_bt(void) {
+  static char buf[8192];
+  char cur[32] = "-";
+  g_nbt = 0;
+  g_bt_have_ctrl = read_small("/run/aurora-bt/state", buf, sizeof(buf)) >= 0;
+  if (g_bt_have_ctrl)
+    sscanf(buf, "%31s", cur);
+  // emparejados: lineas "AA:BB:CC:DD:EE:FF <clave>"
+  const char *paths[2] = {"/data/aurora-bt/keys", "/run/aurora-bt/keys"};
+  for (int k = 0; k < 2; k++) {
+    if (read_small(paths[k], buf, sizeof(buf)) <= 0)
+      continue;
+    for (char *l = buf; l && *l;) {
+      char *nl = strchr(l, '\n');
+      if (nl)
+        *nl = 0;
+      if (strlen(l) >= 17 && l[2] == ':') {
+        char a[20];
+        memcpy(a, l, 17);
+        a[17] = 0;
+        bt_row_t *r = bt_find(a);
+        if (r) {
+          r->paired = 1;
+          r->connected = !strcmp(a, cur);
+        }
+      }
+      l = nl ? nl + 1 : NULL;
+    }
+  }
+  // encontrados en la ultima busqueda (columnas fijas de `aurora-bt scan`)
+  if (read_small("/run/aurora-bt/scan.txt", buf, sizeof(buf)) > 0) {
+    for (char *l = buf; l && *l;) {
+      char *nl = strchr(l, '\n');
+      if (nl)
+        *nl = 0;
+      if (strlen(l) >= 43 && l[2] == ':') {
+        char a[20];
+        memcpy(a, l, 17);
+        a[17] = 0;
+        bt_row_t *r = bt_find(a);
+        if (r) {
+          snprintf(r->kind, sizeof(r->kind), "%.12s", l + 19);
+          for (int i = (int)strlen(r->kind) - 1; i >= 0 && r->kind[i] == ' '; i--)
+            r->kind[i] = 0;
+          r->rssi = atoi(l + 33);
+          snprintf(r->name, sizeof(r->name), "%s", l + 43);
+        }
+      }
+      l = nl ? nl + 1 : NULL;
+    }
+  }
+  g_bt_status[0] = 0;
+  if (read_small("/run/aurora-bt/pair-status", g_bt_status, sizeof(g_bt_status)) > 0) {
+    char *nl = strchr(g_bt_status, '\n');
+    if (nl)
+      *nl = 0;
+  }
+  g_bt_passkey[0] = 0;
+  if (g_bt_pair_pid > 0 && read_small("/run/aurora-bt/passkey", g_bt_passkey, sizeof(g_bt_passkey)) > 0) {
+    char *nl = strchr(g_bt_passkey, '\n');
+    if (nl)
+      *nl = 0;
+  }
+  // procesos hijos terminados
+  int st;
+  if (g_bt_scan_pid > 0 && waitpid(g_bt_scan_pid, &st, 1) == g_bt_scan_pid)
+    g_bt_scan_pid = 0;
+  if (g_bt_pair_pid > 0 && waitpid(g_bt_pair_pid, &st, 1) == g_bt_pair_pid)
+    g_bt_pair_pid = 0;
+}
+
+static int bt_run(const char *a1, const char *a2, const char *a3) {
+  char *argv[5] = {"aurora-bt", (char *)a1, (char *)a2, (char *)a3, NULL};
+  int argc = a3 ? 4 : a2 ? 3 : 2;
+  return spawn_args("/usr/bin/aurora-bt", argv, argc);
+}
+
 static int g_walls_loaded;     // (definidos con los fondos, más abajo)
 static char g_wall_cur[192];
 
@@ -309,6 +416,8 @@ static void refresh_live(void) {
     g_ncpu = (int)g_si.ncpu;
   if (g_sec == S_RED)
     load_net();
+  if (g_sec == S_BT)
+    load_bt();
   if (g_sec == S_ALMAC)
     load_mounts();
   if (g_sec == S_FONDO && g_walls_loaded) { // lo puede cambiar Imágenes
@@ -785,6 +894,81 @@ static void draw_red(void) {
   }
 }
 
+#define BT_ROW_H 52
+#define BT_BTN_W 96
+#define BT_BTN_H 28
+static int bt_row_y(int i) { return BODY_Y + 46 + i * (BT_ROW_H + 8); }
+
+static void bt_button(int x, int y, const char *label, int enabled) {
+  fill_round(x, y, BT_BTN_W, BT_BTN_H, 8, enabled ? P->accent : P->line);
+  int tw = ui_text_width(g_font, label);
+  text(x + (BT_BTN_W - tw) / 2, y + (BT_BTN_H - g_font->height) / 2, label,
+       enabled ? 0xFF0B1F15 : P->dim);
+}
+
+static void draw_bt(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  text(CX, HEAD_Y, "Bluetooth", P->text);
+  if (!g_bt_have_ctrl) {
+    text(CX, BODY_Y + 8, "No hay controlador Bluetooth (o el servicio no ha arrancado).", P->dim);
+    return;
+  }
+  // Barra superior: estado + buscar
+  text_fit(CX, BODY_Y + (BT_BTN_H - fh) / 2, g_bt_passkey[0] ? "" : g_bt_status[0] ? g_bt_status : "Listo", w - BT_BTN_W - 16, P->dim);
+  if (g_bt_passkey[0]) {
+    char pk[80];
+    snprintf(pk, sizeof(pk), "Teclea %s en el teclado y pulsa Enter", g_bt_passkey);
+    text_fit(CX, BODY_Y + (BT_BTN_H - fh) / 2, pk, w - BT_BTN_W - 16, P->text);
+  }
+  bt_button(CX + w - BT_BTN_W, BODY_Y, g_bt_scan_pid > 0 ? "Buscando..." : "Buscar", g_bt_scan_pid <= 0);
+  if (g_nbt == 0) {
+    text(CX, bt_row_y(0) + 8, "Sin dispositivos. Pulsa Buscar con el dispositivo en modo de emparejado.", P->dim);
+    return;
+  }
+  for (int i = 0; i < g_nbt && bt_row_y(i) + BT_ROW_H < WIN_H - 20; i++) {
+    bt_row_t *r = &g_bt[i];
+    int y = bt_row_y(i);
+    card(CX, y, w, BT_ROW_H);
+    fill_round(CX + 16, y + 21, 10, 10, 5, r->connected ? P->ok : r->paired ? P->line : P->warn);
+    text_fit(CX + 38, y + 8, r->name[0] ? r->name : r->addr, w - 38 - BT_BTN_W - 40, P->text);
+    char sub[96];
+    snprintf(sub, sizeof(sub), "%s%s%s", r->connected ? "Conectado" : r->paired ? "Emparejado" : "Disponible",
+             r->kind[0] ? "  ·  " : "", r->kind);
+    text_fit(CX + 38, y + 10 + fh, sub, w - 38 - BT_BTN_W - 40, P->dim);
+    if (r->paired)
+      bt_button(CX + w - 16 - BT_BTN_W, y + (BT_ROW_H - BT_BTN_H) / 2, "Olvidar", 1);
+    else
+      bt_button(CX + w - 16 - BT_BTN_W, y + (BT_ROW_H - BT_BTN_H) / 2, "Emparejar", g_bt_pair_pid <= 0);
+  }
+}
+
+static void bt_click(int x, int y) {
+  int w = WIN_W - CX - 28;
+  if (x >= CX + w - BT_BTN_W && x < CX + w && y >= BODY_Y && y < BODY_Y + BT_BTN_H && g_bt_scan_pid <= 0) {
+    g_bt_scan_pid = bt_run("scan", "8", NULL);
+    snprintf(g_bt_status, sizeof(g_bt_status), "Buscando dispositivos...");
+    return;
+  }
+  for (int i = 0; i < g_nbt; i++) {
+    int ry = bt_row_y(i);
+    int bx = CX + w - 16 - BT_BTN_W, by = ry + (BT_ROW_H - BT_BTN_H) / 2;
+    if (x < bx || x >= bx + BT_BTN_W || y < by || y >= by + BT_BTN_H)
+      continue;
+    if (g_bt[i].paired) {
+      int pid = bt_run("forget", g_bt[i].addr, NULL);
+      if (pid > 0) {
+        int st;
+        waitpid(pid, &st, 0);
+      }
+      load_bt();
+    } else if (g_bt_pair_pid <= 0) {
+      g_bt_pair_pid = bt_run("connect", g_bt[i].addr, NULL);
+      snprintf(g_bt_status, sizeof(g_bt_status), "Emparejando con %s...", g_bt[i].addr);
+    }
+    return;
+  }
+}
+
 static void draw_almac(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   text(CX, HEAD_Y, "Almacenamiento", P->text);
@@ -916,6 +1100,7 @@ static void redraw(void) {
   case S_FONDO: draw_fondo(); break;
   case S_PANTALLA: draw_pantalla(); break;
   case S_RED: draw_red(); break;
+  case S_BT: draw_bt(); break;
   case S_ALMAC: draw_almac(); break;
   case S_ACERCA: draw_acerca(); break;
   }
@@ -964,6 +1149,8 @@ static void on_click(int x, int y) {
       if (x >= wx && x < wx + TH_W && y >= wy && y < wy + TH_H + 26)
         choose_wall(i);
     }
+  } else if (g_sec == S_BT) {
+    bt_click(x, y);
   } else if (g_sec == S_ACERCA && y >= HOST_Y && y < HOST_Y + 36) {
     if (!g_editing) {
       g_editing = 1;

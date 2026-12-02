@@ -296,6 +296,14 @@ static int parse_addr(const char *s, uint8_t *a) {
 }
 
 // /run/aurora-bt/state: "<direccion conectada o ->\n" para que Configuracion/barra lo lean.
+// /run/aurora-bt/pair-status: ultima fase de un emparejado, para Configuracion.
+static void pair_status(const char *msg) {
+  FILE *o = fopen("/run/aurora-bt/pair-status", "w");
+  if (!o) return;
+  fprintf(o, "%s\n", msg);
+  fclose(o);
+}
+
 static void write_state(const char *addr) {
   FILE *o = fopen("/run/aurora-bt/state.tmp", "w");
   if (!o) return;
@@ -364,6 +372,8 @@ static int hid_session(const char *addr_in, const char *pin, int incoming, int w
   cc[8] = 1; cc[9] = 0; cc[10] = cc[11] = 0; cc[12] = 1;
   if (!incoming) {
     printf("Conectando con %s...\n", addrs);
+    unlink("/run/aurora-bt/passkey");
+    pair_status("conectando");
     if (send_cmd(OP(1, 0x05), cc, 13) < 0) return 1;
   }
   double end = now() + (incoming ? wait_s : 60);
@@ -389,7 +399,7 @@ static int hid_session(const char *addr_in, const char *pin, int incoming, int w
         break;
       case 0x03:  // Connection Complete
         if (e[2]) {
-          if (!incoming) fprintf(stderr, "conexion rechazada (0x%02x)\n", e[2]);
+          if (!incoming) { fprintf(stderr, "conexion rechazada (0x%02x)\n", e[2]); pair_status("error: no responde"); }
           return 1;
         }
         acl_handle = (e[3] | e[4] << 8) & 0x0fff;
@@ -434,7 +444,7 @@ static int hid_session(const char *addr_in, const char *pin, int incoming, int w
         printf("Clave de enlace guardada\n");
         break;
       case 0x06:  // Authentication Complete
-        if (e[2]) { fprintf(stderr, "emparejado falla (0x%02x)\n", e[2]); return 1; }
+        if (e[2]) { fprintf(stderr, "emparejado falla (0x%02x)\n", e[2]); pair_status("error: emparejado rechazado"); return 1; }
         if (!incoming) { uint8_t b[3] = { acl_handle & 0xff, acl_handle >> 8, 1 }; send_cmd(OP(1, 0x13), b, 3); }
         break;
       case 0x08:  // Encryption Change
@@ -493,6 +503,8 @@ static int hid_session(const char *addr_in, const char *pin, int incoming, int w
         }
         if (step >= 3 && step < 5 && intr.cfg_in && intr.cfg_out) {
           printf("Canales HID abiertos. Reenviando informes (Ctrl+C para salir)\n");
+          unlink("/run/aurora-bt/passkey");
+          pair_status("listo");
           step = 5;
           end = now() + 100000;
         }
@@ -518,6 +530,7 @@ static int hid_session(const char *addr_in, const char *pin, int incoming, int w
   }
   if (incoming && step == 0) return 3;
   fprintf(stderr, "aurora-bt: tiempo agotado\n");
+  pair_status("error: tiempo agotado");
   return 1;
 }
 
@@ -631,6 +644,8 @@ int main(int argc, char **argv) {
     int n = scan(f, 64, secs);
     printf("%d dispositivos\n", n);
     show(f, n, stdout);
+    FILE *o = fopen("/run/aurora-bt/scan.tmp", "w");
+    if (o) { show(f, n, o); fclose(o); rename("/run/aurora-bt/scan.tmp", "/run/aurora-bt/scan.txt"); }
     return 0;
   }
   if (!strcmp(c, "connect") || !strcmp(c, "pair")) {
