@@ -119,6 +119,8 @@ static void copy_field(char *dst, int cap, const char *s, const char *end) {
   dst[n] = '\0';
 }
 
+static char g_wifi_if[8];
+
 void sysstatus_wifi_publish(const char *snap, size_t len) {
   sys_status_t n;
   sysstatus_get(&n);
@@ -146,6 +148,10 @@ void sysstatus_wifi_publish(const char *snap, size_t len) {
         n.wifi_state = SYS_WIFI_IDLE;
     } else if (eol - p > 6 && s_eq(p, "iface ", 6)) {
       have_iface = !s_eq(p + 6, "none", 4);
+      /* nombre de la interfaz Wi-Fi (los NIC de LinuxKPI se llaman todos ethN) */
+      g_wifi_if[0] = '\0';
+      if (have_iface)
+        copy_field(g_wifi_if, sizeof(g_wifi_if), p + 6, eol);
     } else if (eol - p > 5 && s_eq(p, "ssid ", 5)) {
       copy_field(n.wifi_ssid, sizeof(n.wifi_ssid), p + 5, eol);
     } else if (eol - p > 4 && s_eq(p, "bss ", 4)) {
@@ -248,8 +254,8 @@ static int eth_up(void) {
     netif_t *n = netif_get_by_index(i);
     if (!n || n->is_loopback || !n->is_up || !n->ip)
       continue;
-    if (n->name[0] == 'w') /* wlan0: lo cuenta el estado Wi-Fi */
-      continue;
+    if (n->name[0] == 'w' || (g_wifi_if[0] && !strcmp(n->name, g_wifi_if)))
+      continue; /* la interfaz Wi-Fi la cuenta el estado Wi-Fi */
     return 1;
   }
   return 0;
