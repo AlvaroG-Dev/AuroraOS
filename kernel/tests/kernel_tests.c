@@ -2857,19 +2857,27 @@ static void test_part_read_routed(void) {
     if (!b || !b->is_partition)
       continue;
 
-    uint8_t p[512] = {0}, d[512] = {0};
+    uint32_t ss = b->sector_size ? b->sector_size : 512; // CD: 2048
+    if (ss < 512)
+      ss = 512;
+    uint8_t *p = kzalloc(ss), *d = kzalloc(ss);
+    if (!p || !d) {
+      kfree(p);
+      kfree(d);
+      continue;
+    }
     int rc1 = bdev_read(b, 0, 1, p);
     int rc2 = bdev_read(b->parent, b->start_lba, 1, d);
 
     TEST_ASSERT(rc1 == 0, "%s: read falló rc=%d", b->name, rc1);
-    if (rc1 != 0)
-      continue;
-    TEST_ASSERT(rc2 == 0, "%s: read del padre falló rc=%d", b->name, rc2);
-    if (rc2 != 0)
-      continue;
-    TEST_ASSERT(memcmp(p, d, 512) == 0,
-                "%s: contenido distinto del padre[LBA %llu]", b->name,
-                (unsigned long long)b->start_lba);
+    TEST_ASSERT(rc1 != 0 || rc2 == 0, "%s: read del padre falló rc=%d", b->name,
+                rc2);
+    if (rc1 == 0 && rc2 == 0)
+      TEST_ASSERT(memcmp(p, d, ss) == 0,
+                  "%s: contenido distinto del padre[LBA %llu]", b->name,
+                  (unsigned long long)b->start_lba);
+    kfree(p);
+    kfree(d);
   }
 }
 REGISTER_TEST("part: lectura enrutada al padre", test_part_read_routed);

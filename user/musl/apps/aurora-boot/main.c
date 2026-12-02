@@ -7,6 +7,14 @@
 //
 //   root=/dev/sda2 | root=UUID=<uuid> | root=LABEL=<etiqueta>
 //   rootwait=<segundos>   (por defecto 45: los USB tardan en enumerarse)
+//   rootflags=ro | ro     monta la raiz de solo lectura
+//
+// Sistema vivo (ISO/USB): root=LABEL=AURORALIVE, un ext2 de solo lectura con
+// todo el sysroot dentro de la propia ISO/USB (el initrd en RAM es solo este
+// programa + drivers). Si hay varias particiones con la misma etiqueta/UUID
+// (p. ej. dos USB de AuroraOS enchufados, o un sistema instalado con la misma
+// etiqueta) se elige la del DISCO DE ARRANQUE: el kernel lo identifica con lo
+// que le pasa el cargador y lo publica en /proc/bootdev (disk=<nombre>).
 //
 // Tras el pivot los montajes del kernel (/proc, /dev, /sys...) quedan bajo
 // /oldroot (vfs_pivot_root); se vuelven a enlazar en su sitio con un bind.
@@ -69,6 +77,31 @@ static int cmdline_get(const char *key, char *out, size_t cap) {
   return 0;
 }
 
+// ¿Hay la palabra suelta `key` (sin =valor) en la linea de comandos?
+static int cmdline_flag(const char *key) {
+  char cl[2048];
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd < 0)
+    return 0;
+  ssize_t n = read(fd, cl, sizeof(cl) - 1);
+  close(fd);
+  if (n <= 0)
+    return 0;
+  cl[n] = 0;
+  size_t kl = strlen(key);
+  for (char *p = cl; *p;) {
+    while (*p == ' ' || *p == '\n')
+      p++;
+    char *e = p;
+    while (*e && *e != ' ' && *e != '\n')
+      e++;
+    if ((size_t)(e - p) == kl && !strncmp(p, key, kl))
+      return 1;
+    p = e;
+  }
+  return 0;
+}
+
 // Superbloque ext2: magic 0xEF53 @1080, uuid @1128 (16 B), label @1144 (16 B).
 static int read_sb(const char *dev, char uuid[37], char label[17]) {
   unsigned char sb[1024];
@@ -88,8 +121,50 @@ static int read_sb(const char *dev, char uuid[37], char label[17]) {
   return 0;
 }
 
-// Devuelve en dev "/dev/<nombre>" del primer ext2 que casa; 0 si lo encuentra.
-static int find_root(const char *spec, char *dev, size_t cap) {
+// /proc/bootdev: disco del que arranco el sistema (lo casa el kernel con lo que
+// le dice el cargador). resolved=0: el cargador informo pero aun no se ve ese
+// disco (el USB sigue enumerandose). Sin cargador compatible: type=unknown.
+static int bootdev_read(char *disk, size_t cap, int *reported) {
+  char buf[512];
+  disk[0] = 0;
+  *reported = 0;
+  int fd = open("/proc/bootdev", O_RDONLY);
+  if (fd < 0)
+    return 0;
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0)
+    return 0;
+  buf[n] = 0;
+  *reported = strstr(buf, "type=unknown") == NULL;
+  char *p = strstr(buf, "disk=");
+  if (!p || (p != buf && p[-1] != '\n'))
+    return 0;
+  p += 5;
+  size_t l = strcspn(p, "\n");
+  if (l >= cap)
+    l = cap - 1;
+  memcpy(disk, p, l);
+  disk[l] = 0;
+  return disk[0] != 0;
+}
+
+// "sdb1" pertenece al disco "sdb" (tras el nombre solo digitos); "sr02" a "sr0".
+static int on_disk(const char *part, const char *disk) {
+  size_t dl = strlen(disk);
+  if (!dl || strncmp(part, disk, dl) != 0)
+    return 0;
+  for (const char *c = part + dl; *c; c++)
+    if (*c < '0' || *c > '9')
+      return 0;
+  return 1;
+}
+
+// Devuelve en dev "/dev/<nombre>" del ext2 que casa. Con varias coincidencias
+// gana la del disco de arranque; si el cargador informo del medio pero el
+// kernel aun no lo ha casado se devuelve -2 (reintentar) hasta `patient`.
+// 0 si lo encuentra, -1 si no.
+static int find_root(const char *spec, char *dev, size_t cap, int patient) {
   if (!strncmp(spec, "/dev/", 5)) {
     char u[37], l[17];
     if (read_sb(spec, u, l) != 0)
@@ -105,9 +180,12 @@ static int find_root(const char *spec, char *dev, size_t cap) {
   FILE *f = fopen("/proc/partitions", "r");
   if (!f)
     return -1;
-  char line[256];
-  int found = -1;
-  while (found != 0 && fgets(line, sizeof(line), f)) {
+  char bootdisk[32];
+  int reported = 0;
+  int have_boot = bootdev_read(bootdisk, sizeof(bootdisk), &reported);
+  char line[256], first[96] = "", pref[96] = "";
+  int nmatch = 0;
+  while (fgets(line, sizeof(line), f)) {
     unsigned ma, mi;
     unsigned long long blocks;
     char name[64];
@@ -117,13 +195,34 @@ static int find_root(const char *spec, char *dev, size_t cap) {
     snprintf(path, sizeof(path), "/dev/%s", name);
     if (read_sb(path, u, l) != 0)
       continue;
-    if (by_uuid ? !strcasecmp(u, want) : !strcmp(l, want)) {
-      snprintf(dev, cap, "%s", path);
-      found = 0;
-    }
+    if (by_uuid ? strcasecmp(u, want) : strcmp(l, want))
+      continue;
+    nmatch++;
+    if (!first[0])
+      snprintf(first, sizeof(first), "%s", path);
+    if (have_boot && !pref[0] && on_disk(name, bootdisk))
+      snprintf(pref, sizeof(pref), "%s", path);
   }
   fclose(f);
-  return found;
+  if (!nmatch)
+    return -1;
+  if (pref[0]) {
+    snprintf(dev, cap, "%s", pref);
+    return 0;
+  }
+  // Varias candidatas y aun no se sabe cual es el disco de arranque: esperar.
+  if (nmatch > 1 && reported && !have_boot && !patient)
+    return -2;
+  snprintf(dev, cap, "%s", first);
+  return 0;
+}
+
+// Etiqueta del ext2 de dev ("" si no se lee).
+static void label_of(const char *dev, char label[17]) {
+  char u[37];
+  label[0] = 0;
+  if (read_sb(dev, u, label) != 0)
+    label[0] = 0;
 }
 
 #define MAXMNT 32
@@ -186,7 +285,7 @@ static void fix_data(void) {
   char v[8], dev[96];
   if (cmdline_get("fsck.repair", v, sizeof(v)) && v[0] == '0')
     return;
-  if (find_root("LABEL=AURORADATA", dev, sizeof(dev)) != 0)
+  if (find_root("LABEL=AURORADATA", dev, sizeof(dev), 1) != 0)
     return;
   int fd = open(dev, O_RDONLY);
   if (fd < 0)
@@ -218,7 +317,7 @@ int main(void) {
   say("[aurora-boot] buscando raiz %s", spec);
   int ok = -1;
   for (int t = 0; t < wait * 2 && ok != 0; t++) {
-    ok = find_root(spec, dev, sizeof(dev));
+    ok = find_root(spec, dev, sizeof(dev), t >= 20);
     if (ok != 0)
       usleep(500000);
   }
@@ -226,11 +325,33 @@ int main(void) {
     say("[aurora-boot] no se encontro la raiz %s", spec);
     goto fail;
   }
-  fsck_dev(dev, "[aurora-boot] e2fsck de la raiz: codigo %s");
+  // Sistema vivo (etiqueta AURORALIVE) o ro/rootflags=ro: solo lectura y sin
+  // e2fsck (el medio puede ser un CD y el live no escribe en la raiz).
+  char label[17], flags[64] = "";
+  label_of(dev, label);
+  int ro = !strcmp(label, "AURORALIVE") ||
+           (cmdline_get("rootflags", flags, sizeof(flags)) && strstr(flags, "ro")) ||
+           cmdline_flag("ro");
+  say("[aurora-boot] raiz en %s", dev);
+  if (!ro)
+    fsck_dev(dev, "[aurora-boot] e2fsck de la raiz: codigo %s");
   fix_data();
   mkdir("/newroot", 0755);
-  if (mount(dev, "/newroot", "ext2", 0, NULL) != 0) {
-    say("[aurora-boot] no se pudo montar %s como ext2", dev);
+  // El kernel puede devolver ENOMEM/EIO/EBUSY un instante si sus pruebas de
+  // arranque o el USB aun estan ocupados: se reintenta unos segundos.
+  int mrc = -1;
+  for (int t = 0; t < 40; t++) {
+    mrc = mount(dev, "/newroot", "ext2", ro ? MS_RDONLY : 0, NULL);
+    if (mrc == 0 || (errno != ENOMEM && errno != EIO && errno != EBUSY))
+      break;
+    usleep(500000);
+  }
+  if (mrc != 0) {
+    {
+    char m[160];
+    snprintf(m, sizeof(m), "%s (%s)", dev, strerror(errno));
+    say("[aurora-boot] no se pudo montar %s como ext2", m);
+  }
     goto fail;
   }
   save_mounts();

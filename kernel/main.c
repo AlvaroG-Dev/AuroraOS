@@ -79,6 +79,7 @@
 #include "swap.h"
 #include "syscall.h"
 #include "tarfs.h"
+#include "bootdev.h"
 #include "test.h"
 #include "time.h"
 #include "tty.h"
@@ -705,6 +706,13 @@ static int mount_rc_of(const char *name, int *rc) {
 }
 
 static int try_mount_data(block_device_t *b) {
+  {
+    // La raiz del sistema vivo (ext2 AURORALIVE) no es /data: la monta
+    // aurora-boot como "/".
+    char lbl[17] = "";
+    if (ext2_read_label(b, lbl) == 0 && strcmp(lbl, "AURORALIVE") == 0)
+      return -ENODEV;
+  }
   if (boot_probe_is_ext2(b)) { // ext2/3/4: solo lectura al arrancar (D9)
     // Solo la partición etiquetada AURORADATA se monta para escribir (la que
     // crea el Makefile con USB_DATA_FS=ext2); cualquier otro ext2, solo lectura.
@@ -823,17 +831,52 @@ static int boot_may_automount(block_device_t *b) {
   return 0;
 }
 
+// Con el medio de arranque identificado (bootdev.c) /data sale de ese disco:
+// otro pendrive o disco enchufado no se monta como /data aunque tenga FAT32 o
+// una particion AURORADATA (el log y los datos de usuario irian al disco
+// equivocado). Si el arranque fue desde CD o el cargador no informo del medio,
+// se mantiene el criterio anterior (primer USB / volumen AURORADATA).
+static int boot_media_allowed(block_device_t *b) {
+  if (!bootdev_resolve())
+    return 1;
+  block_device_t *bd = bootdev_disk();
+  if (!bd || bd->sector_size == 2048) // CD: no tiene datos escribibles
+    return 1;
+  static int all = -1;
+  if (all < 0) {
+    char v[8];
+    all = cmdline_get("automount", v, sizeof(v)) && strcmp(v, "all") == 0;
+  }
+  if (all || bootdev_on_boot_disk(b))
+    return 1;
+  static char noted[16][16];
+  for (int i = 0; i < 16; i++) {
+    if (strcmp(noted[i], b->name) == 0)
+      return 0;
+    if (!noted[i][0]) {
+      strncpy(noted[i], b->name, sizeof(noted[i]) - 1);
+      LOG_INFO("[INIT] %s: no es el disco de arranque (%s): no se monta en "
+               "/data", b->name, bd->name);
+      break;
+    }
+  }
+  return 0;
+}
+
 static void mount_boot_media(void) {
+  bootdev_resolve();
   for (int i = 0; i < blk_count() && !g_data_mounted; i++) {
     block_device_t *b = blk_get_by_index(i);
-    if (!b || b->is_partition || b->is_read_only || !boot_may_automount(b))
+    if (!b || b->is_partition || b->is_read_only || !boot_may_automount(b) ||
+        !boot_media_allowed(b))
       continue;
     try_mount_data(b);
   }
   // Particiones FAT32 (p. ej. la de datos AURORADATA al final del USB).
   for (int i = 0; i < blk_count() && !g_data_mounted; i++) {
     block_device_t *b = blk_get_by_index(i);
-    if (!b || !b->is_partition || b->is_read_only || !boot_may_automount(b))
+    if (!b || !b->is_partition || b->is_read_only || !boot_may_automount(b) ||
+        !boot_media_allowed(b))
       continue;
     try_mount_data(b);
   }
@@ -1178,6 +1221,7 @@ void kmain(struct kernel_boot_info *kinfo) {
   // 4. Boot info.
   memcpy(&boot, kinfo, sizeof(boot));
   g_boot_info = boot;
+  bootdev_init(&boot);
   cmdline_init(boot.cmdline);
   {
     // Salida por UART: solo en VM por defecto (ver serial.c); serial=on|off fuerza.

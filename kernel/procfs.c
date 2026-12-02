@@ -11,6 +11,7 @@
 #include "cmdline.h"
 #include "plog.h"
 #include "procfs.h"
+#include "bootdev.h"
 #include "block.h"
 #include "cpu.h"
 #include "heap.h"
@@ -2367,7 +2368,7 @@ static const char *procfs_root_entries[] = {
     "uptime", "version", "cpuinfo", "meminfo",     "stat",       "self",
     "mounts", "loadavg", "bus",         "partitions", "swaps",
     "sys",    "vmstat",  "filesystems", "net", // ← AÑADIR
-    "modules", "cmdline", "last_kmsg", "aurora-prof",
+    "modules", "cmdline", "last_kmsg", "aurora-prof", "bootdev",
 };
 #define PROCFS_N_ROOT_ENTRIES                                                  \
   (sizeof(procfs_root_entries) / sizeof(procfs_root_entries[0]))
@@ -3193,6 +3194,12 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     size_t len = 0;
     char *b = gen_partitions(&len);
     return make_file_node("partitions", b, len);
+  }
+  if (strcmp(name, "bootdev") == 0) {
+    size_t len = 0;
+    bootdev_resolve();
+    char *b = bootdev_proc_text(&len);
+    return make_file_node("bootdev", b, len);
   }
   if (strcmp(name, "vmstat") == 0) {
     size_t len = 0;
