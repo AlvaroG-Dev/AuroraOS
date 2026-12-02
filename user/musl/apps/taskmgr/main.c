@@ -46,11 +46,11 @@ typedef struct {
 
 // Neutros comunes de Aurora (aurora_ui.h); el violeta es el color propio del
 // Monitor (el verde aurora queda para la identidad del sistema).
-static const palette_t PAL_DARK = {0xFF16181B, 0xFF1E2024, 0xFF2C2F35,
-                                   0xFFF3F4F6, 0xFF9AA0AA, 0xFF8A63E8,
+static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B,
+                                   0xFFFFFFFF, 0xFFA3A3A8, 0xFF8A63E8,
                                    0xFFFFFFFF, 0xFF8A63E8, 0xFFFF6A3D};
-static const palette_t PAL_LIGHT = {0xFFF2F3F5, 0xFFFFFFFF, 0xFFDDE0E5,
-                                    0xFF16181B, 0xFF5E6573, 0xFF6D45D1,
+static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF,
+                                    0xFF14211B, 0xFF5F6E66, 0xFF6D45D1,
                                     0xFFFFFFFF, 0xFF6D45D1, 0xFFD9481F};
 static const palette_t *P = &PAL_DARK;
 

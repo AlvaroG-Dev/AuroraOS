@@ -62,11 +62,11 @@ typedef struct {
   uint32_t bg, side, line, card, text, dim, accent, sel, sel_text, ok, warn;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF16181C, 0xFF1D2026, 0xFF2B3039, 0xFF1F232A,
-                                   0xFFE7EAEE, 0xFF8D95A1, 0xFF8A94A6, 0xFF323846,
+static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B, 0xFF2A2A2D,
+                                   0xFFFFFFFF, 0xFFA3A3A8, 0xFF8A94A6, 0xFF3A3A3E,
                                    0xFFFFFFFF, 0xFF3FCF8E, 0xFFFFB020};
-static const palette_t PAL_LIGHT = {0xFFFFFFFF, 0xFFF2F3F5, 0xFFE0E3E8, 0xFFF6F7F9,
-                                    0xFF1B1F26, 0xFF667085, 0xFF59606B, 0xFFDDE1E7,
+static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF, 0xFFFFFFFF,
+                                    0xFF14211B, 0xFF5F6E66, 0xFF59606B, 0xFFDCE6E0,
                                     0xFF1B1F26, 0xFF1F9D63, 0xFFC77700};
 static const palette_t *P = &PAL_DARK;
 

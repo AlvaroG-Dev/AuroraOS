@@ -40,12 +40,12 @@ typedef struct {
   uint32_t press;   // botón neutro pulsado
 } aui_pal_t;
 
-static const aui_pal_t AUI_PAL_DARK = {0xFF16181B, 0xFF1E2024, 0xFF2C2F35,
-                                       0xFFF3F4F6, 0xFF9AA0AA, 0xFF2C3036,
-                                       0xFF383D45, 0xFF474C54};
-static const aui_pal_t AUI_PAL_LIGHT = {0xFFF2F3F5, 0xFFFFFFFF, 0xFFDDE0E5,
-                                        0xFF16181B, 0xFF5E6573, 0xFFE4E6EA,
-                                        0xFFD6D9DF, 0xFFC3C8D0};
+static const aui_pal_t AUI_PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B,
+                                       0xFFFFFFFF, 0xFFA3A3A8, 0xFF2E2E31,
+                                       0xFF38383B, 0xFF444448};
+static const aui_pal_t AUI_PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF,
+                                        0xFF14211B, 0xFF5F6E66, 0xFFE6EBE8,
+                                        0xFFDCE2DF, 0xFFC9D1CD};
 
 static inline const aui_pal_t *aui_pal(void) {
   return (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
