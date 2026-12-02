@@ -1189,6 +1189,8 @@ static size_t collect_child_mounts(const char *norm,
 // ---------------------------------------------------------------------------
 // [4.1] vfs_statfs: busca el mount más específico y delega en fs->statfs.
 // ---------------------------------------------------------------------------
+extern uint64_t fs_dev_id(const void *fs); // syscall.c
+
 int vfs_statfs(const char *path, struct vfs_statfs *out) {
   if (!path || !out)
     return -EINVAL;
@@ -1197,37 +1199,74 @@ int vfs_statfs(const char *path, struct vfs_statfs *out) {
   if (rc != 0)
     return rc;
 
-  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  struct vfs_mount *best = NULL;
-  size_t best_len = 0;
-  size_t norm_len = strlen(norm);
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
-    size_t ml = strlen(m->path);
-    if (ml > best_len) {
-      int match = 0;
-      if (ml == 1 && m->path[0] == '/')
-        match = 1;
-      else if (ml <= norm_len && strncmp(norm, m->path, ml) == 0) {
-        if (norm[ml] == '\0' || norm[ml] == '/')
+  // Un bind mount no tiene ops propias: se reescribe el path hacia su origen
+  // y se vuelve a buscar (antes devolvia -ENOSYS y statvfs() de apt/df fallaba).
+  for (int depth = 0; depth < 8; depth++) {
+    unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+    struct vfs_mount *best = NULL;
+    size_t best_len = 0;
+    size_t norm_len = strlen(norm);
+    for (struct vfs_mount *m = g_mounts; m; m = m->next) {
+      size_t ml = strlen(m->path);
+      if (ml > best_len) {
+        int match = 0;
+        if (ml == 1 && m->path[0] == '/')
           match = 1;
-      }
-      if (match) {
-        best = m;
-        best_len = ml;
+        else if (ml <= norm_len && strncmp(norm, m->path, ml) == 0) {
+          if (norm[ml] == '\0' || norm[ml] == '/')
+            match = 1;
+        }
+        if (match) {
+          best = m;
+          best_len = ml;
+        }
       }
     }
-  }
-  if (!best) {
+    if (!best) {
+      spin_unlock_irqrestore(&g_mounts_lock, flags);
+      return -ENOENT;
+    }
+    if (best->is_bind) {
+      char next[VFS_PATH_MAX];
+      size_t sl = strlen(best->bind_source);
+      const char *rest = (best_len == 1) ? norm : norm + best_len;
+      if (sl + strlen(rest) + 1 > sizeof(next)) {
+        spin_unlock_irqrestore(&g_mounts_lock, flags);
+        return -ENAMETOOLONG;
+      }
+      memcpy(next, best->bind_source, sl);
+      strcpy(next + sl, rest);
+      spin_unlock_irqrestore(&g_mounts_lock, flags);
+      if (normalize_path(next, norm, sizeof(norm)) != 0)
+        return -EINVAL;
+      continue;
+    }
+    vfs_fs_ops_t *ops = best->ops;
+    void *fs_priv = best->fs_priv;
+    unsigned long mflags = best->mflags;
     spin_unlock_irqrestore(&g_mounts_lock, flags);
-    return -ENOENT;
-  }
-  vfs_fs_ops_t *ops = best->ops;
-  void *fs_priv = best->fs_priv;
-  spin_unlock_irqrestore(&g_mounts_lock, flags);
 
-  if (!ops || !ops->statfs)
-    return -ENOSYS;
-  return ops->statfs(fs_priv, out);
+    memset(out, 0, sizeof(*out));
+    if (ops && ops->statfs) {
+      rc = ops->statfs(fs_priv, out);
+      if (rc != 0)
+        return rc;
+    } else {
+      // FS sin statfs propio (p. ej. debugfs de un .kur): valores neutros.
+      out->f_type = 0x64626720; // DEBUGFS_MAGIC
+      out->f_bsize = 4096;
+      out->f_frsize = 4096;
+      out->f_namelen = 255;
+    }
+    if (out->f_frsize == 0)
+      out->f_frsize = out->f_bsize;
+    out->f_flags = mflags & (VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV |
+                             VFS_MS_NOEXEC | VFS_MS_SYNCHRONOUS | VFS_MS_NOATIME);
+    // Identificador de FS estable (el mismo que usa st_dev).
+    out->f_fsid = fs_dev_id(ops);
+    return 0;
+  }
+  return -ELOOP;
 }
 
 int vfs_readdir_node_c(vfs_node_t *node, uint64_t index, vfs_rd_cursor_t *cur,
