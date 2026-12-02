@@ -1,5 +1,7 @@
-/* PTP: sin soporte en la capa (Plan_Red.md). ptp_clock_register() falla y el
- * driver sigue sin reloj de hardware. */
+/* PTP: sin soporte en la capa (Plan_Red.md). Como en Linux sin
+ * CONFIG_PTP_1588_CLOCK, ptp_clock_register() devuelve NULL (no un error):
+ * el driver sigue sin reloj de hardware y no escribe "Failed to register PHC
+ * clock (-95)" en el log de cada arranque. */
 #ifndef _LKPI_LINUX_PTP_CLOCK_KERNEL_H
 #define _LKPI_LINUX_PTP_CLOCK_KERNEL_H
 #include <linux/types.h>
@@ -41,7 +43,7 @@ struct ptp_clock_info {
 	long (*do_aux_work)(struct ptp_clock_info *ptp);
 };
 static inline struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info, struct device *parent)
-{ return ERR_PTR(-EOPNOTSUPP); }
+{ return NULL; }
 static inline u64 adjust_by_scaled_ppm(u64 base, long scaled_ppm) { return base; }
 static inline s64 diff_by_scaled_ppm(s64 base, long scaled_ppm, s64 *diff) { *diff = 0; return 0; }
 static inline int ptp_schedule_worker(struct ptp_clock *ptp, unsigned long delay) { return -EOPNOTSUPP; }
