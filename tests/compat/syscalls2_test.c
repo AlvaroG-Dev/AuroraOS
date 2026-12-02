@@ -162,6 +162,20 @@ int main(void) {
   if (o2fd >= 0)
     close(o2fd);
 
+  // ---- FD_CLOEXEC no sobrevive al cierre del fd (apt -> dpkg --status-fd) ----
+  {
+    int t = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    int closed = t;
+    close(t);
+    int pq[2];
+    pipe(pq);
+    int hit = (pq[0] == closed || pq[1] == closed);
+    CHECK(fcntl(pq[0], F_GETFD) == 0 && fcntl(pq[1], F_GETFD) == 0,
+          "pipe() no hereda FD_CLOEXEC de un fd cerrado (reutiliza=%d)", hit);
+    close(pq[0]);
+    close(pq[1]);
+  }
+
   // ---- SysV semáforos ----
   int sid = semget(IPC_PRIVATE, 2, IPC_CREAT | 0600);
   CHECK(sid >= 0, "semget errno=%d", errno);
