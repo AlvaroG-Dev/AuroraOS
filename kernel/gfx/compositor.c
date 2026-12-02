@@ -369,6 +369,20 @@ static void draw_resize_outline(uint32_t *dst, int stride, rect_t clip) {
                           AURORA_CORNER_RADIUS - 1, AURORA_ACCENT);
 }
 
+/* Encaje al arrastrar a un borde: izquierda/derecha = media pantalla,
+ * arriba = Zoom. Mientras el cursor está en el borde se ve el hueco. */
+enum { SNAP_NONE, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP };
+static int g_snap;
+static rect_t g_snap_r;
+
+static void draw_snap_preview(uint32_t *dst, int stride, rect_t clip) {
+  if (!g_snap)
+    return;
+  rect_t r = g_snap_r;
+  gfx_fill_rounded_rect(dst, stride, clip, r, AURORA_CORNER_RADIUS, 0x26FFFFFF);
+  gfx_draw_rounded_border(dst, stride, clip, r, AURORA_CORNER_RADIUS, 0x90FFFFFF);
+}
+
 /* =========================================================================
  * Zona útil
  * =======================================================================*/
@@ -1366,10 +1380,13 @@ static void do_toggle_maximize(window_t *win) {
     nw = win->restore_w;
     nh = win->restore_h;
   } else {
-    win->restore_x = win->x;
-    win->restore_y = win->y;
-    win->restore_w = win->width;
-    win->restore_h = win->height;
+    if (!win->tiled) { /* encajada: se vuelve al tamaño de antes de encajar */
+      win->restore_x = win->x;
+      win->restore_y = win->y;
+      win->restore_w = win->width;
+      win->restore_h = win->height;
+    }
+    win->tiled = 0;
     /* Como el Zoom de macOS: la zona útil con un pequeño margen, para que la
      * sombra y las esquinas sigan viéndose. */
     nx = wa.x + 6;
@@ -1390,6 +1407,75 @@ static void do_toggle_maximize(window_t *win) {
   winsrv_post_event(win, WINSRV_EV_RESIZE, win->content_w, win->content_h, 0);
   winsrv_post_event(win, WINSRV_EV_MOVE, nx, ny, 0);
   winsrv_post_event(win, WINSRV_EV_STATE, win->maximized, 0, 0);
+}
+
+static rect_t snap_target(int zone) {
+  rect_t wa = compositor_work_area();
+  int half = (wa.w - 18) / 2;
+  if (zone == SNAP_LEFT)
+    return (rect_t){wa.x + 6, wa.y + 4, half, wa.h - 8};
+  if (zone == SNAP_RIGHT)
+    return (rect_t){wa.x + 12 + half, wa.y + 4, wa.w - 18 - half, wa.h - 8};
+  return (rect_t){wa.x + 6, wa.y + 4, wa.w - 12, wa.h - 8};
+}
+
+static void snap_set(int zone) {
+  if (zone == g_snap)
+    return;
+  if (g_snap)
+    compositor_invalidate_rect(g_snap_r);
+  g_snap = zone;
+  if (zone) {
+    g_snap_r = snap_target(zone);
+    compositor_invalidate_rect(g_snap_r);
+  }
+}
+
+/* Coloca `win` en media pantalla (o la maximiza) al soltarla en un borde. */
+static void snap_apply(window_t *win, int zone) {
+  if (!win || (win->flags & (WIN_FLAGS_NODECORATION | WIN_FLAGS_FIXED_SIZE)))
+    return;
+  if (zone == SNAP_TOP) {
+    if (!win->maximized)
+      do_toggle_maximize(win);
+    return;
+  }
+  rect_t t = snap_target(zone);
+  if (!win->tiled && !win->maximized) {
+    win->restore_x = win->x;
+    win->restore_y = win->y;
+    win->restore_w = win->width;
+    win->restore_h = win->height;
+  }
+  compositor_invalidate_rect((rect_t){win->x - 40, win->y - 40, win->width + 80,
+                                      win->height + 80});
+  window_resize(win, imin(t.w, RESIZE_MAX), imin(t.h, RESIZE_MAX));
+  win->x = t.x;
+  win->y = t.y;
+  win->tiled = 1;
+  win->maximized = 0;
+  win->dirty = 1;
+  invalidate_window(win);
+  winsrv_post_event(win, WINSRV_EV_RESIZE, win->content_w, win->content_h, 0);
+  winsrv_post_event(win, WINSRV_EV_MOVE, win->x, win->y, 0);
+}
+
+/* Al arrastrar una ventana encajada vuelve a su tamaño de antes, con el
+ * cursor en la misma proporción de la barra de título. */
+static void snap_release_size(window_t *win) {
+  if (!win->tiled && !win->maximized)
+    return;
+  win->tiled = 0;
+  if (win->restore_w <= 0 || win->restore_h <= 0)
+    return;
+  int old_w = win->width;
+  compositor_invalidate_rect((rect_t){win->x - 40, win->y - 40, win->width + 80,
+                                      win->height + 80});
+  window_resize(win, win->restore_w, win->restore_h);
+  if (old_w > 0)
+    drag_offset_x = drag_offset_x * win->width / old_w;
+  win->dirty = 1;
+  winsrv_post_event(win, WINSRV_EV_RESIZE, win->content_w, win->content_h, 0);
 }
 
 /* Fija (o actualiza) un lanzador en el Dock. Con el bit alto de launch_id,
@@ -2081,6 +2167,9 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
       }
     }
 
+    if (drag_window && g_snap)
+      snap_apply(drag_window, g_snap);
+    snap_set(SNAP_NONE);
     drag_window = NULL;
     pressed_win = NULL;
     pressed_btn = WIN_BTN_NONE;
@@ -2124,6 +2213,8 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
     new_y = imax(new_y, MBAR_H);    /* no bajo la barra */
     new_y = imin(new_y, (int)fb_height - 40); /* siempre agarrable */
     if (new_x != drag_window->x || new_y != drag_window->y) {
+      snap_release_size(drag_window);
+      new_x = cursor_x - drag_offset_x;
       drag_window->x = new_x;
       drag_window->y = new_y;
       if (drag_window->maximized)
@@ -2133,6 +2224,16 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
       invalidate_window(drag_window);
       winsrv_post_event(drag_window, WINSRV_EV_MOVE, new_x, new_y, 0);
     }
+    int zone = SNAP_NONE;
+    if (!(drag_window->flags & (WIN_FLAGS_NODECORATION | WIN_FLAGS_FIXED_SIZE))) {
+      if (cursor_x <= 2)
+        zone = SNAP_LEFT;
+      else if (cursor_x >= (int)fb_width - 3)
+        zone = SNAP_RIGHT;
+      else if (cursor_y <= 4)
+        zone = SNAP_TOP;
+    }
+    snap_set(zone);
   }
 
   /* ---------- 5. Motion sobre cliente con botón pulsado ---------- */
@@ -2468,6 +2569,7 @@ static void render_rect(rect_t clip) {
   }
   if (resize_window)
     draw_resize_outline(backbuffer, fb_width, clip);
+  draw_snap_preview(backbuffer, fb_width, clip);
   /* Overlay de logs del kernel, sobre todo lo demás (solo si está
    * activado: arranque sin splash). */
   boot_console_draw_overlay(backbuffer, fb_width, clip.x, clip.y, clip.w,
