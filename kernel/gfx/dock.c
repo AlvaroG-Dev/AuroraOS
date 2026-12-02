@@ -488,10 +488,10 @@ static void apply_theme_backing(uint32_t *icon, int ours) {
   for (int i = 0; i < S * S; i++)
     cover += icon[i] >> 24;
   /* Cobertura media de alfa; una baldosa redondeada a sangre pasa del 80 %. */
-  /* Los iconos de Aurora ya traen baldosa (un juego por modo). Los de apps de
-   * terceros (xeyes, xterm...) no pueden cambiar de fondo con el modo: se
-   * reducen y se montan sobre la baldosa del tema, como el resto. */
-  if (ours && cover * 100 / ((long)S * S * 255) >= 70) {
+  /* Un icono que ya es una baldosa (los de Aurora, con un juego por modo, y los
+   * de terceros con fondo propio como xeyes) se deja tal cual. */
+  (void)ours;
+  if (cover * 100 / ((long)S * S * 255) >= 70) {
     /* Ya es una baldosa: se recorta con la misma forma que las demás para
      * que todos los iconos del Dock tengan idénticas esquinas y tamaño. */
     static uint32_t mask[DOCK_ICON_SRC * DOCK_ICON_SRC];
@@ -526,8 +526,6 @@ static void apply_theme_backing(uint32_t *icon, int ours) {
   uint32_t tc = g_theme->icon_tile;
   long tl = (((tc >> 16) & 0xFF) * 3 + ((tc >> 8) & 0xFF) * 6 + (tc & 0xFF)) / 10;
   int inverted = (lum > tl ? lum - tl : tl - lum) < 90;
-  if (cover * 100 / ((long)S * S * 255) >= 70)
-    inverted = 0; /* icono con fondo propio (xeyes): se queda como es */
   if (inverted)
     tc = theme_is_light() ? 0xFF1B2622 : 0xFFF2F6F4;
   int tile_light = ((((tc >> 16) & 0xFF) * 3 + ((tc >> 8) & 0xFF) * 6 +
