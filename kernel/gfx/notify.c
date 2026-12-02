@@ -16,6 +16,7 @@
 #include "gfx_filter.h"
 #include "menubar.h"
 #include "theme.h"
+#include "../rtc.h"
 
 #define N_MAX 3      /* visibles a la vez */
 #define NQ_MAX 8     /* pendientes */
@@ -126,10 +127,32 @@ void notify_init(int screen_w, int screen_h) {
     g_scratch_px = 0;
 }
 
+/* Historial (el más reciente al final), visible en el panel del reloj. Se
+ * guarda también con "No molestar", como en macOS. */
+static notify_hist_t g_hist[NOTIFY_HIST_MAX];
+static int g_hist_n;
+static uint32_t g_hist_gen;
+
+int notify_history(notify_hist_t *out, int max) {
+  unsigned long f = spin_lock_irqsave(&g_qlock);
+  int n = 0;
+  for (int i = g_hist_n - 1; i >= 0 && n < max; i--)
+    out[n++] = g_hist[i];
+  spin_unlock_irqrestore(&g_qlock, f);
+  return n;
+}
+
+void notify_history_clear(void) {
+  unsigned long f = spin_lock_irqsave(&g_qlock);
+  g_hist_n = 0;
+  g_hist_gen++;
+  spin_unlock_irqrestore(&g_qlock, f);
+}
+
+uint32_t notify_history_gen(void) { return g_hist_gen; }
+
 void notify_post(const char *app, const char *title, const char *body,
                  const char *icon_path) {
-  if (menubar_dnd())
-    return;
   notif_t n;
   memset(&n, 0, sizeof(n));
   copy_str(n.app, sizeof(n.app), app && app[0] ? app : "AuroraOS");
@@ -139,6 +162,31 @@ void notify_post(const char *app, const char *title, const char *body,
   for (char *p = n.body; *p; p++)
     if (*p == '\n' || *p == '\t' || *p == '\r')
       *p = ' ';
+  {
+    notify_hist_t h;
+    memset(&h, 0, sizeof(h));
+    copy_str(h.app, sizeof(h.app), n.app);
+    copy_str(h.title, sizeof(h.title), n.title);
+    copy_str(h.body, sizeof(h.body), n.body);
+    rtc_datetime_t now;
+    if (rtc_read_datetime(&now)) {
+      h.hour = now.hour;
+      h.min = now.minute;
+    } else {
+      h.hour = -1;
+    }
+    unsigned long f = spin_lock_irqsave(&g_qlock);
+    if (g_hist_n == NOTIFY_HIST_MAX) {
+      for (int i = 1; i < NOTIFY_HIST_MAX; i++)
+        g_hist[i - 1] = g_hist[i];
+      g_hist_n--;
+    }
+    g_hist[g_hist_n++] = h;
+    g_hist_gen++;
+    spin_unlock_irqrestore(&g_qlock, f);
+  }
+  if (menubar_dnd())
+    return;
   n.icon = load_icon(icon_path);
   unsigned long f = spin_lock_irqsave(&g_qlock);
   if (g_qn < NQ_MAX) {

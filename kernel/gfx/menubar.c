@@ -6,6 +6,7 @@
 #include "taskbar.h"
 #include "theme.h"
 #include "sysstatus.h"
+#include "notify.h"
 #include "../rtc.h"
 #include <stddef.h>
 
@@ -462,6 +463,18 @@ static int cal_rows(void) {
 #define CC_TILE_H 58
 #define CC_SLIDER_H 68
 
+/* Notificaciones bajo el calendario. */
+#define NOTIF_SHOW 4
+#define NOTIF_ROW_H 44
+static int notif_count(void) {
+  notify_hist_t h[NOTIF_SHOW];
+  return notify_history(h, NOTIF_SHOW);
+}
+static int notif_section_h(void) {
+  int n = notif_count();
+  return 9 + 30 + (n ? n * NOTIF_ROW_H : 28);
+}
+
 static int pop_height(int p) {
   switch (p) {
   case POP_NET: {
@@ -478,7 +491,8 @@ static int pop_height(int p) {
   case POP_CC:
     return POP_PAD + 2 * CC_TILE_H + 8 + 2 * (CC_SLIDER_H + 8) + 44 + POP_PAD;
   case POP_CAL:
-    return POP_HEAD_TOP + 34 + 22 + cal_rows() * CAL_CELL_H + POP_PAD + 4;
+    return POP_HEAD_TOP + 34 + 22 + cal_rows() * CAL_CELL_H + 4 + notif_section_h() +
+           POP_PAD;
   case POP_BAT:
     return POP_HEAD_TOP + 30 + 9 + 22 + 28 + 6;
   }
@@ -566,7 +580,7 @@ typedef struct {
 enum {
   H_NET_TOGGLE = 1, H_NET_ROW = 100, H_NET_SETTINGS = 2,
   H_CC_WIFI = 10, H_CC_THEME, H_CC_DND, H_CC_CONFIG, H_CC_RESTART, H_CC_OFF,
-  H_CAL_PREV = 20, H_CAL_NEXT, H_CAL_TODAY,
+  H_CAL_PREV = 20, H_CAL_NEXT, H_CAL_TODAY, H_CAL_CLEAR,
   H_BAT_SETTINGS = 30,
 };
 
@@ -616,6 +630,10 @@ static int pop_hits(hit_t *h) {
     h[n++] = (hit_t){{gx + 6 * CAL_CELL_W + CAL_CELL_W / 2 - 13, hy + 2, 26, 26},
                      H_CAL_NEXT};
     h[n++] = (hit_t){{gx, hy, 150, 30}, H_CAL_TODAY};
+    if (notif_count()) {
+      int ny = p.y + POP_HEAD_TOP + 34 + 22 + cal_rows() * CAL_CELL_H + 4 + 9;
+      h[n++] = (hit_t){{p.x + p.w - POP_PAD - 64, ny, 64, 30}, H_CAL_CLEAR};
+    }
     break;
   }
   case POP_BAT:
@@ -686,6 +704,13 @@ static menu_action_t pop_click(int x, int y) {
   case H_CAL_TODAY:
     pop_open(POP_CAL);
     return MENU_ACT_NONE;
+  case H_CAL_CLEAR: {
+    rect_t old = pop_rect();
+    notify_history_clear();
+    mark(old); /* el panel encoge: repintar lo que deja libre */
+    mark(pop_rect());
+    return MENU_ACT_NONE;
+  }
   default:
     break;
   }
@@ -1112,6 +1137,65 @@ static void render_cal(uint32_t *d, int st, rect_t c, rect_t p) {
     int tw = gfx_text_width(s, day == td ? FONT_ID_MENUBAR_BOLD : FONT_ID_MENUBAR);
     text_at(d, st, c, cx + (CAL_CELL_W - tw) / 2, cy, CAL_CELL_H, s, col,
             day == td ? FONT_ID_MENUBAR_BOLD : FONT_ID_MENUBAR);
+  }
+
+  /* ---- Notificaciones recientes ---- */
+  y += cal_rows() * CAL_CELL_H + 4;
+  gfx_blend_rect(d, st, c, (rect_t){p.x + POP_PAD, y + 4, p.w - 2 * POP_PAD, 1},
+                 sep_color());
+  y += 9;
+  notify_hist_t h[NOTIF_SHOW];
+  int n = notify_history(h, NOTIF_SHOW);
+  int lx = p.x + POP_PAD + 4, rx = p.x + p.w - POP_PAD - 4;
+  text_at(d, st, c, lx, y, 30, "Notificaciones", AURORA_TEXT_PRIMARY,
+          FONT_ID_MENUBAR_BOLD);
+  if (n) {
+    const char *cl = "Borrar";
+    int cw = gfx_text_width(cl, FONT_ID_MENUBAR);
+    text_at(d, st, c, rx - cw, y, 30, cl,
+            S.hover_row == H_CAL_CLEAR ? AURORA_TEXT_PRIMARY : AURORA_TEXT_SECONDARY,
+            FONT_ID_MENUBAR);
+  }
+  y += 30;
+  if (!n) {
+    text_at(d, st, c, lx, y, 24, "No hay notificaciones", AURORA_TEXT_TERTIARY,
+            FONT_ID_MENUBAR);
+    return;
+  }
+  for (int i = 0; i < n; i++, y += NOTIF_ROW_H) {
+    char tm[8] = "";
+    if (h[i].hour >= 0) {
+      tm[0] = (char)('0' + h[i].hour / 10);
+      tm[1] = (char)('0' + h[i].hour % 10);
+      tm[2] = ':';
+      tm[3] = (char)('0' + h[i].min / 10);
+      tm[4] = (char)('0' + h[i].min % 10);
+      tm[5] = 0;
+    }
+    int tw = gfx_text_width(tm, FONT_ID_MENUBAR);
+    char buf[140];
+    /* Línea 1: título (la app si no hay título) y la hora. */
+    const char *t1 = h[i].title[0] ? h[i].title : h[i].app;
+    text_at(d, st, c, lx, y + 2, 20,
+            fit_text(t1, rx - lx - tw - 10, FONT_ID_MENUBAR_BOLD, buf, sizeof(buf)),
+            AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR_BOLD);
+    text_at(d, st, c, rx - tw, y + 2, 20, tm, AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+    /* Línea 2: app · cuerpo. */
+    char l2[180];
+    int k = 0;
+    for (const char *q = h[i].app; *q && k < 60; q++)
+      l2[k++] = *q;
+    if (h[i].body[0]) {
+      const char *dot = " - ";
+      for (const char *q = dot; *q; q++)
+        l2[k++] = *q;
+      for (const char *q = h[i].body; *q && k < (int)sizeof(l2) - 1; q++)
+        l2[k++] = *q;
+    }
+    l2[k] = 0;
+    text_at(d, st, c, lx, y + 21, 20,
+            fit_text(l2, rx - lx, FONT_ID_MENUBAR, buf, sizeof(buf)),
+            AURORA_TEXT_SECONDARY, FONT_ID_MENUBAR);
   }
 }
 
