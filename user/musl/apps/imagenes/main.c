@@ -35,6 +35,7 @@
 #include <stdio.h>
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -293,9 +294,18 @@ static int write_bmp(const char *path, const uint32_t *px, int w, int h) {
   return ok && row ? 0 : -1;
 }
 
+static int g_gui; // 1 con ventana abierta: los errores salen en diálogo estándar
+
+static void report(const char *heading, const char *body) {
+  if (g_gui)
+    aui_error(heading, body);
+  else
+    flash(body);
+}
+
 static void set_as_wallpaper(void) {
   if (!g_img) {
-    flash("No hay ninguna imagen abierta");
+    report("No hay ninguna imagen abierta", "Abre una imagen desde Archivos y vuelve a intentarlo.");
     return;
   }
   uint32_t ss = sys_screen_size();
@@ -306,7 +316,7 @@ static void set_as_wallpaper(void) {
   }
   uint32_t *o = (uint32_t *)malloc((size_t)sw * sh * 4);
   if (!o) {
-    flash("Sin memoria para preparar el fondo");
+    report("No se pudo preparar el fondo", "Sin memoria suficiente para ajustar la imagen a la pantalla.");
     return;
   }
   // Llenar la pantalla recortando lo que sobre (centrado), muestreo 2x2.
@@ -344,11 +354,11 @@ static void set_as_wallpaper(void) {
   }
   free(o);
   if (rc != 0) {
-    flash("No se pudo guardar el fondo");
+    report("No se pudo guardar el fondo", "No hay ningún sitio escribible (/data, tu carpeta personal ni /tmp) donde guardar la imagen.");
     return;
   }
   if (sys_wallpaper_set(dst) != 0)
-    flash("El sistema no aceptó el fondo");
+    report("No se pudo poner el fondo", "El sistema no aceptó la imagen como fondo de escritorio.");
   else
     flash("Puesta como fondo de escritorio");
 }
@@ -712,6 +722,13 @@ int main(int argc, char **argv) {
   if (g_win < 0)
     return 1;
   sys_win_set_icon(g_win, "/system/icons/app-imagenes.bmp");
+  g_gui = 1;
+  if (start && g_err[0]) {
+    char h[96];
+    const char *b = strrchr(start, '/');
+    snprintf(h, sizeof(h), "No se pudo abrir %s", b ? b + 1 : start);
+    aui_error(h, g_err);
+  }
   set_title();
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;

@@ -506,7 +506,7 @@ static void on_scancode(int sc) {
 }
 
 int main(void) {
-  g_font = font_system_mono();
+  g_font = font_system_ui();
   if (!g_font)
     return 1;
   g_win = sys_win_create(220, 120, WIN_W, WIN_H + TITLEBAR_H, "Calculadora");

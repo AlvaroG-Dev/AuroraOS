@@ -33,6 +33,7 @@
 #include <stdio.h>
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 
@@ -59,7 +60,8 @@ static const palette_t PAL_LIGHT = {0xFFFFFDF7, 0xFFF6F1E4, 0xFFE4DCC8,
 static const palette_t *P = &PAL_DARK;
 
 static uint32_t g_px[WIN_W * WIN_H];
-static const font_aa_t *g_font;
+static const font_aa_t *g_font; // editor: monoespaciada (rejilla de columnas)
+static const font_aa_t *g_ui;   // barra y avisos: Inter, como el resto de apps
 static int g_win = -1;
 static int g_dirty = 1;
 static uint32_t g_theme_seen;
@@ -221,12 +223,23 @@ static void load(void) {
   g_modified = 0;
 }
 
+static int g_save_err_shown; // un solo diálogo por racha de fallos (el autoguardado reintenta)
+
+static void save_failed(const char *heading, const char *body) {
+  g_changed_ms = now_ms(); // reintentar tras la espera normal, no en bucle
+  if (g_save_err_shown)
+    return;
+  g_save_err_shown = 1;
+  aui_error(heading, body);
+}
+
 static int save(void) {
   char tmp[272];
   snprintf(tmp, sizeof(tmp), "%s.tmp", g_path);
   int fd = xcreate(tmp, 0644);
   if (fd < 0) {
     set_status("No se puede guardar");
+    save_failed("No se puede guardar la nota", "No se pudo crear el fichero. Comprueba que hay espacio libre y que la carpeta admite escritura.");
     return -1;
   }
   int off = 0;
@@ -241,9 +254,11 @@ static int save(void) {
   if (off != g_len || sys_rename(tmp, g_path) != 0) {
     sys_unlink(tmp);
     set_status("Error al guardar");
+    save_failed("No se pudo guardar la nota", "La escritura se interrumpió antes de terminar; tu texto sigue en la ventana. Inténtalo de nuevo.");
     return -1;
   }
   g_modified = 0;
+  g_save_err_shown = 0;
   set_status("Guardado");
   return 0;
 }
@@ -590,7 +605,7 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
 }
 
 static void text(int x, int y, const char *s, uint32_t col) {
-  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_font);
+  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_ui);
 }
 
 static void redraw(void) {
@@ -601,8 +616,8 @@ static void redraw(void) {
   fill(MARGIN_X - 8, 10, 4, BAR_H - 20, P->accent);
   const char *base = strrchr(g_path, '/');
   base = base ? base + 1 : g_path;
-  int ty = (BAR_H - g_font->height) / 2;
-  int x = ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, MARGIN_X, ty, base, P->text & 0xFFFFFF, g_font);
+  int ty = (BAR_H - g_ui->height) / 2;
+  int x = ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, MARGIN_X, ty, base, P->text & 0xFFFFFF, g_ui);
   char st[128];
   uint64_t t = now_ms();
   if (g_status[0] && t - g_status_ms < 2500)
@@ -622,7 +637,7 @@ static void redraw(void) {
     }
     snprintf(info, sizeof(info), "%d palabra%s", words, words == 1 ? "" : "s");
   }
-  text(WIN_W - MARGIN_X - ui_text_width(g_font, info), ty, info, P->dim);
+  text(WIN_W - MARGIN_X - ui_text_width(g_ui, info), ty, info, P->dim);
 
   // Texto.
   int rows = text_rows();
@@ -667,6 +682,7 @@ static void redraw(void) {
 }
 
 int main(int argc, char **argv) {
+  g_ui = font_system_ui();
   g_font = font_system_mono();
   if (!g_font)
     return 1;

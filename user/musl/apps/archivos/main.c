@@ -32,6 +32,7 @@
 #include <stdio.h>
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -145,6 +146,9 @@ static int load_dir(const char *path) {
                         (uint64_t)(O_RDONLY | 0x10000 /* O_DIRECTORY */), 0, 0);
   if (fd < 0) {
     snprintf(g_msg, sizeof(g_msg), "No se puede abrir %s", path);
+    char m[400];
+    snprintf(m, sizeof(m), "No se pudo abrir la carpeta «%s». Puede que no exista o que no tengas permiso.", path);
+    aui_error("No se puede abrir la carpeta", m);
     g_dirty = 1;
     return -1;
   }
@@ -288,6 +292,12 @@ static void reap(void) {
     g_children--;
 }
 
+static void open_failed(const char *what) {
+  char h[160];
+  snprintf(h, sizeof(h), "No se pudo abrir %s", what);
+  aui_error(h, "El sistema no pudo iniciar el programa. Comprueba que hay memoria libre e inténtalo de nuevo.");
+}
+
 static void open_entry(int i) {
   if (i < 0 || i >= g_n)
     return;
@@ -302,23 +312,25 @@ static void open_entry(int i) {
     // lanzador de Aurora, que decide con que.
     char *argv[] = {"/usr/bin/aurora-run", "--", full, NULL};
     if (spawn_args("/usr/bin/aurora-run", argv, 3) < 0)
-      snprintf(g_msg, sizeof(g_msg), "No se pudo abrir %s", g_ent[i].name);
+      open_failed(g_ent[i].name);
     else if (++g_children)
       snprintf(g_msg, sizeof(g_msg), "Abriendo %s...", g_ent[i].name);
   } else if (img_is_image_name(g_ent[i].name)) {
     char *argv[] = {"/usr/bin/imagenes", full, NULL};
     if (spawn_args("/usr/bin/imagenes", argv, 2) < 0)
-      snprintf(g_msg, sizeof(g_msg), "No se pudo abrir Imágenes");
+      open_failed("Imágenes");
     else if (++g_children)
       snprintf(g_msg, sizeof(g_msg), "Abriendo %s en Imágenes", g_ent[i].name);
   } else if (is_text_name(g_ent[i].name) && g_ent[i].size < 256 * 1024) {
     char *argv[] = {"/usr/bin/notas", full, NULL};
     if (spawn_args("/usr/bin/notas", argv, 2) < 0)
-      snprintf(g_msg, sizeof(g_msg), "No se pudo abrir Notas");
+      open_failed("Notas");
     else if (++g_children)
       snprintf(g_msg, sizeof(g_msg), "Abriendo %s en Notas", g_ent[i].name);
   } else {
-    snprintf(g_msg, sizeof(g_msg), "No hay ninguna app para abrir %s", g_ent[i].name);
+    char m[160];
+    snprintf(m, sizeof(m), "Aurora no tiene ninguna app instalada que sepa abrir «%s».", g_ent[i].name);
+    aui_info("No hay app para este archivo", m);
   }
   g_dirty = 1;
 }

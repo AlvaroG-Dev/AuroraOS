@@ -44,6 +44,7 @@
 #include <stdio.h>
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -874,10 +875,12 @@ static void choose_wall(int i) {
   if (i < 0 || i >= g_nwall)
     return;
   int rc = sys_wallpaper_set(g_wall[i].path);
-  if (rc != 0)
-    snprintf(g_msg, sizeof(g_msg), "No se pudo poner ese fondo (%d)", rc);
-  else
-    g_msg[0] = 0;
+  if (rc != 0) {
+    char m[160];
+    snprintf(m, sizeof(m), "El sistema no aceptó la imagen elegida (código %d). Prueba con otro fondo.", rc);
+    aui_error("No se pudo cambiar el fondo", m);
+  }
+  g_msg[0] = 0;
   sys_wallpaper_get(g_wall_cur, sizeof(g_wall_cur));
   g_dirty = 1;
 }
@@ -896,7 +899,7 @@ static void save_hostname(void) {
   while (n > 0 && g_edit[n - 1] == '-')
     g_edit[--n] = 0;
   if (n == 0 || g_edit[0] == '-') {
-    snprintf(g_msg, sizeof(g_msg), "Nombre no válido: letras, cifras y guiones");
+    aui_warning("Nombre del equipo no válido", "Usa solo letras, cifras y guiones, y no empieces por un guion.");
     return;
   }
   long rc = syscall(SYS_SETHOSTNAME_N, (uint64_t)g_edit, (uint64_t)n, 0, 0, 0);
@@ -913,11 +916,15 @@ static void save_hostname(void) {
   if (rc == 0 && saved)
     snprintf(g_msg, sizeof(g_msg), "Nombre del equipo cambiado");
   else if (rc == 0)
-    snprintf(g_msg, sizeof(g_msg), "Cambiado; no se pudo guardar en /data");
+    aui_warning("Nombre cambiado, pero no guardado", "El cambio vale hasta que apagues el equipo: no se pudo escribir en /data.");
   else if (saved)
     snprintf(g_msg, sizeof(g_msg), "Guardado; se aplicará al reiniciar");
-  else
-    snprintf(g_msg, sizeof(g_msg), "No se pudo cambiar el nombre (%ld)", rc);
+  else {
+    char m[120];
+    snprintf(m, sizeof(m), "El sistema rechazó el nombre (código %ld).", rc);
+    aui_error("No se pudo cambiar el nombre del equipo", m);
+  }
+  g_dirty = 1;
   load_hostname();
   g_editing = 0;
 }
@@ -1977,7 +1984,7 @@ static int on_hit(int id, int arg) {
     return 1;
   case H_WF_PWGO:
     if (strlen(g_pw) < 8)
-      snprintf(g_msg, sizeof(g_msg), "La clave WPA2 tiene al menos 8 caracteres");
+      aui_info("La clave es demasiado corta", "Las redes Wi-Fi con WPA2 piden una clave de al menos 8 caracteres.");
     else
       wifi_connect_to(g_wf_sel, g_pw, 0);
     return 1;
@@ -2023,7 +2030,7 @@ static void on_click(int x, int y) {
         int light = i == 0;
         if (light != (int)(g_theme_seen & 1)) {
           if (sys_theme_set(light) != 0)
-            snprintf(g_msg, sizeof(g_msg), "No se pudo cambiar el modo");
+            aui_error("No se pudo cambiar el modo", "El sistema no aplicó el modo claro/oscuro. Inténtalo de nuevo.");
         }
       }
     }
