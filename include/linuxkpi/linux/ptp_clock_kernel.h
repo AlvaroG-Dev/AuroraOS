@@ -19,6 +19,13 @@ struct ptp_system_timestamp { struct timespec64 pre_ts; struct timespec64 post_t
 struct system_time_snapshot { u64 cycles; ktime_t real; ktime_t raw; unsigned int clock_was_set_seq; u8 cs_id; u8 cs_was_changed_seq; };
 struct system_device_crosststamp;
 struct system_device_crosststamp { ktime_t device; ktime_t sys_realtime; ktime_t sys_monoraw; };
+struct ptp_clock_request {
+	enum { PTP_CLK_REQ_EXTTS, PTP_CLK_REQ_PEROUT, PTP_CLK_REQ_PPS } type;
+	union {
+		struct { unsigned int index, flags; struct { s64 sec; unsigned int nsec; } start, period; } perout;
+		struct { unsigned int index, flags; } extts;
+	};
+};
 struct ptp_clock_info {
 	struct module *owner;
 	char name[PTP_CLOCK_NAME_LEN];
@@ -31,10 +38,13 @@ struct ptp_clock_info {
 	int (*gettime64)(struct ptp_clock_info *ptp, struct timespec64 *ts);
 	int (*getcrosststamp)(struct ptp_clock_info *ptp, struct system_device_crosststamp *cts);
 	int (*enable)(struct ptp_clock_info *ptp, struct ptp_clock_request *request, int on);
+	long (*do_aux_work)(struct ptp_clock_info *ptp);
 };
 static inline struct ptp_clock *ptp_clock_register(struct ptp_clock_info *info, struct device *parent)
 { return ERR_PTR(-EOPNOTSUPP); }
 static inline u64 adjust_by_scaled_ppm(u64 base, long scaled_ppm) { return base; }
+static inline s64 diff_by_scaled_ppm(s64 base, long scaled_ppm, s64 *diff) { *diff = 0; return 0; }
+static inline int ptp_schedule_worker(struct ptp_clock *ptp, unsigned long delay) { return -EOPNOTSUPP; }
 static inline int ptp_clock_unregister(struct ptp_clock *ptp) { return 0; }
 static inline int ptp_clock_index(struct ptp_clock *ptp) { return -1; }
 static inline void ptp_read_system_prets(struct ptp_system_timestamp *sts) { }

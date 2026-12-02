@@ -757,7 +757,7 @@ static menu_action_t pop_click(int x, int y) {
       return MENU_ACT_NONE;
     pop_close();
     if (w->secure)
-      return MENU_ACT_WIFI_PASSWORD; /* Terminal con aurora-wifi connect */
+      return MENU_ACT_WIFI_PASSWORD; /* Configuración > Wi-Fi con la clave */
     char cmd[64] = "connect\t";
     int o = 8;
     for (int j = 0; w->ssid[j] && o < 60; j++)
