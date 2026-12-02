@@ -140,9 +140,9 @@ static inline int ui_draw_text_n(uint32_t *buf, int stride, int bw, int bh, int 
       int dy = y + (f->height - g->bearing_y) + (flip ? 2 : 0);
       for (int j = 0; j < g->height; j++) {
         int sr = flip ? g->height - 1 - j : j;
-        for (int i = 0; i < g->width; i++)
+        for (int i = 0; i < g->width; i++) // ¿ ¡ = '?' '!' girados 180 grados
           ui_blend_px(buf, stride, bw, bh, dx + i, dy + j, rgb,
-                      g->bitmap[sr * g->width + i]);
+                      g->bitmap[sr * g->width + (flip ? g->width - 1 - i : i)]);
       }
       if (acc != UI_ACC_NONE && !flip) {
         int cx = dx + g->width / 2, t = dy;

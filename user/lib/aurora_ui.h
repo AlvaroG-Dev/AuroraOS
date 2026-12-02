@@ -184,16 +184,16 @@ static inline void aui_icon(aui_canvas_t *c, int x, int y, int size, int kind) {
     break;
   case AUI_QUESTION: {
     // Gancho del interrogante: arco de 270 grados + rabillo, y el punto.
-    float cx = ox + s * .5f, cy = oy + s * .40f, rr = s * .135f;
+    float cx = ox + s * .5f, cy = oy + s * .385f, rr = s * .145f;
     float px = cx - rr, py = cy;
-    for (int k = 1; k <= 14; k++) {
-      float a = 3.14159265f + (float)k * (3.14159265f * 1.55f / 14.0f);
+    for (int k = 1; k <= 18; k++) {
+      float a = 3.14159265f + (float)k * (3.14159265f * 1.42f / 18.0f);
       float nx = cx + rr * __builtin_cosf(a), ny = cy + rr * __builtin_sinf(a);
       aui_line(c, px, py, nx, ny, th, W);
       px = nx;
       py = ny;
     }
-    aui_line(c, px, py, ox + s * .5f, oy + s * .60f, th, W);
+    aui_line(c, px, py, ox + s * .5f, oy + s * .595f, th, W);
     aui_disc(c, ox + s * .5f, oy + s * .75f, th * .62f, W);
     break;
   }
@@ -219,6 +219,36 @@ static inline void aui_text_bold(aui_canvas_t *c, int x, int y, const char *s,
                                  uint32_t rgb, const font_aa_t *f) {
   aui_text(c, x, y, s, rgb, f);
   aui_text(c, x + 1, y, s, rgb, f);
+}
+
+// Tinta real de `s`: x del primer píxel (respecto al origen del texto) y
+// anchura hasta el último. Sirve para centrar de verdad en horizontal.
+static inline void aui_text_ink(const font_aa_t *f, const char *s, int *x0, int *w) {
+  int total = 0, acc, first = 1, left = 0, right = 0;
+  while (*s) {
+    const glyph_aa_t *g = ui_resolve_glyph(f, ui_utf8_next(&s), &acc);
+    if (g->bitmap && g->width) {
+      if (first) {
+        left = total + g->bearing_x;
+        first = 0;
+      }
+      right = total + g->bearing_x + g->width;
+    }
+    total += g->advance;
+  }
+  *x0 = left;
+  *w = right - left;
+}
+
+// Texto centrado en el rectángulo (x, y, w, h): horizontal por su tinta y
+// vertical por la altura de las mayúsculas (no por la celda de la fuente).
+static inline void aui_text_centered(aui_canvas_t *c, int x, int y, int w, int h,
+                                     const char *s, uint32_t rgb, const font_aa_t *f) {
+  const glyph_aa_t *H = &f->glyphs['H'];
+  int cap_top = f->height - H->bearing_y, cap_h = H->height;
+  int ix, iw;
+  aui_text_ink(f, s, &ix, &iw);
+  aui_text(c, x + (w - iw) / 2 - ix, y + (h - cap_h) / 2 - cap_top, s, rgb, f);
 }
 
 // Parte `s` en líneas de a lo sumo `maxw` px (por palabras; respeta '\n').
@@ -396,9 +426,8 @@ static inline int aui_dialog(int kind, const char *heading, const char *body,
             aui_fill(&cv, bx[i] + 9, by + k, bw[i] - 18, 1, aui_kind_color(kind));
             aui_fill(&cv, bx[i] + 9, by + btn_h - 1 - k, bw[i] - 18, 1, aui_kind_color(kind));
           }
-        int lw = ui_text_width(fr, blab[i]);
-        aui_text(&cv, bx[i] + (bw[i] - lw) / 2, by + (btn_h - fr->height) / 2 + 1,
-                 blab[i], primary ? 0xFFFFFFFF : P->text, fr);
+        aui_text_centered(&cv, bx[i], by, bw[i], btn_h, blab[i],
+                          primary ? 0xFFFFFFFF : P->text, fr);
       }
       sys_win_blit(win, 0, 0, AUI_DLG_W, ch, 0, 0, AUI_DLG_W, px);
       dirty = 0;
