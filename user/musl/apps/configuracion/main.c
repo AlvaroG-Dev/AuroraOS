@@ -48,10 +48,10 @@
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
 
-#define WIN_W 760
-#define WIN_H 500
+#define WIN_W 860
+#define WIN_H 580
 #define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
-#define SIDE_W 190
+#define SIDE_W 212
 #define CX (SIDE_W + 28) // margen izquierdo del contenido
 #define SYS_SOCKET_N 41
 #define SYS_SETHOSTNAME_N 170
@@ -76,9 +76,14 @@ static int g_dirty = 1;
 static uint32_t g_theme_seen;
 static char g_msg[128];
 
-enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_BT, S_ALMAC, S_ACERCA, S_COUNT };
-static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Pantalla", "Red",
-                                          "Bluetooth", "Almacenamiento", "Acerca de"};
+enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_WIFI, S_BT, S_DISP, S_ALMAC, S_ACERCA, S_COUNT };
+static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Pantalla", "Red", "Wi-Fi",
+                                          "Bluetooth", "Dispositivos", "Almacenamiento", "Acerca de"};
+// Cada sección con su color (el verde aurora es solo de la identidad).
+static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF6366F1, 0xFF0EA5E9, 0xFF3B82F6,
+                                            0xFF2563EB, 0xFFF59E0B, 0xFF64748B, 0xFF475569};
+#define G_ETH S_COUNT
+#define G_LO (S_COUNT + 1)
 #define HEAD_Y 22 // título de la sección
 #define BODY_Y 54 // primera tarjeta
 static int g_sec = S_APARIENCIA;
@@ -171,7 +176,10 @@ typedef struct {
   uint64_t rx, tx;
   uint32_t ip;
   int have_ip;
+  uint32_t gw; // puerta de enlace (ruta por omisión), 0 = ninguna
+  char mac[20];
 } netif_row_t;
+static char g_dns[40];
 static netif_row_t g_if[8];
 static int g_nif;
 
@@ -225,6 +233,13 @@ static void load_net(void) {
             r->ip = q.u.sin.addr;
             r->have_ip = r->ip != 0;
           }
+          memset(&q.u, 0, sizeof(q.u));
+          if (syscall(SYS_IOCTL, (uint64_t)sd, 0x8927 /* SIOCGIFHWADDR */, (uint64_t)&q, 0, 0) == 0) {
+            const uint8_t *m = &q.u.raw[2];
+            if (m[0] | m[1] | m[2] | m[3] | m[4] | m[5])
+              snprintf(r->mac, sizeof(r->mac), "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2],
+                       m[3], m[4], m[5]);
+          }
         }
         g_nif++;
       }
@@ -233,6 +248,41 @@ static void load_net(void) {
   }
   if (sd >= 0)
     syscall(SYS_CLOSE, (uint64_t)sd, 0, 0, 0, 0);
+  // Puerta de enlace: /proc/net/route (destino 0.0.0.0, hex del host).
+  static char rt[2048];
+  if (read_small("/proc/net/route", rt, sizeof(rt)) > 0) {
+    int first = 1;
+    for (char *l = rt; l && *l;) {
+      char *nl = strchr(l, '\n');
+      if (nl)
+        *nl = 0;
+      char ifn[16];
+      unsigned dst, gw;
+      if (!first && sscanf(l, "%15s %x %x", ifn, &dst, &gw) == 3 && dst == 0 && gw != 0)
+        for (int i = 0; i < g_nif; i++)
+          if (!strcmp(g_if[i].name, ifn))
+            g_if[i].gw = gw;
+      first = 0;
+      l = nl ? nl + 1 : NULL;
+    }
+  }
+  // DNS: primer "nameserver" de /etc/resolv.conf
+  g_dns[0] = 0;
+  static char rc[512];
+  if (read_small("/etc/resolv.conf", rc, sizeof(rc)) > 0) {
+    char *p = strstr(rc, "nameserver");
+    if (p) {
+      p += 10;
+      while (*p == ' ' || *p == '\t')
+        p++;
+      int n = 0;
+      while (p[n] && p[n] != '\n' && n < (int)sizeof(g_dns) - 1) {
+        g_dns[n] = p[n];
+        n++;
+      }
+      g_dns[n] = 0;
+    }
+  }
 }
 
 // Montajes.
@@ -406,6 +456,231 @@ static int bt_run(const char *a1, const char *a2, const char *a3) {
   return spawn_args("/usr/bin/aurora-bt", argv, argc);
 }
 
+
+// ---- Wi-Fi (/dev/aurora-wifi; redes guardadas, CLI y servicio: aurora-wifi) ----
+#define WF_MAX 24
+typedef struct {
+  char ssid[40], sec[12];
+  int freq, sig, known;
+} wf_row_t;
+static wf_row_t g_wf[WF_MAX];
+static int g_nwf;
+static int g_wf_dev; // existe /dev/aurora-wifi
+static char g_wf_state[16], g_wf_iface[16], g_wf_ssid[40], g_wf_err[48];
+static char g_known[16][40];
+static int g_nknown;
+static int g_wf_pid; // hijo aurora-wifi en curso
+static char g_wf_sel[40]; // red elegida (pide clave)
+static int g_pw_edit;
+static char g_pw[64];
+static int g_wf_page;
+
+static int wf_known(const char *ssid) {
+  for (int i = 0; i < g_nknown; i++)
+    if (!strcmp(g_known[i], ssid))
+      return 1;
+  return 0;
+}
+
+static void load_known(void) {
+  static char buf[2048];
+  g_nknown = 0;
+  if (read_small("/data/aurora-wifi/known", buf, sizeof(buf)) <= 0)
+    return;
+  for (char *l = buf; l && *l && g_nknown < 16;) {
+    char *nl = strchr(l, '\n');
+    if (nl)
+      *nl = 0;
+    char *tab = strchr(l, '\t');
+    if (tab)
+      *tab = 0;
+    if (*l)
+      snprintf(g_known[g_nknown++], sizeof(g_known[0]), "%s", l);
+    l = nl ? nl + 1 : NULL;
+  }
+}
+
+static void load_wifi(void) {
+  static char buf[6144];
+  g_nwf = 0;
+  g_wf_state[0] = g_wf_iface[0] = g_wf_ssid[0] = g_wf_err[0] = 0;
+  g_wf_dev = read_small("/dev/aurora-wifi", buf, sizeof(buf)) >= 0;
+  load_known();
+  if (g_wf_dev) {
+    for (char *l = buf; l && *l;) {
+      char *nl = strchr(l, '\n');
+      if (nl)
+        *nl = 0;
+      if (!strncmp(l, "state ", 6))
+        snprintf(g_wf_state, sizeof(g_wf_state), "%s", l + 6);
+      else if (!strncmp(l, "error ", 6))
+        snprintf(g_wf_err, sizeof(g_wf_err), "%s", l + 6);
+      else if (!strncmp(l, "iface ", 6))
+        snprintf(g_wf_iface, sizeof(g_wf_iface), "%s", l + 6);
+      else if (!strncmp(l, "ssid ", 5))
+        snprintf(g_wf_ssid, sizeof(g_wf_ssid), "%s", l + 5);
+      else if (!strncmp(l, "bss ", 4)) {
+        // bss <mac> <freq> <dBm> <seg> <ssid...>
+        char *p = l + 4;
+        while (*p && *p != ' ')
+          p++;
+        char *e;
+        long freq = strtol(p, &e, 10);
+        long sig = strtol(e, &e, 10);
+        while (*e == ' ')
+          e++;
+        char sec[12];
+        int k = 0;
+        while (*e && *e != ' ' && k < 11)
+          sec[k++] = *e++;
+        sec[k] = 0;
+        while (*e == ' ')
+          e++;
+        if (*e) { // sin nombre = red oculta: no se lista
+          int at = -1;
+          for (int i = 0; i < g_nwf; i++)
+            if (!strcmp(g_wf[i].ssid, e))
+              at = i;
+          if (at < 0 && g_nwf < WF_MAX)
+            at = g_nwf++;
+          else if (at >= 0 && g_wf[at].sig >= sig)
+            at = -1;
+          if (at >= 0) {
+            wf_row_t *r = &g_wf[at];
+            snprintf(r->ssid, sizeof(r->ssid), "%s", e);
+            snprintf(r->sec, sizeof(r->sec), "%s", sec);
+            r->freq = (int)freq;
+            r->sig = (int)sig;
+            r->known = wf_known(r->ssid);
+          }
+        }
+      }
+      l = nl ? nl + 1 : NULL;
+    }
+    for (int i = 1; i < g_nwf; i++) { // más señal primero
+      wf_row_t t = g_wf[i];
+      int j = i - 1;
+      while (j >= 0 && g_wf[j].sig < t.sig) {
+        g_wf[j + 1] = g_wf[j];
+        j--;
+      }
+      g_wf[j + 1] = t;
+    }
+  }
+  int st;
+  if (g_wf_pid > 0 && waitpid(g_wf_pid, &st, 1) == g_wf_pid)
+    g_wf_pid = 0;
+}
+
+static int wf_busy(void) {
+  return g_wf_pid > 0 || !strcmp(g_wf_state, "scanning") || !strcmp(g_wf_state, "connecting") ||
+         !strcmp(g_wf_state, "handshake");
+}
+
+static int wf_run(const char *a1, const char *a2, const char *a3) {
+  char *argv[6] = {"bash", "/usr/bin/aurora-wifi", (char *)a1, (char *)a2, (char *)a3, NULL};
+  int argc = a3 ? 5 : a2 ? 4 : 3;
+  return spawn_args("/bin/bash", argv, argc);
+}
+
+// ---- Dispositivos PCI (/proc/bus/pci y enlace "driver" de /sys/bus/pci) ----
+#define PCI_MAXR 64
+typedef struct {
+  uint8_t bus, slot, func, cls, sub;
+  uint16_t ven, dev;
+  char drv[32];
+} pci_row_t;
+static pci_row_t g_pci[PCI_MAXR];
+static int g_npci, g_nlkpi;
+static int g_disp_filter, g_disp_page;
+
+static int hexv(const char *s, int n) {
+  int v = 0;
+  for (int i = 0; i < n; i++) {
+    char c = s[i];
+    v = v * 16 + (c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0');
+  }
+  return v;
+}
+
+static int pci_bucket(const pci_row_t *d) { // 1 red, 2 gráficos, 3 almacenamiento, 4 otros
+  if (d->cls == 2 || (d->cls == 0x0d && d->sub == 0x11))
+    return 1;
+  if (d->cls == 3)
+    return 2;
+  if (d->cls == 1)
+    return 3;
+  return 4;
+}
+
+static int pci_rank(const pci_row_t *d) {
+  return d->cls == 6 ? 9 : pci_bucket(d); // puentes al final
+}
+
+static void load_pci(void) {
+  static char buf[4096], lnk[160];
+  g_npci = 0;
+  if (read_small("/proc/bus/pci/devices", buf, sizeof(buf)) > 0) {
+    for (char *l = buf; l && *l && g_npci < PCI_MAXR;) {
+      char *nl = strchr(l, '\n');
+      if (nl)
+        *nl = 0;
+      if (strlen(l) >= 13 && l[4] == '\t') {
+        pci_row_t *d = &g_pci[g_npci];
+        memset(d, 0, sizeof(*d));
+        int devfn = hexv(l, 4);
+        d->bus = (uint8_t)(devfn >> 8);
+        d->slot = (uint8_t)((devfn >> 3) & 31);
+        d->func = (uint8_t)(devfn & 7);
+        d->ven = (uint16_t)hexv(l + 5, 4);
+        d->dev = (uint16_t)hexv(l + 9, 4);
+        d->cls = d->sub = 0xFF;
+        char path[96];
+        snprintf(path, sizeof(path), "/proc/bus/pci/%02x/%02x.%x", d->bus, d->slot, d->func);
+        int fd = (int)syscall(SYS_OPENAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)path,
+                              (uint64_t)O_RDONLY, 0, 0);
+        if (fd >= 0) {
+          uint8_t c[16];
+          long n = syscall(SYS_READ, (uint64_t)fd, (uint64_t)c, 16, 0, 0);
+          if (n >= 12) {
+            d->sub = c[0x0A];
+            d->cls = c[0x0B];
+          }
+          syscall(SYS_CLOSE, (uint64_t)fd, 0, 0, 0, 0);
+        }
+        snprintf(path, sizeof(path), "/sys/bus/pci/devices/0000:%02x:%02x.%x/driver", d->bus,
+                 d->slot, d->func);
+        long n = syscall(SYS_READLINK, (uint64_t)path, (uint64_t)lnk, sizeof(lnk) - 1, 0, 0);
+        if (n > 0) {
+          lnk[n] = 0;
+          const char *b = strrchr(lnk, '/');
+          snprintf(d->drv, sizeof(d->drv), "%s", b ? b + 1 : lnk);
+        }
+        g_npci++;
+      }
+      l = nl ? nl + 1 : NULL;
+    }
+  }
+  for (int i = 1; i < g_npci; i++) { // red, gráficos, almacenamiento, otros, puentes
+    pci_row_t t = g_pci[i];
+    int j = i - 1;
+    while (j >= 0 && pci_rank(&g_pci[j]) > pci_rank(&t)) {
+      g_pci[j + 1] = g_pci[j];
+      j--;
+    }
+    g_pci[j + 1] = t;
+  }
+  g_nlkpi = 0;
+  static char mods[4096];
+  if (read_small("/proc/modules", mods, sizeof(mods)) > 0)
+    for (char *l = mods; l && *l;) {
+      if (!strncmp(l, "lkpi_", 5))
+        g_nlkpi++;
+      char *nl = strchr(l, '\n');
+      l = nl ? nl + 1 : NULL;
+    }
+}
+
 static int g_walls_loaded;     // (definidos con los fondos, más abajo)
 static char g_wall_cur[192];
 
@@ -414,8 +689,17 @@ static void refresh_live(void) {
   sys_sysinfo(&g_si);
   if (g_si.ncpu)
     g_ncpu = (int)g_si.ncpu;
-  if (g_sec == S_RED)
+  if (g_sec == S_RED || g_sec == S_WIFI)
     load_net();
+  if (g_sec == S_RED)
+    load_wifi(); // para saber qué interfaz es Wi-Fi
+  if (g_sec == S_WIFI) {
+    load_wifi();
+    if (!g_wf_dev)
+      load_pci();
+  }
+  if (g_sec == S_DISP)
+    load_pci();
   if (g_sec == S_BT)
     load_bt();
   if (g_sec == S_ALMAC)
@@ -861,36 +1145,540 @@ static void draw_pantalla(void) {
   text(px + (pw - tw) / 2, py + (ph - g_font->height) / 2, res, P->sel_text);
 }
 
+
+// ---- Zonas pulsables (se rellenan al dibujar cada página) ----
+enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE,
+       H_GOTO, H_DISP_FILT, H_DISP_PAGE };
+typedef struct {
+  int x, y, w, h, id, arg;
+} hit_t;
+static hit_t g_hit[96];
+static int g_nhit;
+
+static void hit(int x, int y, int w, int h, int id, int arg) {
+  if (g_nhit < (int)(sizeof(g_hit) / sizeof(g_hit[0])))
+    g_hit[g_nhit++] = (hit_t){x, y, w, h, id, arg};
+}
+
+static uint32_t mix(uint32_t a, uint32_t b, int t) { // t/255 de b sobre a
+  uint32_t r = 0xFF000000;
+  for (int s = 0; s <= 16; s += 8) {
+    int ca = (a >> s) & 0xFF, cb = (b >> s) & 0xFF;
+    r |= (uint32_t)((ca * (255 - t) + cb * t) / 255) << s;
+  }
+  return r;
+}
+
+static void btn(int x, int y, int w, int h, const char *label, uint32_t bg, uint32_t fg) {
+  fill_round(x, y, w, h, 8, bg);
+  int tw = ui_text_width(g_font, label);
+  text(x + (w - tw) / 2, y + (h - g_font->height) / 2, label, fg);
+}
+
+static void chip(int x, int y, int h, const char *label, uint32_t bg, uint32_t fg, int *out_w) {
+  int w = ui_text_width(g_font, label) + 22;
+  fill_round(x, y, w, h, h / 2, bg);
+  text(x + 11, y + (h - g_font->height) / 2, label, fg);
+  if (out_w)
+    *out_w = w;
+}
+
+static int sig_level(int dbm) { return dbm >= -55 ? 4 : dbm >= -65 ? 3 : dbm >= -75 ? 2 : dbm >= -85 ? 1 : 0; }
+
+// Barras de señal (22 x 16 px).
+static void sig_bars(int x, int y, int lvl, uint32_t on, uint32_t off) {
+  for (int i = 0; i < 4; i++) {
+    int h = 4 + i * 4;
+    fill_round(x + i * 6, y + 16 - h, 4, h, 1, i < lvl ? on : off);
+  }
+}
+
+// Glifo blanco dentro de una baldosa de color bg, tamaño s.
+static void glyph(int kind, int x, int y, int s, uint32_t bg) {
+  uint32_t W = 0xFFFFFFFF;
+  int cx = x + s / 2, cy = y + s / 2, u = s / 22 > 0 ? s / 22 : 1;
+  int r = s * 28 / 100;
+  switch (kind) {
+  case S_APARIENCIA:
+    fill_round(cx - r, cy - r, 2 * r, 2 * r, r, W);
+    fill_round(cx - r + u, cy - r + u, 2 * r - 2 * u, 2 * r - 2 * u, r - u, bg);
+    fill_round(cx, cy - r + u, r - u, 2 * r - 2 * u, (r - u) / 2, W);
+    break;
+  case S_FONDO:
+    fill_round(cx - r - u, cy - r, 2 * r + 2 * u, 2 * r, 2 * u, W);
+    fill_round(cx - r, cy - r + u, 2 * r, 2 * r - 2 * u, u, bg);
+    fill_round(cx - r + 2 * u, cy - r + 3 * u, 3 * u, 3 * u, u, W);
+    fill(cx - r + 2 * u, cy + u, 2 * r - 4 * u, 3 * u, W);
+    break;
+  case S_PANTALLA:
+    fill_round(cx - r - u, cy - r, 2 * r + 2 * u, 2 * r - 2 * u, 2 * u, W);
+    fill_round(cx - r, cy - r + u, 2 * r, 2 * r - 4 * u, u, bg);
+    fill(cx - 2 * u, cy + r - 2 * u, 4 * u, 2 * u, W);
+    fill(cx - 4 * u, cy + r, 8 * u, u, W);
+    break;
+  case S_RED:
+    fill_round(cx - r, cy - r, 2 * r, 2 * r, r, W);
+    fill_round(cx - r + u, cy - r + u, 2 * r - 2 * u, 2 * r - 2 * u, r - u, bg);
+    fill(cx - u / 2, cy - r, u > 1 ? u : 1, 2 * r, W);
+    fill(cx - r, cy - u / 2, 2 * r, u > 1 ? u : 1, W);
+    fill_round(cx - r / 2, cy - r, r, 2 * r, r / 2, W);
+    fill_round(cx - r / 2 + u, cy - r + u, r - 2 * u, 2 * r - 2 * u, r / 2 - u > 0 ? r / 2 - u : 1, bg);
+    break;
+  case S_WIFI:
+    sig_bars(cx - 11 * s / 22, cy - 8 * s / 22, 4, W, mix(bg, W, 90));
+    break;
+  case S_BT: {
+    int tw = ui_text_width(g_font, "B");
+    text(cx - tw / 2, cy - g_font->height / 2, "B", W);
+    break;
+  }
+  case S_DISP:
+    fill_round(cx - r + u, cy - r + u, 2 * r - 2 * u, 2 * r - 2 * u, 2 * u, W);
+    fill_round(cx - r + 3 * u, cy - r + 3 * u, 2 * r - 6 * u, 2 * r - 6 * u, u, bg);
+    for (int i = -1; i <= 1; i++) {
+      fill(cx + i * 5 * u - u / 2, cy - r - u, u > 1 ? u : 1, 2 * u, W);
+      fill(cx + i * 5 * u - u / 2, cy + r - u, u > 1 ? u : 1, 2 * u, W);
+      fill(cx - r - u, cy + i * 5 * u - u / 2, 2 * u, u > 1 ? u : 1, W);
+      fill(cx + r - u, cy + i * 5 * u - u / 2, 2 * u, u > 1 ? u : 1, W);
+    }
+    break;
+  case S_ALMAC:
+    fill_round(cx - r - u, cy - r / 2 - u, 2 * r + 2 * u, r + 2 * u, 3 * u, W);
+    fill_round(cx - r, cy - r / 2, 2 * r, r, 2 * u, bg);
+    fill(cx - r + 2 * u, cy + u, 2 * r - 4 * u, u > 1 ? u : 1, W);
+    fill_round(cx + r - 4 * u, cy + u + 2 * u, 2 * u, 2 * u, u, W);
+    break;
+  case S_ACERCA: {
+    fill_round(cx - r, cy - r, 2 * r, 2 * r, r, W);
+    fill_round(cx - r + u, cy - r + u, 2 * r - 2 * u, 2 * r - 2 * u, r - u, bg);
+    int tw = ui_text_width(g_font, "i");
+    text(cx - tw / 2, cy - g_font->height / 2, "i", W);
+    break;
+  }
+  case G_ETH:
+    fill_round(cx - r, cy - r / 2, 2 * r, r + 2 * u, 3 * u, W);
+    fill_round(cx - r + 2 * u, cy - r / 2 + 2 * u, 2 * r - 4 * u, r - 2 * u, u, bg);
+    for (int i = -1; i <= 1; i++)
+      fill(cx + i * 4 * u - u / 2, cy - r / 2 + 3 * u, u > 1 ? u : 1, 3 * u, W);
+    fill(cx - u, cy + r / 2 + 2 * u, 2 * u, 3 * u, W);
+    break;
+  case G_LO:
+    fill_round(cx - r, cy - r, 2 * r, 2 * r, r, W);
+    fill_round(cx - r + 2 * u, cy - r + 2 * u, 2 * r - 4 * u, 2 * r - 4 * u, r - 2 * u, bg);
+    fill_round(cx - u, cy - u, 2 * u, 2 * u, u, W);
+    break;
+  }
+}
+
+static void tile(int kind, int x, int y, int s, uint32_t col) {
+  fill_round(x, y, s, s, s / 4, col);
+  glyph(kind, x, y, s, col);
+}
+
+static void ip_str(char *o, size_t n, uint32_t ip) {
+  snprintf(o, n, "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, ip >> 24);
+}
+
+static void page_title(const char *t, const char *sub) {
+  text(CX, HEAD_Y, t, P->text);
+  if (sub)
+    text(CX + ui_text_width(g_font, t) + 14, HEAD_Y, sub, P->dim);
+}
+
+// Pequeño par etiqueta (tenue) / valor, en una celda de ancho cw.
+static void cell(int x, int y, int cw, const char *k, const char *v) {
+  text(x, y, k, P->dim);
+  text_fit(x, y + g_font->height + 3, v, cw - 10, P->text);
+}
+
+// ---- Red ----
 static void draw_red(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
-  text(CX, HEAD_Y, "Red", P->text);
+  page_title("Red", NULL);
   if (g_nif == 0) {
     text(CX, BODY_Y + 8, "No hay interfaces de red.", P->dim);
     return;
   }
   int y = BODY_Y;
-  for (int i = 0; i < g_nif && y + 72 < WIN_H - 30; i++) {
-    netif_row_t *r = &g_if[i];
-    card(CX, y, w, 64);
-    int lo = !strcmp(r->name, "lo");
-    uint32_t dot = r->have_ip ? P->ok : P->warn;
-    fill_round(CX + 16, y + 14, 10, 10, 5, dot);
-    char title[64];
-    snprintf(title, sizeof(title), "%s%s", r->name, lo ? "  (bucle local)" : "");
-    text(CX + 34, y + 12 - (fh - 14) / 2, title, P->text);
-    char ip[32], st[160], rx[24], tx[24];
-    if (r->have_ip)
-      snprintf(ip, sizeof(ip), "%u.%u.%u.%u", r->ip & 0xFF, (r->ip >> 8) & 0xFF,
-               (r->ip >> 16) & 0xFF, r->ip >> 24);
+  for (int pass = 0; pass < 2; pass++) // primero las reales, luego el bucle local
+    for (int i = 0; i < g_nif; i++) {
+      netif_row_t *r = &g_if[i];
+      int lo = !strcmp(r->name, "lo");
+      if ((pass == 0) == lo)
+        continue;
+      int wl = r->name[0] == 'w' || (g_wf_iface[0] && !strcmp(r->name, g_wf_iface));
+      int ch = lo ? 60 : 128;
+      if (y + ch > WIN_H - 16)
+        continue;
+      card(CX, y, w, ch);
+      int kind = lo ? G_LO : wl ? S_WIFI : G_ETH;
+      uint32_t col = lo ? k_sec_col[S_ALMAC] : k_sec_col[wl ? S_WIFI : S_RED];
+      tile(kind, CX + 16, y + 12, 36, col);
+      char title[80];
+      snprintf(title, sizeof(title), "%s  -  %s", lo ? "Bucle local" : wl ? "Wi-Fi" : "Ethernet", r->name);
+      text(CX + 64, y + 14, title, P->text);
+      const char *st = lo ? "Activo" : r->have_ip ? "Conectado" : "Sin dirección";
+      uint32_t dc = (lo || r->have_ip) ? P->ok : P->warn;
+      int sw = ui_text_width(g_font, st);
+      text(CX + w - 16 - sw, y + 14, st, P->dim);
+      fill_round(CX + w - 16 - sw - 16, y + 14 + (fh - 8) / 2, 8, 8, 4, dc);
+      char ip[32], gw[32] = "-", rx[24], tx[24];
+      if (r->have_ip)
+        ip_str(ip, sizeof(ip), r->ip);
+      else
+        snprintf(ip, sizeof(ip), "-");
+      if (r->gw)
+        ip_str(gw, sizeof(gw), r->gw);
+      fmt_bytes(rx, sizeof(rx), r->rx);
+      fmt_bytes(tx, sizeof(tx), r->tx);
+      if (lo) {
+        char s2[96];
+        snprintf(s2, sizeof(s2), "%s  -  Recibido %s  -  Enviado %s", ip, rx, tx);
+        text_fit(CX + 64, y + 14 + fh + 4, s2, w - 80, P->dim);
+      } else {
+        int cw = (w - 32) / 3, cy1 = y + 58, cy2 = cy1 + 2 * fh + 14;
+        cell(CX + 16, cy1, cw, "Dirección IP", ip);
+        cell(CX + 16 + cw, cy1, cw, "Puerta de enlace", gw);
+        cell(CX + 16 + 2 * cw, cy1, cw, "DNS", g_dns[0] ? g_dns : "-");
+        cell(CX + 16, cy2 - 2, cw, "Dirección MAC", r->mac[0] ? r->mac : "-");
+        cell(CX + 16 + cw, cy2 - 2, cw, "Recibido", rx);
+        cell(CX + 16 + 2 * cw, cy2 - 2, cw, "Enviado", tx);
+        if (wl) {
+          const char *a = "Ajustes de Wi-Fi  >";
+          int aw = ui_text_width(g_font, a);
+          text(CX + w - 16 - aw, y + 14 + fh + 4, a, k_sec_col[S_WIFI]);
+          hit(CX, y, w, ch, H_GOTO, S_WIFI);
+        }
+      }
+      y += ch + 12;
+    }
+}
+
+// ---- Wi-Fi ----
+static const char *sec_label(const char *s) {
+  if (!strcmp(s, "open")) return "Abierta";
+  if (!strcmp(s, "wpa2")) return "WPA2";
+  if (!strcmp(s, "wpa2-mfp")) return "WPA2";
+  if (!strcmp(s, "wpa3")) return "WPA3 (sin soporte)";
+  if (!strcmp(s, "wpa")) return "WPA (sin soporte)";
+  if (!strcmp(s, "wep")) return "WEP (sin soporte)";
+  if (!strcmp(s, "802.1x")) return "802.1X (sin soporte)";
+  return "Protegida";
+}
+
+static int sec_supported(const char *s) { return !strcmp(s, "open") || !strncmp(s, "wpa2", 4); }
+
+static const char *vendor_name(uint16_t v) {
+  switch (v) {
+  case 0x8086: case 0x8087: return "Intel";
+  case 0x10de: return "NVIDIA";
+  case 0x1002: case 0x1022: return "AMD";
+  case 0x10ec: return "Realtek";
+  case 0x14c3: return "MediaTek";
+  case 0x168c: case 0x1969: return "Qualcomm Atheros";
+  case 0x14e4: return "Broadcom";
+  case 0x1af4: case 0x1b36: return "Red Hat (virtio/QEMU)";
+  case 0x1234: return "QEMU";
+  case 0x15ad: return "VMware";
+  case 0x80ee: return "VirtualBox";
+  case 0x11ab: case 0x1b4b: return "Marvell";
+  case 0x1106: return "VIA";
+  case 0x144d: return "Samsung";
+  case 0x15b7: return "SanDisk";
+  case 0x1c5c: return "SK hynix";
+  case 0x126f: return "Silicon Motion";
+  case 0x1987: return "Phison";
+  case 0x1b21: return "ASMedia";
+  case 0x197b: return "JMicron";
+  case 0x1912: return "Renesas";
+  case 0x10b7: return "3Com";
+  case 0x1d0f: return "Amazon";
+  default: return NULL;
+  }
+}
+
+static const char *class_name(const pci_row_t *d) {
+  switch (d->cls) {
+  case 0x01:
+    return d->sub == 0x08 ? "Almacenamiento NVMe" : d->sub == 0x06 ? "Controlador SATA" : d->sub == 0x01 ? "Controlador IDE" : "Almacenamiento";
+  case 0x02: return d->sub == 0x80 ? "Red inalámbrica" : "Red Ethernet";
+  case 0x03: return "Gráficos";
+  case 0x04: return d->sub == 0x03 ? "Audio" : "Multimedia";
+  case 0x05: return "Memoria";
+  case 0x06: return "Puente";
+  case 0x07: return "Comunicaciones";
+  case 0x08: return "Sistema";
+  case 0x0c: return d->sub == 0x03 ? "Controlador USB" : "Bus serie";
+  case 0x0d: return d->sub == 0x11 ? "Bluetooth" : "Inalámbrico";
+  default: return "Dispositivo";
+  }
+}
+
+static int pci_glyph(const pci_row_t *d) {
+  if (d->cls == 2)
+    return d->sub == 0x80 ? S_WIFI : G_ETH;
+  if (d->cls == 0x0d && d->sub == 0x11)
+    return S_BT;
+  if (d->cls == 3)
+    return S_PANTALLA;
+  if (d->cls == 1)
+    return S_ALMAC;
+  return S_DISP;
+}
+
+static void draw_wifi_missing(int w) {
+  int fh = g_font->height;
+  card(CX, BODY_Y, w, 96);
+  tile(S_WIFI, CX + 16, BODY_Y + 16, 44, P->line);
+  text(CX + 74, BODY_Y + 16, "No hay ningún adaptador Wi-Fi activo", P->text);
+  int found = 0;
+  for (int i = 0; i < g_npci; i++) {
+    const pci_row_t *d = &g_pci[i];
+    if (d->cls != 2 || d->sub != 0x80)
+      continue;
+    char l[160];
+    const char *vn = vendor_name(d->ven);
+    if (d->drv[0])
+      snprintf(l, sizeof(l), "%s %04x:%04x con el driver %s, pero no ha creado la interfaz (¿falta el firmware?)",
+               vn ? vn : "Dispositivo", d->ven, d->dev, d->drv);
     else
-      snprintf(ip, sizeof(ip), "sin dirección");
-    int iw = ui_text_width(g_font, ip);
-    text(CX + w - 16 - iw, y + 12 - (fh - 14) / 2, ip, r->have_ip ? P->text : P->dim);
-    fmt_bytes(rx, sizeof(rx), r->rx);
-    fmt_bytes(tx, sizeof(tx), r->tx);
-    snprintf(st, sizeof(st), "Recibido %s  ·  Enviado %s", rx, tx);
-    text_fit(CX + 34, y + 38, st, w - 50, P->dim);
-    y += 76;
+      snprintf(l, sizeof(l), "Detectado %s %04x:%04x, pero ningún driver lo ha tomado todavía",
+               vn ? vn : "un adaptador", d->ven, d->dev);
+    text_fit(CX + 74, BODY_Y + 16 + fh + 6 + found * (fh + 4), l, w - 90, P->dim);
+    if (++found == 2)
+      break;
+  }
+  if (!found)
+    text_fit(CX + 74, BODY_Y + 16 + fh + 6,
+             "No se ha detectado ninguno por PCI. Los adaptadores USB funcionan con su driver.", w - 90, P->dim);
+  btn(CX + 74, BODY_Y + 96 - 14 - 26, 150, 26, "Ver dispositivos", k_sec_col[S_DISP], 0xFF1B1F26);
+  hit(CX + 74, BODY_Y + 96 - 14 - 26, 150, 26, H_GOTO, S_DISP);
+}
+
+#define WF_ROW_H 50
+#define WF_GAP 6
+static void draw_wifi(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  uint32_t C = k_sec_col[S_WIFI];
+  page_title("Wi-Fi", NULL);
+  if (!g_wf_dev) {
+    draw_wifi_missing(w);
+    return;
+  }
+  int connected = !strcmp(g_wf_state, "connected");
+  int busy = wf_busy();
+  // Estado
+  card(CX, BODY_Y, w, 76);
+  int cur_sig = -100;
+  for (int i = 0; i < g_nwf; i++)
+    if (connected && !strcmp(g_wf[i].ssid, g_wf_ssid))
+      cur_sig = g_wf[i].sig;
+  fill_round(CX + 16, BODY_Y + 16, 44, 44, 22, connected ? C : P->line);
+  sig_bars(CX + 27, BODY_Y + 30, connected ? sig_level(cur_sig) : 0, 0xFFFFFFFF,
+           connected ? mix(C, 0xFFFFFFFF, 90) : P->dim);
+  char t[120], sub[160];
+  if (connected)
+    snprintf(t, sizeof(t), "Conectado a %s", g_wf_ssid);
+  else if (!strcmp(g_wf_state, "scanning"))
+    snprintf(t, sizeof(t), "Buscando redes...");
+  else if (!strcmp(g_wf_state, "connecting") || !strcmp(g_wf_state, "handshake"))
+    snprintf(t, sizeof(t), "Conectando a %s...", g_wf_ssid);
+  else if (!strcmp(g_wf_state, "failed"))
+    snprintf(t, sizeof(t), "No se pudo conectar");
+  else
+    snprintf(t, sizeof(t), "Sin conexión");
+  text_fit(CX + 74, BODY_Y + 16, t, w - 74 - 260, P->text);
+  const char *ip = NULL;
+  char ipb[32];
+  for (int i = 0; i < g_nif; i++)
+    if (!strcmp(g_if[i].name, g_wf_iface) && g_if[i].have_ip) {
+      ip_str(ipb, sizeof(ipb), g_if[i].ip);
+      ip = ipb;
+    }
+  if (connected)
+    snprintf(sub, sizeof(sub), "%s  -  %s  -  %d dBm", g_wf_iface, ip ? ip : "esperando dirección (DHCP)", cur_sig > -100 ? cur_sig : 0);
+  else if (!strcmp(g_wf_state, "failed"))
+    snprintf(sub, sizeof(sub), "%s", g_wf_err[0] ? g_wf_err : "Comprueba la clave e inténtalo de nuevo");
+  else
+    snprintf(sub, sizeof(sub), "Interfaz %s", g_wf_iface[0] && strcmp(g_wf_iface, "none") ? g_wf_iface : "no disponible");
+  text_fit(CX + 74, BODY_Y + 16 + fh + 4, sub, w - 74 - 260, P->dim);
+  int bx = CX + w - 16 - 100;
+  btn(bx, BODY_Y + 24, 100, 28, busy ? "Ocupado..." : "Buscar", busy ? P->line : C, busy ? P->dim : 0xFFFFFFFF);
+  if (!busy)
+    hit(bx, BODY_Y + 24, 100, 28, H_WF_SCAN, 0);
+  if (connected) {
+    btn(bx - 112, BODY_Y + 24, 104, 28, "Desconectar", P->line, P->text);
+    hit(bx - 112, BODY_Y + 24, 104, 28, H_WF_DISC, 0);
+  }
+  // Redes
+  int ly = BODY_Y + 76 + 22;
+  text(CX, ly, "Redes disponibles", P->dim);
+  int y0 = ly + fh + 12;
+  int sel_extra = 0;
+  for (int i = 0; i < g_nwf; i++)
+    if (g_wf_sel[0] && !strcmp(g_wf[i].ssid, g_wf_sel))
+      sel_extra = 56;
+  int cap = (WIN_H - 44 - y0 - sel_extra) / (WF_ROW_H + WF_GAP);
+  if (cap < 1)
+    cap = 1;
+  int pages = (g_nwf + cap - 1) / cap;
+  if (g_wf_page >= pages)
+    g_wf_page = pages > 0 ? pages - 1 : 0;
+  if (pages > 1) {
+    char pg[32];
+    snprintf(pg, sizeof(pg), "%d / %d", g_wf_page + 1, pages);
+    int pw = ui_text_width(g_font, pg);
+    int px = CX + w - 28 - pw - 28;
+    btn(px, ly - 6, 24, 24, "<", P->line, P->text);
+    hit(px, ly - 6, 24, 24, H_WF_PAGE, -1);
+    text(px + 24 + 14, ly, pg, P->dim);
+    btn(px + 24 + 28 + pw, ly - 6, 24, 24, ">", P->line, P->text);
+    hit(px + 24 + 28 + pw, ly - 6, 24, 24, H_WF_PAGE, 1);
+  }
+  if (g_nwf == 0) {
+    text(CX, y0 + 6, "No se ha encontrado ninguna red. Pulsa Buscar.", P->dim);
+    return;
+  }
+  int y = y0;
+  for (int k = g_wf_page * cap; k < g_nwf && k < (g_wf_page + 1) * cap; k++) {
+    wf_row_t *r = &g_wf[k];
+    int cur = connected && !strcmp(r->ssid, g_wf_ssid);
+    card(CX, y, w, WF_ROW_H);
+    sig_bars(CX + 16, y + 17, sig_level(r->sig), cur ? C : P->text, P->line);
+    text_fit(CX + 52, y + 8, r->ssid, w - 52 - 220, P->text);
+    char s2[96];
+    snprintf(s2, sizeof(s2), "%s  -  %s%s%s", sec_label(r->sec), r->freq > 5900 ? "6 GHz" : r->freq > 4000 ? "5 GHz" : "2,4 GHz",
+             r->known ? "  -  Guardada" : "", cur ? "  -  Conectada" : "");
+    text_fit(CX + 52, y + 10 + fh, s2, w - 52 - 220, P->dim);
+    int ok = sec_supported(r->sec);
+    int bx2 = CX + w - 16 - 92;
+    if (!cur && ok) {
+      btn(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, "Conectar", C, 0xFFFFFFFF);
+      hit(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, H_WF_CONN, k);
+      if (r->known) {
+        btn(bx2 - 82, y + (WF_ROW_H - 28) / 2, 74, 28, "Olvidar", P->line, P->text);
+        hit(bx2 - 82, y + (WF_ROW_H - 28) / 2, 74, 28, H_WF_FORGET, k);
+      }
+    } else if (cur && r->known) {
+      btn(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, "Olvidar", P->line, P->text);
+      hit(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, H_WF_FORGET, k);
+    }
+    y += WF_ROW_H + 4;
+    if (g_wf_sel[0] && !strcmp(r->ssid, g_wf_sel) && ok && !cur) { // campo de clave
+      card(CX, y, w, 52);
+      int fw = w - 32 - 112;
+      stroke_round(CX + 16, y + 9, fw, 34, 8, 1, g_pw_edit ? C : P->line, P->bg);
+      char dots[80];
+      int n = (int)strlen(g_pw);
+      if (n > 60) n = 60;
+      for (int i = 0; i < n; i++) dots[i] = '*';
+      dots[n] = 0;
+      if (n == 0)
+        text(CX + 28, y + 9 + (34 - fh) / 2, "Clave de la red", P->dim);
+      else {
+        int tw = text(CX + 28, y + 9 + (34 - fh) / 2, dots, P->text);
+        (void)tw;
+        if (g_pw_edit && ((now_ms() / 500) & 1))
+          fill(CX + 28 + ui_text_width(g_font, dots) + 2, y + 15, 2, 22, P->text);
+      }
+      if (n == 0 && g_pw_edit && ((now_ms() / 500) & 1))
+        fill(CX + 28, y + 15, 2, 22, P->text);
+      hit(CX + 16, y + 9, fw, 34, H_WF_PW, 0);
+      btn(CX + w - 16 - 96, y + 11, 96, 30, "Conectar", n >= 8 ? C : P->line, n >= 8 ? 0xFFFFFFFF : P->dim);
+      hit(CX + w - 16 - 96, y + 11, 96, 30, H_WF_PWGO, k);
+      y += 52 + 4;
+    }
+    y += WF_GAP - 4;
+  }
+}
+
+// ---- Dispositivos ----
+static const char *k_filt[] = {"Todos", "Red", "Gráficos", "Almacenamiento", "Otros"};
+
+static int disp_visible(int *idx) {
+  int n = 0;
+  for (int i = 0; i < g_npci; i++)
+    if (g_disp_filter == 0 || pci_bucket(&g_pci[i]) == g_disp_filter)
+      idx[n++] = i;
+  return n;
+}
+
+static void draw_disp(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  uint32_t C = k_sec_col[S_DISP];
+  page_title("Dispositivos", NULL);
+  int nodrv = 0, bound = 0;
+  for (int i = 0; i < g_npci; i++) {
+    int b = pci_bucket(&g_pci[i]);
+    if (g_pci[i].drv[0])
+      bound++;
+    else if (b <= 3 && g_pci[i].cls != 6)
+      nodrv++;
+  }
+  card(CX, BODY_Y, w, 56);
+  char s1[128], s2[128];
+  snprintf(s1, sizeof(s1), "%d dispositivos PCI  -  %d con driver", g_npci, bound);
+  snprintf(s2, sizeof(s2), "%d drivers LinuxKPI cargados  -  %d sin driver (red, gráficos o disco)", g_nlkpi, nodrv);
+  text(CX + 16, BODY_Y + 9, s1, P->text);
+  text_fit(CX + 16, BODY_Y + 9 + fh + 3, s2, w - 32, nodrv ? P->warn : P->dim);
+  // Filtros
+  int fx = CX, fy = BODY_Y + 56 + 14;
+  for (int i = 0; i < 5; i++) {
+    int cw;
+    int on = i == g_disp_filter;
+    chip(fx, fy, 26, k_filt[i], on ? C : P->card, on ? 0xFF1B1F26 : P->text, &cw);
+    hit(fx, fy, cw, 26, H_DISP_FILT, i);
+    fx += cw + 8;
+  }
+  static int idx[PCI_MAXR];
+  int n = disp_visible(idx);
+  int y0 = fy + 26 + 12, rh = 46, gap = 5;
+  int cap = (WIN_H - 36 - y0) / (rh + gap);
+  if (cap < 1) cap = 1;
+  int pages = (n + cap - 1) / cap;
+  if (g_disp_page >= pages) g_disp_page = pages > 0 ? pages - 1 : 0;
+  if (pages > 1) {
+    char pg[32];
+    snprintf(pg, sizeof(pg), "%d / %d", g_disp_page + 1, pages);
+    int pw = ui_text_width(g_font, pg);
+    int px = CX + w - 24 - 28 - pw - 28;
+    btn(px, fy + 1, 24, 24, "<", P->line, P->text);
+    hit(px, fy + 1, 24, 24, H_DISP_PAGE, -1);
+    text(px + 24 + 14, fy + 4, pg, P->dim);
+    btn(px + 24 + 28 + pw, fy + 1, 24, 24, ">", P->line, P->text);
+    hit(px + 24 + 28 + pw, fy + 1, 24, 24, H_DISP_PAGE, 1);
+  }
+  if (n == 0) {
+    text(CX, y0 + 6, "No hay dispositivos de este tipo.", P->dim);
+    return;
+  }
+  int y = y0;
+  for (int k = g_disp_page * cap; k < n && k < (g_disp_page + 1) * cap; k++) {
+    const pci_row_t *d = &g_pci[idx[k]];
+    int b = pci_bucket(d);
+    card(CX, y, w, rh);
+    uint32_t col = b == 1 ? k_sec_col[d->sub == 0x80 || d->cls == 0x0d ? S_WIFI : S_RED]
+                 : b == 2 ? k_sec_col[S_PANTALLA] : b == 3 ? k_sec_col[S_ALMAC] : k_sec_col[S_DISP];
+    tile(pci_glyph(d), CX + 12, y + 7, 32, col);
+    const char *vn = vendor_name(d->ven);
+    char title[96], sub[96];
+    if (vn)
+      snprintf(title, sizeof(title), "%s  %04x", vn, d->dev);
+    else
+      snprintf(title, sizeof(title), "Fabricante %04x  %04x", d->ven, d->dev);
+    snprintf(sub, sizeof(sub), "%s  -  %02x:%02x.%x  -  %04x:%04x", class_name(d), d->bus, d->slot, d->func, d->ven, d->dev);
+    text_fit(CX + 56, y + 6, title, w - 56 - 200, P->text);
+    text_fit(CX + 56, y + 8 + fh, sub, w - 56 - 200, P->dim);
+    int cw = 0;
+    if (d->drv[0]) {
+      cw = ui_text_width(g_font, d->drv) + 22;
+      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, d->drv, mix(P->card, C, 70), P->text, NULL);
+    } else if (b <= 3 && d->cls != 6) {
+      const char *l = "Sin driver";
+      cw = ui_text_width(g_font, l) + 22;
+      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, l, mix(P->card, P->warn, 70), P->text, NULL);
+    }
+    y += rh + gap;
   }
 }
 
@@ -900,10 +1688,10 @@ static void draw_red(void) {
 static int bt_row_y(int i) { return BODY_Y + 46 + i * (BT_ROW_H + 8); }
 
 static void bt_button(int x, int y, const char *label, int enabled) {
-  fill_round(x, y, BT_BTN_W, BT_BTN_H, 8, enabled ? P->accent : P->line);
+  fill_round(x, y, BT_BTN_W, BT_BTN_H, 8, enabled ? k_sec_col[S_BT] : P->line);
   int tw = ui_text_width(g_font, label);
   text(x + (BT_BTN_W - tw) / 2, y + (BT_BTN_H - g_font->height) / 2, label,
-       enabled ? 0xFF0B1F15 : P->dim);
+       enabled ? 0xFFFFFFFF : P->dim);
 }
 
 static void draw_bt(void) {
@@ -933,7 +1721,7 @@ static void draw_bt(void) {
     text_fit(CX + 38, y + 8, r->name[0] ? r->name : r->addr, w - 38 - BT_BTN_W - 40, P->text);
     char sub[96];
     snprintf(sub, sizeof(sub), "%s%s%s", r->connected ? "Conectado" : r->paired ? "Emparejado" : "Disponible",
-             r->kind[0] ? "  ·  " : "", r->kind);
+             r->kind[0] ? "  -  " : "", r->kind);
     text_fit(CX + 38, y + 10 + fh, sub, w - 38 - BT_BTN_W - 40, P->dim);
     if (r->paired)
       bt_button(CX + w - 16 - BT_BTN_W, y + (BT_ROW_H - BT_BTN_H) / 2, "Olvidar", 1);
@@ -1011,8 +1799,8 @@ static void draw_almac(void) {
     }
     char sub[128];
     int nodev = !strcmp(m->dev, "none") || !strcmp(m->dev, m->type);
-    snprintf(sub, sizeof(sub), "%s%s%s%s", m->type, nodev ? "" : "  ·  ", nodev ? "" : m->dev,
-             m->ro ? "  ·  solo lectura" : "");
+    snprintf(sub, sizeof(sub), "%s%s%s%s", m->type, nodev ? "" : "  -  ", nodev ? "" : m->dev,
+             m->ro ? "  -  solo lectura" : "");
     text_fit(CX + 16, by + 12, sub, w - 32, P->dim);
     y += 78;
   }
@@ -1082,24 +1870,36 @@ static void draw_acerca(void) {
   row_kv(CX, ry, w, "Tiempo encendido", up);
 }
 
+// Y de cada entrada de la barra lateral, con un título por grupo.
+static int side_y(int i) {
+  int g = i >= S_DISP ? 3 : i >= S_RED ? 2 : 1;
+  return 14 + g * 30 + i * 36;
+}
+
 static void redraw(void) {
   int fh = g_font->height;
   fill(0, 0, WIN_W, WIN_H, P->bg);
   fill(0, 0, SIDE_W, WIN_H, P->side);
   fill(SIDE_W - 1, 0, 1, WIN_H, P->line);
+  g_nhit = 0;
+  static const char *const grp[3] = {"PERSONALIZACIÓN", "CONEXIONES", "SISTEMA"};
   for (int i = 0; i < S_COUNT; i++) {
-    int y = 20 + i * 34;
+    int y = side_y(i);
     int on = i == g_sec;
+    if (i == 0 || i == S_RED || i == S_DISP)
+      text(22, y - 26 + (i == 0 ? 2 : 0), grp[i == 0 ? 0 : i == S_RED ? 1 : 2], P->dim);
     if (on)
-      fill_round(10, y, SIDE_W - 20, 28, 7, P->sel);
-    fill_round(22, y + 9, 10, 10, 3, on ? P->accent : P->line);
-    text(42, y + (28 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
+      fill_round(10, y - 2, SIDE_W - 20, 32, 8, P->sel);
+    tile(i, 18, y + 1, 26, k_sec_col[i]);
+    text(54, y - 2 + (32 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
   }
   switch (g_sec) {
   case S_APARIENCIA: draw_apariencia(); break;
   case S_FONDO: draw_fondo(); break;
   case S_PANTALLA: draw_pantalla(); break;
   case S_RED: draw_red(); break;
+  case S_WIFI: draw_wifi(); break;
+  case S_DISP: draw_disp(); break;
   case S_BT: draw_bt(); break;
   case S_ALMAC: draw_almac(); break;
   case S_ACERCA: draw_acerca(); break;
@@ -1115,6 +1915,8 @@ static void set_section(int s) {
     return;
   g_sec = s;
   g_editing = 0;
+  g_pw_edit = 0;
+  g_wf_sel[0] = 0;
   g_msg[0] = 0;
   if (s == S_FONDO && !g_walls_loaded)
     load_walls();
@@ -1122,14 +1924,97 @@ static void set_section(int s) {
   g_dirty = 1;
 }
 
+static void wifi_connect_to(const char *ssid, const char *pass, int known) {
+  if (g_wf_pid > 0)
+    return;
+  g_wf_pid = known ? wf_run("reconnect", ssid, NULL) : wf_run("connect", ssid, pass);
+  g_wf_sel[0] = 0;
+  g_pw_edit = 0;
+  g_pw[0] = 0;
+  snprintf(g_msg, sizeof(g_msg), "Conectando a %s...", ssid);
+  snprintf(g_wf_state, sizeof(g_wf_state), "connecting");
+  snprintf(g_wf_ssid, sizeof(g_wf_ssid), "%s", ssid);
+}
+
+static int on_hit(int id, int arg) {
+  switch (id) {
+  case H_GOTO:
+    set_section(arg);
+    return 1;
+  case H_WF_SCAN:
+    if (!wf_busy()) {
+      g_wf_pid = wf_run("scan", NULL, NULL);
+      g_msg[0] = 0;
+      snprintf(g_wf_state, sizeof(g_wf_state), "scanning");
+    }
+    return 1;
+  case H_WF_DISC:
+    wf_run("disconnect", NULL, NULL);
+    g_msg[0] = 0;
+    return 1;
+  case H_WF_CONN: {
+    wf_row_t *r = &g_wf[arg];
+    if (r->known || !strcmp(r->sec, "open")) {
+      wifi_connect_to(r->ssid, "", r->known);
+    } else {
+      snprintf(g_wf_sel, sizeof(g_wf_sel), "%s", r->ssid);
+      g_pw[0] = 0;
+      g_pw_edit = 1;
+    }
+    return 1;
+  }
+  case H_WF_FORGET: {
+    int pid = wf_run("forget", g_wf[arg].ssid, NULL);
+    if (pid > 0) {
+      int st;
+      waitpid(pid, &st, 0);
+    }
+    load_wifi();
+    return 1;
+  }
+  case H_WF_PW:
+    g_pw_edit = 1;
+    return 1;
+  case H_WF_PWGO:
+    if (strlen(g_pw) < 8)
+      snprintf(g_msg, sizeof(g_msg), "La clave WPA2 tiene al menos 8 caracteres");
+    else
+      wifi_connect_to(g_wf_sel, g_pw, 0);
+    return 1;
+  case H_WF_PAGE:
+    g_wf_page = g_wf_page + arg < 0 ? 0 : g_wf_page + arg;
+    return 1;
+  case H_DISP_FILT:
+    g_disp_filter = arg;
+    g_disp_page = 0;
+    return 1;
+  case H_DISP_PAGE:
+    g_disp_page = g_disp_page + arg < 0 ? 0 : g_disp_page + arg;
+    return 1;
+  }
+  return 0;
+}
+
 static void on_click(int x, int y) {
   if (x < SIDE_W) {
     for (int i = 0; i < S_COUNT; i++) {
-      int ry = 20 + i * 34;
-      if (y >= ry && y < ry + 28)
+      int ry = side_y(i) - 2;
+      if (y >= ry && y < ry + 32)
         set_section(i);
     }
     return;
+  }
+  for (int i = g_nhit - 1; i >= 0; i--) {
+    const hit_t *h = &g_hit[i];
+    if (x >= h->x && x < h->x + h->w && y >= h->y && y < h->y + h->h) {
+      if (on_hit(h->id, h->arg))
+        g_dirty = 1;
+      return;
+    }
+  }
+  if (g_pw_edit) {
+    g_pw_edit = 0;
+    g_wf_sel[0] = 0;
   }
   if (g_sec == S_APARIENCIA && y >= MODE_Y && y < MODE_Y + MODE_H + 30) {
     for (int i = 0; i < 2; i++) {
@@ -1171,7 +2056,7 @@ static void on_byte(unsigned char c) {
     g_esc[g_esc_n++] = (char)c;
     if (g_esc_n >= 3 && ((c >= 'A' && c <= 'Z') || c == '~')) {
       g_esc[g_esc_n] = 0;
-      if (!g_editing) {
+      if (!g_editing && !g_pw_edit) {
         if (!strcmp(g_esc + 1, "[A"))
           set_section(g_sec - 1);
         else if (!strcmp(g_esc + 1, "[B"))
@@ -1182,6 +2067,10 @@ static void on_byte(unsigned char c) {
       g_esc_n = 0;
       if (g_editing) // Esc suelto: cancelar
         g_editing = 0;
+      if (g_pw_edit) {
+        g_pw_edit = 0;
+        g_wf_sel[0] = 0;
+      }
       g_dirty = 1;
     }
     return;
@@ -1189,6 +2078,20 @@ static void on_byte(unsigned char c) {
   if (c == 0x1B) {
     g_esc[0] = 0x1B;
     g_esc_n = 1;
+    return;
+  }
+  if (g_pw_edit) {
+    int pn = (int)strlen(g_pw);
+    if (c == '\r' || c == '\n') {
+      on_hit(H_WF_PWGO, 0);
+    } else if (c == 0x7F || c == 0x08) {
+      if (pn > 0)
+        g_pw[pn - 1] = 0;
+    } else if (c >= 0x20 && c < 0x7F && pn < 63) {
+      g_pw[pn] = (char)c;
+      g_pw[pn + 1] = 0;
+    }
+    g_dirty = 1;
     return;
   }
   if (!g_editing)
@@ -1221,6 +2124,13 @@ int main(int argc, char **argv) {
       if (!strcmp(argv[1], k_sections[i]) || (argv[1][0] == '0' + i && !argv[1][1]))
         g_sec = i;
   }
+  // configuracion Wi-Fi --ssid RED: abre la página con esa red lista para escribir su clave
+  for (int i = 2; i + 1 < argc; i++)
+    if (!strcmp(argv[i], "--ssid")) {
+      snprintf(g_wf_sel, sizeof(g_wf_sel), "%s", argv[i + 1]);
+      g_pw_edit = 1;
+      g_sec = S_WIFI;
+    }
   load_static_info();
   load_hostname();
   if (g_sec == S_FONDO)
@@ -1261,12 +2171,12 @@ int main(int argc, char **argv) {
       g_dirty = 1;
     }
     uint64_t t = now_ms();
-    if (t - last_refresh >= 2000 && (g_sec >= S_RED || g_sec == S_FONDO)) {
+    if (t - last_refresh >= (g_sec == S_WIFI && wf_busy() ? 700 : 2000) && (g_sec >= S_RED || g_sec == S_FONDO)) {
       last_refresh = t;
       refresh_live();
       g_dirty = 1;
     }
-    if (g_editing && (int)((t / 500) & 1) != blink) {
+    if ((g_editing || g_pw_edit) && (int)((t / 500) & 1) != blink) {
       blink = (int)((t / 500) & 1);
       g_dirty = 1;
     }

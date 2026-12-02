@@ -404,6 +404,18 @@ static void run_bluetooth(void) {
   }
 }
 
+// Servicio Wi-Fi: reconecta solo a las redes guardadas (/data/aurora-wifi/known).
+static void run_wifi(void) {
+  if (access("/usr/bin/aurora-wifi", X_OK) != 0)
+    return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", NULL};
+    execve("/bin/bash", argv, default_envp);
+    _exit(127);
+  }
+}
+
 // E7.4: repara AURORADATA si el kernel la monto en solo lectura por estar sucia.
 static void run_autofsck(void) {
   if (access("/usr/sbin/aurora-fsck", X_OK) != 0)
@@ -570,6 +582,7 @@ int main(void) {
     testing = 1; // sin Wayland ni pruebas: solo el instalador
   run_fstab();
   run_bluetooth();
+  run_wifi();
   if (!testing)
     run_firstboot_packages();
   if (!testing)
