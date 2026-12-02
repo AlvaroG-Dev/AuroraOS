@@ -74,10 +74,10 @@ typedef struct {
   uint32_t tile; // baldosa bajo los iconos que no llenan su cuadro
 } palette_t;
 
-static const palette_t PAL_DARK = {0xB8101216, 0x00000000, 0x2EFFFFFF, 0xFFF3F4F6,
+static const palette_t PAL_DARK = {0x78101216, 0x00000000, 0x2EFFFFFF, 0xFFF3F4F6,
                                    0xFFB3B8C2, 0x2EFFFFFF, 0x30FFFFFF, 0xFFFFFFFF,
                                    0xFF2FB5AE, 0xFFFFFFFF, 0xFF2C2F35};
-static const palette_t PAL_LIGHT = {0xC4EEF0F3, 0x00000000, 0x2E000000, 0xFF16181B,
+static const palette_t PAL_LIGHT = {0x94EEF0F3, 0x00000000, 0x2E000000, 0xFF16181B,
                                     0xFF4B5361, 0x66FFFFFF, 0x2E000000, 0xFF16181B,
                                     0xFF1F7A78, 0xFFFFFFFF, 0xFFFFFFFF};
 static const palette_t *P = &PAL_DARK;
@@ -1315,7 +1315,7 @@ static void redraw(void) {
     g_msg[0] = 0;
     if (g_sel >= 0 && g_sel < g_nvis) {
       const app_t *a = &g_apps[g_vis[g_sel]];
-      snprintf(foot, sizeof(foot), "%s%s%s", a->name, a->comment[0] ? "  ·  " : "", a->comment);
+      snprintf(foot, sizeof(foot), "%s%s%s", a->name, a->comment[0] ? "  -  " : "", a->comment);
     } else {
       snprintf(foot, sizeof(foot), "%d apps instaladas", g_napps);
     }

@@ -217,8 +217,17 @@ static inline int aui_text(aui_canvas_t *c, int x, int y, const char *s,
 // pintándolo dos veces con 1 px de desfase.
 static inline void aui_text_bold(aui_canvas_t *c, int x, int y, const char *s,
                                  uint32_t rgb, const font_aa_t *f) {
-  aui_text(c, x, y, s, rgb, f);
-  aui_text(c, x + 1, y, s, rgb, f);
+  // Letra a letra con 1 px más de avance, para que el trazo engordado no se
+  // pegue a la siguiente.
+  while (*s) {
+    const char *q = s;
+    int acc;
+    const glyph_aa_t *g = ui_resolve_glyph(f, ui_utf8_next(&q), &acc);
+    ui_draw_text_n(c->px, c->w, c->w, c->h, x, y, s, (int)(q - s), rgb & 0xFFFFFF, f);
+    ui_draw_text_n(c->px, c->w, c->w, c->h, x + 1, y, s, (int)(q - s), rgb & 0xFFFFFF, f);
+    x += g->advance + 1;
+    s = q;
+  }
 }
 
 // Tinta real de `s`: x del primer píxel (respecto al origen del texto) y
