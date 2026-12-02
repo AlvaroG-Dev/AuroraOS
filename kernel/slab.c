@@ -68,6 +68,46 @@ static int slab_ready = 0;
 // Coste: 1 página de 4 KB, para siempre.
 static uint64_t g_tombstone_phys = 0;
 
+// VAs de slabs devueltos al PMM (apuntan a la tombstone), para reutilizarlas.
+// Antes nunca se reutilizaban: slab_top solo crecia y, con procesos cortos
+// creandose sin parar (unos 1000 en QEMU, 2026-12-02), los 256 MB de la region
+// se acababan: "[SLAB] region SLAB agotada" y ENOMEM en pipe/fork/exec con
+// gigas de RAM libres. Un bit por pagina de la region; protegido por
+// slab_top_lock.
+#define SLAB_REGION_PAGES (SLAB_REGION_SIZE / PAGE_SIZE)
+static uint64_t g_free_va[SLAB_REGION_PAGES / 64];
+static size_t g_free_va_count = 0;
+static size_t g_free_va_hint = 0;
+
+static void free_va_put(uint64_t va) {
+  size_t i = (va - SLAB_VMA) / PAGE_SIZE;
+  unsigned long f = spin_lock_irqsave(&slab_top_lock);
+  if (!(g_free_va[i / 64] & (1ULL << (i % 64)))) {
+    g_free_va[i / 64] |= 1ULL << (i % 64);
+    g_free_va_count++;
+    if (i / 64 < g_free_va_hint)
+      g_free_va_hint = i / 64;
+  }
+  spin_unlock_irqrestore(&slab_top_lock, f);
+}
+
+// Con slab_top_lock cogido. 0 si no hay ninguna.
+static uint64_t free_va_take_locked(void) {
+  if (!g_free_va_count)
+    return 0;
+  for (size_t w = g_free_va_hint; w < SLAB_REGION_PAGES / 64; w++) {
+    if (g_free_va[w]) {
+      int b = __builtin_ctzll(g_free_va[w]);
+      g_free_va[w] &= ~(1ULL << b);
+      g_free_va_count--;
+      g_free_va_hint = w;
+      return SLAB_VMA + ((uint64_t)w * 64 + b) * PAGE_SIZE;
+    }
+  }
+  g_free_va_hint = 0;
+  return 0;
+}
+
 // Contador global de slabs vacíos (suma sobre todos los caches).
 // Se actualiza con atómicos desde fuera del c->lock para evitar
 // contención entre caches.
@@ -174,6 +214,7 @@ static void slab_release_page(slab_header_t *hdr) {
     return;
   }
   pmm_free_page(old_phys);
+  free_va_put(va);
 }
 
 // ---------------------------------------------------------------------------
@@ -223,18 +264,27 @@ static slab_header_t *slab_grow(slab_cache_t *c) {
   spin_unlock_irqrestore(&c->lock, cf);
 
   // --- Slow path: VA nueva + página del PMM. ---
+  // Primero una VA ya usada y devuelta (mapeada a la tombstone); si no hay,
+  // una nueva al final de la region.
   unsigned long tf = spin_lock_irqsave(&slab_top_lock);
-  uint64_t vaddr = slab_top;
-  if (vaddr + PAGE_SIZE > SLAB_END) {
-    spin_unlock_irqrestore(&slab_top_lock, tf);
-    LOG_ERR("[SLAB] región SLAB agotada (SLAB_END=%p)", (void *)SLAB_END);
-    return NULL;
+  uint64_t vaddr = free_va_take_locked();
+  int reused = vaddr != 0;
+  if (!reused) {
+    vaddr = slab_top;
+    if (vaddr + PAGE_SIZE > SLAB_END) {
+      spin_unlock_irqrestore(&slab_top_lock, tf);
+      LOG_ERR("[SLAB] región SLAB agotada (SLAB_END=%p)", (void *)SLAB_END);
+      return NULL;
+    }
+    slab_top += PAGE_SIZE;
   }
-  slab_top += PAGE_SIZE;
   spin_unlock_irqrestore(&slab_top_lock, tf);
 
+  // vmm_alloc_pages sustituye la tombstone si la VA se reutiliza.
   if (vmm_alloc_pages(vaddr, 1, PTE_WRITABLE | PTE_NX) != 0) {
     LOG_ERR("[SLAB] vmm_alloc_pages fallo en %p", (void *)vaddr);
+    if (reused)
+      free_va_put(vaddr);
     return NULL;
   }
   hdr = (slab_header_t *)vaddr;
