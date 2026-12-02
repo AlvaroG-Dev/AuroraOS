@@ -481,14 +481,17 @@ static void bake_shadow_and_premultiply(uint32_t *icon) {
 /* Si el icono no es una baldosa a sangre (p. ej. un glifo de GTK/Qt sobre
  * fondo transparente), lo monta sobre una baldosa del color del tema, para que
  * todos los iconos del Dock tengan fondo y respeten el modo claro/oscuro. */
-static void apply_theme_backing(uint32_t *icon) {
+static void apply_theme_backing(uint32_t *icon, int ours) {
   const int S = DOCK_ICON_SRC;
   static uint32_t glyph[DOCK_ICON_SRC * DOCK_ICON_SRC];
   long cover = 0;
   for (int i = 0; i < S * S; i++)
     cover += icon[i] >> 24;
   /* Cobertura media de alfa; una baldosa redondeada a sangre pasa del 80 %. */
-  if (cover * 100 / ((long)S * S * 255) >= 70) {
+  /* Los iconos de Aurora ya traen baldosa (un juego por modo). Los de apps de
+   * terceros (xeyes, xterm...) no pueden cambiar de fondo con el modo: se
+   * reducen y se montan sobre la baldosa del tema, como el resto. */
+  if (ours && cover * 100 / ((long)S * S * 255) >= 70) {
     /* Ya es una baldosa: se recorta con la misma forma que las demás para
      * que todos los iconos del Dock tengan idénticas esquinas y tamaño. */
     static uint32_t mask[DOCK_ICON_SRC * DOCK_ICON_SRC];
@@ -523,6 +526,8 @@ static void apply_theme_backing(uint32_t *icon) {
   uint32_t tc = g_theme->icon_tile;
   long tl = (((tc >> 16) & 0xFF) * 3 + ((tc >> 8) & 0xFF) * 6 + (tc & 0xFF)) / 10;
   int inverted = (lum > tl ? lum - tl : tl - lum) < 90;
+  if (cover * 100 / ((long)S * S * 255) >= 70)
+    inverted = 0; /* icono con fondo propio (xeyes): se queda como es */
   if (inverted)
     tc = theme_is_light() ? 0xFF1B2622 : 0xFFF2F6F4;
   int tile_light = ((((tc >> 16) & 0xFF) * 3 + ((tc >> 8) & 0xFF) * 6 +
@@ -536,6 +541,13 @@ static void apply_theme_backing(uint32_t *icon) {
   int g = S * 70 / 100;
   gfx_blit_scaled(icon, S, clip, (S - g) / 2, (S - g) / 2, g, g, glyph, S, S,
                   GFX_FILTER_BILINEAR);
+}
+
+static int strstr_ours(const char *nm) {
+  for (; *nm; nm++)
+    if (strncmp(nm, "system/icons/", 13) == 0)
+      return 1;
+  return 0;
 }
 
 static int ensure_icon(taskbar_item_t *it) {
@@ -573,9 +585,10 @@ static int ensure_icon(taskbar_item_t *it) {
           node = n2;
       }
     }
+    int ours = strstr_ours(node->name);
     ok = (bmp_draw_icon_scaled(node, it->dock_icon, S, S) == 0);
     if (ok)
-      apply_theme_backing(it->dock_icon);
+      apply_theme_backing(it->dock_icon, ours);
   }
   if (!ok) {
     for (int i = 0; i < S * S; i++)

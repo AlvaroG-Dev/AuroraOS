@@ -630,6 +630,17 @@ static uint32_t *load_icon_file(const char *path) {
 
 // Busca el icono como aurora-wayland: ruta absoluta, su caché de BMP, tema.
 static uint32_t *find_icon(const app_t *a) {
+  // Iconos de Aurora: en modo claro, su version app-X-claro.bmp.
+  if (P == &PAL_LIGHT && !strncmp(a->icon, "/system/icons/app-", 18)) {
+    size_t l = strlen(a->icon);
+    char alt[300];
+    if (l > 4 && l < 280 && !strcmp(a->icon + l - 4, ".bmp") &&
+        (l < 10 || strcmp(a->icon + l - 10, "-claro.bmp"))) {
+      snprintf(alt, sizeof(alt), "%.*s-claro.bmp", (int)(l - 4), a->icon);
+      if (file_exists(alt))
+        return load_icon_file(alt);
+    }
+  }
   if (a->icon[0] == '/' && file_exists(a->icon))
     return load_icon_file(a->icon);
   char p[512];
@@ -1532,6 +1543,12 @@ int main(int argc, char **argv) {
     if (th != g_theme_seen) {
       g_theme_seen = th;
       P = (th & 1) ? &PAL_LIGHT : &PAL_DARK;
+      for (int i = 0; i < g_napps; i++) { // recargar los iconos con el modo nuevo
+        free(g_apps[i].pix);
+        g_apps[i].pix = NULL;
+        g_apps[i].icon_tried = 0;
+        g_apps[i].backing = 0;
+      }
       g_dirty = 1;
     }
     int b = (int)((now_ms() / 500) & 1);
