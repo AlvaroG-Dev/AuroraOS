@@ -38,7 +38,7 @@ recibe una IRQ real).
 
 | Sospechoso | Qué se hizo |
 |---|---|
-| Heap first-fit para buffers RX | Nueva clase `slab-4000` (1 objeto por página): los `kzalloc(2048+cabecera)` de los drivers e1000/igc ya no van al heap de lista. Un intento previo con cachés en `heap.c` rompió los tests de pty y se descartó. |
+| Heap first-fit para buffers RX | Se probó una clase `slab-4000` y se RETIRÓ: arrancando desde USB con /data en ext2 rw aparecía `[SLAB] slab-256: freelist vacía (corrupción)` (alguien depende de que los bloques de 2-4 KB vengan del heap). Un intento previo con cachés en `heap.c` rompió los tests de pty. Queda sin resolver; el cuello real era el buddy. |
 | Un ACK por segmento | ACK retrasado (RFC 1122): se acusa uno de cada dos segmentos en orden, o a los 40 ms (`tcp_timer_tick`). Fuera de orden, duplicado, descartado o con FIN se acusa al instante. Un segmento con ACK propio (datos salientes) anula el pendiente. |
 | Sin SACK | SACK-permitted en el SYN y bloques SACK (hasta 3, fusionando contiguos) en los ACK cuando hay huecos. Solo lado receptor: ayuda a que el servidor recupere pérdidas en descargas. El uso de SACK al enviar (subidas) NO está hecho. |
 | Ventana RX de 560 KB | `TCP_RX_MAX_SKBS` 384 a 768 (1,1 MB) y pool de skbs 2048 a 4096 (8 MB en heap). `TCP_SKB_RESERVE` se mantiene. |
