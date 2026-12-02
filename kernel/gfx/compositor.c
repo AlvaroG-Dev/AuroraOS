@@ -2827,7 +2827,7 @@ void compositor_init(void) {
    * en este icono por el app_id. */
   {
     taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, "Aplicaciones",
-                                          "::", 0xFF5A6EB0, taskbar_item_on_click);
+                                          "::", 0xFF22373D, taskbar_item_on_click);
     if (it) {
       it->pinned = 1;
       it->fixed = 1;
@@ -2846,15 +2846,15 @@ void compositor_init(void) {
       uint32_t color;
     } k_pins[] = {
         {"Archivos", "Ar", "/usr/bin/archivos", "aurora.archivos",
-         "system/icons/app-archivos.bmp", 0xFF4A7CB8},
+         "system/icons/app-archivos.bmp", 0xFF22373D},
         {"Terminal", ">_", "/usr/bin/terminal", "aurora.terminal",
-         "system/icons/app-terminal.bmp", 0xFF323843},
+         "system/icons/app-terminal.bmp", 0xFF22373D},
         {"Notas", "No", "/usr/bin/notas", "aurora.notas",
-         "system/icons/app-notas.bmp", 0xFFB0863A},
+         "system/icons/app-notas.bmp", 0xFF22373D},
         {"Imágenes", "Im", "/usr/bin/imagenes", "aurora.imagenes",
-         "system/icons/app-imagenes.bmp", 0xFFB06070},
+         "system/icons/app-imagenes.bmp", 0xFF22373D},
         {"Configuración", "Cf", "/usr/bin/configuracion", "aurora.configuracion",
-         "system/icons/app-configuracion.bmp", 0xFF5C677A},
+         "system/icons/app-configuracion.bmp", 0xFF22373D},
     };
     for (size_t i = 0; i < sizeof(k_pins) / sizeof(k_pins[0]); i++) {
       taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, k_pins[i].name,

@@ -3,6 +3,7 @@
 #include "brand.h"
 #include "../bmp.h"
 #include "../heap.h"
+#include "../string.h"
 #include "font_manager.h"
 #include "gfx_filter.h"
 #include "theme.h"
@@ -550,7 +551,29 @@ static int ensure_icon(taskbar_item_t *it) {
 
   int ok = 0;
   if (it->icon_bmp_node) {
-    ok = (bmp_draw_icon_scaled(it->icon_bmp_node, it->dock_icon, S, S) == 0);
+    tar_node_t *node = it->icon_bmp_node;
+    /* Modo claro: cada icono app-X.bmp tiene su version app-X-claro.bmp
+     * (baldosa clara con glifo teal). */
+    if (theme_is_light()) {
+      const char *nm = node->name;
+      const char *b = nm;
+      while (*b && strncmp(b, "app-", 4) != 0)
+        b++;
+      if (!*b)
+        b = NULL;
+      size_t l = strlen(nm);
+      if (b && l > 10 && !strcmp(nm + l - 4, ".bmp") && l - (size_t)(b - nm) < 80 &&
+          strcmp(nm + l - 10, "-claro.bmp") != 0) {
+        char alt[96] = "system/icons/";
+        size_t k = strlen(alt), m = l - (size_t)(b - nm) - 4;
+        memcpy(alt + k, b, m);
+        strcpy(alt + k + m, "-claro.bmp");
+        tar_node_t *n2 = tar_find_file(alt);
+        if (n2)
+          node = n2;
+      }
+    }
+    ok = (bmp_draw_icon_scaled(node, it->dock_icon, S, S) == 0);
     if (ok)
       apply_theme_backing(it->dock_icon);
   }

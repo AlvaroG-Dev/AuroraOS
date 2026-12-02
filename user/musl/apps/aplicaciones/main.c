@@ -70,10 +70,10 @@ typedef struct {
 
 static const palette_t PAL_DARK = {0xFF15161A, 0xFF1C1D22, 0xFF2B2D34, 0xFFE9EAEE,
                                    0xFF8D929C, 0xFF24262C, 0xFF2E2531, 0xFFFFFFFF,
-                                   0xFF6B8CB8, 0xFFFFFFFF};
+                                   0xFF2FB5AE, 0xFFFFFFFF};
 static const palette_t PAL_LIGHT = {0xFFF6F6F8, 0xFFFFFFFF, 0xFFE2E3E8, 0xFF1A1B20,
                                     0xFF667085, 0xFFEEEFF2, 0xFFF6DDEE, 0xFF3A0F2C,
-                                    0xFF4F6F9C, 0xFFFFFFFF};
+                                    0xFF1F7A78, 0xFFFFFFFF};
 static const palette_t *P = &PAL_DARK;
 
 typedef struct {
