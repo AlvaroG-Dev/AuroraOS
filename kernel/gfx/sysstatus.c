@@ -1,9 +1,11 @@
 // kernel/gfx/sysstatus.c — ver sysstatus.h
 #include "sysstatus.h"
+#include "notify.h"
 #include "../acpi_aml.h"
 #include "../kthread.h"
 #include "../net/netif.h"
 #include "../spinlock.h"
+#include "../string.h"
 #include "../time.h"
 #include "../wait.h"
 
@@ -27,13 +29,52 @@ static int bytes_eq(const void *a, const void *b, size_t n) {
   return 1;
 }
 
+/* Avisos del sistema por cambios de red y batería. */
+#define NET_ICON "/system/icons/app-configuracion.bmp"
+static void notify_changes(const sys_status_t *o, const sys_status_t *n) {
+  char b[96];
+  if (n->wifi_state == SYS_WIFI_CONNECTED && o->wifi_state != SYS_WIFI_CONNECTED) {
+    snprintf(b, sizeof(b), "Conectado a %s", n->wifi_ssid[0] ? n->wifi_ssid : "la red");
+    notify_post("Red", "Wi-Fi", b, NET_ICON);
+  } else if (o->wifi_state == SYS_WIFI_CONNECTED &&
+             n->wifi_state != SYS_WIFI_CONNECTED && !n->wifi_off) {
+    snprintf(b, sizeof(b), "Desconectado de %s", o->wifi_ssid[0] ? o->wifi_ssid : "la red");
+    notify_post("Red", "Wi-Fi", b, NET_ICON);
+  } else if (n->wifi_state == SYS_WIFI_FAILED && o->wifi_state != SYS_WIFI_FAILED) {
+    snprintf(b, sizeof(b), "No se pudo conectar a %s", n->wifi_ssid[0] ? n->wifi_ssid : "la red");
+    notify_post("Red", "Wi-Fi", b, NET_ICON);
+  }
+  if (n->eth_up && !o->eth_up)
+    notify_post("Red", "Ethernet", "Conectado por cable", NET_ICON);
+  else if (!n->eth_up && o->eth_up)
+    notify_post("Red", "Ethernet", "Cable desconectado", NET_ICON);
+  if (n->bat_present && o->bat_present && !n->bat_charging) {
+    int lim = (n->bat_percent <= 10 && o->bat_percent > 10)   ? 10
+              : (n->bat_percent <= 20 && o->bat_percent > 20) ? 20
+                                                              : 0;
+    if (lim) {
+      snprintf(b, sizeof(b), "Queda un %d %%. Conecta el cargador.", n->bat_percent);
+      notify_post("Batería", "Batería baja", b, NET_ICON);
+    }
+  }
+}
+
+static int g_committed; /* el primer estado (arranque) no avisa */
 static void commit(const sys_status_t *n) {
+  sys_status_t old;
+  int changed = 0, first;
   unsigned long f = spin_lock_irqsave(&g_lock);
   if (!bytes_eq(&g_st, n, sizeof(*n))) {
+    old = g_st;
     g_st = *n;
     g_gen++;
+    changed = 1;
   }
+  first = !g_committed;
+  g_committed = 1;
   spin_unlock_irqrestore(&g_lock, f);
+  if (changed && !first)
+    notify_changes(&old, n);
 }
 
 void sysstatus_get(sys_status_t *out) {

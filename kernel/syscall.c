@@ -22,6 +22,7 @@
 #include "gdt.h"
 #include "gfx/compositor.h"
 #include "gfx/winsrv.h"
+#include "gfx/notify.h"
 #include "heap.h"
 #include "io.h"
 #include "ipc.h"
@@ -8507,6 +8508,114 @@ static int64_t a_win_set_app_id(uint64_t win_id, uint64_t app_id, uint64_t a3,
   return winsrv_set_app_id(proc->task, (int)win_id, t);
 }
 
+static int64_t a_win_set_menu(uint64_t win_id, uint64_t caps, uint64_t a3,
+                              uint64_t a4, uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  process_t *proc = process_current();
+  if (!proc || !proc->task)
+    return -EFAULT;
+  return winsrv_set_menu(proc->task, (int)win_id, (uint32_t)caps);
+}
+
+/* Portapapeles de texto del escritorio (apps nativas y aurora-wayland). */
+#define CLIP_MAX (256 * 1024)
+static char *g_clip;
+static size_t g_clip_len;
+static uint32_t g_clip_gen; /* sube con cada copia: aurora-wayland lo vigila */
+static spinlock_t g_clip_lock = {.locked = 0};
+
+static int64_t a_clip_set(uint64_t buf, uint64_t len, uint64_t a3, uint64_t a4,
+                          uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  if (len > CLIP_MAX)
+    return -E2BIG;
+  char *n = NULL;
+  if (len) {
+    n = (char *)kmalloc(len);
+    if (!n)
+      return -ENOMEM;
+    if (!access_ok((void *)buf, len) || copy_from_user(n, (const void *)buf, len) < 0) {
+      kfree(n);
+      return -EFAULT;
+    }
+  }
+  unsigned long f = spin_lock_irqsave(&g_clip_lock);
+  char *old = g_clip;
+  g_clip = n;
+  g_clip_len = len;
+  uint32_t gen = ++g_clip_gen;
+  spin_unlock_irqrestore(&g_clip_lock, f);
+  if (old)
+    kfree(old);
+  return (int64_t)gen;
+}
+
+/* a3 (opcional): puntero a uint32_t donde se deja la generación actual. */
+static int64_t a_clip_get(uint64_t buf, uint64_t cap, uint64_t a3, uint64_t a4,
+                          uint64_t a5) {
+  (void)a4; (void)a5;
+  if (cap > CLIP_MAX)
+    cap = CLIP_MAX;
+  char *tmp = cap ? (char *)kmalloc(cap) : NULL;
+  if (cap && !tmp)
+    return -ENOMEM;
+  unsigned long f = spin_lock_irqsave(&g_clip_lock);
+  size_t total = g_clip_len, n = total < cap ? total : cap;
+  if (n)
+    memcpy(tmp, g_clip, n);
+  uint32_t gen = g_clip_gen;
+  spin_unlock_irqrestore(&g_clip_lock, f);
+  int64_t r = (int64_t)total;
+  if (a3 && (!access_ok((void *)a3, sizeof(gen)) ||
+             copy_to_user((void *)a3, &gen, sizeof(gen)) < 0))
+    r = -EFAULT;
+  if (n && (!access_ok((void *)buf, n) || copy_to_user((void *)buf, tmp, n) < 0))
+    r = -EFAULT;
+  if (tmp)
+    kfree(tmp);
+  return r;
+}
+
+/* Notificación del escritorio. El nombre de la app es el del ejecutable. */
+static int64_t a_notify(uint64_t title, uint64_t body, uint64_t icon, uint64_t app,
+                        uint64_t a5) {
+  (void)a5;
+  char t[64], b[128], ic[VFS_PATH_MAX], an[32];
+  if (!title || strncpy_from_user(t, (const char *)title, sizeof(t)) < 0)
+    return -EFAULT;
+  t[sizeof(t) - 1] = 0;
+  b[0] = 0;
+  if (body && strncpy_from_user(b, (const char *)body, sizeof(b)) < 0)
+    return -EFAULT;
+  b[sizeof(b) - 1] = 0;
+  ic[0] = 0;
+  if (icon && resolve_user_path(process_current(), (const char *)icon, ic,
+                                sizeof(ic)) != 0)
+    ic[0] = 0; /* icono que no existe: el genérico */
+  an[0] = 0;
+  if (app && strncpy_from_user(an, (const char *)app, sizeof(an)) < 0)
+    return -EFAULT;
+  an[sizeof(an) - 1] = 0;
+  if (!an[0]) {
+    process_t *p = process_current();
+    const char *e = p ? p->exe_path : "";
+    const char *base = e;
+    for (const char *q = e; *q; q++)
+      if (*q == '/')
+        base = q + 1;
+    size_t k = 0;
+    while (base[k] && k + 1 < sizeof(an)) {
+      an[k] = base[k];
+      k++;
+    }
+    an[k] = 0;
+    if (an[0] >= 'a' && an[0] <= 'z')
+      an[0] = (char)(an[0] - 'a' + 'A');
+  }
+  notify_post(an, t, b, ic[0] ? ic : NULL);
+  return 0;
+}
+
 // Cursor (cursor_shape_t) sobre el area de cliente de la ventana propia.
 static int64_t a_win_set_cursor(uint64_t win_id, uint64_t shape, uint64_t a3,
                                 uint64_t a4, uint64_t a5) {
@@ -8950,6 +9059,10 @@ static const syscall_entry_t aurora_table[] = {
     [ASYS_THEME_SET - ASYS_BASE] = {a_theme_set, "asys_theme_set"},
     [ASYS_WALLPAPER_SET - ASYS_BASE] = {a_wallpaper_set, "asys_wallpaper_set"},
     [ASYS_WALLPAPER_GET - ASYS_BASE] = {a_wallpaper_get, "asys_wallpaper_get"},
+    [ASYS_WIN_SET_MENU - ASYS_BASE] = {a_win_set_menu, "asys_win_set_menu"},
+    [ASYS_CLIP_SET - ASYS_BASE] = {a_clip_set, "asys_clip_set"},
+    [ASYS_CLIP_GET - ASYS_BASE] = {a_clip_get, "asys_clip_get"},
+    [ASYS_NOTIFY - ASYS_BASE] = {a_notify, "asys_notify"},
     [ASYS_SYSINFO - ASYS_BASE] = {a_sysinfo, "asys_sysinfo"},
     [ASYS_PROCLIST - ASYS_BASE] = {a_proclist, "asys_proclist"},
     [ASYS_SCREEN_SIZE - ASYS_BASE] = {a_screen_size, "asys_screen_size"},

@@ -268,6 +268,10 @@
 #define ASYS_THEME_SET (ASYS_BASE + 0x74)   /* a1: 1 = claro, 0 = oscuro */
 #define ASYS_WALLPAPER_SET (ASYS_BASE + 0x75) /* a1: ruta BMP o 0 = del modo */
 #define ASYS_WALLPAPER_GET (ASYS_BASE + 0x76) /* a1: buf, a2: tam -> ruta o "" */
+#define ASYS_WIN_SET_MENU (ASYS_BASE + 0x77) /* a1: win, a2: MENU_CAP_* */
+#define ASYS_CLIP_SET (ASYS_BASE + 0x78) /* a1: texto, a2: bytes -> generación */
+#define ASYS_NOTIFY (ASYS_BASE + 0x7A) /* a1: título, a2: cuerpo, a3: icono BMP o 0 */
+#define ASYS_CLIP_GET (ASYS_BASE + 0x79) /* a1: buf, a2: tam, a3: &gen -> bytes totales */
 #define ASYS_WIN_SET_RAW_INPUT (ASYS_BASE + 0x16)
 #define ASYS_WIN_CREATE_EX (ASYS_BASE + 0x17)
 #define ASYS_WIN_SET_TITLE (ASYS_BASE + 0x18)

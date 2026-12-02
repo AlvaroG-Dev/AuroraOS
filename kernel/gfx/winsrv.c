@@ -707,6 +707,20 @@ int winsrv_set_cursor(task_t *owner, int win_id, int shape) {
   return 0;
 }
 
+int winsrv_set_menu(task_t *owner, int win_id, uint32_t caps) {
+  if (!g_ready || win_id < 0 || win_id >= WINSRV_MAX_WINDOWS)
+    return -1;
+  unsigned long flags = spin_lock_irqsave(&winsrv_lock);
+  winsrv_entry_t *e = &g_windows[win_id];
+  if (!e->in_use || e->owner != owner || !e->win) {
+    spin_unlock_irqrestore(&winsrv_lock, flags);
+    return -1;
+  }
+  e->win->menu_caps = caps & 0xFFFFu; /* MENU_CAP_NEW lo pone el compositor */
+  spin_unlock_irqrestore(&winsrv_lock, flags);
+  return 0;
+}
+
 int winsrv_request_resize(task_t *owner, int win_id, int w, int h) {
   if (!g_ready || win_id < 0 || win_id >= WINSRV_MAX_WINDOWS || w < 200 ||
       h < 100 || w > 2048 || h > 2048)

@@ -206,8 +206,8 @@ static void enter_dead_mode(void) {
 }
 
 // ---------------------------------------------------------------------------
-// [FIX #3] Bracketed paste (helper listo para Ctrl+Shift+V).
-static void __attribute__((unused)) term_paste(const char *text, size_t len) {
+// [FIX #3] Bracketed paste: Edición > Pegar de la barra de menús.
+static void term_paste(const char *text, size_t len) {
   if (!text || len == 0 || g_master < 0)
     return;
   if (g_term.mode_bracketed_paste) {
@@ -266,6 +266,7 @@ int main(int argc, char **argv) {
     return 1;
   /* Mismo icono que el lanzador (baldosa oscura) en los dos modos. */
   sys_win_set_icon(win, "/system/icons/app-terminal.bmp");
+  sys_win_set_menu(win, MENU_CAP(MENU_CMD_PASTE));
 
   g_win = win;
   g_cw = win_w;
@@ -444,6 +445,19 @@ int main(int argc, char **argv) {
 
       case WINSRV_EV_MOUSE:
         handle_mouse_event(&ev);
+        break;
+
+      case WINSRV_EV_MENU:
+        if (ev.x == MENU_CMD_PASTE) {
+          int n = sys_clip_get(NULL, 0);
+          char *buf = n > 0 ? malloc((size_t)n) : NULL;
+          if (buf) {
+            n = sys_clip_get(buf, n);
+            term_paste(buf, (size_t)n);
+            free(buf);
+            terminal_scroll_to_bottom(&g_term);
+          }
+        }
         break;
 
       case WINSRV_EV_FOCUS:

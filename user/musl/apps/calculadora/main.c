@@ -422,6 +422,60 @@ static int key_at(int x, int y) {
   return -1;
 }
 
+// Portapapeles: copia el número de la pantalla; pegar acepta "1.234,5" o
+// "1234.5" (con espacios), y lo demás se ignora.
+static void copy_value(void) {
+  if (!g_error)
+    sys_clip_set(g_entry, (int)strlen(g_entry));
+}
+
+static void paste_value(void) {
+  char buf[64];
+  int n = sys_clip_get(buf, sizeof(buf) - 1);
+  if (n <= 0)
+    return;
+  if (n > (int)sizeof(buf) - 1)
+    n = sizeof(buf) - 1;
+  buf[n] = 0;
+  char num[ENTRY_MAX + 2];
+  int k = 0, seen_digit = 0;
+  int has_comma = strchr(buf, ',') != NULL;
+  for (int i = 0; buf[i] && k < ENTRY_MAX; i++) {
+    char c = buf[i];
+    if (c >= '0' && c <= '9') {
+      num[k++] = c;
+      seen_digit = 1;
+    } else if (c == '-' && k == 0) {
+      num[k++] = c;
+    } else if ((c == ',' && has_comma) || (c == '.' && !has_comma)) {
+      int dot = 0;
+      for (int j = 0; j < k; j++)
+        dot |= num[j] == '.';
+      if (!dot)
+        num[k++] = '.';
+    } else if (c == '.' || c == ' ' || c == '\n' || c == '\r') {
+      continue; // separador de miles o espacio
+    } else {
+      return; // no es un número
+    }
+  }
+  if (!seen_digit)
+    return;
+  num[k] = 0;
+  if (g_error)
+    clear_all();
+  snprintf(g_entry, sizeof(g_entry), "%s", num);
+  g_typing = 1;
+  g_dirty = 1;
+}
+
+static void menu_cmd(int cmd) {
+  if (cmd == MENU_CMD_COPY)
+    copy_value();
+  else if (cmd == MENU_CMD_PASTE)
+    paste_value();
+}
+
 // Teclado: scancodes del conjunto 1 (el compositor manda solo pulsaciones).
 static void on_scancode(int sc) {
   static const char row_digits[] = {0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'};
@@ -459,6 +513,7 @@ int main(void) {
   if (g_win < 0)
     return 1;
   sys_win_set_icon(g_win, "/system/icons/app-calculadora.bmp");
+  sys_win_set_menu(g_win, MENU_CAP(MENU_CMD_COPY) | MENU_CAP(MENU_CMD_PASTE));
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
 
@@ -486,6 +541,13 @@ int main(void) {
         }
       } else if (ev.type == WINSRV_EV_KEY) {
         on_scancode(ev.x);
+      } else if (ev.type == WINSRV_EV_TTY_INPUT) {
+        if (ev.x == 0x03) // Ctrl+C
+          copy_value();
+        else if (ev.x == 0x16) // Ctrl+V
+          paste_value();
+      } else if (ev.type == WINSRV_EV_MENU) {
+        menu_cmd(ev.x);
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_pressed = -1;
         g_dirty = 1;

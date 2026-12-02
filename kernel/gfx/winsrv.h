@@ -31,6 +31,8 @@
 #define WINSRV_EV_PTR_LEAVE 11
 // Cambio de estado de la ventana hecho por Aurora: x = 1 maximizada, 0 no.
 #define WINSRV_EV_STATE 12
+// Orden de la barra de menús (Archivo/Edición): x = MENU_CMD_* (menubar.h).
+#define WINSRV_EV_MENU 13
 
 #define WINSRV_USER_LIMIT 0x0000800000000000ULL
 
@@ -101,6 +103,9 @@ int winsrv_set_cursor(task_t *owner, int win_id, int shape);
 // Inicia un arrastre (edges=0) o redimension (bits RESIZE_EDGE_*: 1 der, 2 inf,
 // 4 izq, 8 sup) interactivo; solo vale con el boton izquierdo pulsado.
 int winsrv_begin_grab(task_t *owner, int win_id, int edges);
+// Ordenes de menu que entiende la ventana (MENU_CAP_*).
+int winsrv_set_menu(task_t *owner, int win_id, uint32_t caps);
+
 // Pide un tamano exterior w x h (ASYS_WIN_RESIZE); el cliente recibe WINSRV_EV_RESIZE.
 int winsrv_request_resize(task_t *owner, int win_id, int w, int h);
 // Carga un BMP del VFS como nodo permanente (icono del Dock); NULL si falla.

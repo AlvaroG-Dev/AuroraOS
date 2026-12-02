@@ -206,6 +206,17 @@ typedef struct {
 #define WINSRV_EV_OUTPUT 7
 #define WINSRV_EV_TTY_INPUT 8
 #define WINSRV_EV_RESIZE 9
+#define WINSRV_EV_MENU 13 /* x = MENU_CMD_*: orden de la barra de menús */
+
+/* Órdenes de los menús Archivo/Edición (kernel/gfx/menubar.h). La app declara
+ * con sys_win_set_menu() cuáles entiende; el resto salen deshabilitadas. */
+#define MENU_CMD_UNDO 1
+#define MENU_CMD_CUT 2
+#define MENU_CMD_COPY 3
+#define MENU_CMD_PASTE 4
+#define MENU_CMD_SELALL 5
+#define MENU_CMD_SAVE 6
+#define MENU_CAP(cmd) (1u << (cmd))
 
 typedef struct winsrv_event {
   uint32_t type;
@@ -408,6 +419,28 @@ typedef struct {
 #define ASYS_WIN_SET_APP_ID (ASYS_BASE + 0x1C) /* agrupa la ventana en el icono del Dock de esa app */
 #define ASYS_WALLPAPER_SET (ASYS_BASE + 0x75)
 #define ASYS_WALLPAPER_GET (ASYS_BASE + 0x76)
+#define ASYS_WIN_SET_MENU (ASYS_BASE + 0x77)
+#define ASYS_CLIP_SET (ASYS_BASE + 0x78)
+#define ASYS_CLIP_GET (ASYS_BASE + 0x79)
+static inline int sys_win_set_menu(int win_id, unsigned caps) {
+  return (int)syscall(ASYS_WIN_SET_MENU, (uint64_t)win_id, (uint64_t)caps, 0, 0, 0);
+}
+#define ASYS_NOTIFY (ASYS_BASE + 0x7A)
+// Notificación del escritorio. icon: BMP (o NULL = genérico); app: nombre que
+// se muestra (NULL = el del ejecutable). No sale con "No molestar".
+static inline int sys_notify(const char *title, const char *body, const char *icon,
+                             const char *app) {
+  return (int)syscall(ASYS_NOTIFY, (uint64_t)title, (uint64_t)body, (uint64_t)icon,
+                      (uint64_t)app, 0);
+}
+// Portapapeles de texto del escritorio (devuelve la generación nueva).
+static inline int sys_clip_set(const char *s, int len) {
+  return (int)syscall(ASYS_CLIP_SET, (uint64_t)s, (uint64_t)len, 0, 0, 0);
+}
+// Copia hasta `cap` bytes; devuelve el tamaño total del contenido.
+static inline int sys_clip_get(char *buf, int cap) {
+  return (int)syscall(ASYS_CLIP_GET, (uint64_t)buf, (uint64_t)cap, 0, 0, 0);
+}
 static inline int sys_sysinfo(aurora_sysinfo_t *si) {
   return (int)syscall(ASYS_SYSINFO, (uint64_t)si, 0, 0, 0, 0);
 }

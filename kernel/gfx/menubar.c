@@ -22,8 +22,10 @@
 typedef struct {
   const char *label; /* NULL = separador */
   menu_action_t act;
-  int needs_focus; /* deshabilitado si no hay ventana activa */
+  uint32_t need; /* 0 siempre; NEED_FOCUS o bits MENU_CAP_* de la ventana activa */
+  const char *keys; /* atajo que se muestra a la derecha, o NULL */
 } item_t;
+#define NEED_FOCUS 0x80000000u
 
 typedef struct {
   const char *title; /* NULL = orbe */
@@ -32,36 +34,59 @@ typedef struct {
   int dynamic; /* añade la lista de ventanas */
 } menu_t;
 
-static const item_t k_aurora[] = {{"Acerca de AuroraOS", MENU_ACT_ABOUT, 0},
-                                  {"Configuración...", MENU_ACT_LAUNCH_CONFIG, 0},
-                                  {"Modo claro / oscuro", MENU_ACT_THEME, 0},
-                                  {NULL, MENU_ACT_NONE, 0},
-                                  {"Reiniciar", MENU_ACT_RESTART, 0},
-                                  {"Apagar", MENU_ACT_SHUTDOWN, 0}};
+static const item_t k_aurora[] = {{"Acerca de AuroraOS", MENU_ACT_ABOUT, 0, NULL},
+                                  {"Configuración...", MENU_ACT_LAUNCH_CONFIG, 0, NULL},
+                                  {"Modo claro / oscuro", MENU_ACT_THEME, 0, NULL},
+                                  {NULL, MENU_ACT_NONE, 0, NULL},
+                                  {"Reiniciar", MENU_ACT_RESTART, 0, NULL},
+                                  {"Apagar", MENU_ACT_SHUTDOWN, 0, NULL}};
 static const item_t k_apps[] = {
-    {"Todas las aplicaciones", MENU_ACT_LAUNCH_APLICACIONES, 0},
-    {NULL, MENU_ACT_NONE, 0},
-    {"Archivos", MENU_ACT_LAUNCH_ARCHIVOS, 0},
-    {"Terminal", MENU_ACT_LAUNCH_TERMINAL, 0},
-    {"Monitor de rendimiento", MENU_ACT_LAUNCH_TASKMGR, 0},
-    {"Calculadora", MENU_ACT_LAUNCH_CALC, 0},
-    {"Notas", MENU_ACT_LAUNCH_NOTAS, 0},
-    {"Imágenes", MENU_ACT_LAUNCH_IMAGENES, 0},
-    {"Configuración", MENU_ACT_LAUNCH_CONFIG, 0},
-    {NULL, MENU_ACT_NONE, 0},
-    {"Acerca de AuroraOS", MENU_ACT_ABOUT, 0}};
-static const item_t k_app[] = {{"Minimizar", MENU_ACT_MINIMIZE, 1},
-                               {"Cerrar", MENU_ACT_CLOSE, 1}};
-static const item_t k_file[] = {{"Cerrar ventana", MENU_ACT_CLOSE, 1}};
-static const item_t k_window[] = {{"Minimizar", MENU_ACT_MINIMIZE, 1},
-                                  {"Zoom", MENU_ACT_ZOOM, 1}};
-static const item_t k_help[] = {{"Acerca de AuroraOS", MENU_ACT_ABOUT, 0}};
+    {"Todas las aplicaciones", MENU_ACT_LAUNCH_APLICACIONES, 0, NULL},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Archivos", MENU_ACT_LAUNCH_ARCHIVOS, 0, NULL},
+    {"Terminal", MENU_ACT_LAUNCH_TERMINAL, 0, NULL},
+    {"Monitor de rendimiento", MENU_ACT_LAUNCH_TASKMGR, 0, NULL},
+    {"Calculadora", MENU_ACT_LAUNCH_CALC, 0, NULL},
+    {"Notas", MENU_ACT_LAUNCH_NOTAS, 0, NULL},
+    {"Imágenes", MENU_ACT_LAUNCH_IMAGENES, 0, NULL},
+    {"Configuración", MENU_ACT_LAUNCH_CONFIG, 0, NULL},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Acerca de AuroraOS", MENU_ACT_ABOUT, 0, NULL}};
+static const item_t k_app[] = {
+    {"Acerca de AuroraOS", MENU_ACT_ABOUT, 0, NULL},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Ocultar", MENU_ACT_MINIMIZE, NEED_FOCUS, NULL},
+    {"Ocultar las demás", MENU_ACT_HIDE_OTHERS, NEED_FOCUS, NULL},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Salir", MENU_ACT_QUIT, NEED_FOCUS, NULL}};
+static const item_t k_file[] = {
+    {"Nueva ventana", MENU_ACT_NEW_WINDOW, MENU_CAP_NEW, NULL},
+    {"Guardar", MENU_ACT_CMD_BASE + MENU_CMD_SAVE, MENU_CAP_SAVE, "Ctrl S"},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Cerrar ventana", MENU_ACT_CLOSE, NEED_FOCUS, NULL}};
+static const item_t k_edit[] = {
+    {"Deshacer", MENU_ACT_CMD_BASE + MENU_CMD_UNDO, MENU_CAP_UNDO, "Ctrl Z"},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Cortar", MENU_ACT_CMD_BASE + MENU_CMD_CUT, MENU_CAP_CUT, "Ctrl X"},
+    {"Copiar", MENU_ACT_CMD_BASE + MENU_CMD_COPY, MENU_CAP_COPY, "Ctrl C"},
+    {"Pegar", MENU_ACT_CMD_BASE + MENU_CMD_PASTE, MENU_CAP_PASTE, "Ctrl V"},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Seleccionar todo", MENU_ACT_CMD_BASE + MENU_CMD_SELALL, MENU_CAP_SELALL,
+     "Ctrl A"}};
+static const item_t k_window[] = {{"Minimizar", MENU_ACT_MINIMIZE, NEED_FOCUS, NULL},
+                                  {"Zoom", MENU_ACT_ZOOM, NEED_FOCUS, NULL}};
+static const item_t k_help[] = {{"Acerca de AuroraOS", MENU_ACT_ABOUT, 0, NULL}};
 
+#define NITEMS(a) (int)(sizeof(a) / sizeof((a)[0]))
 /* 0 orbe, 1 app (negrita, su título es dinámico), 2.. menús fijos */
 static const menu_t k_menus[] = {
-    {NULL, k_aurora, (int)(sizeof(k_aurora) / sizeof(k_aurora[0])), 0},   {NULL, k_app, 2, 0},
-    {"Ir", k_apps, (int)(sizeof(k_apps) / sizeof(k_apps[0])), 0}, {"Archivo", k_file, 1, 0}, {"Ventana", k_window, 2, 1},
-    {"Ayuda", k_help, 1, 0},
+    {NULL, k_aurora, NITEMS(k_aurora), 0},
+    {NULL, k_app, NITEMS(k_app), 0},
+    {"Ir", k_apps, NITEMS(k_apps), 0},
+    {"Archivo", k_file, NITEMS(k_file), 0},
+    {"Edición", k_edit, NITEMS(k_edit), 0},
+    {"Ventana", k_window, NITEMS(k_window), 1},
+    {"Ayuda", k_help, NITEMS(k_help), 0},
 };
 #define NMENUS ((int)(sizeof(k_menus) / sizeof(k_menus[0])))
 
@@ -1178,6 +1203,18 @@ static int has_focus(void) {
   return M.prov && M.prov->has_focused && M.prov->has_focused();
 }
 
+/* ¿Se puede usar la fila? Los bits MENU_CAP_* los declara la app con foco. */
+static int item_enabled(const item_t *it) {
+  if (!it->need)
+    return 1;
+  if (!has_focus())
+    return 0;
+  if (it->need == NEED_FOCUS)
+    return 1;
+  uint32_t caps = M.prov && M.prov->focused_caps ? M.prov->focused_caps() : 0;
+  return (caps & it->need) != 0;
+}
+
 static int menu_height(int m) {
   int h = MENU_PAD * 2;
   for (int i = 0; i < k_menus[m].n; i++)
@@ -1192,7 +1229,11 @@ static int menu_width(int m) {
   for (int i = 0; i < k_menus[m].n; i++)
     if (k_menus[m].items[i].label)
       w = imax(w, gfx_text_width(k_menus[m].items[i].label,
-                                 FONT_ID_MENUBAR) + 44);
+                                 FONT_ID_MENUBAR) + 44 +
+                      (k_menus[m].items[i].keys
+                           ? gfx_text_width(k_menus[m].items[i].keys,
+                                            FONT_ID_MENUBAR) + 28
+                           : 0));
   if (k_menus[m].dynamic)
     for (int i = 0; i < M.dyn_n; i++)
       w = imax(w, gfx_text_width(M.dyn_title[i], FONT_ID_MENUBAR) + 52);
@@ -1276,6 +1317,8 @@ static void open_menu(int m) {
 }
 
 /* ---------------- API ---------------- */
+int menubar_dnd(void) { return S.dnd; }
+
 void menubar_init(int screen_w, int screen_h) {
   M.sw = screen_w;
   M.sh = screen_h;
@@ -1425,7 +1468,7 @@ static menu_action_t row_action(int m, int row) {
   int fixed = k_menus[m].n;
   if (row < fixed) {
     const item_t *it = &k_menus[m].items[row];
-    if (it->needs_focus && !has_focus())
+    if (!item_enabled(it))
       return MENU_ACT_NONE;
     return it->act;
   }
@@ -1586,7 +1629,7 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
       cy += SEP_H;
       continue;
     }
-    int enabled = !(it->needs_focus && !has_focus());
+    int enabled = item_enabled(it);
     rect_t ir = {mr.x + 6, cy, mr.w - 12, ITEM_H};
     if (row == M.hover && enabled)
       gfx_fill_rounded_rect(dst, stride, clip, ir, 8, AURORA_MENU_HILITE);
@@ -1597,6 +1640,15 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
                     : (row == M.hover ? g_theme->accent_text
                                       : AURORA_TEXT_PRIMARY),
                     FONT_ID_MENUBAR);
+    if (it->keys) { /* atajo alineado a la derecha, en tono secundario */
+      int kw = gfx_text_width(it->keys, FONT_ID_MENUBAR);
+      gfx_draw_string(dst, stride, clip, mr.x + mr.w - 18 - kw,
+                      gfx_text_center_y(FONT_ID_MENUBAR, cy, ITEM_H), it->keys,
+                      !enabled ? AURORA_TEXT_DISABLED
+                      : (row == M.hover ? g_theme->accent_text
+                                        : AURORA_TEXT_SECONDARY),
+                      FONT_ID_MENUBAR);
+    }
     cy += ITEM_H;
   }
 

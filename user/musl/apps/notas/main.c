@@ -47,15 +47,15 @@ extern void _exit(int status) __attribute__((noreturn));
 #define SAVE_DELAY_MS 1500
 
 typedef struct {
-  uint32_t bg, bar, line, text, dim, accent, caret;
+  uint32_t bg, bar, line, text, dim, accent, caret, sel;
 } palette_t;
 
 static const palette_t PAL_DARK = {0xFF1B1A17, 0xFF24221E, 0xFF34312B,
                                    0xFFEDE9E0, 0xFF9A9486, 0xFFFFC82E,
-                                   0xFFFFC82E};
+                                   0xFFFFC82E, 0xFF5A4A1A};
 static const palette_t PAL_LIGHT = {0xFFFFFDF7, 0xFFF6F1E4, 0xFFE4DCC8,
                                     0xFF23211C, 0xFF7A7466, 0xFFC99400,
-                                    0xFFB58500};
+                                    0xFFB58500, 0xFFFBE7A6};
 static const palette_t *P = &PAL_DARK;
 
 static uint32_t g_px[WIN_W * WIN_H];
@@ -69,6 +69,8 @@ static int g_adv, g_line_h;
 static char g_text[TEXT_MAX + 1];
 static int g_len;
 static int g_cur;          // cursor (offset en bytes, siempre al inicio de un carácter)
+static int g_anchor = -1;  // otro extremo de la selección, o -1 si no hay
+static int g_dragging;
 static int g_goal_col = -1; // columna deseada al subir/bajar
 static int g_scroll;        // primera línea visual mostrada
 static char g_path[256];
@@ -288,7 +290,124 @@ static void delete_range(int a, int b) {
   changed();
 }
 
+// ---- Selección, portapapeles y deshacer ----
+static int has_sel(void) { return g_anchor >= 0 && g_anchor != g_cur; }
+static int sel_a(void) { return g_anchor < g_cur ? g_anchor : g_cur; }
+static int sel_b(void) { return g_anchor < g_cur ? g_cur : g_anchor; }
+
+#define UNDO_MAX 32
+static char *g_undo[UNDO_MAX];
+static int g_undo_len[UNDO_MAX], g_undo_cur[UNDO_MAX];
+static int g_undo_n;
+static uint64_t g_undo_ms;
+static int g_undo_kind; // 1 escribir, 2 borrar: rachas del mismo tipo = un paso
+
+// Guarda el estado antes de un cambio. Las rachas de tecleo (o de borrado)
+// seguidas cuentan como un solo paso, como en cualquier editor.
+static void undo_push(int kind) {
+  uint64_t t = now_ms();
+  if (kind && kind == g_undo_kind && t - g_undo_ms < 1200) {
+    g_undo_ms = t;
+    return;
+  }
+  g_undo_kind = kind;
+  g_undo_ms = t;
+  char *copy = malloc(g_len + 1);
+  if (!copy)
+    return;
+  memcpy(copy, g_text, g_len);
+  if (g_undo_n == UNDO_MAX) {
+    free(g_undo[0]);
+    memmove(g_undo, g_undo + 1, sizeof(g_undo[0]) * (UNDO_MAX - 1));
+    memmove(g_undo_len, g_undo_len + 1, sizeof(int) * (UNDO_MAX - 1));
+    memmove(g_undo_cur, g_undo_cur + 1, sizeof(int) * (UNDO_MAX - 1));
+    g_undo_n--;
+  }
+  g_undo[g_undo_n] = copy;
+  g_undo_len[g_undo_n] = g_len;
+  g_undo_cur[g_undo_n] = g_cur;
+  g_undo_n++;
+}
+
+static void undo(void) {
+  if (g_undo_n == 0) {
+    set_status("Nada que deshacer");
+    return;
+  }
+  g_undo_n--;
+  memcpy(g_text, g_undo[g_undo_n], g_undo_len[g_undo_n]);
+  g_len = g_undo_len[g_undo_n];
+  g_text[g_len] = 0;
+  g_cur = g_undo_cur[g_undo_n] > g_len ? g_len : g_undo_cur[g_undo_n];
+  free(g_undo[g_undo_n]);
+  g_anchor = -1;
+  g_undo_kind = 0;
+  changed();
+}
+
+// Borra la selección (si la hay). Devuelve 1 si borró algo.
+static int delete_sel(void) {
+  if (!has_sel()) {
+    g_anchor = -1;
+    return 0;
+  }
+  int a = sel_a(), b = sel_b();
+  g_anchor = -1;
+  delete_range(a, b);
+  return 1;
+}
+
+static void copy_sel(void) {
+  if (has_sel())
+    sys_clip_set(g_text + sel_a(), sel_b() - sel_a());
+}
+
+static void cut_sel(void) {
+  if (!has_sel())
+    return;
+  copy_sel();
+  undo_push(0);
+  delete_sel();
+}
+
+static void paste(void) {
+  int n = sys_clip_get(NULL, 0);
+  if (n <= 0)
+    return;
+  char *buf = malloc(n);
+  if (!buf)
+    return;
+  n = sys_clip_get(buf, n);
+  undo_push(0);
+  delete_sel();
+  // Sin '\r' (texto pegado desde Windows/Wine).
+  int k = 0;
+  for (int i = 0; i < n; i++)
+    if (buf[i] != '\r')
+      buf[k++] = buf[i];
+  insert_bytes(buf, k);
+  free(buf);
+}
+
+static void select_all(void) {
+  g_anchor = 0;
+  g_cur = g_len;
+  g_dirty = 1;
+}
+
+static void menu_cmd(int cmd) {
+  switch (cmd) {
+  case MENU_CMD_UNDO: undo(); break;
+  case MENU_CMD_CUT: cut_sel(); break;
+  case MENU_CMD_COPY: copy_sel(); break;
+  case MENU_CMD_PASTE: paste(); break;
+  case MENU_CMD_SELALL: select_all(); break;
+  case MENU_CMD_SAVE: save(); break;
+  }
+}
+
 static void move_to(int off, int keep_goal) {
+  g_anchor = -1;
   g_cur = off < 0 ? 0 : off > g_len ? g_len : off;
   if (!keep_goal)
     g_goal_col = -1;
@@ -345,8 +464,11 @@ static void on_escape_seq(const char *seq) {
     move_vert(-text_rows());
   else if (!strcmp(seq, "[6~"))
     move_vert(text_rows());
-  else if (!strcmp(seq, "[3~") && g_cur < g_len)
-    delete_range(g_cur, g_cur + ui_utf8_len((unsigned char)g_text[g_cur]));
+  else if (!strcmp(seq, "[3~")) {
+    undo_push(2);
+    if (!delete_sel() && g_cur < g_len)
+      delete_range(g_cur, g_cur + ui_utf8_len((unsigned char)g_text[g_cur]));
+  }
 }
 
 static void on_byte(unsigned char c) {
@@ -381,18 +503,37 @@ static void on_byte(unsigned char c) {
     g_esc[0] = 0x1B;
     g_esc_n = 1;
   } else if (c == '\r' || c == '\n') {
+    undo_push(0);
+    delete_sel();
     insert_bytes("\n", 1);
   } else if (c == '\t') {
+    undo_push(1);
+    delete_sel();
     insert_bytes("    ", 4);
   } else if (c == 0x7F || c == 0x08) {
-    if (g_cur > 0)
+    undo_push(2);
+    if (!delete_sel() && g_cur > 0)
       delete_range(prev_char(g_cur), g_cur);
   } else if (c == 0x13) { // Ctrl+S
     save();
+  } else if (c == 0x1A) { // Ctrl+Z
+    undo();
+  } else if (c == 0x18) { // Ctrl+X
+    cut_sel();
+  } else if (c == 0x03) { // Ctrl+C
+    copy_sel();
+  } else if (c == 0x16) { // Ctrl+V
+    paste();
+  } else if (c == 0x01) { // Ctrl+A
+    select_all();
   } else if (c >= 0x20 && c < 0x7F) {
     char s = (char)c;
+    undo_push(1);
+    delete_sel();
     insert_bytes(&s, 1);
   } else if (c >= 0xC0) {
+    undo_push(1);
+    delete_sel();
     g_u8[0] = (char)c;
     g_u8_n = 1;
     g_u8_want = ui_utf8_len(c);
@@ -401,9 +542,7 @@ static void on_byte(unsigned char c) {
   }
 }
 
-static void click_at(int x, int y) {
-  if (y < BAR_H + MARGIN_Y - 4)
-    return;
+static int off_at(int x, int y) {
   int v = g_scroll + (y - BAR_H - MARGIN_Y) / g_line_h;
   if (v >= g_nvl)
     v = g_nvl - 1;
@@ -415,7 +554,26 @@ static void click_at(int x, int y) {
   int off = col_to_off(g_vl_start[v], g_vl_end[v], col);
   if (off == g_vl_end[v] && !g_vl_hard[v] && off > g_vl_start[v])
     off = prev_char(off);
-  move_to(off, 0);
+  return off;
+}
+
+static void click_at(int x, int y) {
+  if (y < BAR_H + MARGIN_Y - 4)
+    return;
+  move_to(off_at(x, y), 0);
+  g_anchor = g_cur; // arrastrar desde aquí selecciona
+  g_dragging = 1;
+}
+
+static void drag_to(int x, int y) {
+  if (!g_dragging)
+    return;
+  int off = off_at(x, y);
+  if (off != g_cur) {
+    g_cur = off;
+    ensure_visible();
+    g_dirty = 1;
+  }
 }
 
 // ---- Dibujo ----
@@ -462,7 +620,7 @@ static void redraw(void) {
         words++;
       in = !sp;
     }
-    snprintf(info, sizeof(info), "%d palabra%s   Ctrl+S guarda", words, words == 1 ? "" : "s");
+    snprintf(info, sizeof(info), "%d palabra%s", words, words == 1 ? "" : "s");
   }
   text(WIN_W - MARGIN_X - ui_text_width(g_font, info), ty, info, P->dim);
 
@@ -472,9 +630,22 @@ static void redraw(void) {
   for (int r = 0; r < rows && g_scroll + r < g_nvl; r++) {
     int v = g_scroll + r;
     int y = BAR_H + MARGIN_Y + r * g_line_h;
+    if (has_sel()) {
+      int a = sel_a(), b = sel_b();
+      int s0 = a > g_vl_start[v] ? a : g_vl_start[v];
+      int s1 = b < g_vl_end[v] ? b : g_vl_end[v];
+      // Un salto de línea seleccionado se ve como un hueco al final.
+      int nl = g_vl_hard[v] && b > g_vl_end[v] && a <= g_vl_end[v];
+      if (s1 > s0 || nl) {
+        int x0 = MARGIN_X + cp_count(g_vl_start[v], s0) * g_adv;
+        int x1 = MARGIN_X + cp_count(g_vl_start[v], s1 > s0 ? s1 : s0) * g_adv +
+                 (nl ? g_adv / 2 : 0);
+        fill(x0, y, x1 - x0, g_line_h, P->sel);
+      }
+    }
     ui_draw_text_n(g_px, WIN_W, WIN_W, WIN_H, MARGIN_X, y, g_text + g_vl_start[v],
                    g_vl_end[v] - g_vl_start[v], P->text & 0xFFFFFF, g_font);
-    if (v == cv && g_caret_on) {
+    if (v == cv && g_caret_on && !has_sel()) {
       int cx = MARGIN_X + cp_count(g_vl_start[v], g_cur) * g_adv;
       fill(cx - 1, y + 1, 2, g_line_h - 2, P->caret);
     }
@@ -510,6 +681,9 @@ int main(int argc, char **argv) {
   if (g_win < 0)
     return 1;
   sys_win_set_icon(g_win, "/system/icons/app-notas.bmp");
+  sys_win_set_menu(g_win, MENU_CAP(MENU_CMD_UNDO) | MENU_CAP(MENU_CMD_CUT) |
+                              MENU_CAP(MENU_CMD_COPY) | MENU_CAP(MENU_CMD_PASTE) |
+                              MENU_CAP(MENU_CMD_SELALL) | MENU_CAP(MENU_CMD_SAVE));
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
   g_blink_ms = now_ms();
@@ -524,6 +698,8 @@ int main(int argc, char **argv) {
         _exit(0);
       } else if (ev.type == WINSRV_EV_TTY_INPUT) {
         on_byte((unsigned char)ev.x);
+      } else if (ev.type == WINSRV_EV_MENU) {
+        menu_cmd(ev.x);
       } else if (ev.type == WINSRV_EV_MOUSE) {
         int btn = (int)(ev.data & 0xFF);
         int released = (ev.data >> 8) & 1;
@@ -538,6 +714,11 @@ int main(int argc, char **argv) {
           g_dirty = 1;
         } else if (btn == 0 && !released && !motion) {
           click_at(ev.x, ev.y);
+        } else if (btn == 0 && motion) {
+          drag_to(ev.x, ev.y);
+        } else if (btn == 0 && released) {
+          drag_to(ev.x, ev.y);
+          g_dragging = 0;
         }
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_dirty = 1;

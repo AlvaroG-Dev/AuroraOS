@@ -142,6 +142,11 @@ static int win_create_ex(int x, int y, int w, int h, const char *title,
 #define ASYS_WIN_RESIZE (ASYS_BASE + 0x1E)
 #define ASYS_WIN_SET_CURSOR (ASYS_BASE + 0x1F)
 #define ASYS_WIN_SET_ICON (ASYS_BASE + 0x15)
+#define ASYS_WIN_SET_MENU (ASYS_BASE + 0x77)
+#define ASYS_CLIP_SET (ASYS_BASE + 0x78)
+#define ASYS_CLIP_GET (ASYS_BASE + 0x79)
+#define WINSRV_EV_MENU 13 /* x = orden de Edición (MENU_CMD_* del kernel) */
+enum { MCMD_UNDO = 1, MCMD_CUT, MCMD_COPY, MCMD_PASTE, MCMD_SELALL, MCMD_SAVE };
 #define WINSRV_EV_STATE 12 /* x = 1: la ventana quedo maximizada */
 // Bordes para ASYS_WIN_BEGIN_GRAB (RESIZE_EDGE_* del compositor); 0 = mover.
 // Tamano exterior pedido por el cliente (con la barra de titulo de Aurora).
@@ -301,6 +306,10 @@ static int g_keymap_fd = -1;
 static size_t g_keymap_size;
 
 static struct data_source *g_selection;
+struct data_source;
+static void native_clip_pull(struct data_source *s);
+static void selection_send_to_focus(void);
+static void menu_cmd_to_keys(int cmd);
 enum { XSEL_CLIPBOARD, XSEL_PRIMARY, XSEL_NCHAN };
 static void xsel_wayland_changed(int chan); /* puente del portapapeles X11 */
 static void xsel_request(int chan, const char *mime, int fd);
@@ -417,6 +426,7 @@ struct toplevel {
 
 struct data_source {
   int x_origin; /* seleccion de un cliente X11 (puente en el xwm): res == NULL */
+  int native;   /* portapapeles de las apps nativas de Aurora: res == NULL */
   struct wl_resource *res;
   struct wl_array mimes; /* cadenas contiguas separadas por NUL */
 };
@@ -574,10 +584,16 @@ static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
 // ---------------------------------------------------------------------------
 // Portapapeles (wl_data_device_manager)
 // ---------------------------------------------------------------------------
+static void native_clip_write(int fd);
 static void offer_receive(struct wl_client *c, struct wl_resource *r,
                           const char *mime, int32_t fd) {
   (void)c;
   struct data_source *src = wl_resource_get_user_data(r);
+  if (src && src == g_selection && src->native) {
+    (void)mime;
+    native_clip_write(fd); /* cierra fd al terminar */
+    return;
+  }
   if (src && src == g_selection && src->x_origin) {
     xsel_request(XSEL_CLIPBOARD, mime, fd); /* pide el dato al cliente X11; se encarga de cerrar fd */
     return;
@@ -608,6 +624,159 @@ static const struct wl_data_offer_interface offer_impl = {
     .finish = offer_finish,
     .set_actions = offer_set_actions,
 };
+
+// ---------------------------------------------------------------------------
+// Puente con el portapapeles de las apps nativas (ASYS_CLIP_*): lo que copia un
+// cliente Wayland o X11 se lee por un pipe y se guarda en el kernel; lo que
+// copia una app nativa se ofrece a los clientes como fuente "native".
+// ---------------------------------------------------------------------------
+#define NCLIP_MAX (256 * 1024)
+static uint32_t g_nclip_gen; /* última generación vista o escrita por nosotros */
+static struct data_source g_native_src = {.native = 1};
+struct nclip_io {
+  int fd;
+  char *buf;
+  size_t len, off;
+  struct wl_event_source *src;
+};
+
+static void nclip_io_end(struct nclip_io *io) {
+  if (io->src)
+    wl_event_source_remove(io->src);
+  close(io->fd);
+  free(io->buf);
+  free(io);
+}
+
+static int nclip_read_cb(int fd, uint32_t mask, void *data) {
+  struct nclip_io *io = data;
+  for (;;) {
+    if (io->len == NCLIP_MAX)
+      break;
+    ssize_t n = read(fd, io->buf + io->len, NCLIP_MAX - io->len);
+    if (n > 0) {
+      io->len += (size_t)n;
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR) && !(mask & WL_EVENT_HANGUP))
+      return 0;
+    break;
+  }
+  if (io->len > 0) {
+    long g = syscall(ASYS_CLIP_SET, io->buf, (long)io->len);
+    if (g > 0)
+      g_nclip_gen = (uint32_t)g;
+  }
+  nclip_io_end(io);
+  return 0;
+}
+
+static const char *text_mime(struct data_source *s) {
+  static const char *pref[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain",
+                               "STRING", "TEXT"};
+  for (size_t i = 0; i < sizeof(pref) / sizeof(pref[0]); i++) {
+    const char *p = s->mimes.data;
+    size_t left = s->mimes.size;
+    while (left > 0) {
+      size_t n = strnlen(p, left);
+      if (!strcmp(p, pref[i]))
+        return pref[i];
+      p += n + 1;
+      left -= (n + 1 > left) ? left : n + 1;
+    }
+  }
+  return NULL;
+}
+
+// Copia al portapapeles nativo el texto de la fuente `s` (Wayland o X11).
+static void native_clip_pull(struct data_source *s) {
+  if (!s || s->native || g_mock)
+    return;
+  const char *mime = text_mime(s);
+  int pfd[2];
+  if (!mime || pipe2(pfd, O_CLOEXEC) < 0)
+    return;
+  struct nclip_io *io = calloc(1, sizeof(*io));
+  char *buf = io ? malloc(NCLIP_MAX) : NULL;
+  if (!buf) {
+    free(io);
+    close(pfd[0]);
+    close(pfd[1]);
+    return;
+  }
+  io->fd = pfd[0];
+  io->buf = buf;
+  fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
+  if (s->x_origin) {
+    xsel_request(XSEL_CLIPBOARD, mime, pfd[1]); /* cierra pfd[1] */
+  } else {
+    wl_data_source_send_send(s->res, mime, pfd[1]);
+    wl_client_flush(wl_resource_get_client(s->res));
+    close(pfd[1]);
+  }
+  io->src = wl_event_loop_add_fd(g_loop, io->fd, WL_EVENT_READABLE, nclip_read_cb, io);
+  if (!io->src)
+    nclip_io_end(io);
+}
+
+static int nclip_write_cb(int fd, uint32_t mask, void *data) {
+  struct nclip_io *io = data;
+  while (io->off < io->len && !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
+    ssize_t n = write(fd, io->buf + io->off, io->len - io->off);
+    if (n > 0) {
+      io->off += (size_t)n;
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR))
+      return 0;
+    break;
+  }
+  nclip_io_end(io);
+  return 0;
+}
+
+// Vuelca el portapapeles nativo a `fd` sin bloquear el bucle (lo cierra).
+static void native_clip_write(int fd) {
+  long total = syscall(ASYS_CLIP_GET, NULL, 0L, NULL);
+  struct nclip_io *io = total > 0 ? calloc(1, sizeof(*io)) : NULL;
+  if (io)
+    io->buf = malloc((size_t)total);
+  if (!io || !io->buf) {
+    if (io)
+      free(io);
+    close(fd);
+    return;
+  }
+  long got = syscall(ASYS_CLIP_GET, io->buf, total, NULL);
+  io->len = got < total ? (size_t)(got > 0 ? got : 0) : (size_t)total;
+  io->fd = fd;
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  io->src = wl_event_loop_add_fd(g_loop, fd, WL_EVENT_WRITABLE, nclip_write_cb, io);
+  if (!io->src)
+    nclip_io_end(io);
+}
+
+// ¿Copió algo una app nativa? Entonces pasa a ser la selección de Wayland/X11.
+static void native_clip_poll(void) {
+  uint32_t gen = 0;
+  long total = syscall(ASYS_CLIP_GET, NULL, 0L, &gen);
+  if (total < 0 || gen == g_nclip_gen)
+    return;
+  g_nclip_gen = gen;
+  if (!g_native_src.mimes.size) {
+    wl_array_init(&g_native_src.mimes);
+    static const char *ms[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"};
+    for (size_t i = 0; i < 3; i++) {
+      size_t n = strlen(ms[i]) + 1;
+      char *p = wl_array_add(&g_native_src.mimes, n);
+      if (p)
+        memcpy(p, ms[i], n);
+    }
+  }
+  g_selection = total > 0 ? &g_native_src : NULL;
+  selection_send_to_focus();
+  xsel_wayland_changed(XSEL_CLIPBOARD);
+}
 
 // Envia la seleccion actual a los data_device del cliente `client`.
 static void selection_send_to(struct wl_client *client) {
@@ -704,6 +873,7 @@ static void dd_set_selection(struct wl_client *c, struct wl_resource *r,
             (void *)c, (void *)s, g_kbd_focus ? (void *)g_kbd_focus->client : NULL);
   selection_send_to_focus();
   xsel_wayland_changed(XSEL_CLIPBOARD);
+  native_clip_pull(s);
 }
 static const struct wl_data_device_interface dd_impl = {
     .start_drag = dd_start_drag,
@@ -968,6 +1138,10 @@ static void xs_map(struct xsurf *xs, int w, int h) {
   xs->win_id = id;
   if (xs->tl && xs->tl->app_id[0])
     win_set_app_id(id, xs->tl->app_id); /* agrupa la ventana en el Dock */
+  if (xs->tl && !g_mock) /* Edición de la barra: se traduce a Ctrl+tecla */
+    syscall(ASYS_WIN_SET_MENU, (long)id,
+            (long)((1u << MCMD_UNDO) | (1u << MCMD_CUT) | (1u << MCMD_COPY) |
+                   (1u << MCMD_PASTE) | (1u << MCMD_SELALL) | (1u << MCMD_SAVE)));
   if (xs->tl && !g_mock && !has_launcher(xs->tl->app_id)) {
     // Icono propio de la app: el que trae la ventana (_NET_WM_ICON) o el que
     // dice su app_id en los temas instalados; si no hay, el generico de Aurora.
@@ -4100,6 +4274,8 @@ static void xsel_notify_x11(xcb_selection_notify_event_t *ev) {
       fprintf(stderr, "[aurora-wayland] seleccion X11 %s -> Wayland (%d mimes)\n",
               ch == &g_xch[XSEL_PRIMARY] ? "PRIMARY" : "CLIPBOARD", nl);
     ch->to_focus();
+    if (ch == &g_xch[XSEL_CLIPBOARD])
+      native_clip_pull(ch->xsrc); /* también para las apps nativas */
     return;
   }
   if (!ch->xfer.active || ev->target != ch->xfer.target)
@@ -4219,7 +4395,26 @@ static void xsel_selection_request(xcb_selection_request_event_t *e) {
                       .property = e->property ? e->property : e->target, .time = e->time, .fd = -1};
   struct xchan *ch = xch_by_atom(e->selection);
   struct data_source *s = ch ? *ch->sel : NULL;
-  if (!ch || !s || s->x_origin || !s->res) {
+  if (ch && s && s->native && e->target != A_TARGETS) {
+    /* Texto de una app nativa: se entrega de una vez como propiedad. */
+    long total = syscall(ASYS_CLIP_GET, NULL, 0L, NULL);
+    char *buf = total > 0 && total <= (long)XSEL_MAX ? malloc((size_t)total) : NULL;
+    long got = buf ? syscall(ASYS_CLIP_GET, buf, total, NULL) : -1;
+    if (!buf || got <= 0 || (e->target != A_UTF8 && e->target != XCB_ATOM_STRING &&
+                             e->target != A_TEXT_ATOM)) {
+      free(buf);
+      xsel_send_notify(&base, XCB_ATOM_NONE);
+      return;
+    }
+    if (got > total)
+      got = total;
+    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->requestor, base.property,
+                        e->target == A_TEXT_ATOM ? A_UTF8 : e->target, 8, (uint32_t)got, buf);
+    free(buf);
+    xsel_send_notify(&base, base.property);
+    return;
+  }
+  if (!ch || !s || s->x_origin || (!s->res && !s->native)) {
     xsel_send_notify(&base, XCB_ATOM_NONE);
     return;
   }
@@ -4738,6 +4933,11 @@ static void handle_win_event(struct xsurf *xs, const winsrv_event_t *ev) {
   case WINSRV_EV_PTR_LEAVE:
     pointer_leave(xs);
     break;
+  case WINSRV_EV_MENU:
+    if (tl && g_kbd_focus != tl)
+      kbd_focus_set(tl);
+    menu_cmd_to_keys(ev->x);
+    break;
   default:
     break;
   }
@@ -4765,6 +4965,44 @@ static int pump_events(void *data) {
 // ---------------------------------------------------------------------------
 // Teclado: /dev/input/event0 -> wl_keyboard
 // ---------------------------------------------------------------------------
+// Una tecla (código evdev) hacia el cliente con el foco de teclado.
+static void kbd_feed(uint32_t code, int down) {
+  uint32_t before = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE);
+  uint32_t lbefore = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED);
+  xkb_state_update_key(g_xkb_state, code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
+  if (g_debug)
+    fprintf(stderr, "[aurora-wayland] key %u %s focus=%s\n", code,
+            down ? "down" : "up", g_kbd_focus ? g_kbd_focus->title : "-");
+  if (!g_kbd_focus)
+    return;
+  struct wl_client *c = g_kbd_focus->client;
+  uint32_t serial = wl_display_next_serial(g_display);
+  uint32_t t = now_ms();
+  struct seat_res *k;
+  wl_list_for_each(k, &g_keyboards, link)
+    if (wl_resource_get_client(k->res) == c)
+      wl_keyboard_send_key(k->res, serial, t, code,
+                           down ? WL_KEYBOARD_KEY_STATE_PRESSED
+                                : WL_KEYBOARD_KEY_STATE_RELEASED);
+  if (before != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE) ||
+      lbefore != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED))
+    send_modifiers_to(c);
+}
+
+// Edición de la barra de menús de Aurora -> Ctrl+tecla, como si se pulsara.
+static void menu_cmd_to_keys(int cmd) {
+  static const uint32_t keys[] = {[MCMD_UNDO] = 44 /* Z */, [MCMD_CUT] = 45 /* X */,
+                                  [MCMD_COPY] = 46 /* C */, [MCMD_PASTE] = 47 /* V */,
+                                  [MCMD_SELALL] = 30 /* A */, [MCMD_SAVE] = 31 /* S */};
+  if (cmd < MCMD_UNDO || cmd > MCMD_SAVE || !g_kbd_focus)
+    return;
+  kbd_feed(29 /* Ctrl izq. */, 1);
+  kbd_feed(keys[cmd], 1);
+  kbd_feed(keys[cmd], 0);
+  kbd_feed(29, 0);
+  wl_display_flush_clients(g_display);
+}
+
 static int kbd_input(int fd, uint32_t mask, void *data) {
   (void)mask; (void)data;
   struct input_event ev[32];
@@ -4773,28 +5011,7 @@ static int kbd_input(int fd, uint32_t mask, void *data) {
     for (size_t i = 0; i < (size_t)n / sizeof(ev[0]); i++) {
       if (ev[i].type != EV_KEY || ev[i].value == 2)
         continue;
-      int down = ev[i].value == 1;
-      uint32_t code = ev[i].code;
-      uint32_t before = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE);
-      uint32_t lbefore = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED);
-      xkb_state_update_key(g_xkb_state, code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
-      if (g_debug)
-        fprintf(stderr, "[aurora-wayland] key %u %s focus=%s\n", code,
-                down ? "down" : "up", g_kbd_focus ? g_kbd_focus->title : "-");
-      if (!g_kbd_focus)
-        continue;
-      struct wl_client *c = g_kbd_focus->client;
-      uint32_t serial = wl_display_next_serial(g_display);
-      uint32_t t = now_ms();
-      struct seat_res *k;
-      wl_list_for_each(k, &g_keyboards, link)
-        if (wl_resource_get_client(k->res) == c)
-          wl_keyboard_send_key(k->res, serial, t, code,
-                               down ? WL_KEYBOARD_KEY_STATE_PRESSED
-                                    : WL_KEYBOARD_KEY_STATE_RELEASED);
-      if (before != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE) ||
-          lbefore != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED))
-        send_modifiers_to(c);
+      kbd_feed(ev[i].code, ev[i].value == 1);
     }
   }
   wl_display_flush_clients(g_display);
@@ -5163,6 +5380,7 @@ static int launch_poll(void *data) {
   while ((id = syscall(ASYS_DOCK_POLL_LAUNCH)) > 0)
     if (id <= g_nlaunchers)
       launch_app((int)id - 1);
+  native_clip_poll();
   wl_event_source_timer_update(g_launch_timer, 100);
   return 0;
 }

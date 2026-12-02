@@ -45,6 +45,7 @@
 #include "gfx.h"
 #include "gfx_filter.h"
 #include "menubar.h"
+#include "notify.h"
 #include "sysstatus.h"
 #include "taskbar.h"
 #include "theme.h"
@@ -522,8 +523,19 @@ static int prov_focused(int i) {
   return w && (w->flags & WIN_FLAGS_FOCUSED);
 }
 static int prov_has_focused(void) { return focused_window() != NULL; }
+/* ¿Sabemos abrir otra ventana de la app de `w`? (lanzador del Dock) */
+static int can_relaunch(window_t *w) {
+  taskbar_item_t *it = w ? w->taskbar_item : NULL;
+  return it && ((it->launch_path && it->launch_path[0]) || it->launch_id);
+}
+static uint32_t prov_caps(void) {
+  window_t *w = focused_window();
+  if (!w)
+    return 0;
+  return w->menu_caps | (can_relaunch(w) ? MENU_CAP_NEW : 0);
+}
 static const menubar_provider_t k_menu_provider = {
-    prov_count, prov_title, prov_focused, prov_has_focused};
+    prov_count, prov_title, prov_focused, prov_has_focused, prov_caps};
 
 static void reload_wallpaper(void);
 
@@ -759,6 +771,11 @@ static void apply_theme_change(void) {
 
 static void run_menu_action(menu_action_t act) {
   window_t *w = focused_window();
+  if ((int)act >= MENU_ACT_CMD_BASE) {
+    if (w)
+      winsrv_post_event(w, WINSRV_EV_MENU, (int)act - MENU_ACT_CMD_BASE, 0, 0);
+    return;
+  }
   if ((int)act >= MENU_ACT_FOCUS_BASE) {
     window_t *t = win_by_index((int)act - MENU_ACT_FOCUS_BASE);
     if (t)
@@ -766,6 +783,40 @@ static void run_menu_action(menu_action_t act) {
     return;
   }
   switch (act) {
+  case MENU_ACT_HIDE_OTHERS:
+    for (int i = 0;; i++) {
+      window_t *o = win_by_index(i);
+      if (!o)
+        break;
+      if (o != w && !o->minimized)
+        do_minimize_window(o);
+    }
+    if (w)
+      do_focus_window(w);
+    break;
+  case MENU_ACT_QUIT:
+    /* Todas las ventanas de la app (mismo icono del Dock), o solo esta. */
+    if (w) {
+      taskbar_item_t *it = w->taskbar_item;
+      for (int i = 0;; i++) {
+        window_t *o = win_by_index(i);
+        if (!o)
+          break;
+        if (o != w && it && o->taskbar_item == it)
+          request_close(o);
+      }
+      request_close(w);
+    }
+    break;
+  case MENU_ACT_NEW_WINDOW:
+    if (w && can_relaunch(w)) {
+      taskbar_item_t *it = w->taskbar_item;
+      if (it->launch_path && it->launch_path[0])
+        launch_app(it->launch_path);
+      else
+        launch_request(it->launch_id);
+    }
+    break;
   case MENU_ACT_ZOOM:
     if (w)
       do_toggle_maximize(w);
@@ -1702,8 +1753,10 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   dock_set_cursor(cursor_x, cursor_y);
 
   /* ---------- 0. Hover: barra de menús ---------- */
-  if (mouse_moved)
+  if (mouse_moved) {
     menubar_mouse_move(cursor_x, cursor_y);
+    notify_mouse_move(cursor_x, cursor_y);
+  }
 
   /* ---------- 0.5 Hover de los semáforos ---------- */
   for (window_t *w = window_stack; w; w = w->next) {
@@ -1724,7 +1777,9 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   /* ---------- 1. Press izquierdo ---------- */
   if (pressed && !(last_mouse_buttons & 0x01)) {
     menu_action_t act = MENU_ACT_NONE;
-    if (menubar_mouse_press(cursor_x, cursor_y, &act)) {
+    if (notify_mouse_press(cursor_x, cursor_y)) {
+      /* clic en una notificación: se cierra */
+    } else if (menubar_mouse_press(cursor_x, cursor_y, &act)) {
       if (act != MENU_ACT_NONE)
         run_menu_action(act);
     } else {
@@ -2171,9 +2226,10 @@ static void render_rect(rect_t clip) {
    * recién compuesto también en un margen del radio de desenfoque. Solo se
    * compone ese margen extra; el cristal y la UI se pintan y vuelcan solo
    * dentro del clip. */
-  glass_rect_t glass[4];
+  glass_rect_t glass[8];
   int ng = dock_glass_rects(glass, 4);
-  ng += menubar_glass_rects(glass + ng, 4 - ng);
+  ng += menubar_glass_rects(glass + ng, 8 - ng);
+  ng += notify_glass_rects(glass + ng, 8 - ng);
   rect_t e = clip;
   for (int i = 0; i < ng; i++) {
     rect_t s = gfx_glass_source_rect(clip, glass[i].r, glass[i].blur);
@@ -2207,6 +2263,7 @@ static void render_rect(rect_t clip) {
     glass_blur(clip, (rect_t){0, 0, (int)fb_width, MBAR_H}, 0);
     dock_render(backbuffer, fb_width, clip);
     menubar_render(backbuffer, fb_width, clip);
+    notify_render(backbuffer, fb_width, clip);
   }
   if (resize_window)
     draw_resize_outline(backbuffer, fb_width, clip);
@@ -2398,6 +2455,7 @@ void compositor_init(void) {
   winsrv_init();
   dock_init((int)fb_width, (int)fb_height);
   menubar_init((int)fb_width, (int)fb_height);
+  notify_init((int)fb_width, (int)fb_height);
   menubar_set_provider(&k_menu_provider);
   /* Aplicaciones: primer icono del Dock, fijo (no se puede quitar). Abre la
    * app que muestra y lanza todas las apps instaladas; su ventana se agrupa
@@ -2608,6 +2666,7 @@ void compositor_thread(void) {
     int win_anim = compositor_tick_animations(dt);
     int dock_anim = dock_update(dt);
     int menu_anim = menubar_tick(dt);
+    int notif_anim = notify_tick(dt);
 
     rect_t r;
     if (dock_take_damage(&r))
@@ -2618,7 +2677,7 @@ void compositor_thread(void) {
     /* 6. Render */
     int rendered = compositor_render();
 
-    compositor_animating = (win_anim || dock_anim || menu_anim) ? 1 : 0;
+    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim) ? 1 : 0;
 
     /* Ritmo de frames (~62 fps). Sin esto, con un ratón a 1000 Hz cada
      * evento provoca un volcado a VRAM y, si el frame tarda, el compositor

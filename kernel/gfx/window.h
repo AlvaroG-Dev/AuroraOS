@@ -84,6 +84,7 @@ typedef struct window {
   int content_dirty; // 1 = solo cambió el contenido (camino barato)
 
   uint32_t flags;
+  uint32_t menu_caps; /* MENU_CAP_* que declara la app (ASYS_WIN_SET_MENU) */
   uint8_t cursor; /* cursor_shape_t sobre el area de cliente (por defecto flecha) */
   int z_order;
 
