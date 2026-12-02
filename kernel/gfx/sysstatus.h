@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SYS_WIFI_MAX_NETS 12
+#define SYS_WIFI_MAX_NETS 32
 
 enum {
   SYS_WIFI_NONE = 0, /* no hay tarjeta Wi-Fi */

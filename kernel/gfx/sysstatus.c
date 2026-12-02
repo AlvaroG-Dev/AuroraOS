@@ -2,6 +2,7 @@
 #include "sysstatus.h"
 #include "notify.h"
 #include "../acpi_aml.h"
+#include "../cmdline.h"
 #include "../kthread.h"
 #include "../net/netif.h"
 #include "../spinlock.h"
@@ -163,11 +164,7 @@ void sysstatus_wifi_publish(const char *snap, size_t len) {
         if (field == 3)
           secure = !s_eq(q, "open", 4);
       }
-      while (q < eol && *q != ' ')
-        q++;
-      if (q < eol)
-        q++;
-      char ssid[33];
+      char ssid[33]; /* q ya apunta al SSID (puede llevar espacios) */
       copy_field(ssid, sizeof(ssid), q, eol);
       if (!ssid[0])
         goto next; /* red oculta */
@@ -183,8 +180,20 @@ void sysstatus_wifi_publish(const char *snap, size_t len) {
       if (k < n.nnets) {
         if (sig > n.nets[k].signal)
           n.nets[k].signal = sig;
-      } else if (n.nnets < SYS_WIFI_MAX_NETS) {
-        sys_wifi_net_t *w = &n.nets[n.nnets++];
+      } else {
+        sys_wifi_net_t *w;
+        if (n.nnets < SYS_WIFI_MAX_NETS) {
+          w = &n.nets[n.nnets++];
+        } else {
+          /* lista llena: sustituir la más débil si esta es mejor */
+          int weak = 0;
+          for (int m = 1; m < n.nnets; m++)
+            if (n.nets[m].signal < n.nets[weak].signal)
+              weak = m;
+          if (sig <= n.nets[weak].signal)
+            goto next;
+          w = &n.nets[weak];
+        }
         for (int j = 0; j < 33; j++)
           w->ssid[j] = ssid[j];
         w->signal = sig;
@@ -318,6 +327,14 @@ static int sysstatus_thread(void *arg) {
       n.bat_present = read_battery(&pct, &ch);
       n.bat_percent = pct;
       n.bat_charging = ch;
+      char fb[8]; /* aur.fakebat=NN: batería simulada (pruebas de la barra en QEMU) */
+      if (!n.bat_present && cmdline_get("aur.fakebat", fb, sizeof(fb)) > 0) {
+        int v = 0;
+        for (const char *q = fb; *q >= '0' && *q <= '9'; q++)
+          v = v * 10 + (*q - '0');
+        n.bat_present = 1;
+        n.bat_percent = v > 100 ? 100 : v;
+      }
     }
     n.audio_present = 0; /* aún no hay driver de sonido */
     commit(&n);
