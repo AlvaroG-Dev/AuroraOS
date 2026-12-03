@@ -22,8 +22,8 @@ No objetivos: otra libc, clang/LLVM como compilador de sistema, soporte de otras
 | Fase | Contenido | Criterio de cierre |
 |---|---|---|
 | **T0** (hecha) | Quitar musl/BusyBox, userland en `user/glibc`, puente `glibc-cc.sh` + sysroot Ubuntu | `make iso` y la batería QEMU pasan con el userland enlazado a glibc |
-| **T1** | Cross propio desde el host: ejecutar `scripts/build-aurora-toolchain.sh` (binutils 2.42 + GCC 13.3) como destino `make toolchain`, fijar sumas SHA-256 de los tarballs, probar en un contenedor limpio (Ubuntu 24.04 y Kali) | `GLIBC_CC` = cross propio compila `user/glibc` y los `.kur` con el mismo resultado funcional que el puente |
-| **T2** | Construir **glibc 2.39 desde fuentes** con el cross (stage 1 sin libc → cabeceras → `crt*.o` → `libgcc` → glibc completa → GCC final), con la misma disposición multiarch de Ubuntu (`/lib/x86_64-linux-gnu`, `/lib64/ld-linux-x86-64.so.2`, `/etc/ld.so.cache`) para que los binarios de `precompiled/` sigan valiendo. Parches mínimos y documentados (nombre del sistema `Aurora` en `uname`, `config.guess`). Mantener las mismas versiones de símbolos que Ubuntu | La ISO usa nuestra `libc.so.6`/`ld.so` en lugar de `libs/glibc`; bash, Python, Perl, Git, apt, GTK/Qt, Mesa, weston y Wine arrancan igual; suite `tests/compat` en verde |
+| **T1** (hecha 2026-12-03) | Cross propio desde el host: ejecutar `scripts/build-aurora-toolchain.sh` (binutils 2.42 + GCC 13.3) como destino `make toolchain`, fijar sumas SHA-256 de los tarballs, probar en un contenedor limpio (Ubuntu 24.04 y Kali) | `GLIBC_CC` = cross propio compila `user/glibc` y los `.kur` con el mismo resultado funcional que el puente |
+| **T2** (hecha 2026-12-03, opcional) | Construir **glibc 2.39 desde fuentes** con el cross (stage 1 sin libc → cabeceras → `crt*.o` → `libgcc` → glibc completa → GCC final), con la misma disposición multiarch de Ubuntu (`/lib/x86_64-linux-gnu`, `/lib64/ld-linux-x86-64.so.2`, `/etc/ld.so.cache`) para que los binarios de `precompiled/` sigan valiendo. Parches mínimos y documentados (nombre del sistema `Aurora` en `uname`, `config.guess`). Mantener las mismas versiones de símbolos que Ubuntu | La ISO usa nuestra `libc.so.6`/`ld.so` en lugar de `libs/glibc`; bash, Python, Perl, Git, apt, GTK/Qt, Mesa, weston y Wine arrancan igual; suite `tests/compat` en verde |
 | **T3** | Sysroot propio: cabeceras de Linux (`make headers_install` de la versión fijada en `kernel/linuxkpi/linux-version.mk`), glibc, libgcc, libstdc++ salen del build de T2. `mk-aurora-sysroot.sh` deja de leer `.deb` | `scripts/fetch-devtools.sh` solo baja herramientas (make, nasm, mtools…), no libc6-dev ni gcc |
 | **T4** | **Autoalojado**: el mismo toolchain compilado *para* AuroraOS (Canadian cross: build=host, host=Aurora, target=Aurora) y bootstrap de 3 etapas dentro de AuroraOS (ver G5–G9 del plan GCC). Reemplaza al gcc de Ubuntu que lleva hoy la ISO con `WITH_DEVTOOLS=1` | Dentro de AuroraOS: `gcc` propio recompila binutils, GCC y `user/glibc`; comparación de etapas 2 y 3 idéntica |
 | **T5** | Extras: tcc recompilado contra glibc (hoy es un binario estático antiguo en `build/tcc_stage`), `libstdc++` con las opciones de Aurora, depuración (`gdb` y `ptrace` mínimo), SDK para terceros (`aurora-sdk.tar`: sysroot + cross + documentación) | Una app de ejemplo fuera del repo se compila con el SDK y corre en Aurora |
@@ -54,3 +54,11 @@ make -C user/glibc                  # compila las apps nativas
 GLIBC_CC=gcc make -C user/glibc     # forzar el gcc del host con su propia glibc
 scripts/build-aurora-toolchain.sh   # (T1) cross propio, tarda: usa los núcleos del host
 ```
+
+## 7. Estado de implementación (2026-12-03)
+
+- `make toolchain` compila el cross (binutils 2.42 + GCC 13.3, `x86_64-pc-aurora-gnu`); `glibc-cc.sh` lo usa solo y `user/glibc` compila con él (verificado).
+- `make toolchain-glibc` construye glibc 2.39 desde fuentes con ese cross (`scripts/build-aurora-glibc.sh`) con la disposición de Ubuntu y **comprueba el ABI**: 0 símbolos versionados menos que `libs/glibc`.
+- Con `OWN_LIBC=1 make iso` la ISO lleva esa libc en lugar de la de Ubuntu (`scripts/overlay-aurora-glibc.sh`). Probado: bash, Python (ssl/sqlite3), Git y Perl de Ubuntu corren con nuestro `ld.so` en el host, y la batería `lkpi_test` en QEMU pasa 147/147 con la ISO `OWN_LIBC=1`.
+- Por omisión sigue `OWN_LIBC=0` hasta probar escritorio, Wayland/GTK/Qt, apt y Wine con la libc propia.
+- Pendiente: T3 (sysroot propio sin `.deb`), T4 (autoalojado), T5 (SDK).

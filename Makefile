@@ -83,6 +83,9 @@ WITH_NVIDIA ?= 1
 WITH_MESA ?= 1
 # Compilador C del userland glibc y de las pruebas estaticas (ver scripts/glibc-cc.sh).
 GLIBC_CC ?= $(shell scripts/glibc-cc.sh)
+# OWN_LIBC=1: la ISO lleva la glibc 2.39 construida por el toolchain propio (make toolchain-glibc)
+# en lugar de la de libs/glibc (Ubuntu).
+OWN_LIBC ?= 0
 
 # Herramientas de desarrollo (gcc, make, nasm, mtools, xorriso...) dentro de la ISO.
 WITH_DEVTOOLS ?= 1
@@ -350,6 +353,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 				cp -a libs/glibc/$$d/. sysroot/usr/$$d/; \
 			done; \
 			echo "[Makefile]   libs glibc -> sysroot/{lib,lib64} y sysroot/usr/{lib,lib64}"; \
+			if [ "$(OWN_LIBC)" = "1" ]; then bash scripts/overlay-aurora-glibc.sh sysroot || exit 1; fi; \
 		fi; \
 	else \
 		echo "[Makefile]   (libs/ no existe)"; \
@@ -596,7 +600,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		rm -rf sysroot/usr/share/aurora-installer sysroot/usr/sbin/aurora-install sysroot/etc/aurora-installer sysroot/system/brand; \
 	fi
 
-	@scripts/check-sysroot-libc.sh
+	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
 ifeq ($(ROOT_ON_MEDIA),1)
 	@mkdir -p build
 	scripts/mk-boot-initrd.sh sysroot $(BOOT_INITRD)

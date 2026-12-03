@@ -20,12 +20,18 @@ mkdir -p "$W/src" "$W/build"; cd "$W/src"
 cd "$W/build"
 if [ ! -f Makefile ]; then
     # Cabeceras de Linux: las del sysroot (linux-libc-dev de Ubuntu noble).
+    # linux-libc-dev de Ubuntu deja asm/ en el directorio multiarch: se junta todo.
+    H="$W/linux-headers"; mkdir -p "$H"
+    cp -a "$SYS/usr/include/linux" "$SYS/usr/include/asm-generic" "$H/"
+    cp -a "$SYS/usr/include/x86_64-linux-gnu/asm" "$H/"
     CC="$CC" "$W/src/glibc-$V/configure" --prefix=/usr --host=x86_64-linux-gnu --build=x86_64-linux-gnu \
         --libdir=/usr/lib/x86_64-linux-gnu --libexecdir=/usr/lib/x86_64-linux-gnu \
-        --with-headers="$SYS/usr/include" --enable-kernel=4.4 --enable-multi-arch \
+        --with-headers="$H" --enable-kernel=4.4 --enable-multi-arch \
         --enable-stack-protector=strong --enable-cet --enable-bind-now --disable-werror \
-        --disable-crypt --disable-systemtap --disable-nscd --without-selinux --without-gd \
+        --disable-crypt --disable-systemtap --without-selinux --without-gd \
         --with-pkgversion="AuroraOS"
+    # Disposicion de Ubuntu: libc.so.6 en /lib/x86_64-linux-gnu, ld.so en /lib64.
+    printf 'slibdir=/lib/x86_64-linux-gnu\nrtlddir=/lib64\n' > configparms
 fi
 make $JOBS
 rm -rf "$DEST"; make install DESTDIR="$DEST" install_root="$DEST"
