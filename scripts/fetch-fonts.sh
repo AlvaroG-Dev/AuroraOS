@@ -1,7 +1,7 @@
 #!/bin/bash
 # Fuentes, fontconfig y locale C.UTF-8 para las apps Wayland (foot, GTK...).
 # /etc es un tmpfs en Aurora, asi que el fonts.conf vive en /usr/share/fontconfig
-# y se usa con FONTCONFIG_FILE (ver user/musl/apps/init).
+# y se usa con FONTCONFIG_FILE (ver user/glibc/apps/init).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEBS="$ROOT/build/wayland_stage/debs"

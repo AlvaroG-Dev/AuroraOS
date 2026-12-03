@@ -1,7 +1,7 @@
 # user/Makefile — Userland nativo (Aurora ABI).
 #
 # Solo compila las apps que siguen en user/apps/. Las que se han movido
-# a user/musl/apps/ se detectan por ausencia de apps/<name>/main.c y se
+# a user/glibc/apps/ se detectan por ausencia de apps/<name>/main.c y se
 # saltan automáticamente.
 
 AS = nasm

@@ -1,0 +1,3 @@
+slibdir=/lib/x86_64-linux-gnu
+rtlddir=/lib64
+complocaledir=/usr/lib/locale

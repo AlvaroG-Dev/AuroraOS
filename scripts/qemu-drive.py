@@ -40,7 +40,7 @@ os.makedirs('build', exist_ok=True)
 cf = 'build/drive-aurora.conf'
 if not os.path.exists(cf) or open(cf).read() != conf:
     open(cf, 'w').write(conf)
-r = subprocess.run(['true'] if a.no_build else ['make', 'iso', 'MUSL_CC=/usr/bin/musl-gcc', 'KUR_CC=gcc', 'AURORA_CONF=' + cf],
+r = subprocess.run(['true'] if a.no_build else ['make', 'iso', 'KUR_CC=gcc', 'AURORA_CONF=' + cf],
                    stdout=open('/tmp/drive-build.log', 'w'), stderr=subprocess.STDOUT)
 if os.path.exists(bt):
     os.remove(bt)

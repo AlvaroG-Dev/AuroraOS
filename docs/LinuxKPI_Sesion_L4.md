@@ -7,7 +7,7 @@ Estado: **L4 terminada**. **L5 (DRM/KMS sobre la capa) no empezada**: espera con
 Resumen:
 1. **Aurora** (§2): `vfs_ops` con operaciones por fd (`read_fd`/`write_fd`/`llseek`/`setfl`/`mmap_dev`), `F_SETOWN`/`O_ASYNC`, VMA de dispositivo (`VMA_DEV`) con `fault`/`open`/`close`, región `vmap` del kernel, `dmabuf` sobre páginas ajenas, identidad de tareas y señales para la capa. Una corrección de paso: `mprotect` perdía `PTE_SPECIAL` (§3.1).
 2. **Capa** (§2): K8 (`task_struct` validado por tid, `current->mm`, `signal_pending` real, `struct file`/`file_operations` sobre el VFS, `cdev`/`misc`/`/dev`, `poll`/`epoll`/`fasync`, `mmap` con `vm_area_struct`), K1-DMA definitivo (bounce, WC, `sg_table`, `dma_pool`, `vmap`, `dma_buf` ↔ PRIME) y K6 básico (firmware real, I²C con `i2c-algo-bit`, `seq_file`, debugfs, backlight).
-3. **Hito** (§4): `/dev/lkpi_test` (un `miscdevice` de Linux en `.kur`) ejercitado desde el espacio de usuario por `user/musl/apps/lkpi_test`: 101 comprobaciones, todas en verde.
+3. **Hito** (§4): `/dev/lkpi_test` (un `miscdevice` de Linux en `.kur`) ejercitado desde el espacio de usuario por `user/glibc/apps/lkpi_test`: 101 comprobaciones, todas en verde.
 4. Rama `claude/beautiful-newton-1neyw4`, **sin PR ni merge a `main`** (a petición del autor).
 
 ---
@@ -26,7 +26,7 @@ Preguntas de diseño en una sola ronda, con recomendación en cada una; el autor
 | `vmap` | Región virtual propia del kernel de Aurora. |
 | Firmware | `kernel/linuxkpi/firmware.list` → initrd, con `Link:` de `WHENCE` y SHA-256. |
 | debugfs | Árbol en memoria montado en `/sys/kernel/debug`. |
-| Hito | `lkpi_test_k6` (suite) + `lkpi_test_dev.kur` cargado por `user/musl/apps/lkpi_test`. |
+| Hito | `lkpi_test_k6` (suite) + `lkpi_test_dev.kur` cargado por `user/glibc/apps/lkpi_test`. |
 
 Cambios de diseño durante la sesión (también en §11):
 - **`SIGIO` por pid, no por fd**: la primera versión guardaba el `file_descriptor_t` en el `struct file` para `kill_fasync`; un fd puede liberarse mientras el nodo sigue vivo (un `get_file` del driver). Ahora `F_SETOWN` avisa al fichero (`setfl`) y la capa guarda el pid; Aurora envía con `vfs_send_sigio(owner, sig)`.
@@ -95,7 +95,7 @@ Cambios de diseño durante la sesión (también en §11):
   - backlight por `/sys` (brillo, máximo, `actual_brightness`, `bl_power`, tipo), debugfs (crear, buscar, borrar, recrear), `current` y un kthread (sin `mm` ni señales).
 
 ### Hito: `/dev/lkpi_test` desde el espacio de usuario
-`tests/linuxkpi/lkpi_test_dev` (`lkpi_test_dev.kur`, un `miscdevice` escrito como un driver de Linux) y `user/musl/apps/lkpi_test` (binario en `user/musl/lkpi_test`). El programa espera a que acabe la suite del kernel (también carga y descarga la capa), carga `linuxkpi.kur` y el driver con `finit_module` y prueba:
+`tests/linuxkpi/lkpi_test_dev` (`lkpi_test_dev.kur`, un `miscdevice` escrito como un driver de Linux) y `user/glibc/apps/lkpi_test` (binario en `user/glibc/lkpi_test`). El programa espera a que acabe la suite del kernel (también carga y descarga la capa), carga `linuxkpi.kur` y el driver con `finit_module` y prueba:
 - `current` visto por el driver (pid, tgid, comm, `mm`, uid); `/dev/lkpi_test` es carácter, major 10;
 - `read`/`write`/`pread`/`pwrite`/`lseek` (SEEK_END, fuera de rango → `EINVAL`, EOF), ioctl desconocido → `ENOTTY`, `write` en `O_RDONLY` → `EBADF`;
 - `mmap` de la memoria coherente (`dma_mmap_coherent`, dos mapeos ven lo mismo, tamaño excesivo rechazado);
@@ -164,17 +164,17 @@ Sin pánicos ni avisos nuevos en los logs. La prueba K6 no omite nada con linux-
 | `a0f18775` | Capa: K6 básico (firmware, i2c con algo-bit, debugfs, backlight) |
 | `10d5486c` | Capa: números de señal y `poll` filtrado |
 | `42791d7b` | Prueba K6 en la suite del kernel |
-| `5fd8644f` | Hito: `/dev/lkpi_test` y `user/musl/apps/lkpi_test` |
+| `5fd8644f` | Hito: `/dev/lkpi_test` y `user/glibc/apps/lkpi_test` |
 | `166f697e` | `lkpi_test` espera a la suite por `/proc/modules` (no por `/dev/kmsg`) |
 | (este commit) | Este registro, Plan (§1, §5, §10, §11, estado) y D5 |
 
 ## 9. Notas para la siguiente sesión (entorno)
 
-- Lo de `docs/LinuxKPI_Sesion_L3.md` §11 sigue valiendo (`musl-tools`, `make iso`, un QEMU cada vez, `pgrep -f`). En un contenedor nuevo hacen falta además `rsync` (para `python-stdlib` de `make iso`) y `musl-tools` (a veces exige `apt-get update` antes).
+- Lo de `docs/LinuxKPI_Sesion_L3.md` §11 sigue valiendo (`make iso`, un QEMU cada vez, `pgrep -f`). En un contenedor nuevo hacen falta además `rsync` (para `python-stdlib` de `make iso`).
 - **linux-firmware**: `scripts/fetch-linux-drivers.sh --firmware --no-nvidia` (≈ 641 MiB de descarga, 2 GiB extraído en `build/linuxkpi_src/`). Sin él, la prueba del fichero real se omite.
 - **El hito** se lanza con `scripts/qemu-drive.py -t 1200 -m 6G --boot-test /usr/bin/lkpi_test --done "LKPI-TEST:"`: espera a que acabe la suite del kernel (que también carga y descarga la capa; la ve en `/proc/modules`), así que en la misma ejecución salen las dos (≈ 95 s).
 - La suite del kernel tarda ahora ≈ 50 s de reloj en este entorno (antes ≈ 6 min).
-- **Entorno automático** (añadido al cerrar la sesión): `scripts/claude-env-setup.sh` instala los paquetes del host (incluidos `rsync` y `musl-tools`, que ahora también pide `scripts/setup-env.sh`), prepara la pila Wayland y descarga Linux 6.18.59 y linux-firmware 20261019. Sirve como «Setup script» del entorno de Claude Code (si el repositorio aún no está clonado, solo instala paquetes) o a mano dentro del repositorio; variables `AURORA_NO_FIRMWARE=1`, `AURORA_NO_LINUX=1`, `AURORA_NO_WAYLAND=1`.
+- **Entorno automático** (añadido al cerrar la sesión): `scripts/claude-env-setup.sh` instala los paquetes del host (incluido `rsync`; `musl-tools` ya no se usa), prepara la pila Wayland y descarga Linux 6.18.59 y linux-firmware 20261019. Sirve como «Setup script» del entorno de Claude Code (si el repositorio aún no está clonado, solo instala paquetes) o a mano dentro del repositorio; variables `AURORA_NO_FIRMWARE=1`, `AURORA_NO_LINUX=1`, `AURORA_NO_WAYLAND=1`.
 - **Siguiente sesión**: el prompt de L5 está en `docs/Prompt_L5.md`.
 - **Merge con `main`** (al cerrar la sesión, a petición del autor): primero `main` en la rama (dos commits de documentación: alcance de la capa y portátil Haswell; sin conflictos) y después la rama en `main` por avance rápido.
 

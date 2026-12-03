@@ -3,7 +3,7 @@
 
 
 .PHONY: all bootloader bootloader-efi bootloader-bios \
-        kernel user user-native user-musl image iso installer-iso iso_root \
+        kernel user user-native user-glibc image iso installer-iso iso_root \
         normal run run-debug run-smp run-smp-debug \
         run-smp-kvm run-smp-kvm-debug run-smp-kvm-ahci run-smp-kvm-ahci-debug \
         run-kvm-ahci run-smp-kvm-ahci-3disk run-smp-kvm-ahci-tap run-smp-kvm-xhci run-smp-kvm-xhci-debug \
@@ -13,7 +13,7 @@
         python-stdlib env clean sysroot drivers nvidia assets-check
 
 # ---------------------------------------------------------------------------
-# Preparacion del entorno (paquetes del host, toolchain musl, pila Wayland,
+# Preparacion del entorno (paquetes del host, sysroot glibc, pila Wayland,
 # iconos, discos de prueba...). scripts/setup-env.sh solo actua si falta algo,
 # asi que en un build normal cuesta una comprobacion rapida.
 #   make env              preparar a mano
@@ -26,7 +26,7 @@ env:
 # ---------------------------------------------------------------------------
 # SELFHOST=1: modo minimo para compilar AuroraOS DENTRO de AuroraOS
 # (Plan_GCC_Autocompilacion.md, punto 3). Sin preparacion de entorno del host
-# (apt, musl, Wayland...), sin NVIDIA/Mesa; se usan los binarios ya
+# (apt, Wayland...), sin NVIDIA/Mesa; se usan los binarios ya
 # versionados/precompilados. Herramientas: scripts/fetch-devtools.sh.
 # ---------------------------------------------------------------------------
 # Dentro de AuroraOS (uname -s = Aurora) el modo SELFHOST es el de por defecto.
@@ -81,6 +81,12 @@ normal: iso
 #   LinuxKPI (i915, drm, ttm, virtio-gpu...) va siempre; WITH_LKPI=0 en setup-env lo omite.
 WITH_NVIDIA ?= 1
 WITH_MESA ?= 1
+# Compilador C del userland glibc y de las pruebas estaticas (ver scripts/glibc-cc.sh).
+GLIBC_CC ?= $(shell scripts/glibc-cc.sh)
+# OWN_LIBC=1: la ISO lleva la glibc 2.39 construida por el toolchain propio (make toolchain-glibc)
+# en lugar de la de libs/glibc (Ubuntu).
+OWN_LIBC ?= 1
+
 # Herramientas de desarrollo (gcc, make, nasm, mtools, xorriso...) dentro de la ISO.
 WITH_DEVTOOLS ?= 1
 # APT/dpkg de Ubuntu 24.04 (misma glibc) para instalar paquetes con red: aurora-pkg.
@@ -158,22 +164,27 @@ FORCE:
 tests/test_disk.img tests/extra_disk.img: | env
 
 # ---------------------------------------------------------------------------
-# Userland: nativo (user/) + musl (user/musl/).
+# Userland: nativo (user/, ABI Aurora) + apps y herramientas estaticas contra
+# glibc (user/glibc/). El compilador lo elige scripts/glibc-cc.sh (GLIBC_CC=...).
+# Los binarios ya no se versionan: tambien se compilan dentro de AuroraOS (SELFHOST)
+# con su gcc nativo.
 # ---------------------------------------------------------------------------
-user: user-native user-musl
+user: user-native user-glibc
+
+# Toolchain propio (docs/Plan_Toolchain_glibc.md): cross x86_64-pc-aurora-gnu y glibc 2.39
+# construida con el. glibc-cc.sh usa el cross en cuanto existe.
+.PHONY: toolchain toolchain-glibc
+toolchain:
+	bash scripts/build-aurora-toolchain.sh
+toolchain-glibc: toolchain
+	bash scripts/build-aurora-glibc.sh
 
 user-native: | env
 	$(MAKE) -C user all
 
-user-musl: | env
-	@if [ "$(SELFHOST)" = "1" ]; then \
-		echo "[Makefile] SELFHOST: user/musl no se recompila (binarios versionados)"; \
-	elif [ -f user/musl/Makefile ]; then \
-		echo "[Makefile] Build musl userland..."; \
-		$(MAKE) -C user/musl all; \
-	else \
-		echo "[Makefile] user/musl/Makefile no existe, saltando"; \
-	fi
+user-glibc: | env
+	@echo "[Makefile] Build userland glibc ($$(scripts/glibc-cc.sh --info 2>&1 | tail -1))..."
+	@$(MAKE) -C user/glibc all
 
 # ---------------------------------------------------------------------------
 # ELF malformado para probar p_offset + p_filesz fuera del archivo.
@@ -311,31 +322,14 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	fi
 
 # ---------------------------------------------------------------------------
-# tcc + musl + ncurses + terminfo.
+# tcc + terminfo. tcc enlaza contra las cabeceras y libc.a de glibc que trae
+# WITH_DEVTOOLS (mas abajo); aqui solo va el propio tcc y sus cabeceras internas.
 # ---------------------------------------------------------------------------
-	@echo "[Makefile] Copiando build/tcc_stage/ (tcc + musl + ncurses)..."
+	@echo "[Makefile] Copiando build/tcc_stage/ (tcc + terminfo)..."
 	@if [ -d build/tcc_stage ]; then \
 		[ -f build/tcc_stage/usr/bin/tcc ] && cp -f build/tcc_stage/usr/bin/tcc sysroot/usr/bin/ || true; \
-		[ -f build/tcc_stage/usr/lib/libtcc.so ] && cp -f build/tcc_stage/usr/lib/libtcc.so sysroot/usr/lib/ || true; \
 		[ -d build/tcc_stage/usr/lib/tcc ] && cp -r build/tcc_stage/usr/lib/tcc/. sysroot/usr/lib/tcc/ || true; \
-		[ -d build/tcc_stage/usr/include ] && cp -r build/tcc_stage/usr/include/. sysroot/usr/include/ || true; \
 		[ -d build/tcc_stage/usr/share/terminfo ] && cp -r build/tcc_stage/usr/share/terminfo sysroot/usr/share/ || true; \
-		for lib in libncursesw.a libtinfow.a libformw.a libmenuw.a libpanelw.a; do \
-			[ -f build/tcc_stage/usr/lib/$$lib ] && cp -f build/tcc_stage/usr/lib/$$lib sysroot/usr/lib/ || true; \
-		done; \
-	fi
-	@echo "[Makefile] Copiando libc.a + ld-musl para tcc..."
-	@if [ -f build/tcc_stage/usr/lib/libc.a ]; then \
-		cp -f build/tcc_stage/usr/lib/libc.a sysroot/usr/lib/; \
-		cp -f build/tcc_stage/usr/lib/libc.a sysroot/lib/; \
-		for stub in libm.a libpthread.a libdl.a librt.a libcrypt.a \
-		            libresolv.a libutil.a libxnet.a libssp_nonshared.a; do \
-			[ -f build/tcc_stage/usr/lib/$$stub ] && cp -f build/tcc_stage/usr/lib/$$stub sysroot/usr/lib/ || true; \
-		done; \
-	fi
-	@if [ -f build/tcc_stage/lib/ld-musl-x86_64.so.1 ]; then \
-		cp -f build/tcc_stage/lib/ld-musl-x86_64.so.1 sysroot/lib/; \
-		[ -f build/tcc_stage/lib/libc.so ] && cp -f build/tcc_stage/lib/libc.so sysroot/lib/ || true; \
 	fi
 
 # ---------------------------------------------------------------------------
@@ -359,6 +353,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 				cp -a libs/glibc/$$d/. sysroot/usr/$$d/; \
 			done; \
 			echo "[Makefile]   libs glibc -> sysroot/{lib,lib64} y sysroot/usr/{lib,lib64}"; \
+			if [ "$(OWN_LIBC)" = "1" ]; then bash scripts/overlay-aurora-glibc.sh sysroot || exit 1; fi; \
 		fi; \
 	else \
 		echo "[Makefile]   (libs/ no existe)"; \
@@ -499,7 +494,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # binutils, make, nasm, mtools, dosfstools, xorriso, fdisk/gdisk, xxd, gawk,
 # bison, flex, m4, bc, patch + gconv. Salen de scripts/fetch-devtools.sh (.deb de
 # Ubuntu 24.04, misma glibc que la ISO). WITH_DEVTOOLS=0 las omite (ISO ~260 MB
-# mas pequena). Las cabeceras/libc.a de glibc sustituyen a las de musl del tcc.
+# mas pequena). Las cabeceras y libc.a de glibc son las que usan gcc y tcc.
 # ---------------------------------------------------------------------------
 	@if [ "$(WITH_DEVTOOLS)" = "1" ]; then \
 		if [ ! -x build/devtools/root/usr/bin/x86_64-linux-gnu-gcc-13 ]; then \
@@ -527,13 +522,13 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # ---------------------------------------------------------------------------
 # Codigo fuente de AuroraOS dentro de la ISO (para compilar desde AuroraOS):
 # /usr/src/auroraos.tar.gz (ficheros versionados en git, sin toolchain cruzado
-# del host, sin build/, sin busybox/ncurses). Se extrae con `aurora-src [dir]`
+# del host, sin build/). Se extrae con `aurora-src [dir]`
 # (por defecto /root/AuroraOS). WITH_SOURCE=0 lo omite.
 # ---------------------------------------------------------------------------
 	@if [ "$(WITH_SOURCE)" = "1" ] && git rev-parse --git-dir >/dev/null 2>&1; then \
 		echo "[Makefile] Empaquetando codigo fuente en /usr/src/auroraos.tar.gz..."; \
 		mkdir -p sysroot/usr/src sysroot/usr/bin; \
-		git ls-files -z | grep -zvE '^(build/capturas/|build/[a-z_]*shot\.png|sysroot/|toolchain/|third_party/(busybox|ncurses)|kernel/initrd\.tar|.*\.iso$$)' \
+		git ls-files -z | grep -zvE '^(build/capturas/|build/[a-z_]*shot\.png|sysroot/|toolchain/|kernel/initrd\.tar|.*\.iso$$)' \
 		  | tar --null -T - --transform 's,^,AuroraOS/,S' -czf sysroot/usr/src/auroraos.tar.gz; \
 		install -m 755 scripts/aurora-src sysroot/usr/bin/aurora-src; \
 		ls -lh sysroot/usr/src/auroraos.tar.gz; \
@@ -561,7 +556,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 755 installer/apt/aurora-pkg sysroot/usr/bin/aurora-pkg; \
 	fi
 
-# aurora-run (user/musl/apps/aurora-run): el lanzador que decide si un programa
+# aurora-run (user/glibc/apps/aurora-run): el lanzador que decide si un programa
 # es de Aurora, Linux o Windows. Sus reglas por programa: /etc/aurora/run.conf.
 	@mkdir -p sysroot/etc/aurora
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
@@ -605,7 +600,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		rm -rf sysroot/usr/share/aurora-installer sysroot/usr/sbin/aurora-install sysroot/etc/aurora-installer sysroot/system/brand; \
 	fi
 
-	@scripts/check-sysroot-libc.sh
+	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
 ifeq ($(ROOT_ON_MEDIA),1)
 	@mkdir -p build
 	scripts/mk-boot-initrd.sh sysroot $(BOOT_INITRD)
@@ -1561,7 +1556,7 @@ clean:
 	$(MAKE) -C bootloader/bios clean
 	$(MAKE) -C kernel clean
 	$(MAKE) -C user clean
-	@if [ -f user/musl/Makefile ]; then $(MAKE) -C user/musl clean; fi
+	@if [ -f user/glibc/Makefile ]; then $(MAKE) -C user/glibc clean; fi
 	rm -rf sysroot kernel/initrd.tar esp
 	rm -rf build/efi.img build/iso_root build/mbr_part.bin
 	rm -f aurora.iso

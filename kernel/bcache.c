@@ -12,6 +12,7 @@
 #define BC_DEFAULT_LIMIT (16u * 1024u * 1024u)
 #define BC_MAX_BS 4096u
 #define BC_RA_MAX 64u // bloques por lectura anticipada
+#define BC_HEAP_CAP (512ULL << 20)
 
 struct bc_buf {
   block_device_t *bdev;
@@ -170,6 +171,17 @@ static void bc_shrink_locked(size_t extra) {
   }
 }
 
+// Sin memoria en el heap del kernel: libera un cuarto de lo que tiene la caché
+// y baja la cota para que no vuelva a crecer hasta el mismo punto.
+static void bc_heap_pressure_locked(void) {
+  size_t target = g_bytes - g_bytes / 4;
+  if (g_limit > target && target >= (16u << 20))
+    g_limit = target;
+  else if (g_limit > (16u << 20))
+    g_limit = 16u << 20;
+  bc_shrink_locked(0);
+}
+
 static int bc_args_ok(block_device_t *bdev, uint32_t bs) {
   if (!g_bc_inited || !bdev || bdev->sector_size == 0)
     return 0;
@@ -207,10 +219,18 @@ static bc_buf_t *bc_get_impl(block_device_t *bdev, uint64_t blk, uint32_t bs,
   b = kzalloc(sizeof(*b));
   uint8_t *data = b ? kzalloc(bs) : NULL;
   if (!b || !data) {
+    // Heap agotado: la caché cede un cuarto (y baja su cota) y se reintenta.
     kfree(b);
     kfree(data);
-    mutex_unlock(&g_bc_lock);
-    return NULL;
+    bc_heap_pressure_locked();
+    b = kzalloc(sizeof(*b));
+    data = b ? kzalloc(bs) : NULL;
+    if (!b || !data) {
+      kfree(b);
+      kfree(data);
+      mutex_unlock(&g_bc_lock);
+      return NULL;
+    }
   }
   b->bdev = bdev;
   b->blk = blk;
@@ -301,6 +321,10 @@ int bc_readahead(block_device_t *bdev, uint64_t blk, uint32_t count,
   }
   bc_shrink_locked((size_t)n * bs);
   uint8_t *tmp = kmalloc((size_t)n * bs);
+  if (!tmp) {
+    bc_heap_pressure_locked();
+    tmp = kmalloc((size_t)n * bs);
+  }
   if (!tmp) {
     mutex_unlock(&g_bc_lock);
     return 0;
@@ -574,13 +598,15 @@ void bc_set_limit(size_t bytes) {
 
 // Cota de la caché según la RAM: un cuarto, entre 16 y 512 MiB. Así los
 // binarios grandes (cc1, ld, ...) se quedan en memoria entre ejecuciones.
+// Los búfers de 4 KiB salen del asignador de páginas (heap.c), así que la cota
+// ya no choca con el límite del heap clásico; si la RAM se agota, la caché cede.
 void bc_autosize(void) {
   uint64_t ram = pmm_total_usable_pages() * 4096ULL;
   uint64_t lim = ram / 4;
   if (lim < (16ULL << 20))
     lim = 16ULL << 20;
-  if (lim > (512ULL << 20))
-    lim = 512ULL << 20;
+  if (lim > BC_HEAP_CAP)
+    lim = BC_HEAP_CAP;
   bc_set_limit((size_t)lim);
   LOG_INFO("[BCACHE] cota de la caché de bloques: %lu MiB (RAM %lu MiB)",
            (unsigned long)(lim >> 20), (unsigned long)(ram >> 20));

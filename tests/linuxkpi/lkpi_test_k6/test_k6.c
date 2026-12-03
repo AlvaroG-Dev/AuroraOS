@@ -14,7 +14,7 @@
  *    drenador abierto), con SMBus emulado y un NAK de direccion;
  *  - backlight por /sys; debugfs (entradas y borrado); identidad de current.
  * Lo que necesita un proceso (fds, mmap, poll, senales) esta en
- * lkpi_test_dev + user/musl/apps/lkpi_test.
+ * lkpi_test_dev + user/glibc/apps/lkpi_test.
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
