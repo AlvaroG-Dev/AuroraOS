@@ -20,6 +20,11 @@
  * completa y siempre arriba que esconde el Dock y la barra de menus y se
  * queda con todo el teclado y el raton hasta que se cierra. */
 #define WIN_FLAGS_LOCK (1 << 8)
+/* Panel superpuesto (lanzador Aplicaciones): sin marco, cubre la zona bajo la
+ * barra de menus, desenfoca lo que hay debajo (los pixeles ARGB de la app se
+ * mezclan encima), aparece y desaparece con un fundido y no es una ventana
+ * normal (sin sombra ni genie). El Dock y la barra siguen visibles. */
+#define WIN_FLAGS_OVERLAY (1 << 9)
 
 #define ALIGN_LEFT (1 << 0)
 #define ALIGN_RIGHT (1 << 1)
@@ -73,6 +78,7 @@ static inline int win_hit_is_resize(win_hit_t h) {
 }
 
 typedef struct window {
+  uint32_t bar_ref; /* color de fondo de la app con el que se pintó la barra de título */
   int x;
   int y;
   int width;

@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 enum { UI_ACC_NONE = 0, UI_ACC_ACUTE, UI_ACC_GRAVE, UI_ACC_CIRC, UI_ACC_DIAER,
-       UI_ACC_TILDE, UI_ACC_FLIP };
+       UI_ACC_TILDE, UI_ACC_FLIP, UI_ACC_RAISE };
 
 // Siguiente codepoint de *ps (avanza el puntero). Secuencias rotas: U+FFFD.
 static inline uint32_t ui_utf8_next(const char **ps) {
@@ -71,11 +71,12 @@ static inline const glyph_aa_t *ui_resolve_glyph(const font_aa_t *f, uint32_t cp
       {0xCF, 'I', UI_ACC_DIAER}, {0xD6, 'O', UI_ACC_DIAER}, {0xDC, 'U', UI_ACC_DIAER},
       {0xF1, 'n', UI_ACC_TILDE}, {0xD1, 'N', UI_ACC_TILDE}, {0xBF, '?', UI_ACC_FLIP},
       {0xA1, '!', UI_ACC_FLIP},  {0xE7, 'c', UI_ACC_NONE},  {0xC7, 'C', UI_ACC_NONE},
-      {0xBA, 'o', UI_ACC_NONE},  {0xAA, 'a', UI_ACC_NONE},  {0x20AC, 'E', UI_ACC_NONE},
+      {0xD7, 'x', UI_ACC_NONE}, {0xB0, 'o', UI_ACC_NONE}, {0xBA, 'o', UI_ACC_NONE},  {0xAA, 'a', UI_ACC_NONE},  {0x20AC, 'E', UI_ACC_NONE},
+      {0xAB, '"', UI_ACC_NONE}, {0xBB, '"', UI_ACC_NONE},
       {0x2018, '\'', UI_ACC_NONE}, {0x2019, '\'', UI_ACC_NONE},
       {0x201C, '"', UI_ACC_NONE},  {0x201D, '"', UI_ACC_NONE},
       {0x2013, '-', UI_ACC_NONE},  {0x2014, '-', UI_ACC_NONE},
-      {0x00B7, '.', UI_ACC_NONE},  {0x2022, '*', UI_ACC_NONE},
+      {0x00B7, '.', UI_ACC_RAISE},  {0x2022, '*', UI_ACC_NONE},
   };
   *acc = UI_ACC_NONE;
   if (cp < 128)
@@ -88,15 +89,49 @@ static inline const glyph_aa_t *ui_resolve_glyph(const font_aa_t *f, uint32_t cp
   return &f->glyphs[(unsigned char)'?'];
 }
 
+// "src over dst" con alfa recto. Con destino opaco (lo habitual) es la mezcla de
+// siempre; con destino translúcido (paneles superpuestos con WIN_FLAGS_OVERLAY)
+// conserva la transparencia en vez de sellar el píxel como opaco.
+static inline uint32_t ui_over(uint32_t d, uint32_t rgb, uint32_t a) {
+  uint32_t da = d >> 24;
+  if (a >= 255)
+    return 0xFF000000u | (rgb & 0xFFFFFF);
+  if (da == 255) {
+    uint32_t r = (((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * (255 - a)) / 255;
+    uint32_t g = (((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * (255 - a)) / 255;
+    uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * (255 - a)) / 255;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+  }
+  uint32_t wd = da * (255 - a) / 255, oa = a + wd;
+  if (!oa)
+    return 0;
+  uint32_t r = (((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * wd) / oa;
+  uint32_t g = (((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * wd) / oa;
+  uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * wd) / oa;
+  return (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+// Fila donde empieza el fuste de una 'i' (tras el punto y el hueco).
+static inline int ui_stem_row(const glyph_aa_t *g) {
+  int r = 0;
+  for (int pass = 0; pass < 2; pass++)
+    while (r < g->height) {
+      int m = 0;
+      for (int x = 0; x < g->width; x++)
+        if (g->bitmap[r * g->width + x] > m)
+          m = g->bitmap[r * g->width + x];
+      if (pass == 0 ? m < 100 : m >= 100)
+        break;
+      r++;
+    }
+  return r < g->height ? r : 0;
+}
+
 static inline void ui_blend_px(uint32_t *buf, int stride, int bw, int bh, int x,
                                int y, uint32_t rgb, uint32_t a) {
   if (x < 0 || y < 0 || x >= bw || y >= bh || !a)
     return;
-  uint32_t d = buf[y * stride + x];
-  uint32_t r = (((rgb >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * (255 - a)) / 255;
-  uint32_t g = (((rgb >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * (255 - a)) / 255;
-  uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * (255 - a)) / 255;
-  buf[y * stride + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+  buf[y * stride + x] = ui_over(buf[y * stride + x], rgb, a);
 }
 
 static inline int ui_text_width(const font_aa_t *f, const char *s) {
@@ -118,15 +153,19 @@ static inline int ui_draw_text_n(uint32_t *buf, int stride, int bw, int bh, int 
     if (g->bitmap && g->width && g->height) {
       int flip = acc == UI_ACC_FLIP;
       int dx = x + g->bearing_x;
-      int dy = y + (f->height - g->bearing_y) + (flip ? 2 : 0);
-      for (int j = 0; j < g->height; j++) {
+      int dy = y + (f->height - g->bearing_y) + (flip ? 2 : 0) - (acc == UI_ACC_RAISE ? 4 : 0);
+      // í ì î ï: el acento sustituye al punto de la i (rows 0-1 del glifo) y se
+      // apoya sobre la altura de las minúsculas, no sobre la del punto.
+      int dotless = acc != UI_ACC_NONE && acc != UI_ACC_RAISE && !flip && g == &f->glyphs[(unsigned char)'i'];
+      int stem = dotless ? ui_stem_row(g) : 0;
+      for (int j = stem; j < g->height; j++) {
         int sr = flip ? g->height - 1 - j : j;
-        for (int i = 0; i < g->width; i++)
+        for (int i = 0; i < g->width; i++) // ¿ ¡ = '?' '!' girados 180 grados
           ui_blend_px(buf, stride, bw, bh, dx + i, dy + j, rgb,
-                      g->bitmap[sr * g->width + i]);
+                      g->bitmap[sr * g->width + (flip ? g->width - 1 - i : i)]);
       }
-      if (acc != UI_ACC_NONE && !flip) {
-        int cx = dx + g->width / 2, t = dy;
+      if (acc != UI_ACC_NONE && acc != UI_ACC_RAISE && !flip) {
+        int cx = dx + g->width / 2 - (dotless ? 1 : 0), t = dotless ? dy + stem : dy;
         uint32_t a = 230;
 #define UIP(px, py) ui_blend_px(buf, stride, bw, bh, cx + (px), t + (py), rgb, a)
         switch (acc) {

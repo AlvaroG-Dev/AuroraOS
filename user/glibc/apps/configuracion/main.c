@@ -44,6 +44,8 @@
 #include <stdio.h>
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -61,11 +63,11 @@ typedef struct {
   uint32_t bg, side, line, card, text, dim, accent, sel, sel_text, ok, warn;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF16181C, 0xFF1D2026, 0xFF2B3039, 0xFF1F232A,
-                                   0xFFE7EAEE, 0xFF8D95A1, 0xFF8A94A6, 0xFF323846,
+static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B, 0xFF2A2A2D,
+                                   0xFFFFFFFF, 0xFFA3A3A8, 0xFF8A94A6, 0xFF3A3A3E,
                                    0xFFFFFFFF, 0xFF3FCF8E, 0xFFFFB020};
-static const palette_t PAL_LIGHT = {0xFFFFFFFF, 0xFFF2F3F5, 0xFFE0E3E8, 0xFFF6F7F9,
-                                    0xFF1B1F26, 0xFF667085, 0xFF59606B, 0xFFDDE1E7,
+static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF, 0xFFFFFFFF,
+                                    0xFF14211B, 0xFF5F6E66, 0xFF59606B, 0xFFDCE6E0,
                                     0xFF1B1F26, 0xFF1F9D63, 0xFFC77700};
 static const palette_t *P = &PAL_DARK;
 
@@ -874,10 +876,12 @@ static void choose_wall(int i) {
   if (i < 0 || i >= g_nwall)
     return;
   int rc = sys_wallpaper_set(g_wall[i].path);
-  if (rc != 0)
-    snprintf(g_msg, sizeof(g_msg), "No se pudo poner ese fondo (%d)", rc);
-  else
-    g_msg[0] = 0;
+  if (rc != 0) {
+    char m[160];
+    snprintf(m, sizeof(m), "El sistema no aceptó la imagen elegida (código %d). Prueba con otro fondo.", rc);
+    aui_error("No se pudo cambiar el fondo", m);
+  }
+  g_msg[0] = 0;
   sys_wallpaper_get(g_wall_cur, sizeof(g_wall_cur));
   g_dirty = 1;
 }
@@ -896,7 +900,7 @@ static void save_hostname(void) {
   while (n > 0 && g_edit[n - 1] == '-')
     g_edit[--n] = 0;
   if (n == 0 || g_edit[0] == '-') {
-    snprintf(g_msg, sizeof(g_msg), "Nombre no válido: letras, cifras y guiones");
+    aui_warning("Nombre del equipo no válido", "Usa solo letras, cifras y guiones, y no empieces por un guion.");
     return;
   }
   long rc = syscall(SYS_SETHOSTNAME_N, (uint64_t)g_edit, (uint64_t)n, 0, 0, 0);
@@ -913,11 +917,15 @@ static void save_hostname(void) {
   if (rc == 0 && saved)
     snprintf(g_msg, sizeof(g_msg), "Nombre del equipo cambiado");
   else if (rc == 0)
-    snprintf(g_msg, sizeof(g_msg), "Cambiado; no se pudo guardar en /data");
+    aui_warning("Nombre cambiado, pero no guardado", "El cambio vale hasta que apagues el equipo: no se pudo escribir en /data.");
   else if (saved)
     snprintf(g_msg, sizeof(g_msg), "Guardado; se aplicará al reiniciar");
-  else
-    snprintf(g_msg, sizeof(g_msg), "No se pudo cambiar el nombre (%ld)", rc);
+  else {
+    char m[120];
+    snprintf(m, sizeof(m), "El sistema rechazó el nombre (código %ld).", rc);
+    aui_error("No se pudo cambiar el nombre del equipo", m);
+  }
+  g_dirty = 1;
   load_hostname();
   g_editing = 0;
 }
@@ -961,7 +969,7 @@ static void stroke_round(int x, int y, int w, int h, int r, int t, uint32_t c, u
 }
 
 static int text(int x, int y, const char *s, uint32_t col) {
-  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_font);
+  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
 }
 
 static void text_fit(int x, int y, const char *s, int maxw, uint32_t col) {
@@ -1270,9 +1278,16 @@ static void glyph(int kind, int x, int y, int s, uint32_t bg) {
   }
 }
 
+// Icono de la sección o del dispositivo: PNG simbólico del initrd, monocromo.
 static void tile(int kind, int x, int y, int s, uint32_t col) {
-  fill_round(x, y, s, s, s / 4, col);
-  glyph(kind, x, y, s, col);
+  static const char *const n[S_COUNT + 2] = {
+      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-video-display",
+      "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
+      "sim-computer", "sim-drive-harddisk", "sim-help-about", "sim-network-wired", "sim-network-workgroup"};
+  (void)col;
+  int is = s * 5 / 8;
+  aui_canvas_t cv = {g_px, WIN_W, WIN_H};
+  aic_draw(&cv, n[kind], x + (s - is) / 2, y + (s - is) / 2, is, kind == g_sec && s <= 26 ? P->sel_text : P->dim);
 }
 
 static void ip_str(char *o, size_t n, uint32_t ip) {
@@ -1890,8 +1905,8 @@ static void redraw(void) {
       text(22, y - 26 + (i == 0 ? 2 : 0), grp[i == 0 ? 0 : i == S_RED ? 1 : 2], P->dim);
     if (on)
       fill_round(10, y - 2, SIDE_W - 20, 32, 8, P->sel);
-    tile(i, 18, y + 1, 26, k_sec_col[i]);
-    text(54, y - 2 + (32 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
+    tile(i, 14, y + 1, 26, k_sec_col[i]);
+    text(50, y - 2 + (32 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
   }
   switch (g_sec) {
   case S_APARIENCIA: draw_apariencia(); break;
@@ -1977,7 +1992,7 @@ static int on_hit(int id, int arg) {
     return 1;
   case H_WF_PWGO:
     if (strlen(g_pw) < 8)
-      snprintf(g_msg, sizeof(g_msg), "La clave WPA2 tiene al menos 8 caracteres");
+      aui_info("La clave es demasiado corta", "Las redes Wi-Fi con WPA2 piden una clave de al menos 8 caracteres.");
     else
       wifi_connect_to(g_wf_sel, g_pw, 0);
     return 1;
@@ -2023,7 +2038,7 @@ static void on_click(int x, int y) {
         int light = i == 0;
         if (light != (int)(g_theme_seen & 1)) {
           if (sys_theme_set(light) != 0)
-            snprintf(g_msg, sizeof(g_msg), "No se pudo cambiar el modo");
+            aui_error("No se pudo cambiar el modo", "El sistema no aplicó el modo claro/oscuro. Inténtalo de nuevo.");
         }
       }
     }

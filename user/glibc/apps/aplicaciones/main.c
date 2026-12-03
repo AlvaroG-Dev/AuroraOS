@@ -50,30 +50,36 @@
 #include <stdio.h>
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
 
-#define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
-#define TOP_H 60
-#define FOOT_H 30
-#define CELL_W 132
-#define CELL_H 122
+#define MENUBAR_H 28 // = AURORA_MENUBAR_H (kernel/gfx/theme.h): el panel empieza debajo
+#define WIN_FLAGS_OVERLAY (1u << 9) // kernel/gfx/window.h
+#define TOP_H 112   // zona del campo de búsqueda
+#define FOOT_H 128  // descripción + hueco del Dock (se dibuja encima del panel)
+#define CELL_W 148
+#define CELL_H 128
+#define MAX_COLS 8
 #define ICON 64
 #define MAX_APPS 128
 #define APP_ID "aurora.aplicaciones"
 #define WAYLAND_SOCK "/run/user/0/wayland-0"
 
+// Panel superpuesto: `bg` es un velo translúcido (el compositor desenfoca lo que
+// hay debajo); el resto son colores sobre ese velo.
 typedef struct {
   uint32_t bg, top, line, text, dim, field, sel, sel_text, accent, accent_text;
+  uint32_t tile; // baldosa bajo los iconos que no llenan su cuadro
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF15161A, 0xFF1C1D22, 0xFF2B2D34, 0xFFE9EAEE,
-                                   0xFF8D929C, 0xFF24262C, 0xFF2E2531, 0xFFFFFFFF,
-                                   0xFF2FB5AE, 0xFFFFFFFF};
-static const palette_t PAL_LIGHT = {0xFFF6F6F8, 0xFFFFFFFF, 0xFFE2E3E8, 0xFF1A1B20,
-                                    0xFF667085, 0xFFEEEFF2, 0xFFF6DDEE, 0xFF3A0F2C,
-                                    0xFF1F7A78, 0xFFFFFFFF};
+static const palette_t PAL_DARK = {0x78101216, 0x00000000, 0x2EFFFFFF, 0xFFF3F4F6,
+                                   0xFFB3B8C2, 0x2EFFFFFF, 0x30FFFFFF, 0xFFFFFFFF,
+                                   0xFF2FB5AE, 0xFFFFFFFF, 0xFF2C2F35};
+static const palette_t PAL_LIGHT = {0x94EEF0F3, 0x00000000, 0x2E000000, 0xFF16181B,
+                                    0xFF4B5361, 0x66FFFFFF, 0x2E000000, 0xFF16181B,
+                                    0xFF1F7A78, 0xFFFFFFFF, 0xFFFFFFFF};
 static const palette_t *P = &PAL_DARK;
 
 typedef struct {
@@ -126,6 +132,18 @@ static void flash(const char *m) {
 }
 
 // ---- Ficheros ----
+static int g_modal;          // 1 mientras hay un diálogo abierto (no cerrar al perder el foco)
+static uint64_t g_t0;        // arranque del panel
+static uint64_t g_esc_ms;    // instante del último Esc
+static void close_panel(void);
+
+// Error al abrir una app: diálogo estándar de Aurora.
+static void fail(const char *heading, const char *body) {
+  g_modal = 1;
+  aui_error(heading, body);
+  g_modal = 0;
+}
+
 static int file_exists(const char *p) {
   stat_t st;
   return syscall(SYS_FSTATAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)p, (uint64_t)&st, 0, 0) == 0;
@@ -819,9 +837,11 @@ static void launch(const app_t *a) {
     return;
   char path[256];
   if (!path_lookup(argv[0], path, sizeof(path))) {
+    char h[96];
+    snprintf(h, sizeof(h), "No se pudo abrir %s", a->name);
     char m[160];
-    snprintf(m, sizeof(m), "No se encuentra %s", argv[0]);
-    flash(m);
+    snprintf(m, sizeof(m), "No se encuentra el programa «%s». Puede que la app se haya desinstalado.", argv[0]);
+    fail(h, m);
     return;
   }
   int pid;
@@ -844,7 +864,9 @@ static void launch(const app_t *a) {
     pid = spawn_args("/usr/bin/terminal", targv, tc);
   } else {
     if (!file_exists(WAYLAND_SOCK)) {
-      flash("Las apps de Linux necesitan el escritorio Wayland (aurora-wayland)");
+      char h[96];
+      snprintf(h, sizeof(h), "No se pudo abrir %s", a->name);
+      fail(h, "Las apps de Linux necesitan el escritorio Wayland (aurora-wayland), que aún no está en marcha.");
       return;
     }
     // Entorno como el que pone aurora-wayland al lanzar desde el Dock.
@@ -902,14 +924,14 @@ static void launch(const app_t *a) {
       pid = spawn_args_env(prog, rargv, rc, env);
     }
   }
-  char m[160];
   if (pid < 0) {
-    snprintf(m, sizeof(m), "No se pudo abrir %s", a->name);
-  } else {
-    g_children++;
-    snprintf(m, sizeof(m), "Abriendo %s...", a->name);
+    char h[96];
+    snprintf(h, sizeof(h), "No se pudo abrir %s", a->name);
+    fail(h, "El sistema no pudo iniciar el programa. Comprueba que hay memoria libre e inténtalo de nuevo.");
+    return;
   }
-  flash(m);
+  g_children++;
+  close_panel(); // como Launchpad: al abrir una app, el panel se va
 }
 
 static void reap(void) {
@@ -989,8 +1011,12 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
   if (y + h > g_clip_y1) h = g_clip_y1 - y;
   for (int j = 0; j < h; j++) {
     uint32_t *r = &g_px[(y + j) * g_cw + x];
-    for (int i = 0; i < w; i++)
-      r[i] = c;
+    if ((c >> 24) == 255)
+      for (int i = 0; i < w; i++)
+        r[i] = c;
+    else
+      for (int i = 0; i < w; i++)
+        r[i] = ui_over(r[i], c, c >> 24);
   }
 }
 
@@ -1056,10 +1082,7 @@ static void blit_icon(const uint32_t *ic, int x, int y, int top, int bottom) {
         *d = c;
         continue;
       }
-      uint32_t r = (((c >> 16) & 0xFF) * a + ((*d >> 16) & 0xFF) * (255 - a)) / 255;
-      uint32_t g = (((c >> 8) & 0xFF) * a + ((*d >> 8) & 0xFF) * (255 - a)) / 255;
-      uint32_t b = ((c & 0xFF) * a + (*d & 0xFF) * (255 - a)) / 255;
-      *d = 0xFF000000u | (r << 16) | (g << 8) | b;
+      *d = ui_over(*d, c, a);
     }
   }
 }
@@ -1092,10 +1115,7 @@ static void tile_ring(int x, int y, int top, int bottom) {
         continue;
       uint32_t a = ca * (uint32_t)r / 255;
       uint32_t *d = &g_px[Y * g_cw + X];
-      uint32_t R = (((col >> 16) & 0xFF) * a + ((*d >> 16) & 0xFF) * (255 - a)) / 255;
-      uint32_t G = (((col >> 8) & 0xFF) * a + ((*d >> 8) & 0xFF) * (255 - a)) / 255;
-      uint32_t B = ((col & 0xFF) * a + (*d & 0xFF) * (255 - a)) / 255;
-      *d = 0xFF000000u | (R << 16) | (G << 8) | B;
+      *d = ui_over(*d, col, a);
     }
   }
 }
@@ -1151,7 +1171,8 @@ static void tile_initials(const app_t *a, int x, int y, int top, int bottom) {
 
 // Geometría de la rejilla (en coordenadas de contenido, antes del scroll).
 static int cols(void) {
-  int c = (g_cw - 32) / CELL_W;
+  int c = (g_cw - 96) / CELL_W;
+  if (c > MAX_COLS) c = MAX_COLS;
   return c < 1 ? 1 : c;
 }
 static int grid_x0(void) { return (g_cw - cols() * CELL_W) / 2; }
@@ -1206,7 +1227,8 @@ static void ensure_visible(int k) {
 
 static void redraw(void) {
   int fh = g_font->height;
-  fill(0, 0, g_cw, g_ch, P->bg);
+  for (int i = 0; i < g_cw * g_ch; i++)
+    g_px[i] = P->bg;
   int top = view_top(), bottom = g_ch - FOOT_H;
 
   // Rejilla.
@@ -1237,7 +1259,7 @@ static void redraw(void) {
         fill_round(x + 6, sy + 4, CELL_W - 12, CELL_H - 8, 12, pr ? P->line : P->sel);
       int ix = x + (CELL_W - ICON) / 2, iy = sy + 14;
       if (a->pix && a->backing)
-        fill_round(ix, iy, ICON, ICON, 14, a->backing == 2 ? 0xFFE9EAEE : P->field);
+        fill_round(ix, iy, ICON, ICON, 14, a->backing == 2 ? 0xFFE9EAEE : P->tile);
       g_clip_y0 = 0;
       g_clip_y1 = 1 << 30;
       if (a->pix) {
@@ -1258,23 +1280,20 @@ static void redraw(void) {
     text((g_cw - tw) / 2, top + view_h() / 2 - fh / 2, m, P->dim);
   }
 
-  // Barra superior (por encima de la rejilla desplazada).
-  fill(0, 0, g_cw, TOP_H, P->top);
-  fill(0, TOP_H - 1, g_cw, 1, P->line);
-  text(20, (TOP_H - fh) / 2, "Aplicaciones", P->text);
-  int sw = g_cw / 3 < 200 ? 200 : g_cw / 3 > 320 ? 320 : g_cw / 3;
-  int sx = g_cw - sw - 16, sy = (TOP_H - 32) / 2;
-  fill_round(sx, sy, sw, 32, 9, P->field);
+  // Campo de búsqueda centrado arriba, como el panel de aplicaciones de macOS.
+  int sw = g_cw / 2 < 280 ? 280 : g_cw / 2 > 420 ? 420 : g_cw / 2;
+  int sx = (g_cw - sw) / 2, sy = (TOP_H - 40) / 2 + 4;
+  fill_round(sx, sy, sw, 40, 14, P->field);
   // Lupa: anillo y mango.
   for (int j = -7; j <= 7; j++)
     for (int i = -7; i <= 7; i++) {
       int d2 = i * i + j * j;
       if (d2 <= 36 && d2 >= 20)
-        fill(sx + 18 + i, sy + 14 + j, 1, 1, P->dim);
+        fill(sx + 22 + i, sy + 19 + j, 1, 1, P->dim);
     }
   for (int i = 0; i < 5; i++)
-    fill(sx + 22 + i, sy + 18 + i, 2, 2, P->dim);
-  int tx = sx + 34, ty = sy + (32 - fh) / 2;
+    fill(sx + 26 + i, sy + 23 + i, 2, 2, P->dim);
+  int tx = sx + 42, ty = sy + (40 - fh) / 2;
   if (g_search[0]) {
     int ex = text(tx, ty, g_search, P->text);
     if ((now_ms() / 500) & 1)
@@ -1286,14 +1305,12 @@ static void redraw(void) {
       fill(tx, ty, 2, fh, P->accent);
   }
 
-  // Pie: mensaje, o la descripción de la seleccionada, o el total.
-  fill(0, g_ch - FOOT_H, g_cw, FOOT_H, P->top);
-  fill(0, g_ch - FOOT_H, g_cw, 1, P->line);
+  // Descripción de la seleccionada (o mensaje) justo encima del hueco del Dock.
   char foot[200];
   uint32_t fc = P->dim;
   if (g_msg[0] && now_ms() < g_msg_until) {
     snprintf(foot, sizeof(foot), "%s", g_msg);
-    fc = P->accent;
+    fc = P->text;
   } else {
     g_msg[0] = 0;
     if (g_sel >= 0 && g_sel < g_nvis) {
@@ -1303,7 +1320,7 @@ static void redraw(void) {
       snprintf(foot, sizeof(foot), "%d apps instaladas", g_napps);
     }
   }
-  text(16, g_ch - FOOT_H + (FOOT_H - fh) / 2, foot, fc);
+  text((g_cw - ui_text_width(g_font, foot)) / 2, g_ch - FOOT_H + 10, foot, fc);
 
   // Barra de desplazamiento.
   int ch = content_h(), vh = view_h();
@@ -1367,6 +1384,7 @@ static void move_sel(int d) {
 
 static char g_esc[8];
 static int g_esc_n;
+static int g_esc_close; // Esc suelto con la búsqueda vacía: cerrar el panel
 
 static void on_byte(unsigned char c);
 static void on_byte(unsigned char c) {
@@ -1410,6 +1428,9 @@ static void on_byte(unsigned char c) {
     // el siguiente byte cancela la espera).
     g_esc[0] = 0x1B;
     g_esc_n = 1;
+    g_esc_ms = now_ms();
+    if (!g_search[0])
+      g_esc_close = 1;
     if (g_search[0]) {
       g_search[0] = 0;
       g_sel = -1;
@@ -1455,6 +1476,19 @@ static int resize_buffer(int w, int h) {
   return 0;
 }
 
+static void close_panel(void) {
+  if (g_win >= 0)
+    sys_win_destroy(g_win);
+  _exit(0);
+}
+
+// ¿(x, y) cae en el campo de búsqueda? (un clic ahí no cierra el panel)
+static int over_search(int x, int y) {
+  int sw = g_cw / 2 < 280 ? 280 : g_cw / 2 > 420 ? 420 : g_cw / 2;
+  int sx = (g_cw - sw) / 2, sy = (TOP_H - 40) / 2 + 4;
+  return x >= sx && x < sx + sw && y >= sy && y < sy + 40;
+}
+
 int main(int argc, char **argv) {
   g_font = font_system_ui();
   if (!g_font)
@@ -1478,20 +1512,26 @@ int main(int argc, char **argv) {
     sw = 1280;
     sh = 800;
   }
-  int w = CELL_W * 6 + 48, h = 600;
-  if (w > sw - 40)
-    w = sw - 40;
-  if (h > sh - 160)
-    h = sh - 160;
+  // Panel superpuesto: cubre la pantalla bajo la barra de menús, sin marco ni
+  // barra de título (el compositor lo desenfoca y lo funde al abrir y cerrar).
+  int w = sw, h = sh - MENUBAR_H;
   g_px = (uint32_t *)malloc((size_t)w * h * 4);
   if (!g_px)
     return 1;
   g_cw = w;
   g_ch = h;
-  g_win = sys_win_create((sw - w) / 2, (sh - h - TITLEBAR_H) / 2 - 20, w, h + TITLEBAR_H,
-                         "Aplicaciones");
+  struct {
+    uint32_t flags;
+    char title[64];
+  } req;
+  memset(&req, 0, sizeof(req));
+  req.flags = WIN_FLAGS_OVERLAY;
+  snprintf(req.title, sizeof(req.title), "Aplicaciones");
+  g_win = (int)syscall(ASYS_WIN_CREATE_EX, 0, (uint64_t)MENUBAR_H, (uint64_t)w, (uint64_t)h,
+                       (uint64_t)&req);
   if (g_win < 0)
     return 1;
+  g_t0 = now_ms();
   sys_win_set_icon(g_win, "/system/icons/app-aplicaciones.bmp");
   syscall(ASYS_WIN_SET_APP_ID, (uint64_t)g_win, (uint64_t)APP_ID, 0, 0, 0);
   g_theme_seen = sys_theme_get();
@@ -1505,7 +1545,7 @@ int main(int argc, char **argv) {
         sys_win_destroy(g_win);
         _exit(0);
       } else if (ev.type == WINSRV_EV_RESIZE) {
-        resize_buffer(ev.x, ev.y);
+        ; // el panel siempre ocupa la pantalla entera
       } else if (ev.type == WINSRV_EV_TTY_INPUT) {
         on_byte((unsigned char)ev.x);
       } else if (ev.type == WINSRV_EV_MOUSE) {
@@ -1525,13 +1565,24 @@ int main(int argc, char **argv) {
           int k = cell_at(ev.x, ev.y);
           if (k >= 0 && k == g_pressed)
             launch(&g_apps[g_vis[k]]);
+          else if (k < 0 && g_pressed < 0 && !over_search(ev.x, ev.y))
+            close_panel(); // clic en el vacío: se cierra, como Launchpad
           g_pressed = -1;
           g_dirty = 1;
         }
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_pressed = -1;
         g_dirty = 1;
+        // Otra ventana (o un clic en el Dock) se lleva el foco: el panel se va.
+        if (ev.type == WINSRV_EV_BLUR && !g_modal && now_ms() - g_t0 > 600)
+          close_panel();
       }
+    }
+    if (g_esc_n == 1 && now_ms() - g_esc_ms > 60) { // Esc suelto, no una secuencia
+      g_esc_n = 0;
+      if (g_esc_close)
+        close_panel();
+      g_esc_close = 0;
     }
     reap();
     static uint64_t next_scan;

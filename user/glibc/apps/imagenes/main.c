@@ -35,6 +35,8 @@
 #include <stdio.h>
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -48,12 +50,12 @@ typedef struct {
   uint32_t bg, bar, line, text, dim, btn, btn_text, accent, accent_text, check_a, check_b;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF111214, 0xFF1C1E22, 0xFF2B2E34, 0xFFE8EAED,
-                                   0xFF8E949C, 0xFF2A2D33, 0xFFE8EAED, 0xFFF25A5A,
-                                   0xFFFFFFFF, 0xFF2A2C30, 0xFF34373C};
-static const palette_t PAL_LIGHT = {0xFFE9EBEE, 0xFFFFFFFF, 0xFFDDE0E5, 0xFF1A1D22,
-                                    0xFF667085, 0xFFEEF0F3, 0xFF1A1D22, 0xFFE24848,
-                                    0xFFFFFFFF, 0xFFFFFFFF, 0xFFE3E6EA};
+static const palette_t PAL_DARK = {0xFF141414, 0xFF262628, 0xFF38383B, 0xFFFFFFFF,
+                                   0xFFA3A3A8, 0xFF343437, 0xFFFFFFFF, 0xFFF25A5A,
+                                   0xFFFFFFFF, 0xFF2A2A2D, 0xFF343437};
+static const palette_t PAL_LIGHT = {0xFFE9EEEC, 0xFFFFFFFF, 0xFFDCE2DF, 0xFF14211B,
+                                    0xFF5F6E66, 0xFFFFFFFF, 0xFF14211B, 0xFFE24848,
+                                    0xFFFFFFFF, 0xFFE3E8E5, 0xFFE3E8E5};
 static const palette_t *P = &PAL_DARK;
 
 static uint32_t *g_px;
@@ -293,9 +295,18 @@ static int write_bmp(const char *path, const uint32_t *px, int w, int h) {
   return ok && row ? 0 : -1;
 }
 
+static int g_gui; // 1 con ventana abierta: los errores salen en diálogo estándar
+
+static void report(const char *heading, const char *body) {
+  if (g_gui)
+    aui_error(heading, body);
+  else
+    flash(body);
+}
+
 static void set_as_wallpaper(void) {
   if (!g_img) {
-    flash("No hay ninguna imagen abierta");
+    report("No hay ninguna imagen abierta", "Abre una imagen desde Archivos y vuelve a intentarlo.");
     return;
   }
   uint32_t ss = sys_screen_size();
@@ -306,7 +317,7 @@ static void set_as_wallpaper(void) {
   }
   uint32_t *o = (uint32_t *)malloc((size_t)sw * sh * 4);
   if (!o) {
-    flash("Sin memoria para preparar el fondo");
+    report("No se pudo preparar el fondo", "Sin memoria suficiente para ajustar la imagen a la pantalla.");
     return;
   }
   // Llenar la pantalla recortando lo que sobre (centrado), muestreo 2x2.
@@ -344,11 +355,11 @@ static void set_as_wallpaper(void) {
   }
   free(o);
   if (rc != 0) {
-    flash("No se pudo guardar el fondo");
+    report("No se pudo guardar el fondo", "No hay ningún sitio escribible (/data, tu carpeta personal ni /tmp) donde guardar la imagen.");
     return;
   }
   if (sys_wallpaper_set(dst) != 0)
-    flash("El sistema no aceptó el fondo");
+    report("No se pudo poner el fondo", "El sistema no aceptó la imagen como fondo de escritorio.");
   else
     flash("Puesta como fondo de escritorio");
 }
@@ -385,7 +396,7 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
 }
 
 static int text(int x, int y, const char *s, uint32_t col) {
-  return ui_draw_text(g_px, g_cw, g_cw, g_ch, x, y, s, col & 0xFFFFFF, g_font);
+  return ui_draw_text(g_px, g_cw, g_cw, g_ch, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
 }
 
 static void text_fit(int x, int y, const char *s, int maxw, uint32_t col) {
@@ -498,13 +509,20 @@ static void redraw(void) {
   int bty = by + (BAR_H - 28) / 2;
   for (int i = 0; i < B_COUNT; i++) {
     int on = i == g_btn_down;
-    uint32_t bg = i == B_WALL ? P->accent : P->btn;
+    uint32_t bg = i == B_WALL ? P->accent : P->bar; // botones planos
     uint32_t fg = i == B_WALL ? P->accent_text : P->btn_text;
     if (on)
       bg = P->line;
     fill_round(g_btn_x[i], bty, g_btn_w[i], 28, 7, bg);
-    int tw = ui_text_width(g_font, k_btn_label[i]);
-    text(g_btn_x[i] + (g_btn_w[i] - tw) / 2, bty + (28 - fh) / 2, k_btn_label[i], fg);
+    const char *sym = i == B_ZIN ? "sim-list-add" : i == B_ZOUT ? "sim-list-remove"
+                    : i == B_NEXT ? "sim-go-next" : i == B_PREV ? "sim-go-previous" : NULL;
+    if (sym) {
+      aui_canvas_t cv = {g_px, g_cw, g_ch};
+      aic_draw(&cv, sym, g_btn_x[i] + (g_btn_w[i] - 16) / 2, bty + 6, 16, fg);
+    } else {
+      int tw = ui_text_width(g_font, k_btn_label[i]);
+      text(g_btn_x[i] + (g_btn_w[i] - tw) / 2, bty + (28 - fh) / 2, k_btn_label[i], fg);
+    }
   }
   char info[200];
   int left_max = g_btn_x[B_COUNT - 1] - 28;
@@ -712,6 +730,13 @@ int main(int argc, char **argv) {
   if (g_win < 0)
     return 1;
   sys_win_set_icon(g_win, "/system/icons/app-imagenes.bmp");
+  g_gui = 1;
+  if (start && g_err[0]) {
+    char h[96];
+    const char *b = strrchr(start, '/');
+    snprintf(h, sizeof(h), "No se pudo abrir %s", b ? b + 1 : start);
+    aui_error(h, g_err);
+  }
   set_title();
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;

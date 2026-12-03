@@ -96,7 +96,7 @@ void winsrv_init(void) {
 // ---------------------------------------------------------------------------
 #define WINSRV_USER_FLAGS                                                      \
   (WIN_FLAGS_NODECORATION | WIN_FLAGS_FIXED_SIZE | WIN_FLAGS_POPUP |           \
-   WIN_FLAGS_RAW_INPUT | WIN_FLAGS_LOCK)
+   WIN_FLAGS_RAW_INPUT | WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY)
 
 int winsrv_create_window(task_t *owner, int x, int y, int w, int h,
                          const char *title) {
@@ -116,7 +116,7 @@ int winsrv_create_window_ex(task_t *owner, int x, int y, int w, int h,
   }
   // Un popup puede ser mas pequeno que una ventana normal (menus, tooltips).
   int min = (wflags & WIN_FLAGS_POPUP) ? 8 : 64;
-  int big = aurora_kiosk() || (wflags & WIN_FLAGS_LOCK);
+  int big = aurora_kiosk() || (wflags & (WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY));
   if (w < min || h < min || w > (big ? 4096 : 2048) || h > (big ? 4096 : 2048))
     return -1;
 

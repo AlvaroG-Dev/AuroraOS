@@ -373,9 +373,22 @@ static void draw_window(window_t *win, rect_t s_clip) {
   int focused = (win->flags & WIN_FLAGS_FOCUSED) ? 1 : 0;
 
   /* 1. Sombra (más tenue en ventanas inactivas) */
-  gfx_draw_shadow_aurora_ex(win->surface, win->surface_w, sc, win_local, R,
-                            focused ? 256 : AURORA_SHADOW_INACTIVE);
+  if (!(win->flags & WIN_FLAGS_OVERLAY)) /* el panel no lleva sombra: taparía el cristal */
+    gfx_draw_shadow_aurora_ex(win->surface, win->surface_w, sc, win_local, R,
+                              focused ? 256 : AURORA_SHADOW_INACTIVE);
 
+  if ((win->flags & WIN_FLAGS_NODECORATION) && (win->flags & WIN_FLAGS_OVERLAY)) {
+    /* Panel translúcido: el contenido se COPIA (alfa incluido) a la superficie;
+     * mezclarlo sobre la superficie vacía lo dejaría opaco y oscuro (el blend
+     * SIMD fija alfa 255). El compositor lo mezcla luego con lo de debajo. */
+    int x0 = imax(sc.x, SH), x1 = imin(sc.x + sc.w, SH + win->content_w);
+    int y0 = imax(sc.y, SH), y1 = imin(sc.y + sc.h, SH + win->content_h);
+    for (int y = y0; y < y1 && x1 > x0; y++)
+      simd_copy_normal(&win->surface[y * win->surface_w + x0],
+                       &win->content_buffer[(y - SH) * win->content_w + (x0 - SH)],
+                       (size_t)(x1 - x0));
+    return;
+  }
   if (win->flags & WIN_FLAGS_NODECORATION) {
     gfx_bit_blat(win->surface, win->surface_w, win->content_buffer,
                  win->content_w, sc, SH, SH, win->content_w, win->content_h);
@@ -455,6 +468,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
        * misma transparencia que el cuerpo. */
       if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
         tbc = win->content_buffer[win->content_w + 1];
+      win->bar_ref = tbc;
       tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x88 : 0x66) << 24);
     }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
@@ -608,6 +622,14 @@ void window_redraw_surface(window_t *win) {
   win->content_dmg = (rect_t){0, 0, 0, 0};
   win->content_dirty = 0;
   spin_unlock_irqrestore(&win->content_lock, fl);
+
+  /* Si la app cambió su color de fondo (modo claro/oscuro), la barra de título
+   * y el cristal, que lo toman de ahí, se repintan enteros: un redibujado
+   * parcial de contenido los dejaría con el color anterior. */
+  if (content && !(win->flags & WIN_FLAGS_NODECORATION) && win->content_buffer &&
+      win->content_w > 2 && win->content_h > 2 &&
+      win->content_buffer[win->content_w + 1] != win->bar_ref)
+    win->dirty = 1;
 
   if (win->dirty) { /* completo */
     win->dirty = 0;
@@ -1011,7 +1033,7 @@ void window_advance_animation(window_t *win, int dt_ms) {
     break;
   }
   int delta = imax(2, (256 * dt_ms) / imax(duration, 1));
-  if (win->flags & WIN_FLAGS_LOCK) {
+  if (win->flags & (WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY)) {
     /* Solo fundido: sin escalar la pantalla de bloqueo al abrir o cerrar. */
     if (win->anim_state == WIN_ANIM_OPENING || win->anim_state == WIN_ANIM_CLOSING) {
       int up = win->anim_state == WIN_ANIM_OPENING;

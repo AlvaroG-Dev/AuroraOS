@@ -44,12 +44,24 @@ typedef enum {
 #define MENU_CMD_PASTE 4
 #define MENU_CMD_SELALL 5
 #define MENU_CMD_SAVE 6
+#define MENU_CMD_NEW 7    /* Nuevo (documento / carpeta) */
+#define MENU_CMD_OPEN 8
+#define MENU_CMD_SAVEAS 9
+#define MENU_CMD_RENAME 10
+#define MENU_CMD_DELETE 11
+#define MENU_CMD_REFRESH 12
 #define MENU_CAP_UNDO (1u << MENU_CMD_UNDO)
 #define MENU_CAP_CUT (1u << MENU_CMD_CUT)
 #define MENU_CAP_COPY (1u << MENU_CMD_COPY)
 #define MENU_CAP_PASTE (1u << MENU_CMD_PASTE)
 #define MENU_CAP_SELALL (1u << MENU_CMD_SELALL)
 #define MENU_CAP_SAVE (1u << MENU_CMD_SAVE)
+#define MENU_CAP_NEWDOC (1u << MENU_CMD_NEW)
+#define MENU_CAP_OPEN (1u << MENU_CMD_OPEN)
+#define MENU_CAP_SAVEAS (1u << MENU_CMD_SAVEAS)
+#define MENU_CAP_RENAME (1u << MENU_CMD_RENAME)
+#define MENU_CAP_DELETE (1u << MENU_CMD_DELETE)
+#define MENU_CAP_REFRESH (1u << MENU_CMD_REFRESH)
 #define MENU_CAP_NEW (1u << 16)
 
 // Datos dinámicos que el compositor aporta (ventanas abiertas y foco).
