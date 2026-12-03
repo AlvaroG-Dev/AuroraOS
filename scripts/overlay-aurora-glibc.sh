@@ -5,7 +5,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SYS=${1:?sysroot}; NEW="$ROOT/build/aurora-glibc/root"
-[ -e "$NEW/lib64/ld-linux-x86-64.so.2" ] || { echo "[own-libc] falta $NEW: make toolchain-glibc" >&2; exit 1; }
+if [ ! -e "$NEW/lib64/ld-linux-x86-64.so.2" ]; then
+    echo "[own-libc] primera vez: construyendo cross + glibc propios (~40 min; OWN_LIBC=0 para omitirlo)" >&2
+    [ -x "$ROOT/build/aurora-toolchain/bin/x86_64-pc-aurora-gnu-gcc" ] || bash "$ROOT/scripts/build-aurora-toolchain.sh" >&2
+    bash "$ROOT/scripts/build-aurora-glibc.sh" >&2
+fi
 n=0
 for d in lib/x86_64-linux-gnu lib64; do
     for f in "$ROOT/libs/glibc/$d"/*; do
