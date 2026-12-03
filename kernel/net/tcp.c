@@ -553,6 +553,16 @@ static int tcp_send_segment_ex(tcp_conn_t *c, uint16_t flags, uint32_t seq,
   size_t opt_len = (flags & TCP_SYN) ? 12 : (nsack ? 4 + 8 * (size_t)nsack : 0);
   size_t hdr_len = TCP_HDR_MIN_LEN + opt_len;
   size_t seg_len = hdr_len + payload_len;
+  // Arranque del temporizador de retransmision: si no hay nada pendiente de
+  // ACK, este segmento es el primero en vuelo y el RTO cuenta desde ahora. Sin
+  // esto last_ack_tick quedaba con la hora del handshake y, tras un rato
+  // inactivo (curl cargando OpenSSL desde el pendrive), el primer envio de
+  // datos se retransmitia a los 0,2 ms y encogia la ventana de recepcion.
+  if (do_enqueue && payload_len > 0 && !c->rtx_head) {
+    unsigned long tf = spin_lock_irqsave(&c->rx_lock);
+    c->last_ack_tick = sched_get_ticks();
+    spin_unlock_irqrestore(&c->rx_lock, tf);
+  }
   skb_t *sk = skb_alloc();
   if (!sk)
     return -ENOMEM;

@@ -27,6 +27,12 @@ snap > /tmp/np.after
   echo "$line" | awk '{n=0;s=0;for(i=1;i<=NF;i++){if($i>0){s+=$i;n++}} if(n) printf "media %.0f KB/s en %d s con trafico; paradas (<100 KB/s): ", s/n, n; z=0; for(i=1;i<=NF;i++) if($i<100) z++; print z}'
   echo "== contadores (despues - antes)"
   awk 'NR==FNR{b[$1]=$2; next} {d=$2-b[$1]; if (d!=0) print $1, d}' /tmp/np.before /tmp/np.after
+  echo "== disco de la raiz (velocidad de lectura del pendrive)"
+  RD=$(awk '$2=="/" && $1 ~ /^\/dev\// {print $1; exit}' /proc/mounts)
+  [ -z "$RD" ] && RD=/dev/sdb2
+  echo "dispositivo: $RD"
+  echo "secuencial 1 MiB x 48:"; timeout 30 dd if="$RD" of=/dev/null bs=1M count=48 skip=300 2>&1 | tail -1
+  echo "4 KiB x 2000 (peticiones pequenas, como los fallos de pagina):"; timeout 30 dd if="$RD" of=/dev/null bs=4k count=2000 skip=100000 2>&1 | tail -1
   echo "== ticks / perfil"
   grep -E "ticks|softirq|lkpi" /proc/aurora-prof 2>/dev/null | head -8
 } > "$OUT" 2>&1
