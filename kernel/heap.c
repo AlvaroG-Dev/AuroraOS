@@ -9,6 +9,7 @@
 #include "heap.h"
 #include "klog.h"
 #include "paging.h"
+#include "pmm.h"
 #include "panic.h"
 #include "serial.h"
 #include "slab.h"
@@ -63,8 +64,30 @@ static block_header_t *heap_grow_locked(size_t pages) {
   // región y podría pisar el SLAB.
   uint64_t new_top = heap_top + (uint64_t)pages * PAGE_SIZE;
   if (new_top > HEAP_END) {
-    LOG_ERR("[HEAP] heap_top=0x%lx excede HEAP_END=0x%lx",
-            (unsigned long)new_top, (unsigned long)HEAP_END);
+    // Sin esto el log se inunda (un fallo por syscall). Volcado de diagnostico
+    // una sola vez: quien ocupa el heap (por tamano) para localizar la fuga.
+    static unsigned exhaust_n;
+    if (exhaust_n++ == 0) {
+      unsigned long cnt[8] = {0}, byt[8] = {0}, freeb = 0, top[6] = {0};
+      for (block_header_t *b = heap_head; b; b = b->next) {
+        if (b->is_free) { freeb += b->size; continue; }
+        size_t sz = b->size;
+        int c = sz < 4096 ? 0 : sz < 16384 ? 1 : sz < 65536 ? 2 : sz < 262144 ? 3
+              : sz < 1048576 ? 4 : sz < 4194304 ? 5 : sz < 16777216 ? 6 : 7;
+        cnt[c]++; byt[c] += sz;
+        for (int i = 0; i < 6; i++)
+          if (sz > top[i]) { for (int j = 5; j > i; j--) top[j] = top[j-1]; top[i] = sz; break; }
+      }
+      LOG_ERR("[HEAP] AGOTADO heap_top=0x%lx HEAP_END=0x%lx libre_en_bloques=%lu KB",
+              (unsigned long)new_top, (unsigned long)HEAP_END, freeb / 1024);
+      static const char *const nm[8] = {"<4K","<16K","<64K","<256K","<1M","<4M","<16M",">=16M"};
+      for (int i = 0; i < 8; i++)
+        LOG_ERR("[HEAP]   usados %s: %lu bloques, %lu KB", nm[i], cnt[i], byt[i] / 1024);
+      LOG_ERR("[HEAP]   mayores: %lu %lu %lu %lu %lu %lu bytes", top[0], top[1], top[2],
+              top[3], top[4], top[5]);
+    } else if ((exhaust_n & 0x3ff) == 0) {
+      LOG_ERR("[HEAP] sigue agotado (%u peticiones fallidas)", exhaust_n);
+    }
     return NULL;
   }
 
@@ -93,6 +116,118 @@ static block_header_t *heap_grow_locked(size_t pages) {
   return blk;
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Asignaciones grandes: paginas fisicas directas (como __get_free_pages de
+// Linux). Todo kmalloc >= LARGE_MIN va aqui en vez de a la lista del heap:
+//  - sin limite fijo de region (crece mientras haya RAM; antes 256 MiB en total);
+//  - kfree devuelve las paginas al PMM al instante (el heap nunca encogia);
+//  - sin fragmentacion de direcciones ni cabeceras de 32 bytes: un bloque de
+//    4 KiB ocupa exactamente una pagina;
+//  - los punteros estan en la ventana de RAM, asi que virt_to_phys() vale
+//    (necesario para DMA / LinuxKPI).
+// Si no hay un hueco fisico contiguo se cae al heap clasico (paginas sueltas
+// mapeadas contiguas), como el vmalloc de Linux.
+// El tamano de cada bloque se guarda en un registro (slab) dentro de una tabla
+// hash por direccion.
+// ---------------------------------------------------------------------------
+#define LARGE_MIN 4096
+#define LARGE_BUCKETS 8192
+
+typedef struct large_rec {
+  uint64_t addr;
+  uint64_t npages;
+  struct large_rec *next;
+} large_rec_t;
+
+static large_rec_t *large_tab[LARGE_BUCKETS];
+static spinlock_t large_lock;
+static uint64_t large_blocks, large_pages, large_peak_pages, large_fallbacks;
+
+static inline unsigned large_hash(uint64_t addr) {
+  uint64_t x = addr >> 12;
+  x ^= x >> 13;
+  return (unsigned)(x * 0x9E3779B1u) & (LARGE_BUCKETS - 1);
+}
+
+static inline int is_large_ptr(const void *p) {
+  uint64_t a = (uint64_t)p;
+  return a >= PHYS_MAP_BASE && a < MMIO_MAP_BASE;
+}
+
+static void *large_alloc(size_t size) {
+  uint64_t n = ((uint64_t)size + PAGE_SIZE - 1) / PAGE_SIZE;
+  uint64_t phys = (n == 1) ? pmm_alloc_page() : pmm_alloc_pages(n);
+  if (!phys)
+    return NULL;
+  large_rec_t *r = (large_rec_t *)slab_alloc(sizeof(*r));
+  if (!r) {
+    pmm_free_pages(phys, n);
+    return NULL;
+  }
+  void *va = phys_to_virt(phys);
+  // A cero, como las paginas nuevas del heap clasico: hay codigo (drivers
+  // LinuxKPI) que da por hecho que un bloque recien asignado esta limpio.
+  memset(va, 0, (size_t)(n * PAGE_SIZE));
+  r->addr = (uint64_t)va;
+  r->npages = n;
+  unsigned h = large_hash(r->addr);
+  unsigned long fl = spin_lock_irqsave(&large_lock);
+  r->next = large_tab[h];
+  large_tab[h] = r;
+  large_blocks++;
+  large_pages += n;
+  if (large_pages > large_peak_pages)
+    large_peak_pages = large_pages;
+  spin_unlock_irqrestore(&large_lock, fl);
+  return va;
+}
+
+// Quita el registro de `ptr`; devuelve su numero de paginas (0 si no existe).
+static uint64_t large_take(const void *ptr) {
+  uint64_t a = (uint64_t)ptr;
+  unsigned h = large_hash(a);
+  unsigned long fl = spin_lock_irqsave(&large_lock);
+  large_rec_t **pp = &large_tab[h];
+  while (*pp && (*pp)->addr != a)
+    pp = &(*pp)->next;
+  large_rec_t *r = *pp;
+  uint64_t n = 0;
+  if (r) {
+    *pp = r->next;
+    n = r->npages;
+    large_blocks--;
+    large_pages -= n;
+  }
+  spin_unlock_irqrestore(&large_lock, fl);
+  if (r)
+    slab_free(r);
+  return n;
+}
+
+static size_t large_size(const void *ptr) {
+  uint64_t a = (uint64_t)ptr;
+  unsigned h = large_hash(a);
+  size_t n = 0;
+  unsigned long fl = spin_lock_irqsave(&large_lock);
+  for (large_rec_t *r = large_tab[h]; r; r = r->next)
+    if (r->addr == a) {
+      n = (size_t)(r->npages * PAGE_SIZE);
+      break;
+    }
+  spin_unlock_irqrestore(&large_lock, fl);
+  return n;
+}
+
+static void large_free(void *ptr) {
+  uint64_t n = large_take(ptr);
+  if (!n) {
+    LOG_ERR("[HEAP] kfree: bloque grande desconocido %p (doble free?)", ptr);
+    return;
+  }
+  pmm_free_pages(virt_to_phys(ptr), n);
+}
 
 static void *kmalloc_locked(size_t size) {
   // [FIX] Rechazar peticiones absurdas antes de tocar el PMM.
@@ -229,6 +364,8 @@ static size_t usable_size_any(void *ptr) {
   if (slab_is_slab_ptr(ptr)) {
     return slab_usable_size(ptr);
   }
+  if (is_large_ptr(ptr))
+    return large_size(ptr);
 
   unsigned long flags = spin_lock_irqsave(&heap_lock);
   size_t s = heap_usable_size_locked(ptr);
@@ -242,6 +379,7 @@ static size_t usable_size_any(void *ptr) {
 
 void heap_init(void) {
   spin_init(&heap_lock);
+  spin_init(&large_lock);
 
   unsigned long flags = spin_lock_irqsave(&heap_lock);
   heap_top = HEAP_VMA;
@@ -278,6 +416,13 @@ void *kmalloc(size_t size) {
   }
   size = (size + 15) & ~(size_t)15;
 
+  if (size >= LARGE_MIN) {
+    void *lp = large_alloc(size);
+    if (lp)
+      return lp;
+    large_fallbacks++; // sin hueco fisico contiguo: heap clasico
+  }
+
   unsigned long flags = spin_lock_irqsave(&heap_lock);
   void *result = kmalloc_locked(size);
   spin_unlock_irqrestore(&heap_lock, flags);
@@ -291,6 +436,11 @@ void kfree(void *ptr) {
   // Camino rápido: SLAB.
   if (slab_is_slab_ptr(ptr)) {
     slab_free(ptr);
+    return;
+  }
+
+  if (is_large_ptr(ptr)) {
+    large_free(ptr);
     return;
   }
 
@@ -310,6 +460,10 @@ void heap_dump(void) {
   if (locked)
     flags = spin_lock_irqsave(&heap_lock);
 
+  LOG_INFO("[HEAP] grandes (paginas directas): %lu bloques, %lu KB (pico %lu KB), "
+           "%lu caidas al heap clasico",
+           (unsigned long)large_blocks, (unsigned long)(large_pages * 4),
+           (unsigned long)(large_peak_pages * 4), (unsigned long)large_fallbacks);
   LOG_INFO("[HEAP] Estado del heap (bloques > %d bytes):", SLAB_MAX_SIZE);
   block_header_t *cur = heap_head;
   int idx = 0;
@@ -340,6 +494,8 @@ void *kzalloc(size_t size) {
     return NULL;
   // Pedimos el tamaño real del bloque (redondeado al cache SLAB o al
   // bloque del heap) para no dejar bytes sin inicializar.
+  if (is_large_ptr(p))
+    return p; // large_alloc ya devuelve las paginas a cero
   size_t usable = usable_size_any(p);
   memset(p, 0, usable);
   return p;
@@ -382,8 +538,9 @@ void *krealloc(void *ptr, size_t new_size) {
 
   // Caso 2: el bloque actual es del heap y ya es suficientemente grande.
   // No movemos.
-  if (!slab_is_slab_ptr(ptr) && old_usable >= new_size)
-    return ptr;
+  if (!slab_is_slab_ptr(ptr) && old_usable >= new_size &&
+      (!is_large_ptr(ptr) || new_size >= old_usable / 2))
+    return ptr; // un bloque grande que se encoge a la mitad se mueve y devuelve paginas
 
   // Caso general: alloc nuevo, copiar, liberar viejo.
   void *new_ptr = kmalloc(new_size);

@@ -216,6 +216,12 @@ typedef struct {
 #define MENU_CMD_PASTE 4
 #define MENU_CMD_SELALL 5
 #define MENU_CMD_SAVE 6
+#define MENU_CMD_NEW 7    /* Nuevo (documento / carpeta) */
+#define MENU_CMD_OPEN 8
+#define MENU_CMD_SAVEAS 9
+#define MENU_CMD_RENAME 10
+#define MENU_CMD_DELETE 11
+#define MENU_CMD_REFRESH 12
 #define MENU_CAP(cmd) (1u << (cmd))
 
 typedef struct winsrv_event {

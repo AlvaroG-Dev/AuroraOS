@@ -29,9 +29,10 @@ a.out
 *.swp
 *~
 *:Zone.Identifier
-toolchain/*.tgz
-toolchain/*.tar.gz
-toolchain/*.tar.bz2
+/build/aurora-sysroot/
+/build/aurora-toolchain/
+/build/aurora-tc-work/
+/build/devtools/
 third_party/*.tar.bz2
 third_party/*.tar.gz
 *.tar.bz2
@@ -98,3 +99,9 @@ build/boot-initrd.tar
 build/root.img
 build/mbr_part_root.*
 build/mbr_sig.*
+
+# Userland glibc (user/glibc): los binarios se compilan, no se versionan
+/user/glibc/*
+!/user/glibc/Makefile
+!/user/glibc/aurora-note.c
+!/user/glibc/apps

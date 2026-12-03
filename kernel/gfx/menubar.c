@@ -61,9 +61,17 @@ static const item_t k_app[] = {
     {NULL, MENU_ACT_NONE, 0, NULL},
     {"Salir", MENU_ACT_QUIT, NEED_FOCUS, NULL}};
 static const item_t k_file[] = {
-    {"Nueva ventana", MENU_ACT_NEW_WINDOW, MENU_CAP_NEW, NULL},
-    {"Guardar", MENU_ACT_CMD_BASE + MENU_CMD_SAVE, MENU_CAP_SAVE, "Ctrl S"},
+    {"Nuevo", MENU_ACT_CMD_BASE + MENU_CMD_NEW, MENU_CAP_NEWDOC, "Ctrl N"},
+    {"Abrir...", MENU_ACT_CMD_BASE + MENU_CMD_OPEN, MENU_CAP_OPEN, "Ctrl O"},
     {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Guardar", MENU_ACT_CMD_BASE + MENU_CMD_SAVE, MENU_CAP_SAVE, "Ctrl S"},
+    {"Guardar como...", MENU_ACT_CMD_BASE + MENU_CMD_SAVEAS, MENU_CAP_SAVEAS, "Ctrl Mayús S"},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Cambiar nombre", MENU_ACT_CMD_BASE + MENU_CMD_RENAME, MENU_CAP_RENAME, "F2"},
+    {"Eliminar", MENU_ACT_CMD_BASE + MENU_CMD_DELETE, MENU_CAP_DELETE, "Supr"},
+    {"Actualizar", MENU_ACT_CMD_BASE + MENU_CMD_REFRESH, MENU_CAP_REFRESH, "F5"},
+    {NULL, MENU_ACT_NONE, 0, NULL},
+    {"Nueva ventana", MENU_ACT_NEW_WINDOW, MENU_CAP_NEW, NULL},
     {"Cerrar ventana", MENU_ACT_CLOSE, NEED_FOCUS, NULL}};
 static const item_t k_edit[] = {
     {"Deshacer", MENU_ACT_CMD_BASE + MENU_CMD_UNDO, MENU_CAP_UNDO, "Ctrl Z"},

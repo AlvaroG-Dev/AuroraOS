@@ -1,0 +1,11 @@
+/home/user/AuroraOS/build/aurora-glibc/build/dummy.o: \
+ /home/user/AuroraOS/build/aurora-glibc/build/dummy.c \
+ /home/user/AuroraOS/build/aurora-glibc/build/libc-modules.h \
+ ../include/libc-symbols.h \
+ /home/user/AuroraOS/build/aurora-glibc/build/config.h \
+ ../sysdeps/generic/libc-symver.h ../sysdeps/generic/symbol-hacks.h
+/home/user/AuroraOS/build/aurora-glibc/build/libc-modules.h:
+../include/libc-symbols.h:
+/home/user/AuroraOS/build/aurora-glibc/build/config.h:
+../sysdeps/generic/libc-symver.h:
+../sysdeps/generic/symbol-hacks.h:

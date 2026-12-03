@@ -3339,6 +3339,10 @@ int vfs_close_for_proc(void *proc_ptr, int fd) {
     return -EBADF;
   }
   proc->fds[fd] = NULL;
+  // Un fd cerrado no conserva FD_CLOEXEC: el numero lo reutiliza el siguiente
+  // open/pipe/socket y heredaba el bit (apt marca fds 3..40 como cloexec y
+  // luego crea el pipe de --status-fd en uno de ellos: dpkg no lo recibia).
+  fd_cloexec_clr(proc, fd);
   mutex_unlock(&proc->fd_lock);
 
   // [fcntl POSIX locks] cerrar cualquier fd suelta los locks del proceso.

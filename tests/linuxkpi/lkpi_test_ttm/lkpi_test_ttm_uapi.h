@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Interfaz de /dev/lkpi_ttm (L6), comun al driver (test_ttm.c con KT_DEVICE=1)
- * y al programa de usuario (user/musl/apps/lkpi_test). Un dispositivo de
+ * y al programa de usuario (user/glibc/apps/lkpi_test). Un dispositivo de
  * memoria simulado sobre ttm: VRAM de 4 MiB en RAM, GTT de paginas del
  * sistema y SYSTEM; los BO se mapean con ttm_bo_vm.
  */

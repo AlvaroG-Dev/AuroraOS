@@ -2128,6 +2128,8 @@ static int64_t k_pipe_impl(uint64_t fds_ptr, int *out_rd, int *out_wr) {
 
   proc->fds[rd] = rfd;
   proc->fds[wr] = wfd;
+  fd_cloexec_clr(proc, rd);
+  fd_cloexec_clr(proc, wr);
 
   int user_fds[2] = {rd, wr};
   if (copy_to_user((void *)fds_ptr, user_fds, sizeof(user_fds)) < 0) {

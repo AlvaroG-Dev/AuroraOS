@@ -32,7 +32,7 @@ Reglas que se mantienen:
 - Cada decisión de diseño va fechada a Plan_LinuxKPI.md §11; actualiza docs/Wayland_Estado_y_Decisiones.md si afecta a D1/D2/D5/D6/D10.
 - No cambies las versiones fijadas (Linux 6.18.59, linux-firmware 20261019, NVIDIA open 615.78.08) sin hablarlo.
 - Un solo QEMU a la vez, con -m 6G. Usa scripts/qemu-drive.py en segundo plano, sin cadenas largas de sleep; suite del kernel con --done "passed, "; -smp 4 con --extra=-smp --extra=4. qemu-drive.py recompila la ISO desde el árbol en cada arranque: para compilaciones con trazas temporales, haz la ISO aparte y arranca QEMU a mano. Espera por PID, nunca con pgrep -f/pkill -f usando un patrón que aparezca en tu propia orden. No edites fuentes mientras qemu-drive.py compila.
-- Las pruebas de usuario necesitan /usr/bin/musl-gcc; los binarios se suben junto al fuente en user/musl/<app>. El hito de L4 se repite con --boot-test /usr/bin/lkpi_test --done "LKPI-TEST:" (espera solo a la suite).
+- Las pruebas de usuario se compilan solas con glibc (scripts/glibc-cc.sh); los binarios ya no se versionan. El hito de L4 se repite con --boot-test /usr/bin/lkpi_test --done "LKPI-TEST:" (espera solo a la suite).
 - task_t debe seguir en 2048 bytes o menos (_Static_assert); si cambian on_cpu o fs_base, actualiza kernel/switch.asm.
 - git add con rutas explícitas, nunca -a.
 - No rompas la suite: kernel 201/201 (también con -smp 4), lkpi_test (101), drm_test, sig_test, rseq_test, timer_test, thread_sig_test, clipboard-x11.sh y primary-icons.sh (este último con -t 600; hoy pasa en ~135 s; si se cuelga, investígalo, no lo ignores).

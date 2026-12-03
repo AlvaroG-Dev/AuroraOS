@@ -7,7 +7,7 @@
 # Uso: scripts/mk-boot-initrd.sh <sysroot> <salida.tar>
 set -e
 SYS=${1:?sysroot}; OUT=${2:?salida}
-BOOT=$(dirname "$0")/../user/musl/aurora-boot
+BOOT=$(dirname "$0")/../user/glibc/aurora-boot
 [ -x "$BOOT" ] || { echo "falta $BOOT"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/usr/bin" "$T/usr/lib" "$T/lib" "$T/system"
