@@ -45,6 +45,7 @@
 
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -968,7 +969,7 @@ static void stroke_round(int x, int y, int w, int h, int r, int t, uint32_t c, u
 }
 
 static int text(int x, int y, const char *s, uint32_t col) {
-  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_font);
+  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
 }
 
 static void text_fit(int x, int y, const char *s, int maxw, uint32_t col) {
@@ -1277,9 +1278,16 @@ static void glyph(int kind, int x, int y, int s, uint32_t bg) {
   }
 }
 
+// Icono de la sección o del dispositivo: PNG simbólico del initrd, monocromo.
 static void tile(int kind, int x, int y, int s, uint32_t col) {
-  fill_round(x, y, s, s, s / 4, col);
-  glyph(kind, x, y, s, col);
+  static const char *const n[S_COUNT + 2] = {
+      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-video-display",
+      "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
+      "sim-computer", "sim-drive-harddisk", "sim-help-about", "sim-network-wired", "sim-network-workgroup"};
+  (void)col;
+  int is = s * 5 / 8;
+  aui_canvas_t cv = {g_px, WIN_W, WIN_H};
+  aic_draw(&cv, n[kind], x + (s - is) / 2, y + (s - is) / 2, is, kind == g_sec && s <= 26 ? P->sel_text : P->dim);
 }
 
 static void ip_str(char *o, size_t n, uint32_t ip) {
@@ -1897,8 +1905,8 @@ static void redraw(void) {
       text(22, y - 26 + (i == 0 ? 2 : 0), grp[i == 0 ? 0 : i == S_RED ? 1 : 2], P->dim);
     if (on)
       fill_round(10, y - 2, SIDE_W - 20, 32, 8, P->sel);
-    tile(i, 18, y + 1, 26, k_sec_col[i]);
-    text(54, y - 2 + (32 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
+    tile(i, 14, y + 1, 26, k_sec_col[i]);
+    text(50, y - 2 + (32 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
   }
   switch (g_sec) {
   case S_APARIENCIA: draw_apariencia(); break;

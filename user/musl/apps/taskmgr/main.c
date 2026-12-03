@@ -683,7 +683,9 @@ static void on_byte(unsigned char c) {
   }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "--rendimiento")) // pruebas: abre la pestaña Rendimiento
+    g_tab = 1;
   g_font = font_system_ui();
   g_bold = font_system_ui_bold();
   if (!g_font || !g_bold)

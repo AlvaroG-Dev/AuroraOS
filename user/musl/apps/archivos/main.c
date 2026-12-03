@@ -105,7 +105,6 @@ static place_t g_places[] = {
     {"Datos", "/data", 0xFF2DA66B, "sim-drive-harddisk"},
     {"Programas", "/usr/bin", 0xFF8A63E8, "sim-applications-system"},
     {"Temporal", "/tmp", 0xFFFF8A3D, "sim-folder-download"},
-    {"Sistema", "/", 0xFF6B7280, "sim-computer"},
 };
 #define NPLACES ((int)(sizeof(g_places) / sizeof(g_places[0])))
 
@@ -611,26 +610,78 @@ struct statfs_s {
   int32_t fsid[2];
   int64_t namelen, frsize, flags, spare[4];
 };
-static uint64_t g_disk_total, g_disk_free;
-static uint64_t g_disk_ms;
-static char g_disk_for[PATH_MAX_A];
+#define MAX_DISKS 8
+typedef struct {
+  char dir[64], label[40];
+  const char *icon;
+  uint64_t total, used;
+} disk_t;
+static disk_t g_disks[MAX_DISKS];
+static int g_ndisks;
+static uint64_t g_disks_ms;
 
-static void disk_refresh(void) {
+static int virtual_fs(const char *t) {
+  static const char *v[] = {"proc", "procfs", "sysfs", "devtmpfs", "devpts", "tmpfs", "ramfs", "cgroup",
+                            "cgroup2", "debugfs", "devfs", "securityfs", "pstore", "mqueue", "fusectl", "bpf"};
+  for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++)
+    if (!strcmp(t, v[i]))
+      return 1;
+  return 0;
+}
+
+// Discos montados (de /proc/mounts), con su tamaño; se refresca cada 3 s.
+static void disks_refresh(void) {
   uint64_t t = now_ms();
-  if (g_disk_ms && t - g_disk_ms < 2000 && !strcmp(g_disk_for, g_cwd))
+  if (g_disks_ms && t - g_disks_ms < 3000)
     return;
-  g_disk_ms = t;
-  snprintf(g_disk_for, sizeof(g_disk_for), "%s", g_cwd);
-  struct statfs_s sf;
-  memset(&sf, 0, sizeof(sf));
-  g_disk_total = g_disk_free = 0;
-  if (syscall(137, (uint64_t)g_cwd, (uint64_t)&sf, 0, 0, 0) == 0 && sf.blocks) {
+  g_disks_ms = t;
+  g_ndisks = 0;
+  FILE *f = fopen("/proc/mounts", "r");
+  if (!f)
+    return;
+  char line[400];
+  while (g_ndisks < MAX_DISKS && fgets(line, sizeof(line), f)) {
+    char dev[128], dir[128], type[32];
+    if (sscanf(line, "%127s %127s %31s", dev, dir, type) < 3)
+      continue;
+    if (dir[0] != '/') // montajes sin ruta real (p. ej. "bind:")
+      continue;
+    int root = !strcmp(dir, "/");
+    if (!root && virtual_fs(type))
+      continue;
+    int dup = 0;
+    for (int i = 0; i < g_ndisks; i++)
+      dup |= !strcmp(g_disks[i].dir, dir);
+    if (dup)
+      continue;
+    struct statfs_s sf;
+    memset(&sf, 0, sizeof(sf));
+    if (syscall(137, (uint64_t)dir, (uint64_t)&sf, 0, 0, 0) != 0 || !sf.blocks)
+      continue;
     uint64_t bs = sf.frsize ? (uint64_t)sf.frsize : (uint64_t)sf.bsize;
-    g_disk_total = sf.blocks * bs;
-    g_disk_free = sf.bavail * bs;
-    if (g_disk_free > g_disk_total)
-      g_disk_free = g_disk_total;
+    disk_t *d = &g_disks[g_ndisks++];
+    snprintf(d->dir, sizeof(d->dir), "%s", dir);
+    d->total = sf.blocks * bs;
+    d->used = (sf.blocks - sf.bfree) * bs;
+    if (d->used > d->total)
+      d->used = d->total;
+    const char *base = strrchr(dir, '/');
+    base = base && base[1] ? base + 1 : dir;
+    if (root) {
+      snprintf(d->label, sizeof(d->label), "Sistema");
+      d->icon = "sim-computer";
+    } else if (!strcmp(dir, "/data")) {
+      snprintf(d->label, sizeof(d->label), "Datos");
+      d->icon = "sim-drive-harddisk";
+    } else if (!strcmp(dir, "/cdrom") || !strcmp(type, "iso9660")) {
+      snprintf(d->label, sizeof(d->label), "Disco de arranque");
+      d->icon = "sim-media-optical";
+    } else {
+      snprintf(d->label, sizeof(d->label), "%.39s", base);
+      d->icon = "sim-drive-harddisk";
+    }
   }
+  fclose(f);
 }
 
 static void fmt_bytes(char *out, size_t cap, uint64_t b) {
@@ -647,29 +698,20 @@ static void fmt_bytes(char *out, size_t cap, uint64_t b) {
     snprintf(out, cap, v < 10 ? "%.1f %s" : "%.0f %s", v, u[i]);
 }
 
-static void draw_disk_card(void) {
-  disk_refresh();
-  const int fh = g_font->height;
-  int x = 20, w = SIDE_W - 40, y = WIN_H - 62;
-  if (!g_disk_total) {
-    text(x, y, "Disco no disponible", P->dim);
-    return;
+#define DISK_H 62
+// Disco al que pertenece la carpeta actual (el montaje de prefijo más largo).
+static int disk_active(void) {
+  int best = -1;
+  size_t bl = 0;
+  for (int i = 0; i < g_ndisks; i++) {
+    size_t l = strlen(g_disks[i].dir);
+    if (!strncmp(g_cwd, g_disks[i].dir, l) &&
+        (g_cwd[l] == '/' || g_cwd[l] == 0 || l == 1) && l >= bl) {
+      best = i;
+      bl = l;
+    }
   }
-  uint64_t used = g_disk_total - g_disk_free;
-  float frac = (float)((double)used / (double)g_disk_total);
-  uint32_t col = frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent;
-  char a[32], b[32], l[96];
-  fmt_bytes(a, sizeof(a), g_disk_free);
-  fmt_bytes(b, sizeof(b), g_disk_total);
-  snprintf(l, sizeof(l), "%s libres de %s", a, b);
-  text(x, y, l, P->dim);
-  int by = y + fh + 8;
-  fill_round(x, by, w, 4, 2, P->line);
-  int fw = (int)(w * frac);
-  if (fw < 4 && used)
-    fw = 4;
-  if (fw > 0)
-    fill_round(x, by, fw, 4, 2, col);
+  return best;
 }
 
 static const char *k_sort_label[4] = {"Nombre", "Fecha de modificación", "Tipo", "Tamaño"};
@@ -692,14 +734,7 @@ static void redraw(void) {
   text_bold(18, sy, "Favoritos", P->dim);
   sy += fh + 12;
   for (int i = 0; i < NPLACES; i++) {
-    if (i == NPLACES - 1) {
-      sy += 10;
-      text_bold(18, sy, "Este equipo", P->dim);
-      sy += fh + 12;
-    }
-    int active = !strcmp(g_places[i].path, g_cwd) && (i == 0 || strcmp(g_places[0].path, g_cwd));
-    if (i == 0 && !strcmp(g_places[0].path, g_cwd))
-      active = 1;
+    int active = !strcmp(g_places[i].path, g_cwd);
     if (active)
       fill_round(10, sy - 5, SIDE_W - 20, 34, 9, P->sel);
     else if (g_hover == 200 + i)
@@ -708,8 +743,38 @@ static void redraw(void) {
     text(50, sy + (24 - fh) / 2, g_places[i].label, active ? P->sel_text : P->text);
     sy += 36;
   }
+  // Discos: nombre, tamaño y barra de uso.
+  disks_refresh();
+  sy += 10;
+  text_bold(18, sy, "Discos", P->dim);
+  sy += fh + 12;
+  int act = disk_active();
+  for (int i = 0; i < g_ndisks; i++) {
+    disk_t *d = &g_disks[i];
+    int on = i == act;
+    if (on)
+      fill_round(10, sy - 5, SIDE_W - 20, DISK_H - 4, 9, P->sel);
+    else if (g_hover == 500 + i)
+      fill_round(10, sy - 5, SIDE_W - 20, DISK_H - 4, 9, P->hover);
+    aic_draw(&cv, d->icon, 22, sy + 2, 16, on ? P->sel_text : P->dim);
+    text(50, sy + (20 - fh) / 2, d->label, on ? P->sel_text : P->text);
+    float frac = d->total ? (float)((double)d->used / (double)d->total) : 0;
+    uint32_t col = frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent;
+    int bx = 22, bw = SIDE_W - 44, by = sy + 26;
+    fill_round(bx, by, bw, 4, 2, on ? aui_mix(P->sel, P->text, 25) : P->line);
+    int fw = (int)(bw * frac);
+    if (fw < 4 && d->used)
+      fw = 4;
+    if (fw > 0)
+      fill_round(bx, by, fw, 4, 2, col);
+    char a[32], b[32], l[80];
+    fmt_bytes(a, sizeof(a), d->total - d->used);
+    fmt_bytes(b, sizeof(b), d->total);
+    snprintf(l, sizeof(l), "%s libres de %s", a, b);
+    text(bx, by + 8, l, on ? P->sel_text : P->dim);
+    sy += DISK_H;
+  }
 
-  draw_disk_card();
 
   // ---- Barra superior: navegación, ruta y buscador ----
   int ty = (TOOL_H - 34) / 2, bx = SIDE_W + 14;
@@ -1036,11 +1101,15 @@ static int hit_test(int x, int y) {
   if (x < SIDE_W) {
     int sy = 18 + g_font->height + 12;
     for (int i = 0; i < NPLACES; i++) {
-      if (i == NPLACES - 1)
-        sy += 10 + g_font->height + 12;
       if (y >= sy - 5 && y < sy + 29)
         return 200 + i;
       sy += 36;
+    }
+    sy += 10 + g_font->height + 12;
+    for (int i = 0; i < g_ndisks; i++) {
+      if (y >= sy - 5 && y < sy - 5 + DISK_H - 4)
+        return 500 + i;
+      sy += DISK_H;
     }
     return -1;
   }
@@ -1106,7 +1175,9 @@ static void on_click(int x, int y) {
   if (h < 0) {
     return;
   }
-  if (h >= 200 && h < 200 + NPLACES) {
+  if (h >= 500 && h < 500 + g_ndisks) {
+    go(g_disks[h - 500].dir, 1);
+  } else if (h >= 200 && h < 200 + NPLACES) {
     if (g_places[h - 200].path[0])
       go(g_places[h - 200].path, 1);
   } else if (h == 100) go_back();

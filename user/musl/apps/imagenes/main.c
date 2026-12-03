@@ -36,6 +36,7 @@
 
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -395,7 +396,7 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
 }
 
 static int text(int x, int y, const char *s, uint32_t col) {
-  return ui_draw_text(g_px, g_cw, g_cw, g_ch, x, y, s, col & 0xFFFFFF, g_font);
+  return ui_draw_text(g_px, g_cw, g_cw, g_ch, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
 }
 
 static void text_fit(int x, int y, const char *s, int maxw, uint32_t col) {
@@ -508,16 +509,16 @@ static void redraw(void) {
   int bty = by + (BAR_H - 28) / 2;
   for (int i = 0; i < B_COUNT; i++) {
     int on = i == g_btn_down;
-    uint32_t bg = i == B_WALL ? P->accent : P->btn;
+    uint32_t bg = i == B_WALL ? P->accent : P->bar; // botones planos
     uint32_t fg = i == B_WALL ? P->accent_text : P->btn_text;
     if (on)
       bg = P->line;
     fill_round(g_btn_x[i], bty, g_btn_w[i], 28, 7, bg);
-    int sym = i == B_ZIN ? AUI_SYM_PLUS : i == B_ZOUT ? AUI_SYM_MINUS
-            : i == B_NEXT ? AUI_SYM_RIGHT : i == B_PREV ? AUI_SYM_LEFT : -1;
-    if (sym >= 0) {
+    const char *sym = i == B_ZIN ? "sim-list-add" : i == B_ZOUT ? "sim-list-remove"
+                    : i == B_NEXT ? "sim-go-next" : i == B_PREV ? "sim-go-previous" : NULL;
+    if (sym) {
       aui_canvas_t cv = {g_px, g_cw, g_ch};
-      aui_symbol(&cv, sym, g_btn_x[i] + g_btn_w[i] / 2.0f, bty + 14.0f, 5, fg);
+      aic_draw(&cv, sym, g_btn_x[i] + (g_btn_w[i] - 16) / 2, bty + 6, 16, fg);
     } else {
       int tw = ui_text_width(g_font, k_btn_label[i]);
       text(g_btn_x[i] + (g_btn_w[i] - tw) / 2, bty + (28 - fh) / 2, k_btn_label[i], fg);
