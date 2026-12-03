@@ -216,6 +216,42 @@ static void test_kmalloc_8k(void) {
 }
 REGISTER_TEST("heap: kmalloc(8192)", test_kmalloc_8k);
 
+// Asignaciones grandes: paginas directas, devueltas al PMM al liberar.
+static void test_kmalloc_large_pages(void) {
+  uint64_t before = pmm_free_pages_count();
+  size_t sizes[] = {4096, 5000, 65536, 3 * 1024 * 1024 + 123};
+  for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+    uint8_t *p = (uint8_t *)kmalloc(sizes[i]);
+    TEST_ASSERT(p != NULL, "kmalloc grande devolvio NULL");
+    if (!p)
+      continue;
+    TEST_ASSERT(virt_to_phys(p) < (1ULL << 46), "kmalloc grande fuera de la ventana de RAM");
+    memset(p, 0xA5, sizes[i]);
+    TEST_ASSERT(p[0] == 0xA5 && p[sizes[i] - 1] == 0xA5, "escritura en bloque grande");
+    kfree(p);
+  }
+  TEST_ASSERT(pmm_free_pages_count() + 256 >= before, "kfree grande no devolvio las paginas al PMM");
+}
+REGISTER_TEST("heap: kmalloc grande por paginas", test_kmalloc_large_pages);
+
+static void test_kzalloc_large_zero_realloc(void) {
+  uint8_t *p = (uint8_t *)kzalloc(10000);
+  TEST_ASSERT(p != NULL, "kzalloc(10000) devolvio NULL");
+  if (!p)
+    return;
+  int ok = 1;
+  for (int i = 0; i < 10000; i++)
+    if (p[i])
+      ok = 0;
+  TEST_ASSERT(ok, "kzalloc grande no esta a cero");
+  p[0] = 7;
+  p[9999] = 9;
+  uint8_t *q = (uint8_t *)krealloc(p, 200000);
+  TEST_ASSERT(q != NULL && q[0] == 7 && q[9999] == 9, "krealloc grande perdio datos");
+  kfree(q);
+}
+REGISTER_TEST("heap: kzalloc/krealloc grande", test_kzalloc_large_zero_realloc);
+
 // ---------------------------------------------------------------------------
 // Heap: kzalloc
 // ---------------------------------------------------------------------------

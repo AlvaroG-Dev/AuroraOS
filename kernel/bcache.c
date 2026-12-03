@@ -12,7 +12,7 @@
 #define BC_DEFAULT_LIMIT (16u * 1024u * 1024u)
 #define BC_MAX_BS 4096u
 #define BC_RA_MAX 64u // bloques por lectura anticipada
-#define BC_HEAP_CAP (128ULL << 20)
+#define BC_HEAP_CAP (512ULL << 20)
 
 struct bc_buf {
   block_device_t *bdev;
@@ -596,9 +596,10 @@ void bc_set_limit(size_t bytes) {
   mutex_unlock(&g_bc_lock);
 }
 
-// Cota de la caché según la RAM: un cuarto, entre 16 y 128 MiB. Los búfers
-// viven en el heap del kernel (256 MiB en total, memlayout.h): con 512 MiB la
-// caché lo agotaba en el arranque (precarga + apps) y fallaban syscalls con ENOMEM.
+// Cota de la caché según la RAM: un cuarto, entre 16 y 512 MiB. Así los
+// binarios grandes (cc1, ld, ...) se quedan en memoria entre ejecuciones.
+// Los búfers de 4 KiB salen del asignador de páginas (heap.c), así que la cota
+// ya no choca con el límite del heap clásico; si la RAM se agota, la caché cede.
 void bc_autosize(void) {
   uint64_t ram = pmm_total_usable_pages() * 4096ULL;
   uint64_t lim = ram / 4;
