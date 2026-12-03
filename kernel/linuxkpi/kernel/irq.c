@@ -318,10 +318,16 @@ int lkpi_request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handl
 	bool first;
 	int rc;
 
-	if (!d)
+	if (!d && lkpi_pci_legacy_irq_for(irq) == 0)
+		d = lkpi_irq_to_desc(irq);
+	if (!d) {
+		pr_err("linuxkpi: request_irq(%u, '%s'): sin descriptor de IRQ\n", irq, name ? name : "");
 		return -EINVAL;
-	if ((flags & IRQF_SHARED) && !dev)
+	}
+	if ((flags & IRQF_SHARED) && !dev) {
+		pr_err("linuxkpi: request_irq(%u, '%s'): IRQF_SHARED sin dev_id\n", irq, name ? name : "");
 		return -EINVAL;
+	}
 	if (!handler && !thread_fn)
 		return -EINVAL;
 	if (!handler) {

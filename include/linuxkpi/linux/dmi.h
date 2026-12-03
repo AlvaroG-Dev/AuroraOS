@@ -24,4 +24,6 @@ static inline int dmi_check_system(const struct dmi_system_id *list) { return 0;
 static inline const struct dmi_system_id *dmi_first_match(const struct dmi_system_id *list) { return NULL; }
 static inline const char *dmi_get_system_info(int field) { return NULL; }
 static inline bool dmi_match(enum dmi_field f, const char *str) { return false; }
+struct dmi_header { u8 type; u8 length; u16 handle; };
+static inline int dmi_walk(void (*decode)(const struct dmi_header *, void *), void *private_data) { return -ENXIO; }
 #endif

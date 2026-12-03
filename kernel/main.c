@@ -749,6 +749,73 @@ static int try_mount_data(block_device_t *b) {
   return rc;
 }
 
+// Resumen de USB para diagnosticar "no veo el pendrive" desde una foto: los
+// controladores PCI (clase 0x0C03) y las ultimas lineas del log del arranque
+// que hablan de xHCI/USB (el overlay F12 solo muestra el final del log).
+static int diag_has(const char *h, const char *n) {
+  size_t nl = strlen(n);
+  for (; *h; h++)
+    if (strncmp(h, n, nl) == 0)
+      return 1;
+  return 0;
+}
+
+static void boot_usb_diag(void) {
+  int cnt = 0;
+  const pci_device_t *devs = pci_get_devices(&cnt);
+  for (int i = 0; devs && i < cnt; i++) {
+    if (devs[i].class_id != 0x0C || devs[i].subclass_id != 0x03)
+      continue;
+    LOG_WARN("[DIAG]  USB ctrl %02x:%02x.%x %04x:%04x progif=%02x (%s)",
+             devs[i].bus, devs[i].slot, devs[i].func, devs[i].vendor_id,
+             devs[i].device_id, devs[i].prog_if,
+             devs[i].prog_if == 0x30 ? "xHCI" : devs[i].prog_if == 0x20 ? "EHCI"
+             : devs[i].prog_if == 0x10 ? "OHCI" : devs[i].prog_if == 0x00 ? "UHCI"
+                                                                           : "?");
+  }
+  enum { KEEP = 12, LW = 100 };
+  static char keep[KEEP][LW + 1];
+  int nk = 0;
+  uint64_t pos = 0;
+  char *chunk = (char *)kmalloc(4096);
+  char line[LW + 1];
+  int ll = 0, skipping = 0;
+  if (!chunk)
+    return;
+  size_t got;
+  while ((got = plog_cur_read(&pos, chunk, 4096)) > 0) {
+    for (size_t k = 0; k < got; k++) {
+      char c = chunk[k];
+      if (c == '\n' || c == '\r') {
+        if (ll > 0 && !skipping) {
+          line[ll] = '\0';
+          if ((diag_has(line, "xHCI") || diag_has(line, "xhci") ||
+               diag_has(line, "UPROXY") || diag_has(line, "USB-STG") ||
+               diag_has(line, "[USB]") || diag_has(line, "usbproxy")) &&
+              !diag_has(line, "[DIAG]") && !diag_has(line, "[TEST") &&
+              !diag_has(line, "PASS") && !diag_has(line, "RUN ")) {
+            if (nk == KEEP) {
+              for (int q = 1; q < KEEP; q++)
+                memcpy(keep[q - 1], keep[q], LW + 1);
+              nk--;
+            }
+            memcpy(keep[nk++], line, LW + 1);
+          }
+        }
+        ll = 0;
+        skipping = 0;
+      } else if (ll < LW) {
+        line[ll++] = c;
+      } else {
+        skipping = 0; // linea larga: se queda el principio
+      }
+    }
+  }
+  kfree(chunk);
+  for (int q = 0; q < nk; q++)
+    LOG_WARN("[DIAG]  > %s", keep[q]);
+}
+
 // Resumen de ~10 lineas de los block devices y del intento de montar /data.
 // Sale por LOG_WARN (serie, RAM persistente, y pantalla con el overlay F12 que
 // se activa solo) para poder diagnosticar con una foto sin depender del USB.
@@ -795,6 +862,7 @@ static void boot_media_diag(const char *why, uint64_t secs) {
   if (n == 0)
     LOG_WARN("[DIAG]  ningun block device: el USB no se enumero como disco "
              "(buscar [xHCI]/[USB-STG] en el log)");
+  boot_usb_diag();
   { /* quiosco (instalador): sin overlay de logs sobre la UI; F12 lo muestra */
     extern int aurora_kiosk(void);
     if (!aurora_kiosk())

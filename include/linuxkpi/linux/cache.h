@@ -6,6 +6,7 @@
 #define L1_CACHE_SHIFT		6
 #define L1_CACHE_BYTES		(1 << L1_CACHE_SHIFT)
 #define SMP_CACHE_BYTES		L1_CACHE_BYTES
+#define L1_CACHE_ALIGN(x)	(((x) + L1_CACHE_BYTES - 1) & ~(L1_CACHE_BYTES - 1))
 #define SMP_CACHE_ALIGN(x)	(((x) + SMP_CACHE_BYTES - 1) & ~(SMP_CACHE_BYTES - 1))
 
 /* __cacheline_aligned, __read_mostly y __ro_after_init: compiler_types.h */

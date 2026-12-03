@@ -29,7 +29,7 @@
 
 // Buffer máximo del kernel por conexión. Techo que autotune puede alcanzar.
 #define TCP_RX_BUFFER_BYTES (4u * 1024u * 1024u) // 4 MB
-#define TCP_RX_MAX_SKBS 384                      // 384 × 1460 = 560 KB por conexion (el pool global es de 2048 skbs: un tope mayor dejaba a una sola conexion agotarlo)
+#define TCP_RX_MAX_SKBS 768 // 768 × 1460 = 1,1 MB por conexion (el pool global es de 4096 skbs; TCP_SKB_RESERVE protege al resto de la pila)
 #define TCP_SKB_RESERVE 192                      // skbs que RX de datos nunca toca: para ACK/TX y el resto de la pila
 
 // Autotune: ventana inicial pequeña para arrancar; crece en función del
@@ -185,6 +185,11 @@ struct tcp_conn {
 
   int pending_window_update;
 
+  // ACK retrasado (RFC 1122 4.2.3.2) y SACK (RFC 2018, lado receptor).
+  uint8_t sack_ok;       // el peer ofreció SACK-permitted en el SYN
+  uint8_t ack_pending;   // segmentos en orden recibidos sin ACK enviado
+  uint64_t ack_tick;     // tick del primer segmento sin ACK
+
   // [AUTOTUNE] Ventana de recepción dinámica
   uint32_t rcv_window_target; // lo que anunciamos ahora
   uint32_t rcv_window_max;    // techo
@@ -240,5 +245,22 @@ int tcp_is_readable(tcp_conn_t *c);
 int tcp_peer_closed(tcp_conn_t *c);
 
 void tcp_timer_tick(void);
+
+// Contadores globales de TCP para diagnosticar descargas lentas
+// (/proc/net/tcpstats).
+typedef struct {
+  uint64_t rx_segs;       // segmentos con datos recibidos
+  uint64_t rx_inorder;    // en orden y encolados
+  uint64_t rx_ooo;        // fuera de orden encolados
+  uint64_t rx_dropped;    // descartados (ventana, limite de skbs o pool)
+  uint64_t rx_dup;        // duplicados / ya recibidos
+  uint64_t ack_sent;      // ACK puros enviados
+  uint64_t ack_delayed;   // ACK que se retrasaron un segmento
+  uint64_t ack_timer;     // ACK enviados por el temporizador de ACK retrasado
+  uint64_t rtx_timeouts;  // retransmisiones por RTO (lado emisor)
+  uint64_t zero_window;   // ACK con ventana 0 enviados
+  uint64_t pool_low;      // datos descartados por pool de skbs bajo reserva
+} tcp_stats_t;
+extern tcp_stats_t g_tcp_stats;
 
 #endif

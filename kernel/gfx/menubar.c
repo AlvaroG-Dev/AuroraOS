@@ -178,10 +178,13 @@ enum { IT_NONE = -1, IT_CLOCK, IT_CC, IT_DND, IT_NET, IT_BAT, IT_VOL, IT_COUNT }
 enum { POP_NONE = 0, POP_NET, POP_CC, POP_CAL, POP_BAT };
 
 #define SLOT_W 30
-#define BAT_SLOT_W 62
+#define ITEM_GAP 6   /* hueco entre iconos de la zona de estado */
+#define BAT_PAD 9    /* margen del texto y la pila dentro de su baldosa */
+#define BAT_TXT_GAP 6
+#define BAT_ICON_W 26 /* cuerpo 23 px + punta 2 + 1 de aire */
 #define POP_PAD 12
 #define NET_ROW_H 32
-#define NET_MAX_ROWS 8
+#define NET_MAX_ROWS 32
 /* Las cabeceras de panel ("Red", mes...) se suben un poco para que el
  * margen visual sobre la letra iguale al de los lados. */
 #define POP_HEAD_TOP (POP_PAD - 4)
@@ -395,6 +398,21 @@ static void icon_battery(uint32_t *d, int st, rect_t c, int x, int y, int pct,
 /* ---------------- Disposición de la zona de estado ---------------- */
 static void join_datetime(char *out, size_t cap);
 
+static int bat_text(char *p) {
+  int v = S.st.bat_percent, k = 0;
+  if (v >= 100)
+    p[k++] = '1', p[k++] = '0', p[k++] = '0';
+  else {
+    if (v >= 10)
+      p[k++] = (char)('0' + v / 10);
+    p[k++] = (char)('0' + v % 10);
+  }
+  p[k++] = ' ';
+  p[k++] = '%';
+  p[k] = 0;
+  return gfx_text_width(p, FONT_ID_MENUBAR);
+}
+
 static void status_layout(void) {
   sysstatus_get(&S.st);
   for (int i = 0; i < IT_COUNT; i++)
@@ -405,20 +423,22 @@ static void status_layout(void) {
   int w = gfx_text_width(buf, FONT_ID_MENUBAR) + 16;
   x -= w;
   S.item_r[IT_CLOCK] = (rect_t){x, 3, w, MENUBAR_H - 6};
-  x -= SLOT_W + 2;
+  x -= ITEM_GAP + SLOT_W;
   S.item_r[IT_CC] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
   if (S.dnd) {
-    x -= SLOT_W;
+    x -= ITEM_GAP + SLOT_W;
     S.item_r[IT_DND] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
   }
-  x -= SLOT_W;
+  x -= ITEM_GAP + SLOT_W;
   S.item_r[IT_NET] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
   if (S.st.bat_present) {
-    x -= BAT_SLOT_W;
-    S.item_r[IT_BAT] = (rect_t){x, 3, BAT_SLOT_W, MENUBAR_H - 6};
+    char tmp[12];
+    int bw = 2 * BAT_PAD + bat_text(tmp) + BAT_TXT_GAP + BAT_ICON_W;
+    x -= ITEM_GAP + bw;
+    S.item_r[IT_BAT] = (rect_t){x, 3, bw, MENUBAR_H - 6};
   }
   if (S.st.audio_present) {
-    x -= SLOT_W;
+    x -= ITEM_GAP + SLOT_W;
     S.item_r[IT_VOL] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
   }
 }
@@ -437,6 +457,12 @@ static int item_at(int x, int y) {
 /* ---------------- Paneles ---------------- */
 static int net_rows(void) {
   int n = S.st.nnets;
+  /* tantas filas como quepan en pantalla (cabecera, Ethernet y ajustes aparte) */
+  int fit = (M.sh - MENUBAR_H - 230) / NET_ROW_H;
+  if (fit < 4)
+    fit = 4;
+  if (n > fit)
+    n = fit;
   return n > NET_MAX_ROWS ? NET_MAX_ROWS : n;
 }
 
@@ -731,7 +757,7 @@ static menu_action_t pop_click(int x, int y) {
       return MENU_ACT_NONE;
     pop_close();
     if (w->secure)
-      return MENU_ACT_WIFI_PASSWORD; /* Terminal con aurora-wifi connect */
+      return MENU_ACT_WIFI_PASSWORD; /* Configuración > Wi-Fi con la clave */
     char cmd[64] = "connect\t";
     int o = 8;
     for (int j = 0; w->ssid[j] && o < 60; j++)
@@ -837,22 +863,13 @@ static void status_render(uint32_t *d, int st, rect_t c) {
       }
       break;
     case IT_BAT: {
-      char p[8];
-      int v = S.st.bat_percent, k = 0;
-      if (v >= 100)
-        p[k++] = '1', p[k++] = '0', p[k++] = '0';
-      else {
-        if (v >= 10)
-          p[k++] = (char)('0' + v / 10);
-        p[k++] = (char)('0' + v % 10);
-      }
-      p[k++] = ' ';
-      p[k++] = '%';
-      p[k] = 0;
-      int tw = gfx_text_width(p, FONT_ID_MENUBAR);
-      text_at(d, st, c, r.x + 4, 0, MENUBAR_H, p, AURORA_TEXT_PRIMARY,
+      char p[12];
+      int v = S.st.bat_percent;
+      int tw = bat_text(p);
+      text_at(d, st, c, r.x + BAT_PAD, 0, MENUBAR_H, p, AURORA_TEXT_PRIMARY,
               FONT_ID_MENUBAR);
-      icon_battery(d, st, c, r.x + 4 + tw + 5, iy, v, S.st.bat_charging, col);
+      icon_battery(d, st, c, r.x + BAT_PAD + tw + BAT_TXT_GAP, iy, v,
+                   S.st.bat_charging, col);
       break;
     }
     case IT_VOL:

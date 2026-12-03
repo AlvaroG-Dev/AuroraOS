@@ -42,6 +42,8 @@ enum {
 	SKB_GSO_DODGY = 1 << 1,
 	SKB_GSO_TCP_ECN = 1 << 2,
 	SKB_GSO_TCPV6 = 1 << 4,
+	SKB_GSO_UDP_TUNNEL = 1 << 8,
+	SKB_GSO_UDP_TUNNEL_CSUM = 1 << 9,
 	SKB_GSO_UDP_L4 = 1 << 16,
 };
 
@@ -92,6 +94,8 @@ struct sk_buff {
 	__be16 vlan_proto;
 	__be16 protocol;
 	__u16 transport_header, network_header, mac_header;
+	__u16 inner_transport_header, inner_network_header, inner_mac_header;
+	__u8 csum_level:2;
 	__u32 priority;
 	__wsum csum;
 	__u16 csum_start, csum_offset;
@@ -117,6 +121,8 @@ static inline void consume_skb(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void dev_kfree_skb(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void dev_kfree_skb_any(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void dev_consume_skb_any(struct sk_buff *skb) { kfree_skb(skb); }
+static inline void dev_consume_skb_irq(struct sk_buff *skb) { kfree_skb(skb); }
+void skb_copy_and_csum_dev(const struct sk_buff *skb, u8 *to);
 static inline void dev_kfree_skb_irq(struct sk_buff *skb) { kfree_skb(skb); }
 static inline void napi_consume_skb(struct sk_buff *skb, int budget) { kfree_skb(skb); }
 static inline void kfree_skb_reason(struct sk_buff *skb, int reason) { kfree_skb(skb); }
@@ -202,6 +208,24 @@ static inline int skb_padto(struct sk_buff *skb, unsigned int len)
 	skb->tail += len - skb->len; skb->len = len;
 	return 0;
 }
+static inline void *skb_pull_data(struct sk_buff *skb, size_t len)
+{
+	void *data = skb->data;
+
+	if (skb->len < len)
+		return NULL;
+	skb_pull(skb, len);
+	return data;
+}
+static inline int skb_pad(struct sk_buff *skb, int pad)
+{
+	if (skb_tailroom(skb) < pad) {
+		int err = pskb_expand_head(skb, 0, pad, GFP_ATOMIC);
+		if (err) { kfree_skb(skb); return err; }
+	}
+	memset(skb->data + skb->len, 0, pad);
+	return 0;
+}
 static inline int __skb_put_padto(struct sk_buff *skb, unsigned int len, bool free_on_error)
 { return skb_padto(skb, len); }
 static inline int skb_put_padto(struct sk_buff *skb, unsigned int len) { return skb_padto(skb, len); }
@@ -209,8 +233,16 @@ static inline bool skb_is_gso(const struct sk_buff *skb) { return skb_shinfo(skb
 static inline bool skb_is_gso_v6(const struct sk_buff *skb) { return skb_shinfo(skb)->gso_type & SKB_GSO_TCPV6; }
 static inline void skb_checksum_none_assert(const struct sk_buff *skb) { }
 static inline void skb_tx_timestamp(struct sk_buff *skb) { }
+static inline bool skb_defer_rx_timestamp(struct sk_buff *skb) { return false; }
 static inline void skb_mark_not_on_list(struct sk_buff *skb) { skb->next = NULL; }
 static inline unsigned int skb_frag_size(const skb_frag_t *frag) { return frag->len; }
+static inline void skb_frag_size_set(skb_frag_t *frag, unsigned int size) { frag->len = size; }
+static inline void skb_frag_size_sub(skb_frag_t *frag, int delta) { frag->len -= delta; }
+static inline void skb_clear_hash(struct sk_buff *skb) { }
+static inline void skb_copy_hash(struct sk_buff *to, const struct sk_buff *from) { }
+static inline void __skb_frag_unref(skb_frag_t *frag, bool recycle) { }
+static inline void __vlan_hwaccel_clear_tag(struct sk_buff *skb) { skb->vlan_present = 0; skb->vlan_tci = 0; }
+static inline void __vlan_hwaccel_copy_tag(struct sk_buff *dst, const struct sk_buff *src) { dst->vlan_present = src->vlan_present; dst->vlan_tci = src->vlan_tci; }
 static inline void *skb_frag_address(const skb_frag_t *frag) { return page_address(frag->page) + frag->offset; }
 static inline struct page *skb_frag_page(const skb_frag_t *frag) { return frag->page; }
 static inline dma_addr_t skb_frag_dma_map(struct device *dev, const skb_frag_t *frag, size_t offset, size_t size, enum dma_data_direction dir)
@@ -273,8 +305,11 @@ static inline void net_prefetch(void *p) { prefetch(p); }
 struct sk_buff *build_skb(void *data, unsigned int frag_size);
 struct sk_buff *napi_build_skb(void *data, unsigned int frag_size);
 void *netdev_alloc_frag(unsigned int fragsz);
+#define napi_alloc_frag(fragsz) netdev_alloc_frag(fragsz)
+#define slab_build_skb(data) build_skb(data, 0)
 void skb_free_frag(void *addr);
 static inline void skb_metadata_set(struct sk_buff *skb, u8 meta_len) { }
+static inline void *__skb_push(struct sk_buff *skb, unsigned int len) { skb->data -= len; skb->len += len; return skb->data; }
 static inline void *__skb_pull(struct sk_buff *skb, unsigned int len) { skb->len -= len; return skb->data += len; }
 static inline void dummy_skb_end(void) { }
 
@@ -295,6 +330,7 @@ static inline struct sk_buff *__skb_dequeue(struct sk_buff_head *list)
 	skb->next = skb->prev = NULL; list->qlen--;
 	return skb;
 }
+static inline __u32 skb_queue_len_lockless(const struct sk_buff_head *list) { return READ_ONCE(list->qlen); }
 static inline __u32 skb_queue_len(const struct sk_buff_head *list) { return list->qlen; }
 static inline int skb_queue_empty(const struct sk_buff_head *list) { return list->next == (const struct sk_buff *)list; }
 
@@ -381,11 +417,24 @@ static inline struct sk_buff *skb_share_check(struct sk_buff *skb, gfp_t gfp) { 
 #ifndef _LKPI_SKB_MORE
 #define _LKPI_SKB_MORE
 typedef u64 netdev_features_t;
+#ifdef CONFIG_X86
+static inline unsigned long long native_read_pmc(int counter)
+{
+	unsigned int lo, hi;
+	__asm__ volatile("rdpmc" : "=a"(lo), "=d"(hi) : "c"(counter));
+	return ((unsigned long long)hi << 32) | lo;
+}
+#endif
 #define skb_list_walk_safe(first, skb, next_skb) \
 	for ((skb) = (first), (next_skb) = (skb) ? (skb)->next : NULL; (skb); \
 	     (skb) = (next_skb), (next_skb) = (skb) ? (skb)->next : NULL)
 static inline void skb_set_mac_header(struct sk_buff *skb, const int offset) { skb->mac_header = skb->data - skb->head + offset; }
-static inline void skb_set_inner_transport_header(struct sk_buff *skb, const int offset) { }
+static inline void skb_set_inner_transport_header(struct sk_buff *skb, const int offset) { skb->inner_transport_header = skb->data - skb->head + offset; }
+static inline void skb_set_inner_network_header(struct sk_buff *skb, const int offset) { skb->inner_network_header = skb->data - skb->head + offset; }
+static inline int skb_inner_transport_offset(const struct sk_buff *skb) { return (int)(skb->head + skb->inner_transport_header - skb->data); }
+static inline unsigned char *skb_inner_network_header(const struct sk_buff *skb) { return skb->head + skb->inner_network_header; }
+static inline unsigned char *skb_inner_transport_header(const struct sk_buff *skb) { return skb->head + skb->inner_transport_header; }
+static inline void skb_frag_fill_page_desc(skb_frag_t *frag, struct page *page, int off, int size) { frag->page = page; frag->offset = off; frag->len = size; }
 static inline bool skb_needs_linearize(struct sk_buff *skb, netdev_features_t features) { return false; }
 static inline int skb_ensure_writable(struct sk_buff *skb, unsigned int write_len) { return write_len <= skb->len ? 0 : -EFAULT; }
 static inline int skb_csum_hwoffload_help(struct sk_buff *skb, const netdev_features_t features) { return 0; }

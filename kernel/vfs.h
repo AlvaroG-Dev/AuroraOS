@@ -89,6 +89,8 @@ struct vfs_statfs {
   uint64_t f_ffree;   // inodos libres
   uint64_t f_namelen; // longitud máx de nombre
   uint64_t f_frsize;  // fragment size
+  uint64_t f_flags;   // ST_RDONLY/ST_NOSUID/... (los rellena vfs_statfs)
+  uint64_t f_fsid;    // id del FS (los rellena vfs_statfs)
 };
 
 // ---------------------------------------------------------------------------

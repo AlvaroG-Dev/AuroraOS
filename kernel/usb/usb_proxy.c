@@ -71,6 +71,7 @@ static vfs_node_t *g_owner;
 static int g_ready;
 static uint32_t g_max_ports;
 static int g_thread_started;
+static uint64_t g_ready_tick; // tick en que el xhci.aur se declaro listo
 static volatile int g_hotplug_pending;
 static volatile int g_attach_busy;
 static uint32_t g_attached[8]; // bitmap de puertos raíz ya enumerados
@@ -537,11 +538,13 @@ static bool never(void *arg) {
   return false;
 }
 
-static void uproxy_attach_all(void) {
+// Devuelve cuantos puertos se rindieron (hay que reintentar) o -1 si habia
+// otro escaneo en curso (el evento no se pierde: el llamante reintenta).
+static int uproxy_attach_all(void) {
   if (__atomic_exchange_n(&g_attach_busy, 1, __ATOMIC_ACQ_REL))
-    return; // otro escaneo en curso
+    return -1; // otro escaneo en curso
 
-  int attached = 0;
+  int attached = 0, gave_up = 0;
   for (uint32_t p = 1; p <= g_max_ports && p <= 255; p++) {
     uint32_t connected = 0;
     if (uproxy_port_op(AUR_USB_OP_PORT_STATUS, p, 0, &connected, NULL) != 0)
@@ -574,12 +577,20 @@ static void uproxy_attach_all(void) {
       attached++;
     else if (gone)
       attached_clear(p);
-    else
-      LOG_ERR("[UPROXY] port %u: se rinde hasta reconectar el dispositivo", p);
+    else {
+      // Antes el puerto quedaba marcado hasta reconectar el dispositivo; en
+      // un PC real el primer intento puede fallar al azar (pendrive que aun
+      // no esta listo), asi que se desmarca y la tarea de hotplug lo vuelve
+      // a intentar unas veces mas.
+      LOG_ERR("[UPROXY] port %u: attach fallido tras 3 intentos, se reintentara", p);
+      attached_clear(p);
+      gave_up++;
+    }
   }
   if (attached > 0)
     LOG_INFO("[UPROXY] %d device(s) attachados", attached);
   __atomic_store_n(&g_attach_busy, 0, __ATOMIC_RELEASE);
+  return attached > 0 && gave_up == 0 ? 0 : gave_up;
 }
 
 static bool has_hotplug(void *arg) {
@@ -590,11 +601,29 @@ static bool has_hotplug(void *arg) {
 static int uproxy_hotplug_task(void *arg) {
   (void)arg;
   for (;;) {
-    wait_event(&g_hub_wq, has_hotplug, NULL);
-    (void)__atomic_exchange_n(&g_hotplug_pending, 0, __ATOMIC_ACQ_REL);
+    // Durante los primeros 90 s tras arrancar el controlador se vuelve a
+    // mirar el root hub cada 2 s aunque no llegue ningun evento: en un PC real
+    // el enlace USB3 de un pendrive ya enchufado tarda en entrenar y el evento
+    // de conexion puede haberse perdido durante el reset del controlador.
+    if (g_ready && sched_get_ticks() - g_ready_tick < 90000)
+      wait_event_timeout(&g_hub_wq, has_hotplug, NULL, 2000);
+    else
+      wait_event(&g_hub_wq, has_hotplug, NULL);
+    int was_event = __atomic_exchange_n(&g_hotplug_pending, 0, __ATOMIC_ACQ_REL);
     if (g_open && g_ready) {
-      LOG_INFO("[UPROXY] evento de puerto, re-escaneando root hub");
-      uproxy_attach_all();
+      static int retries;
+      if (was_event)
+        LOG_INFO("[UPROXY] evento de puerto, re-escaneando root hub");
+      int r = uproxy_attach_all();
+      if (r == 0) {
+        retries = 0;
+      } else if (r < 0 || retries < 8) {
+        // Escaneo ocupado, o algun puerto se rindio: reintentar en 1,5 s.
+        if (r > 0)
+          retries++;
+        wait_event_timeout(&g_hub_wq, never, NULL, r < 0 ? 300 : 1500);
+        __atomic_store_n(&g_hotplug_pending, 1, __ATOMIC_RELEASE);
+      }
     }
   }
   return 0;
@@ -615,6 +644,7 @@ static int64_t uproxy_hello(uint64_t arg) {
 
   unsigned long fl = spin_lock_irqsave(&g_lock);
   g_ready = 1;
+  g_ready_tick = sched_get_ticks();
   spin_unlock_irqrestore(&g_lock, fl);
 
   if (!g_thread_started) {

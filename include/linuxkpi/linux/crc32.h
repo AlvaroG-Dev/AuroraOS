@@ -3,6 +3,7 @@
 #define _LKPI_LINUX_CRC32_H
 
 #include <linux/types.h>
+#include <linux/bitrev.h>
 
 /* CRC-32 IEEE 802.3 (polinomio reflejado 0xEDB88320) y CRC-32C (Castagnoli). */
 u32 lkpi_crc32_le(u32 crc, const void *p, size_t len);

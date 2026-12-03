@@ -181,6 +181,7 @@ KEXPORT_SYMBOL(nl_uevent_broadcast);
 KEXPORT_SYMBOL(lkpi_netif_register);
 KEXPORT_SYMBOL(lkpi_netif_unregister);
 KEXPORT_SYMBOL(lkpi_netif_rx);
+KEXPORT_SYMBOL(lkpi_netif_rx_sg);
 KEXPORT_SYMBOL(lkpi_netif_carrier);
 KEXPORT_SYMBOL(drm_backend_claim);
 KEXPORT_SYMBOL(drm_backend_release);
@@ -294,3 +295,17 @@ KEXPORT_SYMBOL(iommu_get_stats);
 KEXPORT_SYMBOL(iommu_fault_poll);
 KEXPORT_SYMBOL(iommu_suspend);
 KEXPORT_SYMBOL(iommu_resume);
+
+// [LinuxKPI USB] Puente del bus USB para drivers de Linux (kernel/usb/usb_lkpi.c).
+extern void *lkpi_usb_drv_register(const char *, const void *, int, int (*)(void *, int), void (*)(void *));
+extern void lkpi_usb_drv_unregister(void *);
+extern void lkpi_usb_info_get(void *, void *);
+extern int lkpi_usb_ctrl(void *, uint8_t, uint8_t, uint16_t, uint16_t, void *, uint16_t, int);
+extern void lkpi_usb_ep_forget(void *);
+extern int lkpi_usb_xfer(void *, uint8_t, uint8_t, uint16_t, uint8_t, void *, int, int, int *);
+KEXPORT_SYMBOL(lkpi_usb_drv_register);
+KEXPORT_SYMBOL(lkpi_usb_drv_unregister);
+KEXPORT_SYMBOL(lkpi_usb_info_get);
+KEXPORT_SYMBOL(lkpi_usb_ctrl);
+KEXPORT_SYMBOL(lkpi_usb_ep_forget);
+KEXPORT_SYMBOL(lkpi_usb_xfer);

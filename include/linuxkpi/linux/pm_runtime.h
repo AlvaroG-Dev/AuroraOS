@@ -80,5 +80,6 @@ static inline void pm_runtime_set_memalloc_noio(struct device *dev, bool enable)
 
 static inline bool pm_suspend_via_firmware(void) { return false; }
 static inline int device_wakeup_enable(struct device *dev) { return 0; }
+static inline void pm_wakeup_event(struct device *dev, unsigned int msec) { }
 static inline bool device_can_wakeup(struct device *dev) { return false; }
 #endif

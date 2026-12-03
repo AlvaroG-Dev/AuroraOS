@@ -25,7 +25,7 @@
 
 struct netif;
 
-#define SKB_POOL_SIZE 2048 // 4 MB total (pool + buffers)
+#define SKB_POOL_SIZE 4096 // 8 MB total (pool + buffers, en heap)
 #define SKB_BUF_SIZE 2048
 #define SKB_DEFAULT_HEADROOM 64
 

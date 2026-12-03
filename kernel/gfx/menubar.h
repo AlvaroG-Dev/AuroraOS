@@ -27,7 +27,7 @@ typedef enum {
   MENU_ACT_MINIMIZE,
   MENU_ACT_ZOOM,
   MENU_ACT_CLOSE,
-  MENU_ACT_WIFI_PASSWORD, /* abrir Terminal para la clave de menubar_wifi_ssid() */
+  MENU_ACT_WIFI_PASSWORD, /* abrir Configuración > Wi-Fi para la clave de menubar_wifi_ssid() */
   MENU_ACT_HIDE_OTHERS,
   MENU_ACT_QUIT,       /* cierra todas las ventanas de la app activa */
   MENU_ACT_NEW_WINDOW, /* vuelve a lanzar la app activa */

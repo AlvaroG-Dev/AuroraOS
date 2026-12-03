@@ -43,13 +43,13 @@ OBJS = boot.o isr_stubs.o switch.o syscall.o syscall_entry.o main.o string.o ser
         ata_common.o atapi.o ata_dma.o ahci.o completion.o part.o fat32.o bcache.o fsprobe.o bootdev.o ext2.o pipe.o pty.o gfx/gfx.o gfx/window.o \
         ipi.o gfx/compositor.o gfx/taskbar.o gfx/font_aa.o gfx/font_manager.o gfx/winsrv.o gfx/gfx_filter.o iso9660.o \
         uaccess.o uaccess_asm.o uaccess_faults.o signal.o procfs.o futex.o swap.o sysctl.o epoll.o signalfd.o unix_socket.o devtmpfs.o evdev.o drm/drm_core.o drm/drm_dumb.o drm/drm_prime.o drm/drm_syncobj.o display_edid.o rseq.o firmware.o drm/drm_sysfs.o drm/drm_linux_scanout.o lkpi_boot.o iommu.o vt.o sysfs_dyn.o cmdline.o nl_uevent.o timerfd.o ptimer.o pidfd_inotify.o \
-        memfd.o sysvshm.o sysfs.o tests/pmm_stress.o tests/kernel_tests.o smp_trampoline.o smp_boot.o vdso.o vdso_blob.o tmpfs.o \
+        memfd.o sysvshm.o sysvipc.o sysfs.o tests/pmm_stress.o tests/kernel_tests.o smp_trampoline.o smp_boot.o vdso.o vdso_blob.o tmpfs.o \
 		net/skb.o net/netif.o net/checksum.o net/net_tests.o net/loopback.o net/loopback_tests.o net/ip.o net/ip_tests.o \
 		net/arp.o net/arp_tests.o net/icmp.o net/icmp_tests.o net/net_proxy.o net/netif_lkpi.o net/ping.o net/udp.o net/udp_tests.o \
 		net/socket.o net/inet_socket.o net/socket_tests.o net/tcp.o net/tcp_tests.o net/dhcp.o acpi_aml.o acpi_pm.o acpi_button.o power.o efi_rt.o \
 		usb/usb_dma.o usb/usb_core.o usb/usb_urb.o usb/xhci/xhci_ring.o usb/xhci/xhci.o usb/xhci/xhci_cmd.o usb/xhci/xhci_port.o \
 		usb/xhci/xhci_control.o usb/usb_hid.o usb/usb_storage.o usb/usb_hub.o usb/hid_parser.o usb/usb_uas.o boot_splash.o kthread.o workqueue.o \
-		irq_threaded.o ksymtab.o ksymtab_exports.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/notify.o gfx/sysstatus.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o kmod_sys.o vmap.o
+		irq_threaded.o ksymtab.o ksymtab_exports.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/notify.o gfx/sysstatus.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o usb/usb_lkpi.o kmod_sys.o vmap.o
 
 		 
 TARGET  = kernel.elf
@@ -84,6 +84,18 @@ gfx/%.o: gfx/%.c $(GFX_DEPS)
 
 simd.o: simd.c simd.h
 	$(CC) $(GFX_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+# Camino caliente de red (checksum, IP, TCP, pool de skbs y copias): a -O0 la
+# suma de checksum y las copias por trama costaban mas que la propia NIC y
+# limitaban las descargas. -fno-tree-loop-distribute-patterns evita que GCC
+# convierta los bucles de string.c en llamadas a si mismos.
+NET_HOT_OBJS = net/checksum.o net/tcp.o net/ip.o net/skb.o net/netif.o \
+               net/netif_lkpi.o net/udp.o string.o
+NET_HOT_CFLAGS = $(CFLAGS) -O2 -fno-strict-aliasing \
+                 -fno-tree-loop-distribute-patterns
+
+$(NET_HOT_OBJS): %.o: %.c
+	$(CC) $(NET_HOT_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 %.o: %.asm
 	$(AS) -f elf64 $< -o $@

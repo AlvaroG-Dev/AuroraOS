@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net20"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -61,7 +61,7 @@ for h in if.h libc-compat.h; do [ -e "include/linuxkpi/linux/$h" ] || [ -e "$OUT
 for h in if_ether.h netlink.h; do ln -sf "$ABS/include/uapi/linux/$h" "$OUT/uapi/linux/$h"; done
 for h in ethtool.h mii.h mdio.h phy.h linkmode.h mii_timestamper.h \
          if_link.h ethtool_netlink.h net_tstamp.h \
-         phylib_stubs.h in6.h icmp.h; do
+         phylib_stubs.h in6.h icmp.h brcmphy.h; do
 	if [ -e "$ABS/include/uapi/linux/$h" ]; then
 		ln -sf "$ABS/include/uapi/linux/$h" "$OUT/uapi/linux/$h"
 	fi
@@ -87,4 +87,24 @@ ln -sf "$ABS/include/net/mac80211.h" "$OUT/kreal/mac80211.h"
 for h in dropreason.h dropreason-core.h codel.h codel_impl.h fq.h fq_impl.h netlink.h cfg80211.h regulatory.h ieee80211_radiotap.h cfg80211-wext.h iw_handler.h; do
 	[ -e "include/linuxkpi/net/$h" ] || { [ -e "$ABS/include/net/$h" ] && ln -sf "$ABS/include/net/$h" "$OUT/net/$h"; }
 done
+# USB (Plan_Red.md N8): usb.h, usb/*.h y la UAPI de ch9/cdc del arbol tal cual.
+ln -sfn "$ABS/include/uapi/linux/usb" "$OUT/uapi/linux/usb"
+[ -e "include/linuxkpi/linux/usb.h" ] || ln -sf "$ABS/include/linux/usb.h" "$OUT/linux/usb.h"
+[ -e "include/linuxkpi/linux/usb" ] || ln -sfn "$ABS/include/linux/usb" "$OUT/linux/usb"
+for h in rndis.h crc16.h; do
+	[ -e "include/linuxkpi/linux/$h" ] || { [ -e "$ABS/include/linux/$h" ] && ln -sf "$ABS/include/linux/$h" "$OUT/linux/$h"; }
+done
+
+# mt76 (Plan_Red.md): cabecera de Airoha NPU del arbol (sin NPU: stubs en linea).
+mkdir -p "$OUT/linux/soc/airoha"
+ln -sf "$ABS/include/linux/soc/airoha/airoha_offload.h" "$OUT/linux/soc/airoha/airoha_offload.h"
+
+# phylink (asix, smsc95xx): cabecera del arbol; la implementacion minima es net/phylink.c
+for h in phylink.h; do
+	[ -e "include/linuxkpi/linux/$h" ] || ln -sf "$ABS/include/linux/$h" "$OUT/linux/$h"
+done
+mkdir -p "$OUT/net"
+[ -e "include/linuxkpi/net/eee.h" ] || ln -sf "$ABS/include/net/eee.h" "$OUT/net/eee.h"
+# Bluetooth: cabeceras del arbol tal cual (hci_core.h, hci.h, bluetooth.h ...)
+ln -sfn "$ABS/include/net/bluetooth" "$OUT/net/bluetooth"
 echo "$WANT" > "$STAMP"
