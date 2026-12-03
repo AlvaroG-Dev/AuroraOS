@@ -6491,7 +6491,7 @@ REGISTER_TEST_FLAGS("linuxkpi: K5 SMP (MSI-X repartida, afinidad, estrés de MSI
 
 // L4: DMA (bounce, también con edu), scatterlist, dma_pool, vmap, dma_buf,
 // firmware real, i2c-algo-bit, backlight, debugfs y task_struct. Lo que
-// necesita un proceso lo prueba user/musl/apps/lkpi_test.
+// necesita un proceso lo prueba user/glibc/apps/lkpi_test.
 static void test_lkpi_k6(void) { if (lkpi_boot_owned()) return; lkpi_unload_test(lkpi_load_test("lkpi_test_k6")); }
 REGISTER_TEST_FLAGS("linuxkpi: L4 DMA, dma_buf, firmware, i2c, backlight, debugfs",
                     test_lkpi_k6, TEST_FLAG_BLOCKING);

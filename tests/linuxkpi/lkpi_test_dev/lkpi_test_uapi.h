@@ -2,7 +2,7 @@
 /*
  * Interfaz de /dev/lkpi_test (hito de L4), comun al driver
  * (test_dev.c, contra las cabeceras de la capa) y al programa de
- * usuario (user/musl/apps/lkpi_test, contra musl). Solo tipos de tamano fijo.
+ * usuario (user/glibc/apps/lkpi_test, contra glibc). Solo tipos de tamano fijo.
  */
 #ifndef LKPI_TEST_UAPI_H
 #define LKPI_TEST_UAPI_H

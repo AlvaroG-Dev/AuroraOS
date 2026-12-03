@@ -21,7 +21,7 @@ Arreglos de la capa: INTx legacy al vuelo, apertura tras el probe, no transmitir
 
 - **Kernel:** `lkpi_bt` (motor HCI propio, expone `/dev/hciN` con tramas H4 crudas), `lkpi_btusb` (autocarga por clase USB e0/01/01 en `kernel/lkpi_boot.c`), `lkpi_btsim` (controlador simulado para pruebas).
 - **Entrada:** `/dev/hidinject` (`kernel/vfs.c` → `usb_hid_inject()` en `kernel/usb/usb_hid.c`): mismas rutas que un HID USB de arranque (input, TTY, evdev).
-- **Usuario:** `aurora-bt` (`user/musl/apps/aurora-bt`): inicialización HCI, búsqueda, emparejado SSP «just works»/PIN, L2CAP HID (PSM 0x11/0x13), protocolo boot. Claves en `/data/aurora-bt/keys` (o `/run`), estado en `/run/aurora-bt/{state,scan.txt,pair-status,passkey}`. El demonio lo lanza init (`run_bluetooth`) y reconecta los dispositivos emparejados; `connect`/`scan` lo pausan con `/run/aurora-bt/pause`.
+- **Usuario:** `aurora-bt` (`user/glibc/apps/aurora-bt`): inicialización HCI, búsqueda, emparejado SSP «just works»/PIN, L2CAP HID (PSM 0x11/0x13), protocolo boot. Claves en `/data/aurora-bt/keys` (o `/run`), estado en `/run/aurora-bt/{state,scan.txt,pair-status,passkey}`. El demonio lo lanza init (`run_bluetooth`) y reconecta los dispositivos emparejados; `connect`/`scan` lo pausan con `/run/aurora-bt/pause`.
 - Límites: sin A2DP/audio (AuroraOS no tiene subsistema de audio), sin SDP; passkey y conexiones entrantes sin probar.
 
 ## 3. Pruebas sin tener el hardware
@@ -30,7 +30,7 @@ Arreglos de la capa: INTx legacy al vuelo, apertura tras el probe, no transmitir
 
 ## 4. Configuración conectada a la parte gráfica (rama de estética jj8quz)
 
-`user/musl/apps/configuracion/main.c`, ventana 860×580, barra lateral agrupada (Personalización / Conexiones / Sistema) con baldosa de color propio por sección (el verde aurora queda solo para la identidad).
+`user/glibc/apps/configuracion/main.c`, ventana 860×580, barra lateral agrupada (Personalización / Conexiones / Sistema) con baldosa de color propio por sección (el verde aurora queda solo para la identidad).
 
 - **Wi-Fi (nueva):** estado con barras de señal, Buscar, lista de redes (más señal primero, sin duplicados), Conectar, campo de clave con teclado (mínimo 8 caracteres), Desconectar, Olvidar, paginación. Si no hay `/dev/aurora-wifi`, explica si el chip PCI se detecta y qué driver tiene (enlace a Dispositivos). Redes WPA3/WPA/WEP/802.1X se marcan «sin soporte».
 - **Red:** por interfaz: IP, puerta de enlace (`/proc/net/route`), DNS (`/etc/resolv.conf`), MAC (`SIOCGIFHWADDR`), tráfico; Wi-Fi enlaza a su página.
@@ -47,8 +47,8 @@ QEMU (TCG, 3 GB, sin Wine/NVIDIA): módulos de Wi-Fi/BT simulados; Configuració
 
 ## 6. Trampas
 
-- La ISO de ramas con Wine necesita `WITH_WINE=0` en la nube; pasar `MUSL_CC=/usr/bin/musl-gcc` **como argumento de make** (el Makefile de `user/musl` lo sobrescribe).
-- Los binarios `user/musl/*` están versionados: tras un merge con conflicto, reconstruir desde el fuente (`make -B -C user/musl init MUSL_CC=/usr/bin/musl-gcc`).
+- La ISO de ramas con Wine necesita `WITH_WINE=0` en la nube (ya no hace falta `MUSL_CC`: el userland se compila con `scripts/glibc-cc.sh`).
+- Los binarios de `user/glibc` ya no se versionan (desde 2026-12-03): se compilan en cada `make` y no hay conflictos de binarios en los merges.
 - `--done` de qemu-drive debe ser un patrón único. La cmdline va dentro de la ISO. El log del kernel tapa la pantalla a los 120 s sin `/data`: F12 lo quita.
 - Comprobar que un shim de cabecera no exista antes de escribirlo.
 
