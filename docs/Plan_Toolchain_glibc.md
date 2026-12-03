@@ -36,11 +36,15 @@ No objetivos: otra libc, clang/LLVM como compilador de sistema, soporte de otras
 - **gcc nuevo del host (Kali)**: gcc ≥ 14 convierte en error avisos que en gcc 13 no lo son. `user/glibc/Makefile` los deja como aviso (`-Wno-error=...`); el cross propio fija gcc 13.3 y evita el problema por completo.
 - **Peso en git**: no versionar binarios compilados; solo fuentes, parches y sumas de verificación.
 
-## 5. Decisiones que dependen de Alvaro
+## 5. Decisiones (Alvaro, 2026-12-03)
 
-1. ¿Sustituir también la **libc de ejecución** de la ISO (T2) o conservar la de Ubuntu y construir solo el lado de desarrollo? Recomendación: sustituirla, pero solo cuando la suite compat pase con ella; hasta entonces ambas conviven (`libs/glibc` sigue siendo la de ejecución).
-2. ¿Mantener el triplete `x86_64-pc-aurora-gnu` hacia terceros o devolver `x86_64-pc-linux-gnu` a `config.guess` (hoy se usa el segundo para que libtool de terceros funcione)? Recomendación: el actual, «dos niveles» (decidido el 2026-11-01).
-3. ¿Fijar GCC 13.3 (el de Ubuntu noble) o pasar a una versión más reciente cuando T4 funcione? Recomendación: 13.3 hasta cerrar T4.
+Criterio general: **todo lo que se pueda se hace con el toolchain de Aurora**, y las apps de terceros que se descarguen más adelante deben poder compilarse con él. Pero **Aurora sigue siendo compatible con los binarios Linux sin recompilar** (Ubuntu/Debian x86-64, glibc 2.39).
+
+1. **Libc de ejecución**: se sustituirá por la construida con el toolchain de Aurora (T2), con el mismo ABI que la glibc 2.39 de Ubuntu (mismas versiones de símbolos, `/lib64/ld-linux-x86-64.so.2`, `/lib/x86_64-linux-gnu`, `/etc/ld.so.cache`, NSS y gconv). Condición de cierre: los binarios de `precompiled/` y de apt de Ubuntu siguen arrancando sin recompilar. Hasta entonces conviven y `libs/glibc` es la de ejecución.
+2. **Triplete**: `x86_64-pc-aurora-gnu` para el toolchain propio, pero `config.guess`/`config.sub` y `uname` deben dejar que las apps de terceros se configuren y compilen como `x86_64-pc-linux-gnu` (ya decidido el 2026-11-01: «dos niveles»). Los binarios que produce llevan ABI Linux estándar, así que corren también en Linux y los de Linux corren en Aurora.
+3. **GCC**: 13.3 hasta cerrar T4; después se puede subir de versión mientras no cambie el ABI de libstdc++ que usan los binarios de Ubuntu 24.04.
+
+Requisito transversal: el SDK (T5) debe permitir compilar apps de terceros con un `./configure && make` normal, y nada de lo que produzca el toolchain debe depender de símbolos o rutas propias de Aurora.
 
 ## 6. Cómo probar el puente hoy
 
