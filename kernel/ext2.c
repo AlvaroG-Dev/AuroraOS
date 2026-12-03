@@ -2405,6 +2405,43 @@ static vfs_node_t *ext2_lookup(void *fs_priv, const char *path) {
   return n;
 }
 
+// Trae a la caché los bloques logicos [lb, lb+n) del fichero que falten, en
+// peticiones de hasta 64 bloques fisicamente contiguos (los que ya estan se
+// saltan). Para los fallos de pagina de mmap: en un pendrive cada peticion
+// cuesta ~20 ms sea del tamano que sea, y el cargador de Wine/ld.so salta por
+// todo el fichero (antes solo se leia hacia delante desde la pagina).
+static void ext2_prefetch(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t fsize,
+                          uint64_t lb, uint64_t n) {
+  uint64_t flast = (fsize + fs->bs - 1) / fs->bs;
+  if (lb >= flast)
+    return;
+  if (n > flast - lb)
+    n = flast - lb;
+  uint64_t end = lb + n;
+  while (lb < end) {
+    uint32_t pblk;
+    if (ext2_bmap(fs, di, lb, &pblk) != 0)
+      return;
+    if (pblk == 0 || bc_present(fs->bdev, pblk)) {
+      lb++;
+      continue;
+    }
+    uint32_t run = 1;
+    while (run < 64 && lb + run < end) {
+      uint32_t nb;
+      if (ext2_bmap(fs, di, lb + run, &nb) != 0 || nb != pblk + run ||
+          bc_present(fs->bdev, nb))
+        break;
+      run++;
+    }
+    bc_readahead(fs->bdev, pblk, run, fs->bs);
+    lb += run;
+  }
+}
+
+#define EXT2_FAULT_WIN (1024u * 1024u)     // ventana alrededor de un fallo
+#define EXT2_FAULT_WHOLE (2u * 1024u * 1024u) // ficheros menores: enteros
+
 static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
                               void *buf) {
   ext2_node_t *en = node ? node->priv : NULL;
@@ -2426,6 +2463,22 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
     // de segundos. Se trae una ventana de 256 KiB a partir de la pagina.
     if (size == 4096 && extra < 63)
       extra = 63;
+    // Fallo de pagina (lectura suelta de 4 KiB fuera de secuencia): ventana de
+    // 1 MiB alineada alrededor, o el fichero entero si es pequeno.
+    uint32_t fpb = 0;
+    if (size == 4096 && offset != en->ip->ra_next && fs->bs <= 4096 &&
+        offset < en->ip->size &&
+        ext2_bmap(fs, &en->ip->di, offset / fs->bs, &fpb) == 0 && fpb &&
+        !bc_present(fs->bdev, fpb)) { // solo si la pagina no estaba ya
+      uint64_t fsz = en->ip->size;
+      uint64_t w0 = 0, wl = fsz;
+      if (fsz > EXT2_FAULT_WHOLE) {
+        w0 = offset & ~(uint64_t)(EXT2_FAULT_WIN - 1);
+        wl = EXT2_FAULT_WIN;
+      }
+      ext2_prefetch(fs, &en->ip->di, fsz, w0 / fs->bs,
+                    (wl + fs->bs - 1) / fs->bs);
+    }
     rc = ext2_read_data_x(fs, &en->ip->di, en->ip->size, offset, size, buf, extra);
     if (rc > 0)
       en->ip->ra_next = offset + (uint64_t)rc;
