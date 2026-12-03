@@ -352,10 +352,10 @@ static void draw_procs(void) {
     fill(sx + 37 + (g_filter_len ? text_w(g_filter) : 0), 17, 1, 20, P->text);
   int can = g_selected_pid > 1 && g_selected_pid != (int)getpid();
   int bx = WIN_W - 24 - 150;
-  fill_round(bx, 10, 150, 34, 10, can ? (g_hover == 20 ? aui_mix(P->danger, 0xFFFFFFFF, 40) : P->danger) : P->field);
+  fill_round(bx, 10, 150, 34, 10, can ? (g_hover == 20 ? aui_mix(P->field, P->danger, 60) : aui_mix(P->field, P->danger, 30)) : P->field);
   {
     const char *lbl = "Finalizar tarea";
-    text(bx + (150 - text_w(lbl)) / 2, 10 + (34 - fh) / 2, lbl, can ? 0xFF1A0A05 : P->dim);
+    text(bx + (150 - text_w(lbl)) / 2, 10 + (34 - fh) / 2, lbl, can ? P->danger : P->dim);
   }
   fill(px0, CMD_H - 1, WIN_W - px0, 1, P->line);
 
@@ -417,14 +417,14 @@ static void draw_procs(void) {
     text(col_x(1), ty, b, sel ? fg : P->dim);
     // CPU y memoria con celda resaltada por uso.
     int cpu = r->cpu_pct > 100 ? 100 : r->cpu_pct;
-    uint32_t cbg = sel ? P->sel : (cpu > 0 ? aui_mix(P->bg, P->accent, 30 + cpu * 90 / 100) : P->bg);
+    uint32_t cbg = sel ? P->sel : (cpu > 0 ? aui_mix(P->bg, P->accent, 10 + cpu * 40 / 100) : P->bg);
     if (!sel && cpu > 0)
       fill_round(col_x(2) - 8, y + 3, 122, ROW_H - 6, 6, cbg);
     snprintf(b, sizeof(b), "%d%%", r->cpu_pct);
     text_right(col_x(2) + 114 - 8, ty, b, fg);
     uint64_t mpct = g_si.mem_total_kb ? r->p.vsize_kb * 100 / g_si.mem_total_kb : 0;
     if (!sel && mpct > 0)
-      fill_round(col_x(3) - 8, y + 3, 122, ROW_H - 6, 6, aui_mix(P->bg, P->accent, 20 + (mpct > 50 ? 50 : (int)mpct) * 2));
+      fill_round(col_x(3) - 8, y + 3, 122, ROW_H - 6, 6, aui_mix(P->bg, P->accent, 8 + (mpct > 50 ? 50 : (int)mpct) / 2));
     fmt_kb(b, sizeof(b), r->p.vsize_kb);
     text_right(col_x(3) + 114 - 8, ty, b, fg);
   }

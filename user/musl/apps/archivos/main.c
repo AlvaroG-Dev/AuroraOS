@@ -647,61 +647,29 @@ static void fmt_bytes(char *out, size_t cap, uint64_t b) {
     snprintf(out, cap, v < 10 ? "%.1f %s" : "%.0f %s", v, u[i]);
 }
 
-// Anillo: `frac` (0..1) del círculo, desde arriba en sentido horario, en `col`;
-// el resto en `track`.
-static void draw_ring(float cx, float cy, float r1, float r0, float frac, uint32_t col, uint32_t track) {
-  int x0 = (int)(cx - r1 - 2), x1 = (int)(cx + r1 + 2), y0 = (int)(cy - r1 - 2), y1 = (int)(cy + r1 + 2);
-  for (int y = y0; y < y1; y++)
-    for (int x = x0; x < x1; x++) {
-      float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
-      float d = __builtin_sqrtf(dx * dx + dy * dy);
-      float cov = (d < r1 + 0.5f ? (r1 + 0.5f - d > 1 ? 1 : r1 + 0.5f - d) : 0);
-      float cin = d - (r0 - 0.5f);
-      if (cin < 1)
-        cov *= cin < 0 ? 0 : cin;
-      if (cov <= 0)
-        continue;
-      float ang = __builtin_atan2f(dx, -dy); // 0 arriba, horario
-      if (ang < 0)
-        ang += 6.2831853f;
-      uint32_t c = ang / 6.2831853f < frac ? col : track;
-      aui_blend(&cv, x, y, c, (uint32_t)(cov * 255.0f));
-    }
-}
-
 static void draw_disk_card(void) {
   disk_refresh();
   const int fh = g_font->height;
-  int cx = 12, cw = SIDE_W - 24, ch = 132, cy = WIN_H - ch - 12;
-  fill_round(cx, cy, cw, ch, 12, P->bg);
-  text_bold(cx + 12, cy + 10, "Espacio en disco", P->text);
+  int x = 20, w = SIDE_W - 40, y = WIN_H - 62;
   if (!g_disk_total) {
-    text(cx + 12, cy + 12 + fh + 6, "No disponible", P->dim);
+    text(x, y, "Disco no disponible", P->dim);
     return;
   }
   uint64_t used = g_disk_total - g_disk_free;
   float frac = (float)((double)used / (double)g_disk_total);
   uint32_t col = frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent;
-  float rcx = cx + 12 + 28, rcy = cy + 14 + fh + 34;
-  draw_ring(rcx, rcy, 28, 20, frac, col, P->line);
-  char pc[8];
-  snprintf(pc, sizeof(pc), "%d%%", (int)(frac * 100 + 0.5f));
-  aui_text_centered(&cv, (int)rcx - 20, (int)rcy - fh / 2 - 1, 40, fh + 2, pc, P->text, g_font);
-  char a[32], b[32], l1[64], l2[64];
+  char a[32], b[32], l[96];
   fmt_bytes(a, sizeof(a), g_disk_free);
   fmt_bytes(b, sizeof(b), g_disk_total);
-  snprintf(l1, sizeof(l1), "%s", a);
-  snprintf(l2, sizeof(l2), "libres de %s", b);
-  text_bold(cx + 12 + 56 + 10, (int)rcy - fh, l1, P->text);
-  text(cx + 12 + 56 + 10, (int)rcy + 1, l2, P->dim);
-  // Barra de uso bajo el anillo.
-  int bx = cx + 12, bw = cw - 24, by = cy + ch - 18;
-  fill_round(bx, by, bw, 6, 3, P->line);
-  int fw = (int)(bw * frac);
-  if (fw < 6 && used)
-    fw = 6;
+  snprintf(l, sizeof(l), "%s libres de %s", a, b);
+  text(x, y, l, P->dim);
+  int by = y + fh + 8;
+  fill_round(x, by, w, 4, 2, P->line);
+  int fw = (int)(w * frac);
+  if (fw < 4 && used)
+    fw = 4;
   if (fw > 0)
-    fill_round(bx, by, fw, 6, 3, col);
+    fill_round(x, by, fw, 4, 2, col);
 }
 
 static const char *k_sort_label[4] = {"Nombre", "Fecha de modificación", "Tipo", "Tamaño"};
@@ -736,8 +704,8 @@ static void redraw(void) {
       fill_round(10, sy - 5, SIDE_W - 20, 34, 9, P->sel);
     else if (g_hover == 200 + i)
       fill_round(10, sy - 5, SIDE_W - 20, 34, 9, P->hover);
-    aic_draw(&cv, g_places[i].icon, 20, sy + 2, 20, active ? P->sel_text : g_places[i].color);
-    text(54, sy + (24 - fh) / 2, g_places[i].label, active ? P->sel_text : P->text);
+    aic_draw(&cv, g_places[i].icon, 22, sy + 4, 16, active ? P->sel_text : P->dim);
+    text(50, sy + (24 - fh) / 2, g_places[i].label, active ? P->sel_text : P->text);
     sy += 36;
   }
 
@@ -751,7 +719,7 @@ static void redraw(void) {
   for (int i = 0; i < 4; i++) {
     int x = bx + i * 38;
     btn_bg(x, ty, 34, 34, nav[i].id, nav[i].ok);
-    aic_draw(&cv, nav[i].ic, x + 8, ty + 8, 18, nav[i].ok ? P->text : P->dim);
+    aic_draw(&cv, nav[i].ic, x + 9, ty + 9, 16, nav[i].ok ? P->text : P->dim);
   }
   int sx0 = WIN_W - 14 - 220;
   draw_breadcrumbs(bx + 4 * 38 + 6, sx0 - 12, ty, 34);
@@ -781,10 +749,10 @@ static void redraw(void) {
     int ok = i == 0 || has;
     btn_bg(cx, cy, w, 32, 110 + i, ok);
     uint32_t col = ok ? P->text : P->dim;
-    uint32_t ic = i == 2 ? (ok ? 0xFFE5533A : P->dim) : (ok ? P->accent : P->dim);
+    uint32_t ic = P->dim;
     static const char *const cmd_icon[3] = {"sim-folder-new", "sim-document-edit", "sim-edit-delete"};
-    aic_draw(&cv, cmd_icon[i], cx + 10, cy + 7, 18, ic);
-    text(cx + 33, cy + (32 - fh) / 2, cmd_label[i], col);
+    aic_draw(&cv, cmd_icon[i], cx + 10, cy + 8, 16, ic);
+    text(cx + 32, cy + (32 - fh) / 2, cmd_label[i], col);
     cx += w + 6;
   }
   // Selector de vista (segmentado).
