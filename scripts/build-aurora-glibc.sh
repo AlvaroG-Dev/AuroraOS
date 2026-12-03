@@ -31,7 +31,7 @@ if [ ! -f Makefile ]; then
         --disable-crypt --disable-systemtap --without-selinux --without-gd \
         --with-pkgversion="AuroraOS"
     # Disposicion de Ubuntu: libc.so.6 en /lib/x86_64-linux-gnu, ld.so en /lib64.
-    printf 'slibdir=/lib/x86_64-linux-gnu\nrtlddir=/lib64\n' > configparms
+    printf 'slibdir=/lib/x86_64-linux-gnu\nrtlddir=/lib64\ncomplocaledir=/usr/lib/locale\n' > configparms
 fi
 make $JOBS
 rm -rf "$DEST"; make install DESTDIR="$DEST" install_root="$DEST"

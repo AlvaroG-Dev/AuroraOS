@@ -60,5 +60,5 @@ scripts/build-aurora-toolchain.sh   # (T1) cross propio, tarda: usa los núcleos
 - `make toolchain` compila el cross (binutils 2.42 + GCC 13.3, `x86_64-pc-aurora-gnu`); `glibc-cc.sh` lo usa solo y `user/glibc` compila con él (verificado).
 - `make toolchain-glibc` construye glibc 2.39 desde fuentes con ese cross (`scripts/build-aurora-glibc.sh`) con la disposición de Ubuntu y **comprueba el ABI**: 0 símbolos versionados menos que `libs/glibc`.
 - Con `OWN_LIBC=1 make iso` la ISO lleva esa libc en lugar de la de Ubuntu (`scripts/overlay-aurora-glibc.sh`). Probado: bash, Python (ssl/sqlite3), Git y Perl de Ubuntu corren con nuestro `ld.so` en el host, y la batería `lkpi_test` en QEMU pasa 147/147 con la ISO `OWN_LIBC=1`.
-- Por omisión sigue `OWN_LIBC=0` hasta probar escritorio, Wayland/GTK/Qt, apt y Wine con la libc propia.
+- **Por decisión de Alvaro, `OWN_LIBC=1` es ahora la opción por omisión** (`OWN_LIBC=0` vuelve a la libc de Ubuntu de `libs/glibc`). Validado en QEMU: arranque, `aurora-wayland`, escritorio con Terminal (bash), Dock y barra; Python, Perl, Git y dpkg. El idioma `C.UTF-8` exigía `complocaledir=/usr/lib/locale` (corregido). Sin probar aún con la libc propia: GTK/Qt, apt con red y Wine.
 - Pendiente: T3 (sysroot propio sin `.deb`), T4 (autoalojado), T5 (SDK).

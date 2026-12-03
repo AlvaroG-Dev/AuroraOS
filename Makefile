@@ -85,7 +85,7 @@ WITH_MESA ?= 1
 GLIBC_CC ?= $(shell scripts/glibc-cc.sh)
 # OWN_LIBC=1: la ISO lleva la glibc 2.39 construida por el toolchain propio (make toolchain-glibc)
 # en lugar de la de libs/glibc (Ubuntu).
-OWN_LIBC ?= 0
+OWN_LIBC ?= 1
 
 # Herramientas de desarrollo (gcc, make, nasm, mtools, xorriso...) dentro de la ISO.
 WITH_DEVTOOLS ?= 1
