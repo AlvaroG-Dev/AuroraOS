@@ -647,9 +647,10 @@ static void disks_refresh(void) {
     if (dir[0] != '/') // montajes sin ruta real (p. ej. "bind:")
       continue;
     int root = !strcmp(dir, "/");
-    // Solo discos reales: fuera montajes especiales (bind, iso de arranque...).
-    if (!root && (strncmp(dev, "/dev/", 5) || !strcmp(type, "iso9660") || !strcmp(dir, "/cdrom") ||
-                  strchr(dir, ':')))
+    // Solo discos reales (y CD/ISO, p. ej. el de arranque o un CD insertado);
+    // fuera montajes especiales como bind.
+    int optical = !strcmp(type, "iso9660") || !strcmp(type, "udf") || !strcmp(dir, "/cdrom");
+    if (!root && (strchr(dir, ':') || (!optical && strncmp(dev, "/dev/", 5))))
       continue;
     if (!root && virtual_fs(type))
       continue;
