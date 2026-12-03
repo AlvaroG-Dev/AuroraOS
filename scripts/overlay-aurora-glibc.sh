@@ -17,7 +17,12 @@ for d in lib/x86_64-linux-gnu lib64; do
         src=""
         for c in "$NEW/$d/$b" "$NEW/lib/x86_64-linux-gnu/$b" "$NEW/lib64/$b"; do [ -f "$c" ] && { src=$c; break; }; done
         [ -n "$src" ] || continue
-        for dst in "$SYS/$d" "$SYS/usr/$d"; do [ -d "$dst" ] && cp -f "$src" "$dst/$b" && n=$((n+1)); done
+        for dst in "$SYS/$d" "$SYS/usr/$d"; do
+            [ -d "$dst" ] || continue
+            cp -f "$src" "$dst/$b" && n=$((n+1))
+            # Sin simbolos de depuracion: la libc sin strip pesa 5x (11 MB vs 2 MB) y llena RAM/heap del kernel.
+            case "$b" in *.so|*.so.*) "${STRIP:-strip}" --strip-unneeded "$dst/$b" 2>/dev/null || true ;; esac
+        done
     done
 done
 echo "[own-libc] $n ficheros de glibc propia copiados a $SYS"
