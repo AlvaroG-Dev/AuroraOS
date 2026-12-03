@@ -1,0 +1,37 @@
+#!/bin/sh
+# Rasteriza los iconos de la interfaz (Adwaita/Aurora) a PNG en
+# assets/system/icons/ui/, que acaban en el initrd (/system/icons/ui/).
+# Las apps nativas (musl, sin librsvg) los cargan con user/lib/aurora_icons.h.
+#   color/*.png : iconos a todo color (128 px)
+#   sim/*.png   : simbolicos; solo se usa el canal alfa y la app los tine (64 px)
+# Uso: tools/gen_ui_icons.sh   (necesita rsvg-convert y sysroot/usr/share/icons)
+set -e
+cd "$(dirname "$0")/.."
+I=sysroot/usr/share/icons
+OUT=assets/system/icons/ui
+mkdir -p "$OUT"
+conv() { # tamaño origen salida
+  rsvg-convert -w "$1" -h "$1" "$2" -o "$OUT/$3.png"
+}
+S=$I/Adwaita/symbolic
+conv 128 $I/Aurora/scalable/places/folder.svg folder
+conv 128 $I/Aurora/scalable/mimetypes/text-x-generic.svg file
+conv 128 $I/Adwaita/scalable/mimetypes/image-x-generic.svg image
+conv 128 $I/Adwaita/scalable/mimetypes/audio-x-generic.svg audio
+conv 128 $I/Aurora/scalable/apps/application-x-executable.svg exec
+conv 128 $I/Aurora/scalable/apps/application-default-icon.svg app
+for p in places/user-home places/folder places/user-trash places/folder-download \
+         devices/drive-harddisk devices/drive-harddisk-system devices/computer \
+         devices/drive-removable-media devices/media-optical \
+         emblems/emblem-system categories/applications-system \
+         actions/document-new actions/document-open actions/document-save \
+         actions/document-save-as actions/folder-new actions/document-edit \
+         actions/edit-delete actions/go-previous actions/go-next actions/go-up \
+         actions/view-refresh actions/edit-find actions/view-list actions/view-grid \
+         actions/object-select ui/pan-end ui/pan-up ui/pan-down \
+         status/dialog-error status/dialog-warning status/dialog-information \
+         status/dialog-question status/power-profile-performance mimetypes/application-x-executable ui/window-close actions/process-stop actions/help-about; do
+  n=$(basename $p)
+  conv 64 $S/$p-symbolic.svg "sim-$n"
+done
+ls "$OUT" | wc -l

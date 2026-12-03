@@ -35,6 +35,7 @@
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_dialogs.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -97,11 +98,14 @@ typedef struct {
   const char *label;
   char path[PATH_MAX_A];
   uint32_t color;
+  const char *icon; // icono simbólico del initrd (/system/icons/ui)
 } place_t;
 static place_t g_places[] = {
-    {"Inicio", "", 0xFF3B8FEA},       {"Datos", "/data", 0xFF2DA66B},
-    {"Programas", "/usr/bin", 0xFF8A63E8}, {"Temporal", "/tmp", 0xFFFF8A3D},
-    {"Sistema", "/", 0xFF6B7280},
+    {"Inicio", "", 0xFF3B8FEA, "sim-user-home"},
+    {"Datos", "/data", 0xFF2DA66B, "sim-drive-harddisk"},
+    {"Programas", "/usr/bin", 0xFF8A63E8, "sim-applications-system"},
+    {"Temporal", "/tmp", 0xFFFF8A3D, "sim-folder-download"},
+    {"Sistema", "/", 0xFF6B7280, "sim-computer"},
 };
 #define NPLACES ((int)(sizeof(g_places) / sizeof(g_places[0])))
 
@@ -448,19 +452,6 @@ static int kind_of(const entry_t *e) {
   return K_OTHER;
 }
 
-static uint32_t kind_color(int k) {
-  switch (k) {
-  case K_DIR: return 0xFF3B8FEA;
-  case K_TEXT: return 0xFFE5A912;
-  case K_IMG: return 0xFFF25A5A;
-  case K_CODE: return 0xFF8A63E8;
-  case K_APP: return 0xFF2DA66B;
-  case K_DRV: return 0xFFFF8A3D;
-  case K_LIB: return 0xFF6B7280;
-  default: return 0xFF8E98A6;
-  }
-}
-
 static void fmt_size(char *out, size_t cap, int64_t s) {
   if (s < 0)
     snprintf(out, cap, "-");
@@ -529,26 +520,17 @@ static void text_fit(int x, int y, const char *s, int maxw, uint32_t col) {
   text(x, y, buf, col);
 }
 
-// Icono de tipo: baldosa de color con glifo blanco (size 24 o 64).
+// Icono de tipo: PNG del tema guardado en el initrd (nada se dibuja aquí).
 static void icon_tile(int k, int x, int y, int size) {
-  uint32_t c = kind_color(k);
-  int r = size * 28 / 100;
-  fill_round(x, y, size, size, r, c);
-  float u = size / 24.0f;
-  if (k == K_DIR) {
-    fill_round(x + (int)(5 * u), y + (int)(7 * u), (int)(6 * u), (int)(4 * u), (int)u, 0xFFFFFFFF);
-    fill_round(x + (int)(5 * u), y + (int)(9 * u), (int)(14 * u), (int)(9 * u), (int)(2 * u), 0xFFFFFFFF);
-  } else {
-    fill_round(x + (int)(7 * u), y + (int)(5 * u), (int)(10 * u), (int)(14 * u), (int)(2 * u), 0xFFFFFFFF);
-    int lines = k == K_IMG ? 0 : 3;
-    for (int i = 0; i < lines; i++)
-      fill(x + (int)(9 * u), y + (int)((9 + i * 3) * u), (int)(6 * u), (int)u > 1 ? (int)u : 1, c);
-    if (k == K_IMG) {
-      aui_disc(&cv, x + 10.5f * u, y + 10 * u, 1.6f * u, c);
-      aui_line(&cv, x + 8.5f * u, y + 17 * u, x + 12 * u, y + 13 * u, 1.6f * u, c);
-      aui_line(&cv, x + 12 * u, y + 13 * u, x + 15.5f * u, y + 17 * u, 1.6f * u, c);
-    }
+  const char *n = "file";
+  switch (k) {
+  case K_DIR: n = "folder"; break;
+  case K_IMG: n = "image"; break;
+  case K_APP: n = "exec"; break;
+  case K_DRV: n = "app"; break;
+  default: break;
   }
+  aic_draw(&cv, n, x, y, size, 0);
 }
 
 static void btn_bg(int x, int y, int w, int h, int id, int enabled) {
@@ -602,7 +584,7 @@ static void draw_breadcrumbs(int x0, int x1, int y, int h) {
     if (i < first)
       continue;
     if (i > first) {
-      aui_symbol(&cv, AUI_SYM_RIGHT, x + 6, y + h / 2.0f, 3, P->dim);
+      aic_draw(&cv, "sim-go-next", x, y + (h - 12) / 2, 12, P->dim);
       x += 12;
     }
     int last = i == n - 1;
@@ -619,6 +601,107 @@ static void draw_breadcrumbs(int x0, int x1, int y, int h) {
     g_ncrumb++;
     x += widths[i];
   }
+}
+
+
+// ---- Espacio en disco del volumen actual (statfs) ----
+struct statfs_s {
+  int64_t type, bsize;
+  uint64_t blocks, bfree, bavail, files, ffree;
+  int32_t fsid[2];
+  int64_t namelen, frsize, flags, spare[4];
+};
+static uint64_t g_disk_total, g_disk_free;
+static uint64_t g_disk_ms;
+static char g_disk_for[PATH_MAX_A];
+
+static void disk_refresh(void) {
+  uint64_t t = now_ms();
+  if (g_disk_ms && t - g_disk_ms < 2000 && !strcmp(g_disk_for, g_cwd))
+    return;
+  g_disk_ms = t;
+  snprintf(g_disk_for, sizeof(g_disk_for), "%s", g_cwd);
+  struct statfs_s sf;
+  memset(&sf, 0, sizeof(sf));
+  g_disk_total = g_disk_free = 0;
+  if (syscall(137, (uint64_t)g_cwd, (uint64_t)&sf, 0, 0, 0) == 0 && sf.blocks) {
+    uint64_t bs = sf.frsize ? (uint64_t)sf.frsize : (uint64_t)sf.bsize;
+    g_disk_total = sf.blocks * bs;
+    g_disk_free = sf.bavail * bs;
+    if (g_disk_free > g_disk_total)
+      g_disk_free = g_disk_total;
+  }
+}
+
+static void fmt_bytes(char *out, size_t cap, uint64_t b) {
+  const char *u[] = {"B", "KB", "MB", "GB", "TB"};
+  int i = 0;
+  double v = (double)b;
+  while (v >= 1024 && i < 4) {
+    v /= 1024;
+    i++;
+  }
+  if (i == 0)
+    snprintf(out, cap, "%llu B", (unsigned long long)b);
+  else
+    snprintf(out, cap, v < 10 ? "%.1f %s" : "%.0f %s", v, u[i]);
+}
+
+// Anillo: `frac` (0..1) del círculo, desde arriba en sentido horario, en `col`;
+// el resto en `track`.
+static void draw_ring(float cx, float cy, float r1, float r0, float frac, uint32_t col, uint32_t track) {
+  int x0 = (int)(cx - r1 - 2), x1 = (int)(cx + r1 + 2), y0 = (int)(cy - r1 - 2), y1 = (int)(cy + r1 + 2);
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) {
+      float dx = x + 0.5f - cx, dy = y + 0.5f - cy;
+      float d = __builtin_sqrtf(dx * dx + dy * dy);
+      float cov = (d < r1 + 0.5f ? (r1 + 0.5f - d > 1 ? 1 : r1 + 0.5f - d) : 0);
+      float cin = d - (r0 - 0.5f);
+      if (cin < 1)
+        cov *= cin < 0 ? 0 : cin;
+      if (cov <= 0)
+        continue;
+      float ang = __builtin_atan2f(dx, -dy); // 0 arriba, horario
+      if (ang < 0)
+        ang += 6.2831853f;
+      uint32_t c = ang / 6.2831853f < frac ? col : track;
+      aui_blend(&cv, x, y, c, (uint32_t)(cov * 255.0f));
+    }
+}
+
+static void draw_disk_card(void) {
+  disk_refresh();
+  const int fh = g_font->height;
+  int cx = 12, cw = SIDE_W - 24, ch = 132, cy = WIN_H - ch - 12;
+  fill_round(cx, cy, cw, ch, 12, P->bg);
+  text_bold(cx + 12, cy + 10, "Espacio en disco", P->text);
+  if (!g_disk_total) {
+    text(cx + 12, cy + 12 + fh + 6, "No disponible", P->dim);
+    return;
+  }
+  uint64_t used = g_disk_total - g_disk_free;
+  float frac = (float)((double)used / (double)g_disk_total);
+  uint32_t col = frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent;
+  float rcx = cx + 12 + 28, rcy = cy + 14 + fh + 34;
+  draw_ring(rcx, rcy, 28, 20, frac, col, P->line);
+  char pc[8];
+  snprintf(pc, sizeof(pc), "%d%%", (int)(frac * 100 + 0.5f));
+  aui_text_centered(&cv, (int)rcx - 20, (int)rcy - fh / 2 - 1, 40, fh + 2, pc, P->text, g_font);
+  char a[32], b[32], l1[64], l2[64];
+  fmt_bytes(a, sizeof(a), g_disk_free);
+  fmt_bytes(b, sizeof(b), g_disk_total);
+  snprintf(l1, sizeof(l1), "%s", a);
+  snprintf(l2, sizeof(l2), "libres de %s", b);
+  text_bold(cx + 12 + 56 + 10, (int)rcy - fh, l1, P->text);
+  text(cx + 12 + 56 + 10, (int)rcy + 1, l2, P->dim);
+  // Barra de uso bajo el anillo.
+  int bx = cx + 12, bw = cw - 24, by = cy + ch - 18;
+  fill_round(bx, by, bw, 6, 3, P->line);
+  int fw = (int)(bw * frac);
+  if (fw < 6 && used)
+    fw = 6;
+  if (fw > 0)
+    fill_round(bx, by, fw, 6, 3, col);
 }
 
 static const char *k_sort_label[4] = {"Nombre", "Fecha de modificación", "Tipo", "Tamaño"};
@@ -653,46 +736,29 @@ static void redraw(void) {
       fill_round(10, sy - 5, SIDE_W - 20, 34, 9, P->sel);
     else if (g_hover == 200 + i)
       fill_round(10, sy - 5, SIDE_W - 20, 34, 9, P->hover);
-    fill_round(20, sy, 24, 24, 7, g_places[i].color);
-    fill_round(25, sy + 7, 6, 3, 1, 0xFFFFFFFF);
-    fill_round(25, sy + 9, 14, 8, 2, 0xFFFFFFFF);
+    aic_draw(&cv, g_places[i].icon, 20, sy + 2, 20, active ? P->sel_text : g_places[i].color);
     text(54, sy + (24 - fh) / 2, g_places[i].label, active ? P->sel_text : P->text);
     sy += 36;
   }
 
+  draw_disk_card();
+
   // ---- Barra superior: navegación, ruta y buscador ----
   int ty = (TOOL_H - 34) / 2, bx = SIDE_W + 14;
   int canb = g_nback > 0, canf = g_nfwd > 0, canu = strcmp(g_cwd, "/") != 0;
-  struct { int sym; int ok; int id; } nav[4] = {
-      {AUI_SYM_LEFT, canb, 100}, {AUI_SYM_RIGHT, canf, 101}, {AUI_SYM_UP, canu, 102}, {-1, 1, 103}};
+  struct { const char *ic; int ok; int id; } nav[4] = {
+      {"sim-go-previous", canb, 100}, {"sim-go-next", canf, 101}, {"sim-go-up", canu, 102}, {"sim-view-refresh", 1, 103}};
   for (int i = 0; i < 4; i++) {
     int x = bx + i * 38;
     btn_bg(x, ty, 34, 34, nav[i].id, nav[i].ok);
-    uint32_t col = nav[i].ok ? P->text : P->dim;
-    if (nav[i].sym >= 0)
-      aui_symbol(&cv, nav[i].sym, x + 17, ty + 17, 5, col);
-    else { // actualizar: arco de 300 grados con punta de flecha
-      float cx0 = x + 17.0f, cy0 = ty + 17.0f, rr = 7.0f, px_ = 0, py_ = 0;
-      for (int a = 0; a <= 300; a += 20) {
-        float rad = (a - 60) * 3.14159265f / 180.0f;
-        float qx = cx0 + rr * __builtin_cosf(rad), qy = cy0 + rr * __builtin_sinf(rad);
-        if (a)
-          aui_line(&cv, px_, py_, qx, qy, 1.8f, col);
-        px_ = qx;
-        py_ = qy;
-      }
-      aui_line(&cv, px_, py_, px_ + 4, py_ - 1, 1.8f, col);
-      aui_line(&cv, px_, py_, px_ + 1, py_ - 4, 1.8f, col);
-    }
+    aic_draw(&cv, nav[i].ic, x + 8, ty + 8, 18, nav[i].ok ? P->text : P->dim);
   }
   int sx0 = WIN_W - 14 - 220;
   draw_breadcrumbs(bx + 4 * 38 + 6, sx0 - 12, ty, 34);
   // Buscador.
   fill_round(sx0, ty, 220, 34, 10, g_search_focus ? P->accent : P->field);
   fill_round(sx0 + 1, ty + 1, 218, 32, 9, P->field);
-  aui_disc(&cv, sx0 + 17, ty + 16, 5.0f, P->dim);
-  aui_disc(&cv, sx0 + 17, ty + 16, 3.4f, P->field);
-  aui_line(&cv, sx0 + 21, ty + 20, sx0 + 25, ty + 24, 1.8f, P->dim);
+  aic_draw(&cv, "sim-edit-find", sx0 + 9, ty + 8, 18, P->dim);
   if (g_filter_len)
     text_fit(sx0 + 36, ty + (34 - fh) / 2, g_filter, 220 - 36 - 28, P->text);
   else
@@ -716,16 +782,8 @@ static void redraw(void) {
     btn_bg(cx, cy, w, 32, 110 + i, ok);
     uint32_t col = ok ? P->text : P->dim;
     uint32_t ic = i == 2 ? (ok ? 0xFFE5533A : P->dim) : (ok ? P->accent : P->dim);
-    if (i == 0) {
-      aui_symbol(&cv, AUI_SYM_PLUS, cx + 18, cy + 16, 5, ic);
-    } else if (i == 1) {
-      aui_line(&cv, cx + 13, cy + 21, cx + 22, cy + 11, 2.4f, ic);
-      aui_line(&cv, cx + 13, cy + 21, cx + 12, cy + 24, 1.6f, ic);
-    } else {
-      fill_round(cx + 14, cy + 13, 10, 11, 2, ic);
-      fill(cx + 12, cy + 11, 14, 2, ic);
-      fill(cx + 16, cy + 9, 6, 2, ic);
-    }
+    static const char *const cmd_icon[3] = {"sim-folder-new", "sim-document-edit", "sim-edit-delete"};
+    aic_draw(&cv, cmd_icon[i], cx + 10, cy + 7, 18, ic);
     text(cx + 33, cy + (32 - fh) / 2, cmd_label[i], col);
     cx += w + 6;
   }
@@ -733,11 +791,8 @@ static void redraw(void) {
   int vx = WIN_W - 14 - 76;
   fill_round(vx, cy, 76, 32, 9, P->field);
   fill_round(vx + (g_grid ? 38 : 0) + 3, cy + 3, 32, 26, 7, P->sel);
-  for (int j = 0; j < 3; j++) { // lista
-    fill(vx + 12, cy + 10 + j * 5, 14, 2, g_grid ? P->dim : P->sel_text);
-  }
-  for (int j = 0; j < 4; j++) // iconos
-    fill_round(vx + 38 + 11 + (j % 2) * 8, cy + 9 + (j / 2) * 8, 6, 6, 2, g_grid ? P->sel_text : P->dim);
+  aic_draw(&cv, "sim-view-list", vx + 10, cy + 7, 18, g_grid ? P->dim : P->sel_text);
+  aic_draw(&cv, "sim-view-grid", vx + 48, cy + 7, 18, g_grid ? P->sel_text : P->dim);
   fill(SIDE_W, TOOL_H + CMD_H - 1, WIN_W - SIDE_W, 1, P->line);
 
   // ---- Contenido ----
@@ -754,12 +809,7 @@ static void redraw(void) {
       text_bold(xs[i], hy + (HEAD_H - fh) / 2, k_sort_label[i], g_sort == i ? P->text : P->dim);
       if (g_sort == i) {
         int ax = xs[i] + ui_text_width(font_system_ui_bold(), k_sort_label[i]) + 14;
-        aui_symbol(&cv, g_sort_desc ? AUI_SYM_UP : AUI_SYM_UP, ax, hy + HEAD_H / 2.0f + (g_sort_desc ? 0 : 0), 3, P->accent);
-        if (g_sort_desc) { // flecha hacia abajo: se dibuja invertida
-          fill(ax - 5, hy + HEAD_H / 2 - 5, 11, 10, P->bg);
-          aui_line(&cv, ax - 3, hy + HEAD_H / 2 - 1, ax, hy + HEAD_H / 2 + 2, 1.8f, P->accent);
-          aui_line(&cv, ax, hy + HEAD_H / 2 + 2, ax + 3, hy + HEAD_H / 2 - 1, 1.8f, P->accent);
-        }
+        aic_draw(&cv, g_sort_desc ? "sim-pan-down" : "sim-pan-up", ax - 5, hy + HEAD_H / 2 - 5, 10, P->accent);
       }
     }
     fill(SIDE_W, hy + HEAD_H - 1, WIN_W - SIDE_W, 1, P->line);

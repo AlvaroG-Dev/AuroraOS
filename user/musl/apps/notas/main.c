@@ -35,6 +35,7 @@
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_dialogs.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 
@@ -733,19 +734,10 @@ static void tb_run(int i) {
 }
 
 static void tb_icon(aui_canvas_t *c, int i, int x, int y, uint32_t col, uint32_t bg) {
-  if (i == TB_NEW) {
-    aui_icon_file(c, x, y, col, bg);
-    aui_line(c, x + 14, y + 12, x + 14, y + 18, 1.6f, col);
-    aui_line(c, x + 11, y + 15, x + 17, y + 15, 1.6f, col);
-  } else if (i == TB_OPEN) {
-    aui_icon_folder(c, x, y, col);
-  } else { // disquete
-    aui_fill_round(c, x + 1, y, 16, 16, 3, col);
-    aui_fill(c, x + 5, y + 1, 8, 5, bg);
-    aui_fill(c, x + 4, y + 9, 10, 6, bg);
-    if (i == TB_SAVEAS)
-      aui_symbol(c, AUI_SYM_PLUS, x + 17, y + 14, 3, col);
-  }
+  (void)bg;
+  static const char *const n[TB_COUNT] = {"sim-document-new", "sim-document-open", "sim-document-save",
+                                          "sim-document-save-as"};
+  aic_draw(c, n[i], x - 1, y - 1, 18, col);
 }
 
 static void tb_draw(void) {

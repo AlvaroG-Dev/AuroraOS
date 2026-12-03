@@ -94,6 +94,7 @@ static inline void aui_blend(aui_canvas_t *c, int x, int y, uint32_t rgb,
   uint32_t b = ((rgb & 0xFF) * a + (d & 0xFF) * (255 - a)) / 255;
   c->px[y * c->w + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
 }
+#include "aurora_icons.h" // iconos del initrd (/system/icons/ui)
 
 // Mezcla opaca de dos colores: t = 0 devuelve `a`, 255 devuelve `b`.
 static inline uint32_t aui_mix(uint32_t a, uint32_t b, int t) {
@@ -175,6 +176,17 @@ static inline void aui_icon(aui_canvas_t *c, int x, int y, int size, int kind) {
   const uint32_t W = 0xFFFFFFFF;
   float s = (float)size;
   aui_fill_round(c, x, y, size, size, size * 30 / 100, aui_kind_color(kind));
+  {
+    // Glifo del tema guardado en el initrd; si falta, se dibuja el vectorial.
+    static const char *const gl[] = {"sim-window-close", "sim-dialog-warning", "sim-help-about",
+                                     "sim-dialog-question", "sim-object-select"};
+    int g = kind == AUI_ERROR ? 0 : kind == AUI_WARNING ? 1 : kind == AUI_INFO ? 2 : kind == AUI_QUESTION ? 3 : 4;
+    int gs = size * 56 / 100;
+    if (aic_get(gl[g], gs)) {
+      aic_draw(c, gl[g], x + (size - gs) / 2, y + (size - gs) / 2, gs, W);
+      return;
+    }
+  }
   float ox = (float)x, oy = (float)y;
   float th = s * 0.105f; // grosor del trazo
   switch (kind) {

@@ -3,6 +3,7 @@
 //   aui_file_dialog()  Abrir / Guardar como, con navegación por carpetas
 // Se incluye después de aurora_ui.h (usa su paleta, texto y ventana modal).
 #pragma once
+#include "aurora_icons.h"
 
 static uint32_t aui_dlg_accent = 0xFF3B8FEA; // la app pone aquí su color propio
 
@@ -339,7 +340,7 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
       aui_fill(&cv, 0, 0, W, ch, P->bg);
       // Barra superior: subir + ruta.
       aui_fill_round(&cv, up_x, up_y, up_s, up_s, 9, hover == 100 ? P->hover : P->field);
-      aui_symbol(&cv, AUI_SYM_UP, up_x + up_s / 2.0f, up_y + up_s / 2.0f, 5, P->text);
+      aic_draw(&cv, "sim-go-up", up_x + (up_s - 18) / 2, up_y + (up_s - 18) / 2, 18, P->text);
       aui_fill_round(&cv, up_x + up_s + 8, up_y, W - 32 - up_s - 8, up_s, 9, P->field);
       {
         const char *s = dir;
@@ -362,9 +363,9 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
         else if (hover == idx)
           aui_fill_round(&cv, LIST_X + 6, ry + 2, LIST_W - 12, ROW - 4, 7, P->hover);
         if (e->is_dir)
-          aui_icon_folder(&cv, LIST_X + 16, ry + (ROW - 16) / 2, aui_dlg_accent);
+          aic_draw(&cv, "folder", LIST_X + 14, ry + (ROW - 20) / 2, 20, 0);
         else
-          aui_icon_file(&cv, LIST_X + 17, ry + (ROW - 16) / 2, P->dim, P->panel);
+          aic_draw(&cv, "file", LIST_X + 14, ry + (ROW - 20) / 2, 20, 0);
         char nmx[96];
         snprintf(nmx, sizeof(nmx), "%s", e->name);
         while (ui_text_width(fr, nmx) > LIST_W - 160 && strlen(nmx) > 4)

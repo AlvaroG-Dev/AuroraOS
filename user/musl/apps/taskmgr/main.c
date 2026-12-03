@@ -28,6 +28,7 @@
 #include "../../../lib/text_aa.h"
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 
@@ -281,14 +282,7 @@ static void draw_nav(void) {
     else if (g_hover == 10 + i)
       fill_round(10, y, SIDE_W - 20, 38, 10, P->hover);
     uint32_t ic = on ? P->accent : P->dim;
-    if (i == 0) { // lista
-      for (int j = 0; j < 3; j++)
-        fill_round(26, y + 11 + j * 6, 16, 3, 1, ic);
-    } else { // gráfico
-      aui_line(&cv, 26, y + 25, 31, y + 17, 2.0f, ic);
-      aui_line(&cv, 31, y + 17, 36, y + 22, 2.0f, ic);
-      aui_line(&cv, 36, y + 22, 42, y + 12, 2.0f, ic);
-    }
+    aic_draw(&cv, i == 0 ? "sim-view-list" : "sim-power-profile-performance", 24, y + 10, 18, ic);
     text(54, y + (38 - g_font->height) / 2, k_nav[i], on ? P->text : P->text);
   }
   // Pie: tiempo activo.
@@ -309,6 +303,33 @@ static int col_x(int i) {
   }
 }
 
+
+// Apps nativas de Aurora: proceso -> icono del initrd (/system/icons/app-*.bmp).
+static const char *proc_app_icon(const char *name) {
+  static const struct { const char *proc, *icon; } m[] = {
+      {"notas", "notas"}, {"archivos", "archivos"}, {"taskmgr", "monitor"},
+      {"terminal", "terminal"}, {"calculadora", "calculadora"},
+      {"configuracion", "configuracion"}, {"imagenes", "imagenes"},
+      {"aplicaciones", "aplicaciones"}};
+  for (unsigned i = 0; i < sizeof(m) / sizeof(m[0]); i++)
+    if (!strcmp(name, m[i].proc))
+      return m[i].icon;
+  return NULL;
+}
+
+static void draw_proc_icon(const char *name, int x, int y, int size) {
+  const char *ic = proc_app_icon(name);
+  if (ic) {
+    char path[96];
+    snprintf(path, sizeof(path), "/system/icons/app-%s%s.bmp", ic, (sys_theme_get() & 1) ? "-claro" : "");
+    if (aic_get(path, size)) {
+      aic_draw(&cv, path, x, y, size, 0);
+      return;
+    }
+  }
+  aic_draw(&cv, "sim-emblem-system", x, y, size, P->dim); // engranaje predefinido
+}
+
 static void draw_procs(void) {
   const int fh = g_font->height;
   int px0 = SIDE_W;
@@ -322,9 +343,7 @@ static void draw_procs(void) {
   int sx = WIN_W - 24 - 232 - 12 - 150;
   fill_round(sx, 10, 232, 34, 10, g_search_focus ? P->accent : P->field);
   fill_round(sx + 1, 11, 230, 32, 9, P->field);
-  aui_disc(&cv, sx + 17, 26, 5.0f, P->dim);
-  aui_disc(&cv, sx + 17, 26, 3.4f, P->field);
-  aui_line(&cv, sx + 21, 30, sx + 25, 34, 1.8f, P->dim);
+  aic_draw(&cv, "sim-edit-find", sx + 9, 18, 18, P->dim);
   if (g_filter_len)
     text(sx + 36, 10 + (34 - fh) / 2, g_filter, P->text);
   else
@@ -366,13 +385,7 @@ static void draw_procs(void) {
     if (g_sort == i) {
       int ax = right ? x + cw - 8 - 5 : x + text_w(k_col[i]) + 14;
       int ay = hy + (right ? 8 + g_bold->height + 2 + fh / 2 : (HEAD_H - fh) / 2 + 8 + fh / 2);
-      if (g_sort_desc) {
-        aui_line(&cv, ax - 3, ay - 1, ax, ay + 2, 1.8f, P->accent);
-        aui_line(&cv, ax, ay + 2, ax + 3, ay - 1, 1.8f, P->accent);
-      } else {
-        aui_line(&cv, ax - 3, ay + 2, ax, ay - 1, 1.8f, P->accent);
-        aui_line(&cv, ax, ay - 1, ax + 3, ay + 2, 1.8f, P->accent);
-      }
+      aic_draw(&cv, g_sort_desc ? "sim-pan-down" : "sim-pan-up", ax - 5, ay - 5, 10, P->accent);
     }
   }
   fill(px0, hy + HEAD_H - 1, WIN_W - px0, 1, P->line);
@@ -393,19 +406,11 @@ static void draw_procs(void) {
       fill_round(px0 + 10, y + 1, WIN_W - px0 - 20, ROW_H - 2, 8, P->hover);
     }
     int ty = y + (ROW_H - fh) / 2;
-    // Insignia con la inicial del proceso.
     char nm[17];
     memcpy(nm, r->p.name, 16);
     nm[16] = 0;
-    uint32_t pc = 0xFF8E98A6;
-    int h = 0;
-    for (const char *q = nm; *q; q++)
-      h = h * 31 + *q;
-    static const uint32_t pal[6] = {0xFF3B8FEA, 0xFF2DA66B, 0xFF8A63E8, 0xFFFF8A3D, 0xFFF25A5A, 0xFF17A3A8};
-    pc = pal[(unsigned)h % 6];
-    fill_round(col_x(0) - 30, y + (ROW_H - 22) / 2, 22, 22, 7, pc);
-    char ini[2] = {nm[0] ? (nm[0] >= 'a' && nm[0] <= 'z' ? nm[0] - 32 : nm[0]) : '?', 0};
-    aui_text_centered(&cv, col_x(0) - 30, y + (ROW_H - 22) / 2, 22, 22, ini, 0xFFFFFFFF, g_font);
+    // Icono pequeño: el de la app si es nativa (initrd); si no, un engranaje.
+    draw_proc_icon(nm, col_x(0) - 26, y + (ROW_H - 16) / 2, 16);
     text(col_x(0), ty, nm[0] ? nm : "?", fg);
     char b[48];
     snprintf(b, sizeof(b), "%u", (unsigned)r->p.pid);
