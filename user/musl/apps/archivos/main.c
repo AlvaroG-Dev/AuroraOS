@@ -647,6 +647,10 @@ static void disks_refresh(void) {
     if (dir[0] != '/') // montajes sin ruta real (p. ej. "bind:")
       continue;
     int root = !strcmp(dir, "/");
+    // Solo discos reales: fuera montajes especiales (bind, iso de arranque...).
+    if (!root && (strncmp(dev, "/dev/", 5) || !strcmp(type, "iso9660") || !strcmp(dir, "/cdrom") ||
+                  strchr(dir, ':')))
+      continue;
     if (!root && virtual_fs(type))
       continue;
     int dup = 0;
