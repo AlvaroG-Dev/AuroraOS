@@ -346,7 +346,7 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
         const char *s = dir;
         while (*s && ui_text_width(fr, s) > W - 32 - up_s - 8 - 24)
           s++;
-        aui_text(&cv, up_x + up_s + 20, up_y + (up_s - fr->height) / 2, s, P->text, fr);
+        aui_text(&cv, up_x + up_s + 20, up_y + (up_s - fr->height) / 2 - aui_cap_shift(fr), s, P->text, fr);
       }
       // Lista.
       aui_fill_round(&cv, LIST_X, LIST_Y, LIST_W, LIST_H, 10, P->panel);
@@ -370,11 +370,11 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
         snprintf(nmx, sizeof(nmx), "%s", e->name);
         while (ui_text_width(fr, nmx) > LIST_W - 160 && strlen(nmx) > 4)
           nmx[strlen(nmx) - 1] = 0;
-        aui_text(&cv, LIST_X + 46, ry + (ROW - fr->height) / 2, nmx, P->text, fr);
+        aui_text(&cv, LIST_X + 46, ry + (ROW - fr->height) / 2 - aui_cap_shift(fr), nmx, P->text, fr);
         if (!e->is_dir) {
           char sz[24];
           aui__fmt_size(e->size, sz, sizeof(sz));
-          aui_text(&cv, LIST_X + LIST_W - 20 - ui_text_width(fr, sz), ry + (ROW - fr->height) / 2,
+          aui_text(&cv, LIST_X + LIST_W - 20 - ui_text_width(fr, sz), ry + (ROW - fr->height) / 2 - aui_cap_shift(fr),
                    sz, P->dim, fr);
         }
       }

@@ -284,6 +284,15 @@ static inline void aui_text_ink(const font_aa_t *f, const char *s, int *x0, int 
   *w = right - left;
 }
 
+// Desplazamiento (px) para que un texto colocado con la celda de la fuente
+// centrada (y = centro - altura/2) quede centrado de verdad por la altura de
+// las mayúsculas: restarlo a la y de ese texto.
+static inline int aui_cap_shift(const font_aa_t *f) {
+  const glyph_aa_t *H = &f->glyphs['H'];
+  int cap_top = f->height - H->bearing_y;
+  return (2 * cap_top + H->height - f->height + 1) / 2;
+}
+
 // Texto centrado en el rectángulo (x, y, w, h): horizontal por su tinta y
 // vertical por la altura de las mayúsculas (no por la celda de la fuente).
 static inline void aui_text_centered(aui_canvas_t *c, int x, int y, int w, int h,

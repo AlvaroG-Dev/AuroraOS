@@ -493,10 +493,10 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   aui_fill_round(&cv, x, y, w, h, r, c);
 }
 static int text(int x, int y, const char *s, uint32_t col) {
-  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_font);
+  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
 }
 static void text_bold(int x, int y, const char *s, uint32_t col) {
-  aui_text_bold(&cv, x, y, s, col, font_system_ui_bold());
+  aui_text_bold(&cv, x, y - aui_cap_shift(font_system_ui_bold()), s, col, font_system_ui_bold());
 }
 
 // Texto recortado a `maxw` píxeles con "..." al final.

@@ -699,7 +699,7 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
 }
 
 static void text(int x, int y, const char *s, uint32_t col) {
-  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_ui);
+  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(g_ui), s, col & 0xFFFFFF, g_ui);
 }
 
 // ---- Barra de herramientas ----

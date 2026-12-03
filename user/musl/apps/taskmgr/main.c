@@ -99,10 +99,10 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
 }
 static int text_w(const char *s) { return ui_text_width(g_font, s); }
 static void text(int x, int y, const char *s, uint32_t col) {
-  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y, s, col & 0xFFFFFF, g_font);
+  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
 }
 static void text_b(int x, int y, const char *s, uint32_t col) {
-  aui_text_bold(&cv, x, y, s, col, g_bold);
+  aui_text_bold(&cv, x, y - aui_cap_shift(g_bold), s, col, g_bold);
 }
 static void text_right(int xr, int y, const char *s, uint32_t col) { text(xr - text_w(s), y, s, col); }
 
