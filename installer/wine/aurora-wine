@@ -65,7 +65,17 @@ esac
 # get DRI3 device") y el explorer.exe se queda sin driver grafico (nodrv:
 # "The explorer process failed to start"), asi que no sale ninguna ventana.
 # Por omision, software con cualquier GPU (lo probado en QEMU).
+# Excepto si el Xwayland de la sesion va con glamor (sin -shm): entonces hay
+# DRI3 y Mesa (i915, amdgpu...) usa la GPU. NVIDIA sigue por software.
 gpu_def=0
+case "$drv" in
+    nvidia*) ;;
+    ?*) for p in /proc/[0-9]*; do
+            [ "$(cat $p/comm 2>/dev/null)" = Xwayland ] || continue
+            tr '\0' ' ' < $p/cmdline 2>/dev/null | grep -q -- ' -shm' || gpu_def=1
+            break
+        done ;;
+esac
 wine_sw() {
     export VK_LOADER_DRIVERS_DISABLE='*nvidia*'
     export __GLX_VENDOR_LIBRARY_NAME=mesa
