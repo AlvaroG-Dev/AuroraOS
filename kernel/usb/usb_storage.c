@@ -356,7 +356,8 @@ static int usb_storage_do_write(usb_storage_t *s, uint64_t lba, uint32_t count,
     lba += n;
     count -= n;
   }
-  (void)scsi_sync_cache(s);
+  // Sin SYNCHRONIZE CACHE aqui: en un pendrive tarda decenas de ms y bloquea
+  // las lecturas de detras; la durabilidad la pide el bcache con BIO_FLUSH.
   return 0;
 }
 
