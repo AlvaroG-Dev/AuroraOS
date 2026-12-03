@@ -81,7 +81,7 @@ static block_header_t *heap_grow_locked(size_t pages) {
               (unsigned long)new_top, (unsigned long)HEAP_END, freeb / 1024);
       static const char *const nm[8] = {"<4K","<16K","<64K","<256K","<1M","<4M","<16M",">=16M"};
       for (int i = 0; i < 8; i++)
-        LOG_ERR("[HEAP]   usados %-5s: %lu bloques, %lu KB", nm[i], cnt[i], byt[i] / 1024);
+        LOG_ERR("[HEAP]   usados %s: %lu bloques, %lu KB", nm[i], cnt[i], byt[i] / 1024);
       LOG_ERR("[HEAP]   mayores: %lu %lu %lu %lu %lu %lu bytes", top[0], top[1], top[2],
               top[3], top[4], top[5]);
     } else if ((exhaust_n & 0x3ff) == 0) {
