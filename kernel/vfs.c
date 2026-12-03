@@ -3999,3 +3999,15 @@ int64_t vfs_munmap_current(uint64_t addr, uint64_t len) {
 file_descriptor_t *vfs_fd_get_current(int fd) {
   return fd_get_for_proc(process_current(), fd);
 }
+
+// Ver vfs.h. ext2_sb_of/fat32_sb_of devuelven NULL si el nodo no es suyo.
+extern const void *ext2_sb_of(const vfs_node_t *n);
+extern const void *fat32_sb_of(const vfs_node_t *n);
+const void *vfs_node_sb(const vfs_node_t *n) {
+  if (!n || !n->fs)
+    return NULL;
+  const void *sb = ext2_sb_of(n);
+  if (!sb)
+    sb = fat32_sb_of(n);
+  return sb ? sb : (const void *)n->fs;
+}

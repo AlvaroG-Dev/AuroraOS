@@ -321,6 +321,13 @@ struct vfs_fs_ops {
   int (*sync)(void *fs_priv);
 };
 
+// Clave unica por FS montado (para st_dev, locks, etc.). ext2 y fat32
+// comparten una tabla de ops entre todas sus instancias: sin esto / (ext2
+// AURORALIVE) y /data (ext2 AURORADATA) dan el mismo st_dev y el mismo st_ino
+// 2 en su raiz, y Wine confunde /data/x con Z:\x (no carga kernel32.dll).
+// No se anade un campo a vfs_fs_ops_t para no cambiar el ABI de los .kur.
+const void *vfs_node_sb(const vfs_node_t *n);
+
 typedef struct file_descriptor {
   mutex_t lock;
   vfs_node_t *node;

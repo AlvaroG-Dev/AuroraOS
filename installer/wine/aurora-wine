@@ -148,6 +148,14 @@ wineboot_aurora() {  # $1 = -i (crear) o -u (actualizar/reparar)
     # Si algo de wineboot se queda colgado (explorer, winedevice...), sigue
     # siendo duenio del escritorio y el explorer de la app sale enseguida sin
     # ventana (EXPLORER-SALIO). Se cierra la sesion de wineboot entera.
+    # wineboot sale tras 5 min aunque rundll32 siga instalando wine.inf (en un
+    # USB lento o sin KVM tarda mas); cortarlo deja system32 a medias. Mientras
+    # quede wineboot/rundll32 vivo se espera (hasta 30 min).
+    t=0
+    while [ $t -lt 1800 ] && cat /proc/[0-9]*/comm 2>/dev/null | grep -qi '^wineboot\|^rundll32'; do
+        sleep 5 || break; t=$((t+5))
+    done
+    log "wineboot $1: rc=$rc, espera extra ${t} s"
     if ! timeout 60 wineserver -w 2>/dev/null; then
         log "wineboot $1: quedaban procesos de Wine ($(cat /proc/[0-9]*/comm 2>/dev/null | grep -i 'exe\|wine' | tr '\n' ' ')); los cierro"
         wineserver -k 2>/dev/null

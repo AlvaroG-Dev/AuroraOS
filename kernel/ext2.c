@@ -4120,6 +4120,13 @@ void ext2_umount(void *fs_priv) {
   kfree(fs);
 }
 
+const void *ext2_sb_of(const vfs_node_t *n) {
+  if (!n || n->fs != &ext2_fs_ops)
+    return NULL;
+  const ext2_node_t *en = (const ext2_node_t *)n->priv;
+  return en ? (const void *)en->fs : NULL;
+}
+
 static vfs_fs_ops_t ext2_fs_ops = {
     .lookup = ext2_lookup,
     .statfs = ext2_statfs,

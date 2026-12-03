@@ -3875,6 +3875,13 @@ int fat32_check(void *fs_priv, struct fat32_check_result *out) {
   return 0;
 }
 
+const void *fat32_sb_of(const vfs_node_t *n) {
+  if (!n || n->fs != &fat32_fs_ops)
+    return NULL;
+  const fat32_node_priv_t *np = (const fat32_node_priv_t *)n->priv;
+  return np ? (const void *)np->fs : NULL;
+}
+
 static vfs_fs_ops_t fat32_fs_ops = {
     .lookup = fat32_lookup,
     .statfs = fat32_statfs,

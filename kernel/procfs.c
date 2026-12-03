@@ -1630,7 +1630,7 @@ static int gen_pid_maps_cb(process_t *p, void *arg) {
     uint64_t dev = 0;
     uint64_t ino = 0;
     if (v->file_node) {
-      dev = fs_dev_id(v->file_node->fs);
+      dev = fs_dev_id(vfs_node_sb(v->file_node));
       ino = v->file_node->inode;
     }
     o = kappend(buf, o, cap, "0:");
@@ -1713,7 +1713,7 @@ static int gen_pid_smaps_cb(process_t *p, void *arg) {
     uint64_t dev = 0;
     uint64_t ino = 0;
     if (v->file_node) {
-      dev = fs_dev_id(v->file_node->fs);
+      dev = fs_dev_id(vfs_node_sb(v->file_node));
       ino = v->file_node->inode;
     }
     o = kappend(buf, o, cap, "0:");
@@ -2057,7 +2057,7 @@ static char *gen_mountinfo(size_t *out_len) {
   // vez (deadlock).
   for (size_t i = 0; i < cc.n; i++) {
     vfs_node_t *n = vfs_lookup(entries[i].path);
-    entries[i].dev = n ? fs_dev_id(n->fs) : 31;
+    entries[i].dev = n ? fs_dev_id(vfs_node_sb(n)) : 31;
     if (n)
       vfs_node_free(n);
   }
