@@ -74,6 +74,13 @@ typedef struct {
   wait_queue_t queue_wq;
   bio_t *queue_head;
   bio_t *queue_tail;
+  // Lectura anticipada: data_buf conserva la ultima ventana leida
+  // (cache_cnt sectores desde cache_lba). Cada comando BOT cuesta 3 viajes al
+  // driver xHCI de usuario (~1 ms cada uno en un PC real), asi que las
+  // lecturas pequenas y seguidas (fallos de pagina de 4 KiB) se sirven de aqui.
+  uint64_t cache_lba;
+  uint32_t cache_cnt;
+  uint64_t last_end; // fin (LBA) de la ultima lectura, para detectar secuencial
 } usb_storage_t;
 
 static usb_storage_t *g_storage_spawn = NULL;
@@ -126,6 +133,7 @@ static int usb_storage_bot_xfer(usb_storage_t *s, const uint8_t *cb, int cb_len,
     return -EINVAL;
   if (data_len > s->data_buf.size)
     return -EINVAL;
+  s->cache_cnt = 0; // data_buf se va a sobrescribir
 
   usb_bot_cbw_t *cbw = (usb_bot_cbw_t *)s->cbw_buf.virt;
   uint32_t tag = ++s->next_tag;
@@ -158,10 +166,12 @@ static int usb_storage_bot_xfer(usb_storage_t *s, const uint8_t *cb, int cb_len,
         usb_storage_clear_halt(s, s->bulk_in);
       } else {
         usb_dma_sync(&s->data_buf, USB_DMA_FROM_DEVICE);
-        memcpy(data, s->data_buf.virt, data_len);
+        if (data != s->data_buf.virt)
+          memcpy(data, s->data_buf.virt, data_len);
       }
     } else {
-      memcpy(s->data_buf.virt, data, data_len);
+      if (data != s->data_buf.virt)
+        memcpy(s->data_buf.virt, data, data_len);
       usb_dma_sync(&s->data_buf, USB_DMA_TO_DEVICE);
       rc = s->dev->hcd->bulk_xfer(s->dev, s->bulk_out, s->data_buf.virt,
                                   (int)data_len, 0, timeout_ms);
@@ -293,19 +303,47 @@ static int usb_storage_do_read(usb_storage_t *s, uint64_t lba, uint32_t count,
   if (max_blocks == 0 || max_blocks > 0xFFFF)
     max_blocks = 0xFFFF;
   while (count > 0) {
-    uint32_t n = count < max_blocks ? count : max_blocks;
-    int rc = scsi_read_10(s, lba, n, p);
-    if (rc != 0)
+    // Acierto en la ventana anticipada.
+    if (s->cache_cnt && lba >= s->cache_lba &&
+        lba < s->cache_lba + s->cache_cnt) {
+      uint32_t off = (uint32_t)(lba - s->cache_lba);
+      uint32_t n = s->cache_cnt - off;
+      if (n > count)
+        n = count;
+      memcpy(p, (uint8_t *)s->data_buf.virt + (uint64_t)off * s->sector_size,
+             (size_t)n * s->sector_size);
+      p += (uint64_t)n * s->sector_size;
+      lba += n;
+      count -= n;
+      s->last_end = lba;
+      continue;
+    }
+    // Fallo: se lee una ventana entera (128 KiB si el patron es secuencial,
+    // 32 KiB si no) y se queda en data_buf para las siguientes peticiones.
+    bool seq = s->last_end && lba >= s->last_end && lba - s->last_end <= 64;
+    uint32_t win = (seq ? 128u : 32u) * 1024u / s->sector_size;
+    uint32_t want = count > win ? count : win;
+    if (want > max_blocks)
+      want = max_blocks;
+    // Sin pasar del final del disco, pero siempre lo pedido.
+    if (lba + want > s->num_sectors && lba + count <= s->num_sectors)
+      want = (uint32_t)(s->num_sectors - lba);
+    if (want > max_blocks)
+      want = max_blocks;
+    int rc = scsi_read_10(s, lba, want, s->data_buf.virt);
+    if (rc != 0) {
+      s->cache_cnt = 0;
       return rc;
-    p += (uint64_t)n * s->sector_size;
-    lba += n;
-    count -= n;
+    }
+    s->cache_lba = lba;
+    s->cache_cnt = want;
   }
   return 0;
 }
 static int usb_storage_do_write(usb_storage_t *s, uint64_t lba, uint32_t count,
                                 const void *buf) {
   const uint8_t *p = (const uint8_t *)buf;
+  s->cache_cnt = 0;
   uint32_t max_blocks = (uint32_t)(s->data_buf.size / s->sector_size);
   if (max_blocks == 0 || max_blocks > 0xFFFF)
     max_blocks = 0xFFFF;
