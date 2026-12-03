@@ -63,8 +63,30 @@ static block_header_t *heap_grow_locked(size_t pages) {
   // región y podría pisar el SLAB.
   uint64_t new_top = heap_top + (uint64_t)pages * PAGE_SIZE;
   if (new_top > HEAP_END) {
-    LOG_ERR("[HEAP] heap_top=0x%lx excede HEAP_END=0x%lx",
-            (unsigned long)new_top, (unsigned long)HEAP_END);
+    // Sin esto el log se inunda (un fallo por syscall). Volcado de diagnostico
+    // una sola vez: quien ocupa el heap (por tamano) para localizar la fuga.
+    static unsigned exhaust_n;
+    if (exhaust_n++ == 0) {
+      unsigned long cnt[8] = {0}, byt[8] = {0}, freeb = 0, top[6] = {0};
+      for (block_header_t *b = heap_head; b; b = b->next) {
+        if (b->is_free) { freeb += b->size; continue; }
+        size_t sz = b->size;
+        int c = sz < 4096 ? 0 : sz < 16384 ? 1 : sz < 65536 ? 2 : sz < 262144 ? 3
+              : sz < 1048576 ? 4 : sz < 4194304 ? 5 : sz < 16777216 ? 6 : 7;
+        cnt[c]++; byt[c] += sz;
+        for (int i = 0; i < 6; i++)
+          if (sz > top[i]) { for (int j = 5; j > i; j--) top[j] = top[j-1]; top[i] = sz; break; }
+      }
+      LOG_ERR("[HEAP] AGOTADO heap_top=0x%lx HEAP_END=0x%lx libre_en_bloques=%lu KB",
+              (unsigned long)new_top, (unsigned long)HEAP_END, freeb / 1024);
+      static const char *const nm[8] = {"<4K","<16K","<64K","<256K","<1M","<4M","<16M",">=16M"};
+      for (int i = 0; i < 8; i++)
+        LOG_ERR("[HEAP]   usados %-5s: %lu bloques, %lu KB", nm[i], cnt[i], byt[i] / 1024);
+      LOG_ERR("[HEAP]   mayores: %lu %lu %lu %lu %lu %lu bytes", top[0], top[1], top[2],
+              top[3], top[4], top[5]);
+    } else if ((exhaust_n & 0x3ff) == 0) {
+      LOG_ERR("[HEAP] sigue agotado (%u peticiones fallidas)", exhaust_n);
+    }
     return NULL;
   }
 
