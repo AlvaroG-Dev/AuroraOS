@@ -14,6 +14,7 @@
 #include "bootdev.h"
 #include "block.h"
 #include "cpu.h"
+#include "bcache.h"
 #include "heap.h"
 #include "kmod_sys.h"
 #include "klog.h"
@@ -929,6 +930,14 @@ static char *gen_vmstat(size_t *out_len) {
 
   // --- Zonas / free lists ---
   VM("nr_free_pages", free_pages);
+  { // cache de bloques (ext2/fat): aciertos/fallos, para medir lecturas del medio
+    struct bc_stats bs;
+    bc_get_stats(&bs);
+    VM("aurora_bcache_hits", bs.hits);
+    VM("aurora_bcache_misses", bs.misses);
+    VM("aurora_bcache_evictions", bs.evictions);
+    VM("aurora_bcache_bufs", bs.bufs);
+  }
   VM("nr_zone_inactive_anon", 0);
   VM("nr_zone_active_anon", 0);
   VM("nr_zone_inactive_file", 0);

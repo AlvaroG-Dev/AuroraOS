@@ -563,6 +563,8 @@ int bc_invalidate_dev(block_device_t *bdev) {
   return rc;
 }
 
+size_t bc_get_limit(void) { return g_limit; }
+
 void bc_set_limit(size_t bytes) {
   if (!g_bc_inited)
     return;

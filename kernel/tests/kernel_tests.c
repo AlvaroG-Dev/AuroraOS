@@ -6716,6 +6716,7 @@ static void test_bcache_basic(void) {
   bc_put(b);
 
   // Expulsión: con tope de 8 KiB y 32 bloques sucios, no se pierde ninguno.
+  size_t old_limit = bc_get_limit();
   bc_set_limit(8 * 1024);
   for (uint32_t i = 0; i < 32; i++) {
     b = bc_get(&dev, 20 + i, 1024);
@@ -6738,7 +6739,10 @@ static void test_bcache_basic(void) {
   TEST_ASSERT(ok, "ningún bloque sucio perdido por la expulsión");
 
   TEST_ASSERT(bc_invalidate_dev(&dev) == 0, "invalidate final");
-  bc_set_limit(16 * 1024 * 1024);
+  // Se restaura la cota real (bc_autosize: hasta 512 MiB). Antes se dejaba
+  // en 16 MiB tras las pruebas de arranque y cada ejecucion de Wine releia
+  // del USB lo mismo una y otra vez (minutos en el Portege).
+  bc_set_limit(old_limit);
   kfree(g_bc_ram);
   g_bc_ram = NULL;
 }

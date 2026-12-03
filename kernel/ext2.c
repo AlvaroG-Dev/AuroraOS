@@ -11,6 +11,7 @@
 // debe dar -EIO / NULL, nunca un fallo del kernel ni un bucle infinito.
 
 #include "ext2.h"
+#include "sched.h"
 
 #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
 
@@ -4099,6 +4100,19 @@ void ext2_umount(void *fs_priv) {
   if (!fs)
     return;
   ext2_rw_register(fs, 0); // el hilo de volcado ya no lo toca
+  // Nodos aun vivos (p. ej. el hilo de /data/aurora.log entre lookup y
+  // write): se les da un momento para soltarlos antes de liberar el FS.
+  for (int i = 0; i < 2000; i++) {
+    int busy = 0;
+    mutex_lock(&fs->lock);
+    for (ext2_ino_t *n = fs->icache; n; n = n->next)
+      if (n->refs > 0)
+        busy = 1;
+    mutex_unlock(&fs->lock);
+    if (!busy)
+      break;
+    sched_yield();
+  }
   mutex_lock(&fs->lock);
   if (ext2_flush_clean_locked(fs) != 0)
     LOG_ERR("[EXT2] %s: error al volcar en el desmontaje (el FS queda sucio)",

@@ -10,6 +10,7 @@
 // resto.
 
 #include "vfs.h"
+#include "sched.h"
 #include "pipe.h"
 #include "usb/usb_hid.h"
 #include "part.h"
@@ -606,6 +607,23 @@ static int umount_busy_cb(process_t *p, void *argp) {
   return 0;
 }
 
+// Operaciones en curso (lookup, statfs) sobre el fs_priv de un mount: se
+// cuentan dentro de g_mounts_lock, al elegir el mount. vfs_umount_fs espera a
+// que lleguen a 0 antes de liberar el FS. Sin esto, el hilo que escribe
+// /data/aurora.log buscaba en el ext2 de /data mientras init lo desmontaba y
+// remontaba al arrancar: ext2_read_inode con el fs ya liberado (division por
+// cero, panico en QEMU arrancando desde USB).
+static int g_fs_ops_inflight;
+
+static void fs_op_done(void) {
+  __atomic_fetch_sub(&g_fs_ops_inflight, 1, __ATOMIC_RELEASE);
+}
+
+static void fs_ops_drain(void) {
+  for (int i = 0; i < 5000 && __atomic_load_n(&g_fs_ops_inflight, __ATOMIC_ACQUIRE) > 0; i++)
+    sched_yield();
+}
+
 int vfs_umount_fs(const char *path) {
   if (!path)
     return -EINVAL;
@@ -643,6 +661,7 @@ int vfs_umount_fs(const char *path) {
   rc = vfs_umount(norm); // -EBUSY si hay mounts anidados
   if (rc != 0)
     return rc;
+  fs_ops_drain(); // ya no esta en la tabla: nadie nuevo llega a priv
   if (!is_bind && ops && ops->umount)
     ops->umount(priv);
   return 0;
@@ -812,6 +831,8 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
   }
   vfs_fs_ops_t *ops = best->ops;
   void *fs_priv = best->fs_priv;
+  if (!is_bind)
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
   char mount_path[VFS_PATH_MAX];
   memcpy(mount_path, best->path, sizeof(mount_path));
   mount_path[sizeof(mount_path) - 1] = '\0';
@@ -843,6 +864,7 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
   if (ops->lookup) {
     uint64_t t0 = __builtin_ia32_rdtsc();
     node = ops->lookup(fs_priv, rel);
+    fs_op_done();
     int k = 3;
     if (ops->name) {
       if (ops->name[0] == 't' && ops->name[1] == 'a')
@@ -857,6 +879,8 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
     __atomic_fetch_add(&g_prof_lk_cyc[k], __builtin_ia32_rdtsc() - t0,
                        __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_prof_lk_cnt[k], 1, __ATOMIC_RELAXED);
+  } else {
+    fs_op_done();
   }
 
   // [3.3.c] El nodo debe llevar el path COMPLETO...
@@ -1244,11 +1268,13 @@ int vfs_statfs(const char *path, struct vfs_statfs *out) {
     vfs_fs_ops_t *ops = best->ops;
     void *fs_priv = best->fs_priv;
     unsigned long mflags = best->mflags;
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&g_mounts_lock, flags);
 
     memset(out, 0, sizeof(*out));
     if (ops && ops->statfs) {
       rc = ops->statfs(fs_priv, out);
+      fs_op_done();
       if (rc != 0)
         return rc;
     } else {
