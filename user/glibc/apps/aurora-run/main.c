@@ -230,6 +230,25 @@ static void desktop_env(void) {
   setenv("XDG_RUNTIME_DIR", "/run/user/0", 0);
   setenv("WAYLAND_DISPLAY", "wayland-0", 0);
   setenv("DISPLAY", ":0", 0);
+  // El Dock/Aplicaciones lanzan sin el entorno de init: sin esto Qt buscaria
+  // el plugin xcb (que no existe) y abortaria. Mismos valores que user/glibc/apps/init.
+  static const char *const tk[][2] = {
+      {"LANG", "C.UTF-8"}, {"FONTCONFIG_FILE", "/usr/share/fontconfig/fonts.conf"},
+      {"XDG_DATA_DIRS", "/usr/share"}, {"GTK_CSD", "0"}, {"GDK_BACKEND", "wayland"},
+      {"QT_QPA_PLATFORM", "wayland"}, {"QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"},
+      {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},
+      {"QT_QPA_PLATFORMTHEME", "aurora"}, {"SDL_VIDEODRIVER", "wayland"},
+      {"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0"}, {"MOZ_ENABLE_WAYLAND", "1"},
+      {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"GTK_MODULES", "aurora-theme"},
+      {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"GSETTINGS_BACKEND", "memory"},
+      {"GSETTINGS_SCHEMA_DIR", "/usr/share/glib-2.0/schemas"},
+      {"GDK_PIXBUF_MODULE_FILE", "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"},
+      {"NO_AT_BRIDGE", "1"}, {"XENVIRONMENT", "/usr/share/aurora/xdg/Xresources"},
+      {"XDG_CONFIG_HOME", "/tmp/.config"}, {"XDG_CONFIG_DIRS", "/usr/share/aurora/xdg"},
+      {"XDG_CACHE_HOME", "/tmp/.cache"}, {"XDG_DATA_HOME", "/tmp/.local/share"},
+  };
+  for (size_t i = 0; i < sizeof(tk) / sizeof(tk[0]); i++)
+    setenv(tk[i][0], tk[i][1], 0);
   long t = syscall(ASYS_THEME_GET, 0, 0, 0, 0, 0);
   int light = t >= 0 && (t & 1);
   if (!getenv("AURORA_THEME"))
