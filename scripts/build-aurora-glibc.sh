@@ -17,6 +17,11 @@ CC="$TC/bin/x86_64-pc-aurora-gnu-gcc"
 mkdir -p "$W/src" "$W/build"; cd "$W/src"
 [ -f glibc-$V.tar.xz ] || curl -fsSLO https://ftp.gnu.org/gnu/glibc/glibc-$V.tar.xz
 [ -d glibc-$V ] || tar xf glibc-$V.tar.xz
+# Si el arbol de build viene de otra ruta (copiado de otra maquina), se reconfigura.
+if [ -f "$W/build/Makefile" ] && ! grep -qF "$W/src/glibc-$V" "$W/build/Makefile"; then
+    echo "[glibc] build/ configurado en otra ruta: se rehace" >&2
+    rm -rf -- "$W/build"; mkdir -p "$W/build"
+fi
 cd "$W/build"
 if [ ! -f Makefile ]; then
     # Cabeceras de Linux: las del sysroot (linux-libc-dev de Ubuntu noble).
