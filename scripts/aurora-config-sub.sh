@@ -69,6 +69,9 @@ fi
 dir=${1:?uso: $0 <dir-fuentes> | --selftest}
 n=0
 while IFS= read -r f; do
+    # gmp/mpfr/mpc/isl se compilan para el host: no necesitan el triplete aurora
+    # (y llevan config.sub antiguos que este parche no reconoce).
+    case "$f" in */gmp-*|*/mpfr-*|*/mpc-*|*/isl-*) continue ;; esac
     case $(basename "$f") in
         config.sub)   patch_sub "$f";   n=$((n+1)) ;;
         config.guess) patch_guess "$f"; n=$((n+1)) ;;

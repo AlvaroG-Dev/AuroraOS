@@ -168,6 +168,14 @@ tests/test_disk.img tests/extra_disk.img: | env
 # ---------------------------------------------------------------------------
 user: user-native user-glibc
 
+# Toolchain propio (docs/Plan_Toolchain_glibc.md): cross x86_64-pc-aurora-gnu y glibc 2.39
+# construida con el. glibc-cc.sh usa el cross en cuanto existe.
+.PHONY: toolchain toolchain-glibc
+toolchain:
+	bash scripts/build-aurora-toolchain.sh
+toolchain-glibc: toolchain
+	bash scripts/build-aurora-glibc.sh
+
 user-native: | env
 	$(MAKE) -C user all
 
