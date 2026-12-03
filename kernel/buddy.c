@@ -20,6 +20,21 @@ static uint64_t buddy_total_pages = 0;
 static uint8_t *buddy_bitmap = NULL; // apuntamos al mismo bitmap de pmm
 static uint32_t buddy_max_order = 0;
 
+// Cota inferior, por orden, del primer bloque alineado que puede estar libre:
+// no hay ningun bloque libre de ese orden por debajo. Sin ella cada
+// asignacion recorria el bitmap desde 0 (con la memoria baja casi toda ocupada
+// eran cientos de miles de comprobaciones por cada pagina, y la pila de red
+// pedia una por paquete). Toda liberacion debe bajarla: buddy_note_free().
+static uint64_t buddy_hint[64];
+
+void buddy_note_free(uint64_t start, uint64_t count) {
+    (void)count;
+    for (uint32_t o = 0; o <= buddy_max_order && o < 64; o++) {
+        uint64_t a = start & ~((1ULL << o) - 1);
+        if (a < buddy_hint[o]) buddy_hint[o] = a;
+    }
+}
+
 // floor_log2: mayor k tal que 2^k <= v. v debe ser > 0.
 static uint32_t floor_log2(uint64_t v) {
     uint32_t r = 0;
@@ -38,6 +53,7 @@ void buddy_init(uint64_t total_pages, uint8_t *bitmap_ptr) {
     }
     buddy_total_pages = total_pages;
     buddy_bitmap = bitmap_ptr;
+    for (int i = 0; i < 64; i++) buddy_hint[i] = 0;
     // Mayor orden posible. Si total_pages no es potencia de 2, el mayor
     // bloque asignable es 2^floor_log2(total_pages) páginas.
     buddy_max_order = floor_log2(total_pages);
@@ -54,9 +70,16 @@ void buddy_init(uint64_t total_pages, uint8_t *bitmap_ptr) {
 static int range_free(uint64_t start, uint64_t count) {
     if (!buddy_bitmap) return 0;
     if (start + count > buddy_total_pages) return 0;
-    for (uint64_t i = 0; i < count; i++) {
+    uint64_t i = 0;
+    while (i < count) {
         uint64_t b = start + i;
-        if (buddy_bitmap[b / 8] & (1 << (b % 8))) return 0;
+        if ((b & 7) == 0 && count - i >= 8) { // byte entero
+            if (buddy_bitmap[b / 8]) return 0;
+            i += 8;
+        } else {
+            if (buddy_bitmap[b / 8] & (1 << (b % 8))) return 0;
+            i++;
+        }
     }
     return 1;
 }
@@ -91,26 +114,20 @@ uint64_t buddy_alloc_order(uint32_t order) {
     // iteramos `start` en pasos de 2^o.
     for (uint32_t o = order; o <= buddy_max_order; o++) {
         uint64_t size = (1ULL << o);
-        for (uint64_t start = 0; start + size <= buddy_total_pages;
-             start += size) {
+        uint64_t start = (buddy_hint[o] + size - 1) & ~(size - 1);
+        for (; start + size <= buddy_total_pages; start += size) {
             if (range_free(start, size)) {
-                // Encontrado. Asignamos la primera mitad (2^order
-                // páginas) desde `start`. El resto del bloque queda
-                // libre, y el coalescing posterior lo tratará como
-                // bloques libres.
-                //
-                // Ejemplo: pedimos orden 1 (2 páginas), encontramos un
-                // bloque de orden 3 (8 páginas) en [0,7]. Asignamos
-                // [0,1]. [2,3] y [4,7] quedan libres. Si luego se libera
-                // [0,1], buddy_free_order fusionará con [2,3] (buddy de
-                // orden 1) y luego con [4,7] (buddy de orden 2),
-                // recomponiendo el bloque original si nadie más lo ha
-                // tocado.
+                // Se asigna la primera mitad (2^order paginas) desde `start`;
+                // el resto del bloque queda libre (bloques menores).
                 uint64_t final_size = (1ULL << order);
                 range_mark_used(start, final_size);
+                buddy_hint[o] = start + size;
+                if (o > order)
+                    buddy_note_free(start + final_size, size - final_size);
                 return start * PAGE_SIZE;
             }
         }
+        buddy_hint[o] = start; // ninguno libre de este orden
     }
     return 0;
 }
@@ -154,6 +171,7 @@ void buddy_free_order(uint64_t phys_addr, uint32_t order) {
 
     // Marcar el bloque fusionado como libre.
     range_mark_free(cur_start, (1ULL << cur_order));
+    buddy_note_free(cur_start, 1ULL << cur_order);
 }
 
 int32_t pages_to_order(uint64_t pages) {

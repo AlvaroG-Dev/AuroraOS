@@ -448,6 +448,7 @@ void pmm_free_page(uint64_t phys_addr) {
 
   if (bitmap_in_range(bit) && bitmap_test_safe(bitmap, bit)) {
     bitmap_clear_safe(bitmap, bit);
+    buddy_note_free(bit, 1);
     if (used_blocks > 0)
       used_blocks--;
     if (bit < last_alloc_bit)
@@ -520,6 +521,7 @@ void pmm_free_pages(uint64_t phys_addr, uint64_t count) {
                (void *)(b * PAGE_SIZE), (unsigned long)b);
     }
   }
+  buddy_note_free(start_bit, count);
   if (start_bit < last_alloc_bit)
     last_alloc_bit = start_bit;
   spin_unlock_irqrestore(&pmm_lock, flags);

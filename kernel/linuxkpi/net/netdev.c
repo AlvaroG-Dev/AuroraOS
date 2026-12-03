@@ -611,25 +611,25 @@ static void lkpi_deliver(struct sk_buff *skb)
 		if (skb->data_len) {
 			/* igb/igc/e1000e con paginas: se aplana en un buffer lineal */
 			struct skb_shared_info *sh = skb_shinfo(skb);
+			struct aurora_rx_seg seg[1 + MAX_SKB_FRAGS];
 			unsigned int lin = skb_headlen(skb), off, i;
-			u8 *flat = kmalloc(skb->len, GFP_ATOMIC);
+			int n = 0;
 
-			if (flat) {
-				memcpy(flat, skb->data, lin);
-				off = lin;
-				for (i = 0; i < sh->nr_frags && off < skb->len; i++) {
-					unsigned int l = min_t(unsigned int, sh->frags[i].len, skb->len - off);
+			seg[n].p = skb->data;
+			seg[n].len = lin;
+			n++;
+			off = lin;
+			for (i = 0; i < sh->nr_frags && off < skb->len && n < 1 + MAX_SKB_FRAGS; i++) {
+				unsigned int l = min_t(unsigned int, sh->frags[i].len, skb->len - off);
 
-					memcpy(flat + off, page_address(sh->frags[i].page) + sh->frags[i].offset, l);
-					off += l;
-				}
-				if (!aurora_netif_rx(x->handle, flat, skb->len)) {
-					dev->stats.rx_packets++;
-					dev->stats.rx_bytes += skb->len;
-				} else {
-					dev->stats.rx_dropped++;
-				}
-				kfree(flat);
+				seg[n].p = page_address(sh->frags[i].page) + sh->frags[i].offset;
+				seg[n].len = l;
+				n++;
+				off += l;
+			}
+			if (!aurora_netif_rx_sg(x->handle, seg, n)) {
+				dev->stats.rx_packets++;
+				dev->stats.rx_bytes += skb->len;
 			} else {
 				dev->stats.rx_dropped++;
 			}

@@ -181,6 +181,7 @@ KEXPORT_SYMBOL(nl_uevent_broadcast);
 KEXPORT_SYMBOL(lkpi_netif_register);
 KEXPORT_SYMBOL(lkpi_netif_unregister);
 KEXPORT_SYMBOL(lkpi_netif_rx);
+KEXPORT_SYMBOL(lkpi_netif_rx_sg);
 KEXPORT_SYMBOL(lkpi_netif_carrier);
 KEXPORT_SYMBOL(drm_backend_claim);
 KEXPORT_SYMBOL(drm_backend_release);

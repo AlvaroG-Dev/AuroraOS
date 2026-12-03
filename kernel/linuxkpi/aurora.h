@@ -432,6 +432,11 @@ void *aurora_netif_register(const u8 mac[6], void *cookie, const struct aurora_n
 			    char name_out[8]) __asm__("lkpi_netif_register");
 void aurora_netif_unregister(void *handle) __asm__("lkpi_netif_unregister");
 int aurora_netif_rx(void *handle, const void *frame, size_t len) __asm__("lkpi_netif_rx");
+struct aurora_rx_seg {
+	const void *p;
+	size_t len;
+};
+int aurora_netif_rx_sg(void *handle, const struct aurora_rx_seg *seg, int nseg) __asm__("lkpi_netif_rx_sg");
 void aurora_netif_carrier(void *handle, int up) __asm__("lkpi_netif_carrier");
 
 

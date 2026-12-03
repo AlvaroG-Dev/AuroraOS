@@ -18,6 +18,7 @@
 #include "kmod_sys.h"
 #include "klog.h"
 #include "net/netif.h"
+#include "net/tcp.h"
 #include "pf.h" // vma_t, VMA_ELF, VMA_STACK, VMA_FILE, VMA_ANON
 #include "pmm.h"
 #include "process.h"
@@ -2494,8 +2495,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
 
   // /proc/net
   if (strcmp(dir->name, "/proc/net") == 0) {
-    static const char *l[] = {"dev", "route", "tcp", "udp"};
-    if (index >= 4) {
+    static const char *l[] = {"dev", "route", "tcp", "udp", "tcpstats"};
+    if (index >= 5) {
       out->name[0] = '\0';
       out->type = 0;
       out->size = 0;
@@ -2758,6 +2759,46 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     size_t len = 0;
     char *b = gen_net_route(&len);
     return b ? make_file_node("route", b, len) : NULL;
+  }
+  if (strcmp(name, "net/tcpstats") == 0) {
+    char *b = (char *)kmalloc(1024);
+    if (!b)
+      return NULL;
+    extern tcp_stats_t g_tcp_stats;
+    size_t o = 0;
+    static const struct { const char *n; size_t off; } F[] = {
+        {"rx_segs", offsetof(tcp_stats_t, rx_segs)},
+        {"rx_inorder", offsetof(tcp_stats_t, rx_inorder)},
+        {"rx_ooo", offsetof(tcp_stats_t, rx_ooo)},
+        {"rx_dropped", offsetof(tcp_stats_t, rx_dropped)},
+        {"rx_dup", offsetof(tcp_stats_t, rx_dup)},
+        {"pool_low", offsetof(tcp_stats_t, pool_low)},
+        {"ack_sent", offsetof(tcp_stats_t, ack_sent)},
+        {"ack_delayed", offsetof(tcp_stats_t, ack_delayed)},
+        {"ack_timer", offsetof(tcp_stats_t, ack_timer)},
+        {"zero_window", offsetof(tcp_stats_t, zero_window)},
+        {"rtx_timeouts", offsetof(tcp_stats_t, rtx_timeouts)},
+    };
+    o = 0;
+    for (size_t i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
+      uint64_t v = *(uint64_t *)((char *)&g_tcp_stats + F[i].off);
+      char num[24];
+      int k = 0;
+      char tmp[24];
+      int t = 0;
+      do {
+        tmp[t++] = (char)('0' + v % 10);
+        v /= 10;
+      } while (v && t < 23);
+      while (t)
+        num[k++] = tmp[--t];
+      num[k] = '\0';
+      o = kappend(b, o, 1024, F[i].n);
+      o = kappend(b, o, 1024, " ");
+      o = kappend(b, o, 1024, num);
+      o = kappend(b, o, 1024, "\n");
+    }
+    return make_file_node("tcpstats", b, o);
   }
   // /proc/net/tcp y /proc/net/udp: contenido vacío por ahora (solo cabecera).
   if (strcmp(name, "net/tcp") == 0 || strcmp(name, "net/udp") == 0) {
