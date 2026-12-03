@@ -3338,6 +3338,8 @@ struct k_ifconf {
 #define SIOCSIFNETMASK 0x891C
 #define SIOCGIFMTU 0x8921
 #define SIOCGIFHWADDR 0x8927
+#define SIOCGIFNAME 0x8910
+#define SIOCGIFINDEX 0x8933
 
 // Flags de ifconfig (linux/if.h)
 #define IFF_UP 0x1
@@ -3395,8 +3397,10 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   process_t *proc = process_current();
   if (!proc)
     return -ENOTTY;
+  // Como en Linux, los ioctls de interfaz valen en cualquier socket: glibc
+  // (if_nametoindex, __opensock) abre un AF_UNIX antes que un AF_INET.
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
-  if (!s)
+  if (!s && !unix_fd_is_socket(proc, (int)fd) && !nl_fd_is_socket(proc, (int)fd))
     return -ENOTTY;
 
   // ---------------------------------------------------------------------
@@ -3453,6 +3457,31 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   int rc = k_ifreq_read(arg, &r);
   if (rc != 0)
     return rc;
+
+  // SIOCGIFNAME: indice -> nombre. Los indices son la posicion en la lista
+  // de interfaces + 1 (los mismos que da NETLINK_ROUTE).
+  if (req == SIOCGIFNAME) {
+    int32_t idx = r.ifr_ifru.ifr_ifindex;
+    netif_t *p = idx > 0 ? netif_get_by_index(idx - 1) : NULL;
+    if (!p)
+      return -ENODEV;
+    memset(r.ifr_name, 0, sizeof(r.ifr_name));
+    size_t nl = strlen(p->name);
+    memcpy(r.ifr_name, p->name, nl > 15 ? 15 : nl);
+    return k_ifreq_write(arg, &r);
+  }
+  if (req == SIOCGIFINDEX) {
+    for (int i = 0; i < 64; i++) {
+      netif_t *p = netif_get_by_index(i);
+      if (!p)
+        break;
+      if (strcmp(p->name, r.ifr_name) == 0) {
+        r.ifr_ifru.ifr_ifindex = i + 1;
+        return k_ifreq_write(arg, &r);
+      }
+    }
+    return -ENODEV;
+  }
 
   // Si el nombre está vacío, usar el primero. Linux devuelve el nombre
   // en ifr_name para el caso "sin argumento".
@@ -6912,7 +6941,7 @@ static int64_t k_sendto(uint64_t fd, uint64_t buf, uint64_t len, uint64_t flags,
   if (unix_fd_is_socket(proc, (int)fd))
     return unix_sys_sendto(proc, (int)fd, buf, len, flags, addr, addrlen);
   if (nl_fd_is_socket(proc, (int)fd))
-    return nl_sys_sendto(proc, (int)fd, len);
+    return nl_sys_sendto(proc, (int)fd, buf, len);
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
