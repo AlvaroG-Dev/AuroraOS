@@ -1593,11 +1593,28 @@ static bool tcp_send_can_progress(void *arg) {
   return can;
 }
 
+// Enviar tras cerrar o resetearse la conexion: EPIPE (como Linux). ENOTCONN solo si
+// aun no esta conectada. Una libreria TLS que ve ENOTCONN reintenta sin fin.
+static int tcp_send_state_err(int state) {
+  switch (state) {
+  case TCP_STATE_CLOSED:
+  case TCP_STATE_FIN_WAIT_1:
+  case TCP_STATE_FIN_WAIT_2:
+  case TCP_STATE_CLOSING:
+  case TCP_STATE_LAST_ACK:
+  case TCP_STATE_TIME_WAIT:
+    return -EPIPE;
+  default:
+    return -ENOTCONN;
+  }
+}
+
 int tcp_send(tcp_conn_t *c, const void *buf, size_t len) {
   if (!c || !buf)
     return -EINVAL;
-  if (c->state != TCP_STATE_ESTABLISHED)
-    return -ENOTCONN;
+  // CLOSE_WAIT (el otro lado cerro su mitad): se puede seguir enviando.
+  if (c->state != TCP_STATE_ESTABLISHED && c->state != TCP_STATE_CLOSE_WAIT)
+    return tcp_send_state_err(c->state);
   if (len == 0)
     return 0;
 
@@ -1617,11 +1634,13 @@ int tcp_send(tcp_conn_t *c, const void *buf, size_t len) {
     uint32_t cwnd = c->cwnd < 1460 ? 1460 : c->cwnd;
     uint32_t window = (peer_win < cwnd) ? peer_win : cwnd;
     uint32_t credit = (in_flight < window) ? (window - in_flight) : 0;
-    int state_ok = (c->state == TCP_STATE_ESTABLISHED);
+    int cur_state = c->state;
+    int state_ok = (cur_state == TCP_STATE_ESTABLISHED ||
+                    cur_state == TCP_STATE_CLOSE_WAIT);
     spin_unlock_irqrestore(&c->rx_lock, flags);
 
     if (!state_ok)
-      return sent > 0 ? (int)sent : -ENOTCONN;
+      return sent > 0 ? (int)sent : tcp_send_state_err(cur_state);
 
     if (credit == 0) {
       long r = wait_event_interruptible_timeout(&c->rx_wq,

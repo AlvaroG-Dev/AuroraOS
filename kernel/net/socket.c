@@ -536,7 +536,7 @@ int socket_send(socket_t *s, const void *buf, size_t len) {
   if (!s || !buf)
     return -EINVAL;
   if (s->is_tcp) {
-    if (!s->tcp || s->tcp->state != TCP_STATE_ESTABLISHED)
+    if (!s->tcp)
       return -ENOTCONN;
     return tcp_send(s->tcp, buf, len);
   }
