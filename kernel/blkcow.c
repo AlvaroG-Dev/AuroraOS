@@ -12,7 +12,8 @@
 #include "pmm.h"
 #include "string.h"
 
-#define COW_CHUNK 4096u
+#define COW_CHUNK 4096
+#define COW_RESERVE_PAGES 49152  // 192 MiB que el COW nunca toma
 #define COW_L2 512u
 
 typedef struct {
@@ -85,7 +86,9 @@ static int cow_write(cow_t *c, uint64_t sector, uint32_t count,
       n = count;
     uint8_t *ch = cow_get(c, ci);
     if (!ch) {
-      if (c->used >= c->max) {
+      // Sin tope fijo: se escribe en RAM mientras quede reserva libre para el resto
+      // del sistema (la cache de bloques se recorta sola con kswapd).
+      if (pmm_free_pages_count() < COW_RESERVE_PAGES) {
         if (!c->warned) {
           c->warned = 1;
           LOG_ERR("[COW] %s: RAM agotada (%llu MiB de cambios)", c->bdev.name,
@@ -169,7 +172,7 @@ block_device_t *blkcow_create(block_device_t *src) {
     kfree(c);
     return NULL;
   }
-  c->max = pmm_free_pages_count() / 2;
+  c->max = 0;  // sin tope fijo: ver COW_RESERVE_PAGES
   mutex_init(&c->lock);
   c->ops.submit = cow_submit;
   c->ops.flush = cow_flush;
@@ -186,7 +189,7 @@ block_device_t *blkcow_create(block_device_t *src) {
     kfree(c);
     return NULL;
   }
-  LOG_INFO("[COW] %s sobre %s: escrituras en RAM (hasta %llu MiB)", name,
-           src->name, (unsigned long long)(c->max * COW_CHUNK >> 20));
+  LOG_INFO("[COW] %s sobre %s: escrituras en RAM (reserva libre %u MiB)", name,
+           src->name, (unsigned)(COW_RESERVE_PAGES * 4096ULL >> 20));
   return &c->bdev;
 }
