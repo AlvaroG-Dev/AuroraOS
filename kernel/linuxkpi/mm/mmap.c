@@ -34,7 +34,6 @@ struct lkpi_vma {
 	struct vm_area_struct vma;
 	struct aurora_vma *avma;
 	struct xarray pages;		/* direccion >> PAGE_SHIFT -> struct page con ref */
-	struct file *held;		/* vm_file cambiado por el driver: el VMA tiene una ref */
 };
 
 static inline struct lkpi_vma *to_lvma(struct vm_area_struct *vma)
@@ -129,7 +128,8 @@ static int lkpi_avma_open(struct aurora_vma *nv, struct aurora_vma *old)
 	lkpi_vma_sync(o);
 	memcpy(&l->vma, &o->vma, sizeof(l->vma));
 	l->avma = nv;
-	l->held = o->held ? lkpi_get_file(o->held) : NULL;
+	if (l->vma.vm_file)	/* el VMA hijo tiene su propia referencia al fichero */
+		lkpi_get_file(l->vma.vm_file);
 	xa_init(&l->pages);
 	nv->dev_priv = l;
 	lkpi_vma_sync(l);
@@ -181,7 +181,7 @@ static void lkpi_avma_close(struct aurora_vma *avma)
 		put_page(page);
 	xa_destroy(&l->pages);
 	avma->dev_priv = NULL;
-	held = l->held;
+	held = l->vma.vm_file;
 	kfree(l);
 	if (held)
 		lkpi_fput(held);
@@ -229,11 +229,13 @@ int lkpi_file_mmap(struct file *file, struct aurora_process *proc, struct aurora
 	l->vma.vm_mm = current->mm;
 	l->vma.__lkpi_avma = avma;
 	avma->dev_priv = l;
+	lkpi_get_file(file);	/* la referencia del VMA (vma_set_file la traslada) */
 	rc = file->f_op->mmap(file, &l->vma);
 	if (rc) {
 		unsigned long idx;
 		struct page *page;
 
+		lkpi_fput(l->vma.vm_file ? l->vma.vm_file : file);
 		xa_for_each(&l->pages, idx, page)
 			put_page(page);
 		xa_destroy(&l->pages);
@@ -246,25 +248,15 @@ int lkpi_file_mmap(struct file *file, struct aurora_process *proc, struct aurora
 	if (l->vma.vm_flags & (VM_DONTCOPY | VM_WIPEONFORK))
 		avma->dev_flags |= AURORA_VMA_DEV_DONTCOPY;
 	/*
-	 * El driver pudo cambiar vma->vm_file (i915 mmap_offset: vma_set_file con
-	 * el fichero anonimo compartido y despues fput de su referencia
-	 * inicial). El vma_set_file de la capa solo asigna, asi que la referencia
-	 * que Linux toma ahi la tomamos aqui; sin ella el fichero se liberaba con
-	 * el VMA aun vivo (lkpi_avma_close leia f_mapping de un fichero muerto).
-	 * Ademas el VMA va a la lista de ESE f_mapping (la que recorre la
-	 * revocacion con unmap_mapping_range): antes iba a la del fd original y
-	 * las paginas de GPU liberadas seguian mapeadas en el proceso.
+	 * El VMA lleva una referencia a su vm_file (la de mmap_region en Linux).
+	 * Si el driver lo cambia con vma_set_file(), esa funcion toma la del
+	 * nuevo y suelta la del viejo. El VMA va a la lista del f_mapping del
+	 * vm_file FINAL (la que recorre la revocacion con unmap_mapping_range).
 	 */
 	if (!l->vma.vm_file)
 		l->vma.vm_file = file;
-	if (l->vma.vm_file != file) {
-		static int nrep;
-
-		l->held = lkpi_get_file(l->vma.vm_file);
-		if (nrep++ < 6)
-			pr_info("[MMAP-DBG] el driver cambio vm_file: %px -> %px (el VMA retiene el nuevo)\n",
-				file, l->vma.vm_file);
-	}
+	if (l->vma.vm_file != file)
+		pr_info("[MMAP-DBG] el driver cambio vm_file: %px -> %px\n", file, l->vma.vm_file);
 	{
 		struct address_space *mp = l->vma.vm_file->f_mapping;
 
@@ -397,3 +389,17 @@ int lkpi_vm_munmap(unsigned long start, size_t len)
 	return (int)lkpi_vfs_munmap_current(start, len);
 }
 EXPORT_SYMBOL(lkpi_vm_munmap);
+
+/* vma_set_file() de Linux: ref al nuevo, suelta la del viejo. */
+void lkpi_vma_set_file(struct vm_area_struct *vma, struct file *file)
+{
+	struct file *old = vma->vm_file;
+
+	if (old == file)
+		return;
+	lkpi_get_file(file);
+	vma->vm_file = file;
+	if (old)
+		lkpi_fput(old);
+}
+EXPORT_SYMBOL(lkpi_vma_set_file);

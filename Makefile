@@ -795,6 +795,9 @@ $(ISO_OUT): iso_root
 # Uso: make crocus-diag  ->  aurora-crocus-diag.iso
 CROCUS_DIAG_ISO ?= aurora-crocus-diag.iso
 crocus-diag:
+	@# vma_set_file() cambio de inline a funcion en un .h que las reglas de linuxkpi
+	@# no vigilan: sin limpiar, el i915 seguiria usando la version vieja.
+	$(MAKE) --no-print-directory linuxkpi-clean
 	@mkdir -p build
 	@awk '/^cmdline=/{print $$0 " aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1"; d=1; next} {print} END{if(!d) print "cmdline=aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1"}' $(AURORA_CONF) > build/aurora-crocus-diag.conf
 	$(MAKE) --no-print-directory AURORA_CONF=build/aurora-crocus-diag.conf ISO_OUT=$(CROCUS_DIAG_ISO) $(CROCUS_DIAG_ISO)
