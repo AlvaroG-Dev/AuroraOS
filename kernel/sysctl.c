@@ -1,6 +1,9 @@
 // kernel/sysctl.c
+#include "random.h"
 #include "sysctl.h"
 #include "klog.h"
+#include "cmdline.h"
+#include "process.h"
 #include "net/inet_socket.h"
 #include "net/socket.h"
 #include "string.h"
@@ -173,13 +176,7 @@ static void gen_uuid_like(char out[37], uint64_t salt) {
       out[i] = '-';
       continue;
     }
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t r = ((uint64_t)hi << 32) | lo;
-    r ^= salt * 0x9E3779B97F4A7C15ULL;
-    r ^= (r << 13);
-    r ^= (r >> 7);
-    r ^= (r << 17);
+    uint64_t r = random_u64() ^ salt;
     out[i] = hex[r & 0xF];
   }
   out[36] = '\0';
@@ -307,11 +304,64 @@ static int sysctl_swap_high_write(const char *buf, size_t len) {
 }
 
 // ---------------------------------------------------------------------------
+// Endurecimiento: kernel/kptr_restrict, kernel/dmesg_restrict, vm/mmap_min_addr
+// ---------------------------------------------------------------------------
+int g_kptr_restrict = 1;
+int g_dmesg_restrict = 0;
+uint64_t g_mmap_min_addr = 0x10000; // 64 KiB, como Linux
+
+int kptr_visible(void) {
+  if (g_kptr_restrict == 0)
+    return 1;
+  if (g_kptr_restrict >= 2)
+    return 0;
+  return capable(CAP_SYSLOG);
+}
+
+static int sysctl_kptr_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, (uint64_t)g_kptr_restrict);
+}
+static int sysctl_kptr_write(const char *buf, size_t len) {
+  uint64_t v;
+  if (parse_u64_simple(buf, len, &v) != 0 || v > 2)
+    return -EINVAL;
+  // Como en Linux, quien ya oculta punteros no puede volver a mostrarlos sin
+  // CAP_SYS_ADMIN (el acceso al fichero ya lo limita a root, esto es defensa extra).
+  if ((int)v < g_kptr_restrict && !capable(CAP_SYS_ADMIN))
+    return -EPERM;
+  g_kptr_restrict = (int)v;
+  return 0;
+}
+static int sysctl_dmesg_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, (uint64_t)g_dmesg_restrict);
+}
+static int sysctl_dmesg_write(const char *buf, size_t len) {
+  uint64_t v;
+  if (parse_u64_simple(buf, len, &v) != 0 || v > 1)
+    return -EINVAL;
+  g_dmesg_restrict = (int)v;
+  return 0;
+}
+static int sysctl_mmap_min_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, g_mmap_min_addr);
+}
+static int sysctl_mmap_min_write(const char *buf, size_t len) {
+  uint64_t v;
+  if (parse_u64_simple(buf, len, &v) != 0 || v > 0x100000000ULL)
+    return -EINVAL;
+  g_mmap_min_addr = v;
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Tabla
 // ---------------------------------------------------------------------------
 static const sysctl_entry_t g_entries[] = {
     {"kernel/hostname", 0644, sysctl_hostname_read, sysctl_hostname_write},
     {"kernel/printk", 0644, sysctl_printk_read, sysctl_printk_write},
+    {"kernel/kptr_restrict", 0644, sysctl_kptr_read, sysctl_kptr_write},
+    {"kernel/dmesg_restrict", 0644, sysctl_dmesg_read, sysctl_dmesg_write},
+    {"vm/mmap_min_addr", 0644, sysctl_mmap_min_read, sysctl_mmap_min_write},
     {"kernel/pid_max", 0644, sysctl_pid_max_read, sysctl_pid_max_write},
     {"kernel/threads-max", 0644, sysctl_threads_max_read,
      sysctl_threads_max_write},
@@ -328,6 +378,21 @@ static const sysctl_entry_t g_entries[] = {
 #define SYSCTL_N (sizeof(g_entries) / sizeof(g_entries[0]))
 
 void sysctl_init(void) {
+  // Interruptores de arranque (aurora.conf: cmdline=...): sec.kptr_restrict=N,
+  // sec.dmesg_restrict=N, sec.mmap_min_addr=bytes. Vuelta atras sin recompilar.
+  char v[24];
+  uint64_t n;
+  if (cmdline_get("sec.kptr_restrict", v, sizeof(v)) >= 0 &&
+      parse_u64_simple(v, strlen(v), &n) == 0 && n <= 2)
+    g_kptr_restrict = (int)n;
+  if (cmdline_get("sec.dmesg_restrict", v, sizeof(v)) >= 0 &&
+      parse_u64_simple(v, strlen(v), &n) == 0 && n <= 1)
+    g_dmesg_restrict = (int)n;
+  if (cmdline_get("sec.mmap_min_addr", v, sizeof(v)) >= 0 &&
+      parse_u64_simple(v, strlen(v), &n) == 0 && n <= 0x100000000ULL)
+    g_mmap_min_addr = n;
+  LOG_INFO("[SEC] kptr_restrict=%d dmesg_restrict=%d mmap_min_addr=0x%lx",
+           g_kptr_restrict, g_dmesg_restrict, (unsigned long)g_mmap_min_addr);
   LOG_INFO("[SYSCTL] %u entradas registradas", (unsigned)SYSCTL_N);
 }
 

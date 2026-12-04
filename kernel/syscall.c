@@ -5,6 +5,7 @@
 // Todos los handlers tienen prefijo k_ (Linux) o a_ (Aurora) para
 // distinguir de un vistazo a qué ABI pertenecen.
 
+#include "random.h"
 #include "power.h"
 #include "syscall.h"
 #include "vdso.h"
@@ -53,6 +54,7 @@ int64_t k_msgsnd(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t k_msgrcv(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t k_msgctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #include "process.h"
+#include "sysctl.h"
 #include "rtc.h"
 #include "sched.h"
 #include "serial.h"
@@ -4037,23 +4039,21 @@ static int64_t k_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags,
   if (!access_ok((void *)buf, buflen))
     return -EFAULT;
 
+  // Nunca bloquea: el generador se siembra al arrancar (ver random.c).
   size_t written = 0;
-  uint8_t out[8];
+  uint8_t out[256];
   while (written < buflen) {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t r = ((uint64_t)hi << 32) | lo;
-    r ^= (r << 13);
-    r ^= (r >> 7);
-    r ^= (r << 17);
     size_t n = buflen - written;
-    if (n > 8)
-      n = 8;
-    memcpy(out, &r, n);
-    if (copy_to_user((uint8_t *)buf + written, out, n) < 0)
+    if (n > sizeof(out))
+      n = sizeof(out);
+    random_bytes(out, n);
+    if (copy_to_user((uint8_t *)buf + written, out, n) < 0) {
+      memset(out, 0, sizeof(out));
       return -EFAULT;
+    }
     written += n;
   }
+  memset(out, 0, sizeof(out));
   return (int64_t)buflen;
 }
 
@@ -6505,6 +6505,8 @@ static int64_t k_klogctl(uint64_t type, uint64_t buf, uint64_t len, uint64_t a4,
   case SYSLOG_ACTION_READ:
   case SYSLOG_ACTION_READ_ALL:
   case SYSLOG_ACTION_READ_CLEAR: {
+    if (g_dmesg_restrict && !capable(CAP_SYSLOG))
+      return -EPERM;
     if (len == 0) {
       return 0;
     }
@@ -6534,6 +6536,8 @@ static int64_t k_klogctl(uint64_t type, uint64_t buf, uint64_t len, uint64_t a4,
   }
 
   case SYSLOG_ACTION_CLEAR:
+    if (g_dmesg_restrict && !capable(CAP_SYSLOG))
+      return -EPERM;
     klog_clear();
     return 0;
 

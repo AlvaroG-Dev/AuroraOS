@@ -27,6 +27,8 @@
 #include "bus.h"
 #include "completion.h"
 #include "cpu.h"
+#include "random.h"
+#include "sysctl.h"
 #include "driver.h"
 #include "elf.h"
 #include "bcache.h"
@@ -1291,6 +1293,8 @@ void kmain(struct kernel_boot_info *kinfo) {
   g_boot_info = boot;
   bootdev_init(&boot);
   cmdline_init(boot.cmdline);
+  random_init();
+  sysctl_init();
   {
     // Salida por UART: solo en VM por defecto (ver serial.c); serial=on|off fuerza.
     char sv[8];

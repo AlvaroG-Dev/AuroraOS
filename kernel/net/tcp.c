@@ -3,6 +3,7 @@
 // TCP completo con WSCALE, CWND, RTO dinámico, fast retransmit,
 // fast recovery (NewReno) y autotune de ventana de recepción.
 
+#include "../random.h"
 #include "tcp.h"
 #include "../heap.h"
 #include "../klog.h"
@@ -1405,9 +1406,9 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
 // tcp_connect
 // ---------------------------------------------------------------------------
 static uint32_t tcp_pick_isn(void) {
-  uint32_t lo, hi;
-  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-  uint32_t isn = lo ^ (hi * 0x9E3779B1u);
+  // ISN impredecible (CSPRNG); evita la suplantación de conexiones por
+  // adivinación de secuencia (RFC 6528).
+  uint32_t isn = random_u32();
   if (isn == 0)
     isn = 1;
   return isn;

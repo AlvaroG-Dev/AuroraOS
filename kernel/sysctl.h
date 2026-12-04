@@ -25,6 +25,14 @@ typedef struct sysctl_entry {
   int (*write)(const char *buf, size_t len);
 } sysctl_entry_t;
 
+// Endurecimiento (Plan_Seguridad S4/S5). Valores por omisión seguros; se
+// cambian con /proc/sys o con sec.* en la linea de comandos.
+extern int g_kptr_restrict;   // 0 visible, 1 oculto sin CAP_SYSLOG, 2 siempre oculto
+extern int g_dmesg_restrict;  // 1: leer/borrar el log exige CAP_SYSLOG
+extern uint64_t g_mmap_min_addr; // direccion minima que un proceso puede mapear
+// ¿Puede el proceso actual ver direcciones del kernel (%p, /proc/modules)?
+int kptr_visible(void);
+
 void sysctl_init(void);
 const sysctl_entry_t *sysctl_lookup(const char *path_after_sys);
 int sysctl_count(void);

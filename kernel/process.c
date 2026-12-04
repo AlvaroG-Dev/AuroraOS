@@ -1,4 +1,5 @@
 // kernel/process.c
+#include "random.h"
 #include "process.h"
 #include "aur_loader.h"   // [FASE 4.2] struct aur_module_info + parse
 #include "cpu.h"
@@ -454,18 +455,7 @@ static uint64_t setup_arg_block(uint64_t *pml4, uint64_t stack_top, int argc,
   // --- 16 bytes random para AT_RANDOM ---
   uint64_t random_va = new_rsp + str_off;
   {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t r = ((uint64_t)hi << 32) | lo;
-    r ^= 0x9E3779B97F4A7C15ULL;
-    r ^= (r << 13);
-    r ^= (r >> 7);
-    r ^= (r << 17);
-    memcpy(scratch + str_off, &r, 8);
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t r2 = ((uint64_t)hi << 32) | lo;
-    r2 ^= 0xBF58476D1CE4E5B9ULL;
-    memcpy(scratch + str_off + 8, &r2, 8);
+    random_bytes(scratch + str_off, 16);
   }
   str_off += 16;
 

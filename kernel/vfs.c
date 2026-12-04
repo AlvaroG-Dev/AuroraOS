@@ -9,6 +9,7 @@
 // vfs_init() solo monta tarfs en / y devfs en /dev, y delega todo el
 // resto.
 
+#include "random.h"
 #include "vfs.h"
 #include "pipe.h"
 #include "usb/usb_hid.h"
@@ -2228,30 +2229,8 @@ static vfs_ops_t dev_kmsg_ops = {
 //   error: unable to get random bytes for temporary file:
 //          No such file or directory
 //
-// Implementación: xorshift64 sembrado con RDTSC. NO es
-// criptográficamente fuerte — no lo pretende ser en este SO. Devuelve
-// bytes no repetitivos y rompe el ENOENT.
+// Implementación: CSPRNG del kernel (random.c, ChaCha20).
 // ---------------------------------------------------------------------------
-
-static uint64_t g_urandom_state;
-
-static uint64_t urandom_next(void) {
-  uint32_t lo, hi;
-  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-  uint64_t t = ((uint64_t)hi << 32) | lo;
-
-  uint64_t s = __atomic_load_n(&g_urandom_state, __ATOMIC_ACQUIRE);
-  if (s == 0)
-    s = t | 1;
-
-  s ^= s << 13;
-  s ^= s >> 7;
-  s ^= s << 17;
-  s ^= t;
-
-  __atomic_store_n(&g_urandom_state, s, __ATOMIC_RELEASE);
-  return s;
-}
 
 static int64_t dev_urandom_read(vfs_node_t *node, uint64_t offset, size_t size,
                                 void *buf) {
@@ -2259,16 +2238,7 @@ static int64_t dev_urandom_read(vfs_node_t *node, uint64_t offset, size_t size,
   (void)offset;
   if (!buf)
     return -EINVAL;
-  uint8_t *out = (uint8_t *)buf;
-  size_t done = 0;
-  while (done < size) {
-    uint64_t r = urandom_next();
-    size_t n = size - done;
-    if (n > 8)
-      n = 8;
-    memcpy(out + done, &r, n);
-    done += n;
-  }
+  random_bytes(buf, size);
   return (int64_t)size;
 }
 
@@ -2276,7 +2246,13 @@ static int64_t dev_urandom_write(vfs_node_t *node, uint64_t offset, size_t size,
                                  const void *buf) {
   (void)node;
   (void)offset;
-  (void)buf;
+  // Escribir en /dev/urandom aporta entropía (no la reemplaza), como en Linux.
+  const uint8_t *p = (const uint8_t *)buf;
+  for (size_t i = 0; p && i + 8 <= size && i < 4096; i += 8) {
+    uint64_t v;
+    memcpy(&v, p + i, 8);
+    random_add_entropy(v);
+  }
   return (int64_t)size;
 }
 

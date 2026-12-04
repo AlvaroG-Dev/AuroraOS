@@ -400,6 +400,7 @@ process_t *process_current(void);
 #define CAP_SYS_RESOURCE 24
 #define CAP_SYS_TIME 25
 #define CAP_MKNOD 27
+#define CAP_SYSLOG 34
 #define CAP_LAST_CAP 40
 #define CAP_FULL_MASK ((1ULL << (CAP_LAST_CAP + 1)) - 1)
 static inline int cap_raised(const process_t *p, int cap) {
