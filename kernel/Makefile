@@ -11,7 +11,9 @@ ifeq ($(CROSS),)
              -mcmodel=kernel -fno-stack-protector \
              -fno-asynchronous-unwind-tables -fno-pic \
              -nostdlib -nostartfiles -nodefaultlibs -I. \
-             -fno-omit-frame-pointer -g -O0 \
+             -fno-omit-frame-pointer -g -O2 -fno-strict-aliasing \
+             -fno-delete-null-pointer-checks -fno-tree-loop-distribute-patterns \
+             -fno-toplevel-reorder \
              -march=x86-64 -mtune=generic \
              -mno-avx -mno-avx2 -mno-avx512f \
              -Wno-unused-parameter -Wframe-larger-than=2048
@@ -20,7 +22,9 @@ else
     CFLAGS = -ffreestanding -O2 -Wall -Wextra \
              -fno-exceptions -mno-red-zone -mcmodel=kernel \
              -fno-stack-protector -I. \
-             -fno-omit-frame-pointer -g -O0 \
+             -fno-omit-frame-pointer -g -O2 -fno-strict-aliasing \
+             -fno-delete-null-pointer-checks -fno-tree-loop-distribute-patterns \
+             -fno-toplevel-reorder \
              -march=x86-64 -mtune=generic \
              -mno-avx -mno-avx2 -mno-avx512f \
              -Wno-unused-parameter -Wframe-larger-than=2048
@@ -106,6 +110,28 @@ NET_HOT_CFLAGS = $(CFLAGS) -O2 -fno-strict-aliasing \
 
 $(NET_HOT_OBJS): %.o: %.c
 	$(CC) $(NET_HOT_CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+# Hardware (disco, USB, red, PCI/ACPI, interrupciones, temporizadores, SMP):
+# sigue a -O0 como siempre. Son bucles de espera sobre registros y DMA donde
+# un acceso sin volatile o un retardo hecho con un bucle cambiaria con el
+# optimizador; no ganan nada medible y el riesgo es colgar el arranque en un
+# equipo real. El resto del kernel (memoria, fallos de pagina, VFS, ext2,
+# planificador, syscalls) va a -O2. La red caliente (NET_HOT_OBJS) ya iba a -O2.
+HW_O0_OBJS = serial.o ps2.o rtc.o pci.o acpi.o apic.o time.o ipi.o smp_boot.o \
+             ata_pio.o ata_common.o atapi.o ata_dma.o ahci.o block.o part.o bootdev.o \
+             fsprobe.o iso9660.o acpi_aml.o acpi_pm.o acpi_button.o power.o efi_rt.o \
+             iommu.o irq_threaded.o irq_user.o msi_user.o dma_user.o block_proxy.o \
+             input_proxy.o gpu_proxy.o aur_bus.o bus.o evdev.o input.o \
+             net/loopback.o net/arp.o net/icmp.o net/net_proxy.o net/ping.o \
+             net/socket.o net/inet_socket.o net/dhcp.o \
+             usb/usb_dma.o usb/usb_core.o usb/usb_urb.o usb/xhci/xhci_ring.o \
+             usb/xhci/xhci.o usb/xhci/xhci_cmd.o usb/xhci/xhci_port.o \
+             usb/xhci/xhci_control.o usb/usb_hid.o usb/usb_storage.o usb/usb_hub.o \
+             usb/hid_parser.o usb/usb_uas.o usb/usb_proxy.o usb/usb_lkpi.o
+HW_O0_CFLAGS = $(CFLAGS) -O0
+
+$(HW_O0_OBJS): %.o: %.c
+	$(CC) $(HW_O0_CFLAGS) $(DEPFLAGS) -c $< -o $@
 
 %.o: %.asm
 	$(AS) -f elf64 $< -o $@

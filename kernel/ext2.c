@@ -152,6 +152,7 @@ typedef struct {
 
 typedef struct ext2_pg {
   struct ext2_pg *next;
+  struct ext2_pg *hnext; // cadena de ip->pg_hash
   uint64_t pgoff; // página de 4 KiB dentro del fichero
   uint64_t phys;
 } ext2_pg_t;
@@ -169,7 +170,10 @@ typedef struct ext2_ino {
   int live;      // tenía enlaces al cargarse: puede evictarse
   int orphan;    // está en la lista de huérfanos del superbloque
   uint64_t ra_next; // fin de la última lectura (detecta lectura secuencial)
-  ext2_pg_t *pages; // páginas mapeadas con MAP_SHARED
+  ext2_pg_t *pages; // páginas mapeadas (MAP_SHARED, o MAP_PRIVATE compartido)
+  ext2_pg_t **pg_hash; // EXT2_PG_HASH cubetas por pgoff (se crea con la 1a página)
+  uint32_t npages;
+  int wmap; // hubo un MAP_SHARED: las páginas pueden tener escrituras que volcar
 } ext2_ino_t;
 
 typedef struct ext2_fs {
@@ -1875,8 +1879,14 @@ static ext2_ino_t *ext2_iget(ext2_fs_t *fs, uint32_t ino) {
 // compara). Un mapeo no puede alargar el fichero (más allá del final = SIGBUS).
 #define EXT2_PG 4096u
 
+// Las bibliotecas (MAP_PRIVATE) comparten sus páginas entre procesos: un
+// inodo puede tener decenas de miles; la búsqueda va por tabla hash.
+#define EXT2_PG_HASH 1024u
+
 static ext2_pg_t *ext2_pg_find(ext2_ino_t *ip, uint64_t pgoff) {
-  for (ext2_pg_t *p = ip->pages; p; p = p->next)
+  if (!ip->pg_hash)
+    return NULL;
+  for (ext2_pg_t *p = ip->pg_hash[pgoff % EXT2_PG_HASH]; p; p = p->hnext)
     if (p->pgoff == pgoff)
       return p;
   return NULL;
@@ -1945,8 +1955,13 @@ static int ext2_pg_push(ext2_fs_t *fs, ext2_ino_t *ip, ext2_pg_t *pg) {
 }
 
 // Vuelca todas las páginas mapeadas de un inodo. Con fs->lock tomado.
+// Sin ningún MAP_SHARED las páginas solo se leen (MAP_PRIVATE copia al
+// escribir): no hay nada que volcar y read() no paga un memcmp por página.
 static int ext2_pg_sync_ino(ext2_fs_t *fs, ext2_ino_t *ip) {
-  if (!ip->pages || !fs->rw || ip->di.i_links_count == 0)
+  // Un fichero ya borrado pero abierto (mkstemp+unlink, memfd de Wine...)
+  // conserva sus bloques hasta el último cierre: también se vuelca, o read()
+  // no vería lo escrito por mmap.
+  if (!ip->pages || !ip->wmap || !fs->rw)
     return 0;
   int rc = 0;
   for (ext2_pg_t *p = ip->pages; p; p = p->next) {
@@ -1966,7 +1981,22 @@ static void ext2_pg_sync_all(ext2_fs_t *fs) {
 // write()/truncate sobre un rango: las páginas mapeadas ven lo nuevo.
 static void ext2_pg_pull(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t off,
                          uint64_t len) {
-  for (ext2_pg_t *p = ip->pages; p; p = p->next) {
+  if (!ip->pages || !len)
+    return;
+  uint64_t first = off / EXT2_PG;
+  uint64_t last = (off + len - 1) / EXT2_PG;
+  int by_hash = last - first < ip->npages; // rango corto: buscar página a página
+  ext2_pg_t *p = by_hash ? NULL : ip->pages;
+  for (uint64_t pi = first;; p = p ? p->next : NULL) {
+    if (by_hash) {
+      if (pi > last)
+        break;
+      p = ext2_pg_find(ip, pi++);
+      if (!p)
+        continue;
+    } else if (!p) {
+      break;
+    }
     uint64_t base = p->pgoff * EXT2_PG;
     if (base >= off + len || base + EXT2_PG <= off)
       continue;
@@ -1988,13 +2018,18 @@ static void ext2_pg_free_all(ext2_ino_t *ip) {
     pmm_free_page(p->phys);
     kfree(p);
   }
+  kfree(ip->pg_hash);
+  ip->pg_hash = NULL;
+  ip->npages = 0;
+  ip->wmap = 0;
 }
 
 static void ext2_iput(ext2_fs_t *fs, ext2_ino_t *ip) {
   if (!ip || --ip->refs > 0)
     return;
   if (ip->pages) { // último nodo: nadie mapea ya estas páginas
-    ext2_pg_sync_ino(fs, ip);
+    if (ip->di.i_links_count) // borrado: sus bloques se liberan ahora
+      ext2_pg_sync_ino(fs, ip);
     ext2_pg_free_all(ip);
   }
   if (ip->live && ip->di.i_links_count == 0 && ip->ino != EXT2_ROOT_INO &&
@@ -3243,7 +3278,12 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
     rc = -EFAULT;
   } else {
     ext2_pg_t *pg = ext2_pg_find(ip, pgoff);
-    if (!pg) {
+    if (!pg && !ip->pg_hash) {
+      ip->pg_hash = kzalloc(EXT2_PG_HASH * sizeof(ext2_pg_t *));
+      if (!ip->pg_hash)
+        rc = -ENOMEM;
+    }
+    if (!pg && rc == 0) {
       pg = kzalloc(sizeof(*pg));
       uint64_t ph = pg ? pmm_alloc_page() : 0;
       if (!pg || !ph) {
@@ -3252,11 +3292,16 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
       } else {
         uint8_t *mem = phys_to_virt(ph);
         memset(mem, 0, EXT2_PG);
-        ext2_read_data_x(fs, &ip->di, ip->size, pgoff * EXT2_PG, EXT2_PG, mem, 15);
+        // Como el fallo de un mmap privado: 256 KiB por adelantado (las paginas
+        // vecinas de una biblioteca se piden enseguida; en USB cada viaje cuesta).
+        ext2_read_data_x(fs, &ip->di, ip->size, pgoff * EXT2_PG, EXT2_PG, mem, 63);
         pg->pgoff = pgoff;
         pg->phys = ph;
         pg->next = ip->pages;
         ip->pages = pg;
+        pg->hnext = ip->pg_hash[pgoff % EXT2_PG_HASH];
+        ip->pg_hash[pgoff % EXT2_PG_HASH] = pg;
+        ip->npages++;
       }
     }
     if (rc == 0)
@@ -3264,6 +3309,17 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
   }
   mutex_unlock(&fs->lock);
   return rc;
+}
+
+// mmap(MAP_SHARED) de un fichero ext2: desde ahora sus páginas pueden
+// cambiar por escritura directa y hay que volcarlas (read, fsync, cierre).
+void ext2_mmap_shared_note(vfs_node_t *node) {
+  ext2_node_t *en = node ? node->priv : NULL;
+  if (!en || !en->ip)
+    return;
+  mutex_lock(&en->fs->lock);
+  en->ip->wmap = 1;
+  mutex_unlock(&en->fs->lock);
 }
 
 // ---------------------------------------------------------------------------

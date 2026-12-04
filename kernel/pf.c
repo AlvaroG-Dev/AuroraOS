@@ -2,6 +2,7 @@
 #include "flight.h"
 #include "pf.h"
 #include "cpu.h"
+#include "ext2.h"
 #include "gdt.h"
 #include "heap.h"
 #include "klog.h"
@@ -1445,17 +1446,21 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
       v->type = VMA_SHARED;
       if (tarfs)
         v->pad = VMA_F_PRIVRO;
+      else if (f->node->fs && f->node->fs->name &&
+               strcmp(f->node->fs->name, "ext2") == 0)
+        ext2_mmap_shared_note(f->node);
       return (int64_t)base;
     }
-    // MAP_PRIVATE de solo lectura sobre tmpfs/memfd: comparte las paginas del
-    // fichero (como la page cache de Linux), asi ve lo que otro proceso
-    // escribe despues. Wine mapea asi la memoria de sesion de wineserver
-    // (vistas PAGE_READONLY): con una copia al primer fallo los clientes
-    // leian objetos viejos ("Session object id doesn't match").
+    // MAP_PRIVATE de fichero con get_page (tmpfs/memfd/ext2): comparte las
+    // paginas del fichero (como la page cache de Linux) y copia al escribir.
+    // Asi ve lo que otro proceso escribe despues: Wine mapea asi la memoria
+    // de sesion de wineserver (vistas PAGE_READONLY; con una copia al primer
+    // fallo los clientes leian objetos viejos, "Session object id doesn't
+    // match"). Con la raiz en ext2, ademas, cada biblioteca (libc, Mesa, las
+    // DLL de Wine...) esta una sola vez en memoria para todos los procesos y
+    // solo el primero la lee del disco.
     if (!(flags & MMAP_MAP_SHARED) &&
         (f->node->flags & VFS_FILE) && f->node->ops && f->node->ops->get_page &&
-        !(f->node->fs && f->node->fs->name &&
-          strcmp(f->node->fs->name, "ext2") == 0) &&
         !(offset & 0xFFFULL)) {
       vma_t *v = vma_create_file(proc, base, base + len, pte_flags, f, offset);
       if (!v)
