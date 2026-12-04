@@ -32,6 +32,18 @@ if [ "$S" != "$B" ]; then
     esac
   done
 fi
+# Paquetes base que AuroraOS no implementa (systemd, udev...): constan como instalados y
+# retenidos (hold: apt no los actualiza ni los desempaqueta). Para no depender de una version
+# fija, antes de apt/apt-get se iguala su version a la candidata del repositorio, asi las
+# dependencias exactas (= version) entre paquetes de systemd siguen cumpliendose.
+case "$n" in apt|apt-get)
+  for p in systemd systemd-sysv udev; do
+    v=$($B/bin/apt-cache policy $p 2>/dev/null | sed -n 's/^  Candidate: //p')
+    [ -n "$v" ] && [ "$v" != "(none)" ] || continue
+    awk -v p="$p" -v v="$v" '$0=="Package: " p {m=1} /^$/ {m=0} m && /^Version: / {print "Version: " v; next} {print}' $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && cat $S/dpkg/status.new > $S/dpkg/status
+    rm -f $S/dpkg/status.new
+  done ;;
+esac
 export DPKG_ADMINDIR=$S/dpkg
 case "$n" in dpkg|dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
   set -- "--admindir=$S/dpkg" "$@" ;; esac

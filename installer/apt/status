@@ -380,31 +380,31 @@ Description: parte de la base de AuroraOS
 
 
 Package: systemd
-Status: install ok installed
+Status: hold ok installed
 Priority: optional
 Section: admin
 Installed-Size: 1
 Maintainer: AuroraOS <noreply@aurora.invalid>
 Architecture: amd64
-Version: 255.4-1ubuntu8.99
+Version: 255.4-1ubuntu8.19
 Description: no aplica en AuroraOS (sin systemd); marcado como instalado
 
 Package: systemd-sysv
-Status: install ok installed
+Status: hold ok installed
 Priority: optional
 Section: admin
 Installed-Size: 1
 Maintainer: AuroraOS <noreply@aurora.invalid>
 Architecture: amd64
-Version: 255.4-1ubuntu8.99
+Version: 255.4-1ubuntu8.19
 Description: no aplica en AuroraOS (sin systemd); marcado como instalado
 
 Package: udev
-Status: install ok installed
+Status: hold ok installed
 Priority: optional
 Section: admin
 Installed-Size: 1
 Maintainer: AuroraOS <noreply@aurora.invalid>
 Architecture: amd64
-Version: 255.4-1ubuntu8.99
+Version: 255.4-1ubuntu8.19
 Description: no aplica en AuroraOS (sin systemd); marcado como instalado
