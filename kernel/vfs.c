@@ -848,7 +848,30 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
     memcpy(new_path, bind_source, src_len);
     memcpy(new_path + src_len, norm + best_len, suffix_len);
     new_path[src_len + suffix_len] = '\0';
-    return vfs_lookup_rec(new_path, depth + 1, no_follow);
+    vfs_node_t *bn = vfs_lookup_rec(new_path, depth + 1, no_follow);
+    // El nodo sale con el path del origen ("/oldroot/dev/dri"). devfs,
+    // sysfs y procfs sacan del nombre el directorio que listan ("/dev/dri",
+    // "/sys/dev/char", "/proc/<pid>/fd") y con el del origen readdir salia
+    // vacio tras el pivot_root. Se deja el path visto por el usuario, salvo
+    // si un enlace simbolico llevo fuera del origen del bind.
+    if (bn && strncmp(bn->name, bind_source, src_len) == 0 &&
+        (src_len == 1 || bn->name[src_len] == '\0' ||
+         bn->name[src_len] == '/')) {
+      const char *tail = bn->name + (src_len == 1 ? 0 : src_len);
+      if (src_len == 1 && tail[0] == '/' && tail[1] == '\0')
+        tail++;
+      size_t mp = mount_is_root ? 0 : strlen(mount_path);
+      size_t tl = strlen(tail);
+      if (mp + tl + 1 <= sizeof(bn->name)) {
+        memmove(bn->name + mp, tail, tl + 1);
+        memcpy(bn->name, mount_path, mp);
+        if (bn->name[0] == '\0') {
+          bn->name[0] = '/';
+          bn->name[1] = '\0';
+        }
+      }
+    }
+    return bn;
   }
 
   const char *rel;
