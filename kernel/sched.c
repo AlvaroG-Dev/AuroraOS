@@ -1373,3 +1373,43 @@ void __sched_canary_check(void) {
     }
   }
 }
+/* Volcado de todas las tareas para hangdump.c (aur.hangdump=1): estado, cola de
+ * espera, plazo y las direcciones de codigo del kernel halladas al principio de
+ * su pila (no hay lock: es un diagnostico de un sistema que ya no avanza). */
+void sched_hang_dump(void) {
+  extern int kernel_symbolize(uint64_t, char *, size_t);
+  static const char *st[] = {"READY", "RUN", "BLOCK", "STOP", "DEAD"};
+  int n = 0;
+  for (task_t *t = task_list_head; t && n < 400; t = t->next, n++) {
+    if (n && t == task_list_head)
+      break;
+    if (t->is_idle)
+      continue;
+    int s = (int)t->state;
+    if (s == TASK_DEAD)
+      continue;
+    const char *nm = t->proc ? t->proc->name : "(kthread)";
+    LOG_PANIC("[HANG] t%u pid%d %s %s wq=%lx dl=%lu pre=%d cpu%d on=%d", t->id,
+              t->proc ? (int)t->proc->pid : 0, nm,
+              (s >= 0 && s <= 4) ? st[s] : "?", (unsigned long)t->waiting_on,
+              (unsigned long)t->wake_deadline, (int)t->preempt_count,
+              (int)t->cpu_affinity, (int)t->on_cpu);
+    if (s == TASK_RUNNING && t->on_cpu)
+      continue; /* su pila esta en uso: la ve el vigilante NMI */
+    uint64_t *sp = (uint64_t *)t->rsp;
+    uint64_t lo = (uint64_t)t->stack;
+    if (!sp || (uint64_t)sp < lo || (uint64_t)sp >= lo + TASK_STACK_SIZE ||
+        ((uint64_t)sp & 7))
+      continue;
+    int shown = 0;
+    char sym[96];
+    for (int i = 0; i < 160 && (uint64_t)(sp + i) < lo + TASK_STACK_SIZE &&
+                    shown < 6;
+         i++) {
+      if (sp[i] >= 0xffffffff80000000ULL && kernel_symbolize(sp[i], sym, sizeof(sym))) {
+        LOG_PANIC("[HANG]    %s", sym);
+        shown++;
+      }
+    }
+  }
+}
