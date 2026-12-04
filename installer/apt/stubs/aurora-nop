@@ -1,0 +1,3 @@
+#!/bin/sh
+# AuroraOS no usa systemd/sysv init: invoke-rc.d, update-rc.d, deb-systemd-invoke.
+exit 0

@@ -1,0 +1,28 @@
+# Sustituto minimo de debconf/confmodule para AuroraOS: sin interfaz, las
+# preguntas devuelven siempre "sin valor" y todo db_* termina bien.
+RET=""
+export RET
+db_x() { RET=""; return 0; }
+db_version() { db_x; }
+db_capb() { db_x; }
+db_settitle() { db_x; }
+db_title() { db_x; }
+db_input() { db_x; }
+db_go() { db_x; }
+db_get() { RET=""; return 0; }
+db_set() { db_x; }
+db_reset() { db_x; }
+db_subst() { db_x; }
+db_register() { db_x; }
+db_unregister() { db_x; }
+db_fset() { db_x; }
+db_fget() { RET=""; return 0; }
+db_purge() { db_x; }
+db_beginblock() { db_x; }
+db_endblock() { db_x; }
+db_metaget() { RET=""; return 0; }
+db_info() { db_x; }
+db_progress() { db_x; }
+db_stop() { db_x; }
+db_clear() { db_x; }
+db_unregister() { db_x; }
