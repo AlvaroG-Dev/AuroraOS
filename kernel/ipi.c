@@ -123,7 +123,7 @@ void ipi_handler_tlb(void) {
 }
 
 void ipi_halt_others(void) {
-  if (!smp_boot_params || smp_boot_params->aps_ready == 0)
+  if (smp_aps_ready() == 0)
     return;
   ipi_send_allbutself(IPI_VECTOR_HALT);
   // Margen para que los APs entren en el handler (~1 ms).
@@ -143,7 +143,7 @@ void ipi_tlb_shootdown(uint64_t addr) {
   // Cuántas CPUs online. Si solo estamos nosotros, hemos terminado.
   int ncpus = 1;
   if (smp_boot_params) {
-    ncpus = smp_boot_params->aps_ready + 1;
+    ncpus = smp_aps_ready() + 1;
     if (ncpus > MAX_CPUS)
       ncpus = MAX_CPUS;
   }
