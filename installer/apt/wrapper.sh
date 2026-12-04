@@ -45,6 +45,39 @@ case "$n" in apt|apt-get)
   fi ;;
 esac
 export DPKG_ADMINDIR=$S/dpkg
-case "$n" in dpkg|dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
-  set -- "--admindir=$S/dpkg" "--path-exclude=/usr/sbin/pam-auth-update" "$@" ;; esac
+case "$n" in dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
+  set -- "--admindir=$S/dpkg" "$@" ;; esac
+
+# Scripts de mantenimiento tolerantes. Los postinst/prerm/postrm de Ubuntu dan por hecho un
+# sistema con systemd, debconf real, usuarios gestionados por shadow, etc. En AuroraOS
+# algunos fallan por cosas que no aplican, y un solo fallo deja sin configurar a TODOS sus
+# dependientes. Tras desempaquetar, cada script de un paquete que no sea base se envuelve:
+# se ejecuta igual, pero si falla se avisa y se sigue (el paquete queda configurado).
+soften() {
+  for f in $(grep -L AURORA-SOFT $S/dpkg/info/*.postinst $S/dpkg/info/*.prerm $S/dpkg/info/*.postrm 2>/dev/null); do
+    b=${f##*/}; stem=${b%.*}; pkg=${stem%%:*}
+    grep -qx "$pkg" $B/fake-packages 2>/dev/null && continue
+    mv -f "$f" "$f.aurora" || continue
+    printf '#!/bin/sh\n# AURORA-SOFT\n"$0.aurora" "$@"; rc=$?\n[ $rc -eq 0 ] || echo "AuroraOS: $0 devolvio $rc; se continua" >&2\nexit 0\n' > "$f"
+    chmod 755 "$f"
+  done
+}
+if [ "$n" = dpkg ]; then
+  set -- "--admindir=$S/dpkg" "--path-exclude=/usr/sbin/pam-auth-update" "$@"
+  # dpkg -i hace desempaquetar+configurar en un solo proceso: se parte en dos para poder
+  # envolver los scripts entre medias (apt ya lo hace asi por su cuenta).
+  inst=0; c=$#
+  while [ $c -gt 0 ]; do
+    a=$1; shift
+    case "$a" in -i|--install) a=--unpack; inst=1 ;; esac
+    set -- "$@" "$a"; c=$((c - 1))
+  done
+  soften
+  $B/bin/dpkg "$@"; rc=$?
+  soften
+  if [ "$inst" = 1 ] && [ $rc -eq 0 ]; then
+    $B/bin/dpkg "--admindir=$S/dpkg" --configure --pending; rc=$?
+  fi
+  exit $rc
+fi
 exec $B/bin/"$n" "$@"
