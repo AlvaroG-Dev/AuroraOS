@@ -2126,7 +2126,7 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
             hsh = (hsh ^ q[i]) * 1099511628211ull;
           n_rd++;
           if (dmg_cli && s->has_content && hsh == s->gpu_hash && db->w == s->buf_w &&
-              db->h == s->buf_h && n_same++ < 20)
+              db->h == s->buf_h && n_same++ < 1)
             fprintf(stderr, "[aurora-wayland] gpuimp: lectura igual a la anterior con dano del cliente "
                             "(%dx%d, dano %d,%d-%d,%d)\n", db->w, db->h, s->dmg_x0, s->dmg_y0, s->dmg_x1,
                     s->dmg_y1);
