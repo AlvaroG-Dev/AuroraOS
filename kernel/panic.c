@@ -225,6 +225,7 @@ __attribute__((noreturn)) static void panic_v(registers_t *regs,
   }
   extern void ipi_halt_others(void);
   ipi_halt_others();
+  serial_lock_break();
   serial_set_enabled(1); // un panic siempre sale por serie (el coste ya no importa)
   {
     extern void boot_console_panic_screen(void);
