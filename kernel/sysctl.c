@@ -380,15 +380,15 @@ static const sysctl_entry_t g_entries[] = {
 void sysctl_init(void) {
   // Interruptores de arranque (aurora.conf: cmdline=...): sec.kptr_restrict=N,
   // sec.dmesg_restrict=N, sec.mmap_min_addr=bytes. Vuelta atras sin recompilar.
-  char v[24];
+  char v[24] = {0};
   uint64_t n;
-  if (cmdline_get("sec.kptr_restrict", v, sizeof(v)) >= 0 &&
+  if (cmdline_get("sec.kptr_restrict", v, sizeof(v)) == 1 &&
       parse_u64_simple(v, strlen(v), &n) == 0 && n <= 2)
     g_kptr_restrict = (int)n;
-  if (cmdline_get("sec.dmesg_restrict", v, sizeof(v)) >= 0 &&
+  if (cmdline_get("sec.dmesg_restrict", v, sizeof(v)) == 1 &&
       parse_u64_simple(v, strlen(v), &n) == 0 && n <= 1)
     g_dmesg_restrict = (int)n;
-  if (cmdline_get("sec.mmap_min_addr", v, sizeof(v)) >= 0 &&
+  if (cmdline_get("sec.mmap_min_addr", v, sizeof(v)) == 1 &&
       parse_u64_simple(v, strlen(v), &n) == 0 && n <= 0x100000000ULL)
     g_mmap_min_addr = n;
   LOG_INFO("[SEC] kptr_restrict=%d dmesg_restrict=%d mmap_min_addr=0x%lx",
