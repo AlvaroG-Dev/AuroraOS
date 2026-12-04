@@ -16,8 +16,23 @@ if ! mkdir -p $B/.rw 2>/dev/null; then
 fi
 mkdir -p /run/aurora-apt $S/state/lists/partial $S/cache/archives/partial $S/dpkg/updates $S/dpkg/info $S/dpkg/alternatives 2>/dev/null
 export APT_CONFIG=$S/apt.conf
-export DPKG_ADMINDIR=$S/dpkg
 n=$(basename "$0")
+# Raiz de solo lectura (ISO en vivo): dpkg no puede desempaquetar en /usr y falla con
+# "error code (1)" tras decenas de avisos. Se dice claro y se sale antes.
+if [ "$S" != "$B" ]; then
+  for a in "$@"; do
+    case "$n:$a" in
+      apt:install|apt:upgrade|apt:full-upgrade|apt:reinstall|apt:remove|apt:purge|apt:autoremove|\
+      apt-get:install|apt-get:upgrade|apt-get:dist-upgrade|apt-get:reinstall|apt-get:remove|apt-get:purge|apt-get:autoremove|\
+      dpkg:-i|dpkg:--install|dpkg:-r|dpkg:--remove|dpkg:-P|dpkg:--purge|dpkg:--unpack|dpkg:--configure)
+        echo "$n: la raiz de la ISO en vivo es de solo lectura: no se pueden instalar ni quitar paquetes." >&2
+        echo "Instala AuroraOS en el disco (aurora-install) y usa 'sudo aurora-pkg install ...' desde ahi." >&2
+        echo "En vivo solo funcionan: apt update, apt search, apt show, apt-cache, dpkg -l." >&2
+        exit 1 ;;
+    esac
+  done
+fi
+export DPKG_ADMINDIR=$S/dpkg
 case "$n" in dpkg|dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
   set -- "--admindir=$S/dpkg" "$@" ;; esac
 exec $B/bin/"$n" "$@"
