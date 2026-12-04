@@ -34,6 +34,7 @@ struct lkpi_vma {
 	struct vm_area_struct vma;
 	struct aurora_vma *avma;
 	struct xarray pages;		/* direccion >> PAGE_SHIFT -> struct page con ref */
+	struct file *held;		/* vm_file cambiado por el driver: el VMA tiene una ref */
 };
 
 static inline struct lkpi_vma *to_lvma(struct vm_area_struct *vma)
@@ -128,6 +129,7 @@ static int lkpi_avma_open(struct aurora_vma *nv, struct aurora_vma *old)
 	lkpi_vma_sync(o);
 	memcpy(&l->vma, &o->vma, sizeof(l->vma));
 	l->avma = nv;
+	l->held = o->held ? lkpi_get_file(o->held) : NULL;
 	xa_init(&l->pages);
 	nv->dev_priv = l;
 	lkpi_vma_sync(l);
@@ -165,6 +167,7 @@ static void lkpi_avma_close(struct aurora_vma *avma)
 	struct address_space *mapping = l->vma.vm_file ? l->vma.vm_file->f_mapping : NULL;
 	unsigned long idx;
 	struct page *page;
+	struct file *held;
 
 	lkpi_vma_sync(l);
 	if (l->vma.vm_ops && l->vma.vm_ops->close)
@@ -178,7 +181,10 @@ static void lkpi_avma_close(struct aurora_vma *avma)
 		put_page(page);
 	xa_destroy(&l->pages);
 	avma->dev_priv = NULL;
+	held = l->held;
 	kfree(l);
+	if (held)
+		lkpi_fput(held);
 }
 
 static const struct aurora_vma_dev_ops lkpi_avma_ops = {
@@ -239,9 +245,27 @@ int lkpi_file_mmap(struct file *file, struct aurora_process *proc, struct aurora
 	avma->dev_cache = lkpi_prot_cache(l->vma.vm_page_prot);
 	if (l->vma.vm_flags & (VM_DONTCOPY | VM_WIPEONFORK))
 		avma->dev_flags |= AURORA_VMA_DEV_DONTCOPY;
-	mutex_lock(&file->f_mapping->i_mmap_mutex);
-	list_add(&l->vma.__lkpi_mapping, &file->f_mapping->i_mmap);
-	mutex_unlock(&file->f_mapping->i_mmap_mutex);
+	/*
+	 * El driver pudo cambiar vma->vm_file (i915 mmap_offset: vma_set_file con
+	 * el fichero anonimo compartido y despues fput de su referencia
+	 * inicial). El vma_set_file de la capa solo asigna, asi que la referencia
+	 * que Linux toma ahi la tomamos aqui; sin ella el fichero se liberaba con
+	 * el VMA aun vivo (lkpi_avma_close leia f_mapping de un fichero muerto).
+	 * Ademas el VMA va a la lista de ESE f_mapping (la que recorre la
+	 * revocacion con unmap_mapping_range): antes iba a la del fd original y
+	 * las paginas de GPU liberadas seguian mapeadas en el proceso.
+	 */
+	if (!l->vma.vm_file)
+		l->vma.vm_file = file;
+	if (l->vma.vm_file != file)
+		l->held = lkpi_get_file(l->vma.vm_file);
+	{
+		struct address_space *mp = l->vma.vm_file->f_mapping;
+
+		mutex_lock(&mp->i_mmap_mutex);
+		list_add(&l->vma.__lkpi_mapping, &mp->i_mmap);
+		mutex_unlock(&mp->i_mmap_mutex);
+	}
 	avma->dev_ops = &lkpi_avma_ops;
 	return 0;
 }
