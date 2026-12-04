@@ -52,7 +52,7 @@ run_mke2fs() {
 }
 
 # Holgura libre para escribir en el live (la raiz va en RAM con COW: apt install, etc.).
-PAD_MB=${ROOT_PAD_MB:-384}
+PAD_MB=${ROOT_PAD_MB:-1536}
 blocks=$(( base + base / 100 + 2048 + PAD_MB * 256 ))   # +1 %, 8 MiB y holgura
 for try in 1 2 3 4; do
   if run_mke2fs "$blocks" 2>"$OUT.err"; then rm -f "$OUT.err"; break; fi
