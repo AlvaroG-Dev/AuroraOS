@@ -1,7 +1,9 @@
 // kernel/flight.c - ver flight.h
 #include "flight.h"
 #include "cpu.h"
+#include "cmdline.h"
 #include "klog.h"
+#include "string.h"
 #include "process.h"
 
 #define FLIGHT_N 256 // potencia de 2
@@ -33,7 +35,29 @@ int flight_is_gpu_pid(int pid) {
   return pid > 0 && pid < (int)sizeof(g_gpu_pid) && g_gpu_pid[pid];
 }
 
+// aur.flight=1: ademas de guardarlos en el anillo, cada evento sale por el log
+// (que se vuelca a /data cada 100 ms). Sirve cuando el sistema se congela sin
+// llegar a hacer panic: los ultimos eventos quedan en aurora.log.
+static int flight_log_mode(void) {
+  static int mode = -1;
+  if (mode < 0) {
+    char v[8];
+    mode = cmdline_get("aur.flight", v, sizeof(v)) && v[0] == '1';
+  }
+  return mode;
+}
+
 void flight_rec(const char *tag, uint64_t a, uint64_t b, uint64_t c) {
+  if (flight_log_mode()) {
+    static uint32_t nmap;
+    int quiet = !strcmp(tag, "devmap") && (__atomic_fetch_add(&nmap, 1, __ATOMIC_RELAXED) & 31);
+    if (!quiet) {
+      process_t *lp = process_current();
+      LOG_INFO("[FLIGHT] cpu%d pid%d %s %lx %lx %lx", smp_processor_id(),
+               lp ? (int)lp->pid : -1, tag, (unsigned long)a, (unsigned long)b,
+               (unsigned long)c);
+    }
+  }
   uint64_t i = __atomic_fetch_add(&g_head, 1, __ATOMIC_RELAXED);
   struct flight_ev *e = &g_ring[i & (FLIGHT_N - 1)];
   process_t *p = process_current();
