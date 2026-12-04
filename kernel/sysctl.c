@@ -1,5 +1,6 @@
 // kernel/sysctl.c
 #include "sysctl.h"
+#include "blkcow.h"
 #include "klog.h"
 #include "net/inet_socket.h"
 #include "net/socket.h"
@@ -306,6 +307,30 @@ static int sysctl_swap_high_write(const char *buf, size_t len) {
   return 0;
 }
 
+// vm/cow_spill — paso a disco de la raiz viva (escribir la ruta del fichero).
+static int sysctl_cow_spill_read(char *buf, size_t cap, size_t *out_len) {
+  uint64_t r = 0, d = 0;
+  int st = blkcow_spill_state(&r, &d);
+  const char *m = st > 0 ? "on" : (st == 0 ? "off" : "none");
+  size_t n = 0;
+  while (m[n] && n + 1 < cap) {
+    buf[n] = m[n];
+    n++;
+  }
+  if (n + 1 < cap)
+    buf[n++] = '\n';
+  *out_len = n;
+  return 0;
+}
+static int sysctl_cow_spill_write(const char *buf, size_t len) {
+  char path[256];
+  if (len == 0 || len >= sizeof(path) || buf[0] != '/')
+    return -EINVAL;
+  memcpy(path, buf, len);
+  path[len] = '\0';
+  return blkcow_set_spill(path);
+}
+
 // ---------------------------------------------------------------------------
 // Tabla
 // ---------------------------------------------------------------------------
@@ -324,6 +349,7 @@ static const sysctl_entry_t g_entries[] = {
      sysctl_max_map_count_write},
     {"vm/swap_low_pct", 0644, sysctl_swap_low_read, sysctl_swap_low_write},
     {"vm/swap_high_pct", 0644, sysctl_swap_high_read, sysctl_swap_high_write},
+    {"vm/cow_spill", 0644, sysctl_cow_spill_read, sysctl_cow_spill_write},
 };
 #define SYSCTL_N (sizeof(g_entries) / sizeof(g_entries[0]))
 

@@ -454,6 +454,21 @@ static void run_fstab(void) {
   }
 }
 
+// Paso a disco de la raiz viva: si /data es escribible, los cambios de la raiz (que
+// viven en RAM) se expulsan a un fichero de /data al agotarse la memoria libre.
+static void run_cowspill(void) {
+  if (access("/proc/sys/vm/cow_spill", W_OK) != 0 || access("/data", W_OK) != 0)
+    return;
+  int fd = open("/proc/sys/vm/cow_spill", O_WRONLY);
+  if (fd < 0)
+    return;
+  static const char path[] = "/data/.aurora-cow-spill";
+  if (write(fd, path, sizeof(path) - 1) < 0) {
+    // sin /data util (ro, sin sitio...): la raiz sigue solo en RAM
+  }
+  close(fd);
+}
+
 // Servicio Bluetooth: espera a que aparezca /dev/hci0 y reconecta teclados/ratones emparejados.
 static void run_bluetooth(void) {
   if (access("/usr/bin/aurora-bt", X_OK) != 0)
@@ -649,6 +664,7 @@ int main(void) {
   if (lck < 0)
     syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
   run_fstab();
+  run_cowspill();
   run_bluetooth();
   run_wifi();
   if (!testing)
