@@ -46,5 +46,5 @@ case "$n" in apt|apt-get)
 esac
 export DPKG_ADMINDIR=$S/dpkg
 case "$n" in dpkg|dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
-  set -- "--admindir=$S/dpkg" "$@" ;; esac
+  set -- "--admindir=$S/dpkg" "--path-exclude=/usr/sbin/pam-auth-update" "$@" ;; esac
 exec $B/bin/"$n" "$@"

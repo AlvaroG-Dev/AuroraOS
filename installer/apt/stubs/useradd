@@ -1,0 +1,51 @@
+#!/bin/sh
+prog=useradd
+. /usr/lib/aurora-apt/aurora-useradd-lib.sh 2>/dev/null || . "$(dirname "$0")/aurora-useradd-lib.sh"
+sys=0; uid=; gid=; home=; shell=/bin/sh; comment=; mk=0; groups=; nog=0
+while [ $# -gt 1 ]; do
+  case "$1" in
+    -r|--system) sys=1; shift ;;
+    -m|--create-home) mk=1; shift ;;
+    -M|--no-create-home|-o|--non-unique|-U|--user-group) shift ;;
+    -N|--no-user-group) nog=1; shift ;;
+    -u|--uid) uid=$2; shift 2 ;;
+    -g|--gid) gid=$2; shift 2 ;;
+    -d|--home-dir|--home) home=$2; shift 2 ;;
+    -s|--shell) shell=$2; shift 2 ;;
+    -c|--comment) comment=$2; shift 2 ;;
+    -G|--groups) groups=$2; shift 2 ;;
+    -k|-K|-e|-f|-p|-b|--skel|--key|--expiredate|--inactive|--password|--base-dir|--prefix) shift 2 ;;
+    *) shift ;;
+  esac
+done
+name=$1
+[ -n "$name" ] || die "uso: useradd [opciones] usuario" 2
+has_name $P/passwd "$name" && die "el usuario '$name' ya existe" 9
+if [ -z "$uid" ]; then
+  if [ "$sys" = 1 ]; then uid=$(free_id $P/passwd 100 999 3); else uid=$(free_id $P/passwd 1000 60000 3); fi
+fi
+[ -n "$uid" ] || die "sin UID libre" 4
+if [ -n "$gid" ]; then
+  case "$gid" in *[!0-9]*) g=$(get_field $P/group "$gid" 3) || die "el grupo '$gid' no existe" 6; gid=$g ;; esac
+else
+  if has_name $P/group "$name"; then gid=$(get_field $P/group "$name" 3)
+  elif [ "$nog" = 1 ]; then gid=100
+  else
+    gid=$uid; id_used $P/group "$gid" 3 && gid=$(free_id $P/group 100 60000 3)
+    printf '%s:x:%s:\n' "$name" "$gid" >> $P/group
+    [ -f $P/gshadow ] && printf '%s:!::\n' "$name" >> $P/gshadow
+  fi
+fi
+[ -n "$home" ] || home=/home/$name
+printf '%s:x:%s:%s:%s:%s:%s\n' "$name" "$uid" "$gid" "$comment" "$home" "$shell" >> $P/passwd
+[ -f $P/shadow ] && printf '%s:!:19700:0:99999:7:::\n' "$name" >> $P/shadow
+if [ "$mk" = 1 ]; then
+  mkdir -p "$home" 2>/dev/null
+  [ -d $P/skel ] && cp -a $P/skel/. "$home"/ 2>/dev/null
+  chown -R "$uid:$gid" "$home" 2>/dev/null
+fi
+if [ -n "$groups" ]; then
+  oldifs=$IFS; IFS=,; set -- $groups; IFS=$oldifs
+  for g in "$@"; do usermod -a -G "$g" "$name" 2>/dev/null; done
+fi
+exit 0

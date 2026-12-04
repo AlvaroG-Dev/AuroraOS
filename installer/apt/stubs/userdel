@@ -1,0 +1,9 @@
+#!/bin/sh
+prog=userdel
+. /usr/lib/aurora-apt/aurora-useradd-lib.sh 2>/dev/null || . "$(dirname "$0")/aurora-useradd-lib.sh"
+for a; do name=$a; done
+has_name $P/passwd "$name" || die "el usuario '$name' no existe" 6
+gone() { :; }
+rewrite $P/passwd "$name" gone
+[ -f $P/shadow ] && rewrite $P/shadow "$name" gone
+exit 0
