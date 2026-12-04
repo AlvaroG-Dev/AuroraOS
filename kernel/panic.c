@@ -5,6 +5,7 @@
 #include "flight.h"
 #include "heap.h"
 #include "ksyms.h"
+#include "nmi_wd.h"
 #include "process.h"
 #include "klog.h"
 #include "paging.h"
@@ -323,7 +324,8 @@ __attribute__((noreturn)) static void panic_v(registers_t *regs,
       LOG_PANIC("==> bt#%d 0x%lx %s", i, (unsigned long)fr[1], sym);
       f = fr[0];
     }
-    flight_dump(18);
+    nmi_wd_dump();
+    flight_dump(14);
   }
 
   serial_puts("\n=======================================================\n");

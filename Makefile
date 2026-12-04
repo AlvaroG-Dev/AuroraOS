@@ -796,7 +796,7 @@ $(ISO_OUT): iso_root
 CROCUS_DIAG_ISO ?= aurora-crocus-diag.iso
 crocus-diag:
 	@mkdir -p build
-	@awk '/^cmdline=/{print $$0 " aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1"; d=1; next} {print} END{if(!d) print "cmdline=aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1"}' $(AURORA_CONF) > build/aurora-crocus-diag.conf
+	@awk '/^cmdline=/{print $$0 " aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1"; d=1; next} {print} END{if(!d) print "cmdline=aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1"}' $(AURORA_CONF) > build/aurora-crocus-diag.conf
 	$(MAKE) --no-print-directory AURORA_CONF=build/aurora-crocus-diag.conf ISO_OUT=$(CROCUS_DIAG_ISO) $(CROCUS_DIAG_ISO)
 
 # ISO instaladora ligera (aurora-installer.iso): solo lo esencial para instalar.
