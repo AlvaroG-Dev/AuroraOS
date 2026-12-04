@@ -4819,9 +4819,6 @@ static int xglamor_probe(void) {
       known = 1;
   if (!known)
     return res = 0;
-  /* Mesa por software para las apps (init: aur.gpu3d=0): glamor no aporta nada. */
-  if (getenv("LIBGL_ALWAYS_SOFTWARE") && strncmp(drv, "nvidia", 6))
-    return res = 0;
   pid_t p = fork();
   if (p == 0) {
     uint64_t m[64];
