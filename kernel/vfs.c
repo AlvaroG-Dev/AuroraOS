@@ -3723,6 +3723,14 @@ int64_t vfs_seek_for_proc(void *proc_ptr, int fd, int64_t offset, int whence) {
   file_descriptor_t *f = fd_get_for_proc(proc, fd);
   if (!f)
     return -1;
+  // Tuberias y sockets no se pueden posicionar: ESPIPE. dpkg/tar/cat lo usan para
+  // saltar relleno con lseek(SEEK_CUR) y, si "funciona", se saltan sin leer y el
+  // flujo se desincroniza (dpkg se caia al desempaquetar).
+  if (f->node && ((f->node->mode & 0170000) == 0010000 ||
+                  (f->node->mode & 0170000) == 0140000)) {
+    fd_put(f);
+    return -ESPIPE;
+  }
   if (f->node && f->node->ops && f->node->ops->llseek) { // [LinuxKPI L4]
     mutex_lock(&f->lock);
     int64_t r = f->node->ops->llseek(f, offset, whence, f->offset);
