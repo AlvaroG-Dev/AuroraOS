@@ -90,6 +90,148 @@ static void cache_setup(struct kmem_cache *s, const char *name, unsigned int siz
 	INIT_LIST_HEAD(&s->full);
 }
 
+/* ------------------------------------------------ depuracion de slab */
+/*
+ * lkpi.slab_debug=1: al liberar, el objeto se rellena con 0x6b (salvo el
+ * enlace de la lista libre) y se apunta quien lo libero en un anillo. Al
+ * asignar se comprueba que el objeto sigue intacto y que el enlace a su
+ * siguiente apunta dentro del mismo slab: si no, algo escribio en un objeto ya
+ * liberado (o lo libero dos veces). Se informa del cache, el objeto, el
+ * desplazamiento corrompido y quien lo libero, y la lista libre se trunca para
+ * que el sistema siga vivo y el log llegue a disco.
+ */
+#define SLAB_POISON_BYTE 0x6b
+#define SLAB_DBG_RING 4096
+struct slab_dbg_ent {
+	const void *obj;
+	unsigned long caller;	/* quien libero; 0 = asignado */
+};
+static struct slab_dbg_ent slab_dbg_ring[SLAB_DBG_RING];
+static unsigned long slab_dbg_head;
+static bool slab_dbg_on;
+static unsigned int slab_dbg_reports;
+static DEFINE_SPINLOCK(slab_dbg_lock);
+
+static void slab_dbg_sym(unsigned long addr, char *buf, size_t len)
+{
+	if (!addr || aurora_kur_symbolize(addr, buf, len) <= 0)
+		snprintf(buf, len, "0x%lx", addr);
+}
+
+/* Ultima anotacion de obj: devuelve true si consta y escribe en *caller
+ * quien lo libero (0 si el ultimo evento fue una asignacion). */
+static bool slab_dbg_last(const void *obj, unsigned long *caller)
+{
+	unsigned long i, n = slab_dbg_head < SLAB_DBG_RING ? slab_dbg_head : SLAB_DBG_RING;
+
+	for (i = 1; i <= n; i++) {
+		struct slab_dbg_ent *e = &slab_dbg_ring[(slab_dbg_head - i) % SLAB_DBG_RING];
+
+		if (e->obj == obj) {
+			*caller = e->caller;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void slab_dbg_note(const void *obj, unsigned long caller)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&slab_dbg_lock, flags);
+	slab_dbg_ring[slab_dbg_head++ % SLAB_DBG_RING] =
+		(struct slab_dbg_ent){ obj, caller };
+	spin_unlock_irqrestore(&slab_dbg_lock, flags);
+}
+
+static void slab_dbg_poison(struct kmem_cache *s, void *obj)
+{
+	if (s->ctor || s->fp_offset || s->object_size <= sizeof(void *))
+		return;
+	memset((char *)obj + sizeof(void *), SLAB_POISON_BYTE,
+	       s->object_size - sizeof(void *));
+}
+
+static void slab_dbg_report(struct kmem_cache *s, const void *obj, const char *what,
+			    unsigned long off, unsigned long val)
+{
+	char a[96];
+	unsigned long c = 0;
+
+	if (slab_dbg_reports++ >= 12)
+		return;
+	slab_dbg_last(obj, &c);
+	slab_dbg_sym(c, a, sizeof(a));
+	pr_err("[SLAB-DBG] %s: cache=%s obj=%px (tam %u) +0x%lx valor=0x%lx\n",
+	       what, s->name, obj, s->object_size, off, val);
+	pr_err("[SLAB-DBG]   ultimo free de ese objeto: %s\n", a);
+	dump_stack();
+}
+
+static void slab_dbg_on_free(struct kmem_cache *s, void *obj, unsigned long caller)
+{
+	unsigned long prev;
+
+	if (!slab_dbg_on)
+		return;
+	if (slab_dbg_last(obj, &prev) && prev)
+		slab_dbg_report(s, obj, "DOBLE FREE", 0, caller);
+	slab_dbg_poison(s, obj);
+	slab_dbg_note(obj, caller);
+}
+
+/* Comprueba el objeto que va a salir de la lista libre. Devuelve false si
+ * hay que truncar la lista (cabeza fuera del slab o enlace corrupto). */
+static bool slab_dbg_check_alloc(struct kmem_cache *s, struct page *page, void *obj)
+{
+	char *base = page_address(page);
+	unsigned long span = (unsigned long)s->objs_per_slab * s->size;
+	unsigned long off = (unsigned long)((char *)obj - base);
+	unsigned char *p = obj;
+	unsigned long prev = 0;
+	void *next;
+	unsigned int i;
+
+	if (!slab_dbg_on)
+		return true;
+	if ((char *)obj < base || off >= span || off % s->size) {
+		slab_dbg_report(s, obj, "CABEZA DE LISTA LIBRE FUERA DEL SLAB", off, (unsigned long)obj);
+		return false;
+	}
+	if (slab_dbg_last(obj, &prev) && prev && !s->ctor && !s->fp_offset)
+		for (i = sizeof(void *); i < s->object_size; i++)
+			if (p[i] != SLAB_POISON_BYTE) {
+				slab_dbg_report(s, obj, "ESCRITURA EN OBJETO LIBERADO", i,
+						*(unsigned long *)(p + (i & ~7U)));
+				break;
+			}
+	next = *obj_fp(s, obj);
+	if (next) {
+		unsigned long noff = (unsigned long)((char *)next - base);
+
+		if ((char *)next < base || noff >= span || noff % s->size) {
+			slab_dbg_report(s, obj, "ENLACE DE LISTA LIBRE CORRUPTO (escritura tras free)",
+					s->fp_offset, (unsigned long)next);
+			*obj_fp(s, obj) = NULL;
+			return false;
+		}
+	}
+	slab_dbg_note(obj, 0);
+	return true;
+}
+
+static void slab_dbg_init(void)
+{
+	char v[8];
+
+	if (aurora_cmdline_get("lkpi.slab_debug", v, sizeof(v)) && v[0] == '1') {
+		slab_dbg_on = true;
+		pr_info("linuxkpi: slab_debug activo (veneno 0x%x, anillo de %u frees)\n",
+			SLAB_POISON_BYTE, SLAB_DBG_RING);
+	}
+}
+
 /* Slab nuevo: paginas + lista libre (con ctor ya aplicado). */
 static struct page *new_slab(struct kmem_cache *s, gfp_t gfp)
 {
@@ -131,6 +273,16 @@ static void *slab_alloc(struct kmem_cache *s, gfp_t gfp)
 	}
 	page = list_first_entry(&s->partial, struct page, lru);
 	obj = page->freelist;
+	if (unlikely(slab_dbg_on) && !slab_dbg_check_alloc(s, page, obj)) {
+		/* lista corrupta: se tira lo que quedaba para no seguir adelante */
+		if ((char *)obj < (char *)page_address(page) ||
+		    (char *)obj >= (char *)page_address(page) + (unsigned long)s->objs_per_slab * s->size) {
+			page->freelist = NULL;
+			list_move(&page->lru, &s->full);
+			spin_unlock_irqrestore(&s->lock, flags);
+			return slab_alloc(s, gfp);
+		}
+	}
 	page->freelist = *obj_fp(s, obj);
 	page->inuse++;
 	s->nr_inuse++;
@@ -143,11 +295,12 @@ static void *slab_alloc(struct kmem_cache *s, gfp_t gfp)
 	return obj;
 }
 
-static void slab_free(struct kmem_cache *s, struct page *page, void *obj)
+static void slab_free(struct kmem_cache *s, struct page *page, void *obj, unsigned long caller)
 {
 	unsigned long flags;
 	struct page *to_free = NULL;
 
+	slab_dbg_on_free(s, obj, caller);
 	spin_lock_irqsave(&s->lock, flags);
 	if (!page->freelist)
 		list_move(&page->lru, &s->partial);
@@ -378,7 +531,7 @@ void lkpi_kfree(const void *p)
 		return;
 	lkpi_track_del(p);
 	if (head->slab_cache) {
-		slab_free(head->slab_cache, head, (void *)p);
+		slab_free(head->slab_cache, head, (void *)p, (unsigned long)__builtin_return_address(0));
 		return;
 	}
 	if (WARN(p != page_address(head), "kfree de un puntero intermedio: %px\n", p))
@@ -526,7 +679,7 @@ void lkpi_kmem_cache_free(struct kmem_cache *s, void *p)
 		 s->name, p))
 		return;
 	lkpi_track_del(p);
-	slab_free(s, head, p);
+	slab_free(s, head, p, (unsigned long)__builtin_return_address(0));
 }
 EXPORT_SYMBOL(lkpi_kmem_cache_free);
 
@@ -573,6 +726,7 @@ int lkpi_slab_init(void)
 	}
 	slab_ready = true;
 	lkpi_track_init();
+	slab_dbg_init();
 	return 0;
 }
 
