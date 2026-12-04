@@ -159,7 +159,7 @@ static void slab_dbg_report(struct kmem_cache *s, const void *obj, const char *w
 	char a[96];
 	unsigned long c = 0;
 
-	if (slab_dbg_reports++ >= 12)
+	if (slab_dbg_reports++ >= 40)
 		return;
 	slab_dbg_last(obj, &c);
 	slab_dbg_sym(c, a, sizeof(a));
@@ -249,6 +249,8 @@ static struct page *new_slab(struct kmem_cache *s, gfp_t gfp)
 		void *obj = base + i * s->size;
 		if (s->ctor)
 			s->ctor(obj);
+		if (slab_dbg_on)	/* paginas nuevas: el anillo puede recordar frees de un slab anterior en ellas */
+			slab_dbg_poison(s, obj);
 		*obj_fp(s, obj) = page->freelist;
 		page->freelist = obj;
 	}

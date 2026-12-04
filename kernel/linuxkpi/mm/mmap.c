@@ -257,8 +257,14 @@ int lkpi_file_mmap(struct file *file, struct aurora_process *proc, struct aurora
 	 */
 	if (!l->vma.vm_file)
 		l->vma.vm_file = file;
-	if (l->vma.vm_file != file)
+	if (l->vma.vm_file != file) {
+		static int nrep;
+
 		l->held = lkpi_get_file(l->vma.vm_file);
+		if (nrep++ < 6)
+			pr_info("[MMAP-DBG] el driver cambio vm_file: %px -> %px (el VMA retiene el nuevo)\n",
+				file, l->vma.vm_file);
+	}
 	{
 		struct address_space *mp = l->vma.vm_file->f_mapping;
 
