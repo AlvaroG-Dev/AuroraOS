@@ -555,6 +555,12 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 644 installer/apt/status $$A/dpkg/status; : > $$A/dpkg/available; mkdir -p $$A/dpkg/info $$A/dpkg/updates $$A/dpkg/alternatives; \
 		for p in $$(sed -n 's/^Package: //p' installer/apt/status); do : > $$A/dpkg/info/$$p.list; done; \
 		install -m 755 installer/apt/aurora-pkg sysroot/usr/bin/aurora-pkg; \
+		for d in bin sbin; do \
+			[ -d sysroot/usr/$$d ] || continue; mkdir -p sysroot/$$d; \
+			for f in sysroot/usr/$$d/*; do b=$$(basename $$f); \
+				[ -e sysroot/$$d/$$b ] || [ -L sysroot/$$d/$$b ] || ln -s ../usr/$$d/$$b sysroot/$$d/$$b; \
+			done; \
+		done; \
 	fi
 
 # aurora-run (user/glibc/apps/aurora-run): el lanzador que decide si un programa
