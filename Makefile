@@ -554,6 +554,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		mkdir -p $$A/etc/trusted.gpg.d $$A/etc/sources.list.d $$A/etc/apt.conf.d $$A/etc/preferences.d; touch $$A/etc/apt.conf.d/.keep $$A/etc/sources.list.d/.keep $$A/etc/preferences.d/.keep; cp -f build/apt/root/etc/apt/trusted.gpg.d/*.gpg $$A/etc/trusted.gpg.d/ 2>/dev/null || true; \
 		install -m 644 installer/apt/status $$A/dpkg/status; : > $$A/dpkg/available; mkdir -p $$A/dpkg/info $$A/dpkg/updates $$A/dpkg/alternatives; \
 		for p in $$(sed -n 's/^Package: //p' installer/apt/status); do : > $$A/dpkg/info/$$p.list; done; \
+		sed -n 's/^Package: //p' installer/apt/status > $$A/fake-packages; \
 		install -m 755 installer/apt/aurora-pkg sysroot/usr/bin/aurora-pkg; \
 		mkdir -p sysroot/usr/share/debconf; install -m 644 installer/apt/stubs/confmodule sysroot/usr/share/debconf/confmodule; \
 		install -m 755 installer/apt/stubs/deb-systemd-helper sysroot/usr/bin/deb-systemd-helper; \

@@ -37,12 +37,12 @@ fi
 # fija, antes de apt/apt-get se iguala su version a la candidata del repositorio, asi las
 # dependencias exactas (= version) entre paquetes de systemd siguen cumpliendose.
 case "$n" in apt|apt-get)
-  for p in systemd systemd-sysv udev; do
-    v=$($B/bin/apt-cache policy $p 2>/dev/null | sed -n 's/^  Candidate: //p')
-    [ -n "$v" ] && [ "$v" != "(none)" ] || continue
-    awk -v p="$p" -v v="$v" '$0=="Package: " p {m=1} /^$/ {m=0} m && /^Version: / {print "Version: " v; next} {print}' $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && cat $S/dpkg/status.new > $S/dpkg/status
-    rm -f $S/dpkg/status.new
-  done ;;
+  if [ -s $B/fake-packages ] && [ -f $S/dpkg/status ]; then
+    $B/bin/apt-cache policy $(cat $B/fake-packages) 2>/dev/null | awk '/^[^ ].*:$/ {p=$0; sub(/:$/,"",p)} /^  Candidate: / && $2!="(none)" {print p, $2}' > $S/fake-cand
+    if [ -s $S/fake-cand ]; then
+      awk 'NR==FNR {c[$1]=$2; next} /^Package: / {p=substr($0,10)} /^Version: / && (p in c) {print "Version: " c[p]; next} {print}' $S/fake-cand $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && [ -s $S/dpkg/status.new ] && mv -f $S/dpkg/status.new $S/dpkg/status
+    fi
+  fi ;;
 esac
 export DPKG_ADMINDIR=$S/dpkg
 case "$n" in dpkg|dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
