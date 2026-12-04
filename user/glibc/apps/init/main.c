@@ -123,6 +123,41 @@ static int gpu_has_hw_3d(void) {
   return 0;
 }
 
+// DRIVER= de card0 es exactamente `name`.
+static int gpu_driver_is(const char *name) {
+  char buf[512];
+  int fd = open("/sys/class/drm/card0/device/uevent", O_RDONLY);
+  if (fd < 0)
+    return 0;
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0)
+    return 0;
+  buf[n] = '\0';
+  char *d = strstr(buf, "DRIVER=");
+  if (!d)
+    return 0;
+  d += 7;
+  size_t l = strlen(name);
+  return !strncmp(d, name, l) && (d[l] == '\n' || d[l] == '\0');
+}
+
+// aur.gpu3d=0|1 de /proc/cmdline; -1 si no esta.
+static int gpu3d_cmdline(void) {
+  char cl[1024];
+  int fd = open("/proc/cmdline", O_RDONLY);
+  ssize_t n = fd >= 0 ? read(fd, cl, sizeof(cl) - 1) : -1;
+  if (fd >= 0)
+    close(fd);
+  if (n <= 0)
+    return -1;
+  cl[n] = '\0';
+  char *p = strstr(cl, "aur.gpu3d=");
+  if (!p)
+    return -1;
+  return p[10] == '1';
+}
+
 // ¿card0 es una GPU NVIDIA (vendor PCI 0x10de)?
 static int gpu_is_nvidia(void) {
   char buf[32];
@@ -151,6 +186,16 @@ static void gpu_env_setup(void) {
   }
   if (!gpu_has_hw_3d())
     return;
+  // aur.gpu3d=0|1 en la linea del kernel. Con i915 va apagado por omision:
+  // crocus (Haswell) por el i915 de LinuxKPI tumbo el kernel en el Portege
+  // al iniciar EGL el compositor (2026-12-04); hasta arreglarlo, llvmpipe.
+  int want = gpu3d_cmdline();
+  if (want < 0)
+    want = !gpu_driver_is("i915");
+  if (!want) {
+    printf("init: GPU con 3D por hardware apagada (aur.gpu3d=1 la enciende): Mesa por software\n");
+    return;
+  }
   for (int i = 0; default_envp[i]; i++) {
     if (!strncmp(default_envp[i], "LIBGL_ALWAYS_SOFTWARE=", 22)) {
       for (int j = i; default_envp[j]; j++)
