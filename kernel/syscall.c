@@ -15,6 +15,7 @@
 #include "epoll.h"
 #include "kmod_sys.h"
 #include "ext2.h"
+#include "blkcow.h"
 #include "fat32.h"
 #include "iso9660.h"
 #include "tmpfs.h"
@@ -7761,12 +7762,19 @@ static int64_t k_sync(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 // Tipos: vfat/msdos (FAT32), iso9660, tmpfs; MS_BIND; MS_REMOUNT (solo flags).
 static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
                        uint64_t mflags, uint64_t data_ptr) {
-  (void)data_ptr;
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
   if (proc->euid != 0)
     return -EPERM;
+  // data "cow": ext2 en lectura-escritura con las escrituras desviadas a RAM.
+  int want_cow = 0;
+  if (data_ptr) {
+    char dat[32];
+    long dn = strncpy_from_user(dat, (const char *)data_ptr, sizeof(dat));
+    if (dn > 0 && (size_t)dn < sizeof(dat))
+      want_cow = strcmp(dat, "cow") == 0;
+  }
 
   char target[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, (const char *)tgt_ptr, target, sizeof(target));
@@ -7858,6 +7866,16 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
   if (!*bn)
     return -EINVAL;
 
+  char cowname[16];
+  if (want_cow && is_ext2 && !(keep & VFS_MS_RDONLY)) {
+    block_device_t *sb = blk_lookup(bn);
+    block_device_t *cb = sb ? blkcow_create(sb) : NULL;
+    if (!cb)
+      return -ENOMEM;
+    strncpy(cowname, cb->name, sizeof(cowname) - 1);
+    cowname[sizeof(cowname) - 1] = '\0';
+    bn = cowname;
+  }
   rc = is_vfat  ? fat32_mount_bdev(bn, target)
        : is_ext2 ? ext2_mount_bdev_rw(bn, target, !(keep & VFS_MS_RDONLY))
                  : iso9660_mount_bdev(bn, target);

@@ -329,11 +329,14 @@ int main(void) {
   // e2fsck (el medio puede ser un CD y el live no escribe en la raiz).
   char label[17], flags[64] = "";
   label_of(dev, label);
-  int ro = !strcmp(label, "AURORALIVE") ||
-           (cmdline_get("rootflags", flags, sizeof(flags)) && strstr(flags, "ro")) ||
+  // La raiz del live (AURORALIVE) se monta en lectura-escritura sobre una capa
+  // COW en RAM (mount data "cow"): el medio nunca se escribe, pero se puede
+  // instalar paquetes. Con "ro" en la linea de comandos vuelve a solo lectura.
+  int live = !strcmp(label, "AURORALIVE");
+  int ro = (cmdline_get("rootflags", flags, sizeof(flags)) && strstr(flags, "ro")) ||
            cmdline_flag("ro");
   say("[aurora-boot] raiz en %s", dev);
-  if (!ro)
+  if (!ro && !live)
     fsck_dev(dev, "[aurora-boot] e2fsck de la raiz: codigo %s");
   fix_data();
   mkdir("/newroot", 0755);
@@ -341,7 +344,8 @@ int main(void) {
   // arranque o el USB aun estan ocupados: se reintenta unos segundos.
   int mrc = -1;
   for (int t = 0; t < 40; t++) {
-    mrc = mount(dev, "/newroot", "ext2", ro ? MS_RDONLY : 0, NULL);
+    mrc = mount(dev, "/newroot", "ext2", ro ? MS_RDONLY : 0,
+                 (live && !ro) ? "cow" : NULL);
     if (mrc == 0 || (errno != ENOMEM && errno != EIO && errno != EBUSY))
       break;
     usleep(500000);
