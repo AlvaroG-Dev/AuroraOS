@@ -2102,17 +2102,15 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
         wl_shm_buffer_end_access(shm);
         ingested = 1;
       } else if (db && db->gpu && tree_member) {
-        /* Fence implicito: esperar a que la GPU del cliente acabe de escribir el
-         * buffer antes de leerlo (sin explicit sync, Xwayland/glamor solo hace
-         * glFlush antes del commit). POLLIN del dmabuf = escritores terminados. */
-        static int n_wait, n_tmo, n_same, n_rd;
+        /* Fence implicito: solo se cuenta si la GPU del cliente aun escribia el
+         * buffer (POLLIN del dmabuf). No se espera aqui: el import por EGL en la
+         * misma GPU ya ordena la lectura tras la escritura, y esperar en el hilo
+         * del compositor (hasta 50 ms por commit) hacia ir a tirones el mover y
+         * escribir en las ventanas de Wine (Portege, 2026-12-04). */
+        static int n_wait, n_same, n_rd;
         struct pollfd pf = {.fd = db->fd, .events = POLLIN};
-        int pr = poll(&pf, 1, 0);
-        if (pr == 0) {
+        if (poll(&pf, 1, 0) == 0)
           n_wait++;
-          if (poll(&pf, 1, 50) == 0)
-            n_tmo++;
-        }
         int dmg_cli = s->dmg_x1 > s->dmg_x0 && s->dmg_y1 > s->dmg_y0;
         const uint8_t *px = gpuimp_read(&db->gh, db->fd, db->w, db->h, (uint32_t)db->stride,
                                         (uint32_t)db->offset, db->format, db->modifier);
@@ -2136,8 +2134,8 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
           ingested = 1;
         }
         if (n_rd && n_rd % 300 == 0)
-          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas, %d esperaron al fence (%d agotaron 50 ms), "
-                          "%d iguales a la anterior\n", n_rd, n_wait, n_tmo, n_same);
+          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas, %d con la GPU aun escribiendo, "
+                          "%d iguales a la anterior\n", n_rd, n_wait, n_same);
       } else if (db && tree_member && dmabuf_buf_map(db)) {
         ingest_dmg = surface_ingest(s, db->map + db->offset, db->w, db->h,
                                     db->stride, db->format == DRM_FMT_ARGB8888);
