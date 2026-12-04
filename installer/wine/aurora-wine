@@ -196,6 +196,22 @@ if [ ! -f "$ok" ] || ! pfx_completo; then
             rm -f "$WINEPREFIX/.aurora-theme"
         fi
     fi
+    # Plantilla creada al compilar (scripts/make-wine-prefix.sh, usuario root):
+    # copiarla tarda segundos; wineboot -i, unos 3 minutos desde un pendrive.
+    # Sus DLL de system32 son enlaces a /usr/lib/wine. .update-timestamp lleva
+    # la fecha de wine.inf tal como se ve aqui, para que Wine no lo "actualice".
+    if [ ! -f "$WINEPREFIX/system.reg" ] && [ -f "$SHARE/prefix/system.reg" ] &&
+        [ "${USER:-root}" = root ] && [ ! -e "$WINEPREFIX/drive_c" ]; then
+        t0=$(date +%s)
+        mkdir -p "$WINEPREFIX" && cp -a "$SHARE/prefix/." "$WINEPREFIX/" &&
+            stat -c %Y /usr/share/wine/wine.inf >"$WINEPREFIX/.update-timestamp" 2>/dev/null
+        if pfx_completo; then
+            log "prefijo copiado de la plantilla ($(( $(date +%s) - t0 )) s)"
+        else
+            log "la copia de la plantilla salio incompleta; creo el prefijo con wineboot"
+            rm -rf "$WINEPREFIX/drive_c" "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg"
+        fi
+    fi
     if [ ! -f "$WINEPREFIX/system.reg" ]; then
         echo "aurora-wine: creando el prefijo de Wine en $WINEPREFIX (la primera vez tarda un poco)..." >&2
         log "creando el prefijo"

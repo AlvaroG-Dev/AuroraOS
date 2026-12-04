@@ -11,6 +11,7 @@
 //
 // No es Weston ni un escritorio aparte: no hay scanout propio (no toca DRM).
 #define _GNU_SOURCE
+#include <poll.h>
 #include <dirent.h>
 #include <pwd.h>
 #include <errno.h>
@@ -339,6 +340,7 @@ struct surface {
   struct wl_list pfb;     /* wp_presentation_feedback pendientes (del siguiente commit) */
   struct wl_list flink;   /* en g_frame_q mientras espera su "vsync" */
   int fq;                 /* 1 = en g_frame_q */
+  uint64_t gpu_hash;      /* huella de la ultima lectura de un dmabuf de GPU (diagnostico) */
   struct wl_resource *sync_res;           /* wp_linux_drm_syncobj_surface_v1 (explicit sync) */
   struct sync_tl *sync_acq, *sync_rel;    /* puntos pendientes del siguiente commit */
   uint64_t sync_acq_pt, sync_rel_pt;
@@ -2100,13 +2102,42 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
         wl_shm_buffer_end_access(shm);
         ingested = 1;
       } else if (db && db->gpu && tree_member) {
+        /* Fence implicito: esperar a que la GPU del cliente acabe de escribir el
+         * buffer antes de leerlo (sin explicit sync, Xwayland/glamor solo hace
+         * glFlush antes del commit). POLLIN del dmabuf = escritores terminados. */
+        static int n_wait, n_tmo, n_same, n_rd;
+        struct pollfd pf = {.fd = db->fd, .events = POLLIN};
+        int pr = poll(&pf, 1, 0);
+        if (pr == 0) {
+          n_wait++;
+          if (poll(&pf, 1, 50) == 0)
+            n_tmo++;
+        }
+        int dmg_cli = s->dmg_x1 > s->dmg_x0 && s->dmg_y1 > s->dmg_y0;
         const uint8_t *px = gpuimp_read(&db->gh, db->fd, db->w, db->h, (uint32_t)db->stride,
                                         (uint32_t)db->offset, db->format, db->modifier);
         if (px) {
+          /* Diagnostico: el cliente dice que cambio algo y leemos lo mismo que
+           * la vez anterior = lectura desfasada (cache del import o sin sync). */
+          uint64_t hsh = 1469598103934665603ull;
+          const uint64_t *q = (const uint64_t *)px;
+          size_t nq = (size_t)db->w * db->h / 2;
+          for (size_t i = 0; i < nq; i++)
+            hsh = (hsh ^ q[i]) * 1099511628211ull;
+          n_rd++;
+          if (dmg_cli && s->has_content && hsh == s->gpu_hash && db->w == s->buf_w &&
+              db->h == s->buf_h && n_same++ < 20)
+            fprintf(stderr, "[aurora-wayland] gpuimp: lectura igual a la anterior con dano del cliente "
+                            "(%dx%d, dano %d,%d-%d,%d)\n", db->w, db->h, s->dmg_x0, s->dmg_y0, s->dmg_x1,
+                    s->dmg_y1);
+          s->gpu_hash = hsh;
           ingest_dmg = surface_ingest(s, px, db->w, db->h, db->w * 4,
                                       db->format == DRM_FMT_ARGB8888);
           ingested = 1;
         }
+        if (n_rd && n_rd % 300 == 0)
+          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas, %d esperaron al fence (%d agotaron 50 ms), "
+                          "%d iguales a la anterior\n", n_rd, n_wait, n_tmo, n_same);
       } else if (db && tree_member && dmabuf_buf_map(db)) {
         ingest_dmg = surface_ingest(s, db->map + db->offset, db->w, db->h,
                                     db->stride, db->format == DRM_FMT_ARGB8888);

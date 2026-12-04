@@ -188,8 +188,12 @@ const uint8_t *gpuimp_read(void **hp, int fd, int w, int h, uint32_t stride, uin
   if (!G.ok)
     return NULL;
   if (nocache < 0) {
+    /* Sin cache por omision: con crocus (i915) un import reutilizado devolvia el
+     * contenido de antes (Portege 2026-12-04: Wine solo se redibujaba al ocultar
+     * o redimensionar, que crea buffers nuevos). GPUIMP_CACHE=1 la vuelve a usar. */
     const char *e = getenv("GPUIMP_NOCACHE");
-    nocache = e && *e == '1';
+    const char *c = getenv("GPUIMP_CACHE");
+    nocache = e ? *e == '1' : !(c && *c == '1');
     fprintf(stderr, "[aurora-wayland] gpuimp: cache de imports %s\n", nocache ? "desactivada" : "activa");
   }
   struct gpuimp_h *H = hp && !nocache ? *hp : NULL;
