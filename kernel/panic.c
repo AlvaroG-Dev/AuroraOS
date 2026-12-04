@@ -2,7 +2,10 @@
 #include "panic.h"
 #include "cpu.h"
 #include "gdt.h"
+#include "flight.h"
 #include "heap.h"
+#include "ksyms.h"
+#include "process.h"
 #include "klog.h"
 #include "paging.h"
 #include "power.h"
@@ -14,7 +17,7 @@
 extern uint8_t __text_start;
 extern uint8_t __text_end;
 
-static int in_panic = 0;
+static volatile int in_panic = 0;
 
 static int is_kernel_text(uint64_t addr) {
   uint64_t start = (uint64_t)&__text_start;
@@ -211,12 +214,17 @@ void dump_slab(void) {
 // ---------------------------------------------------------------------------
 __attribute__((noreturn)) static void panic_v(registers_t *regs,
                                               const char *fmt, va_list ap) {
-  if (in_panic) {
-    __asm__ volatile("cli; hlt");
+  __asm__ volatile("cli");
+  // Solo la primera CPU que cae informa; las demas paran (antes dos CPUs
+  // podian entrar a la vez y mezclar sus mensajes, y el resto del sistema
+  // seguia corriendo mientras se volcaba el estado).
+  if (__atomic_exchange_n(&in_panic, 1, __ATOMIC_ACQ_REL)) {
+    for (;;)
+      __asm__ volatile("cli; hlt");
     __builtin_unreachable();
   }
-  in_panic = 1;
-  __asm__ volatile("cli");
+  extern void ipi_halt_others(void);
+  ipi_halt_others();
   serial_set_enabled(1); // un panic siempre sale por serie (el coste ya no importa)
   {
     extern void boot_console_panic_screen(void);
@@ -256,6 +264,8 @@ __attribute__((noreturn)) static void panic_v(registers_t *regs,
   dump_heap();
   klog_fb_hook = fb_saved;
 
+  void (*fb_saved2)(char, klog_level_t, klog_fb_style_t) = klog_fb_hook;
+  klog_fb_hook = NULL; // detalle solo por serie/log: la pantalla guarda el resumen
   uint64_t gs_base = rdmsr(0xC0000101);
   uint64_t kgs_base = rdmsr(0xC0000102);
   LOG_PANIC("MSR_GS_BASE=0x%lx MSR_KERNEL_GS_BASE=0x%lx",
@@ -268,28 +278,51 @@ __attribute__((noreturn)) static void panic_v(registers_t *regs,
   LOG_PANIC("STAR R3_CS=0x%x (expected USER_STAR_BASE=0x%x)", r3_cs, USER_STAR_BASE);
   LOG_PANIC("sysret will load CS=0x%x SS=0x%x", (r3_cs + 16) | 3, (r3_cs + 8) | 3);
 
+  klog_fb_hook = fb_saved2;
+
   if (regs) {
     serial_puts("\n--- Backtrace ---");
     backtrace(regs->rbp, regs->rip, 16);
   }
 
-  /* Resumen final en pantalla: es lo ultimo que queda visible. */
+  /* Resumen final en pantalla: es lo ultimo que queda visible. Con simbolos
+   * (tabla propia del kernel + modulos .kur) para no depender de addr2line. */
   if (regs) {
-    LOG_PANIC("==> vector=%lu err=0x%lx rip=0x%lx rsp=0x%lx",
+    char sym[96];
+    task_t *ct = sched_current();
+    process_t *cp = process_current();
+    LOG_PANIC("==> vector=%lu err=0x%lx cpu%d pid=%d '%s' task=%d cr2=0x%lx",
               (unsigned long)regs->int_num, (unsigned long)regs->error_code,
-              (unsigned long)regs->rip, (unsigned long)regs->rsp);
+              smp_processor_id(), cp ? (int)cp->pid : -1, cp ? cp->name : "-",
+              ct ? (int)ct->id : -1,
+              (unsigned long)({ uint64_t c2; __asm__ volatile("mov %%cr2, %0" : "=r"(c2)); c2; }));
+    sym[0] = 0;
+    kernel_symbolize(regs->rip, sym, sizeof(sym));
+    LOG_PANIC("==> rip=0x%lx %s  rsp=0x%lx", (unsigned long)regs->rip, sym,
+              (unsigned long)regs->rsp);
     const uint8_t *ip = (const uint8_t *)regs->rip;
     if (is_kernel_text(regs->rip))
       LOG_PANIC("==> bytes en rip: %02x %02x %02x %02x %02x %02x %02x %02x",
                 ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
+    LOG_PANIC("==> rax=%lx rbx=%lx rcx=%lx rdx=%lx", (unsigned long)regs->rax,
+              (unsigned long)regs->rbx, (unsigned long)regs->rcx, (unsigned long)regs->rdx);
+    LOG_PANIC("==> rsi=%lx rdi=%lx rbp=%lx r8=%lx", (unsigned long)regs->rsi,
+              (unsigned long)regs->rdi, (unsigned long)regs->rbp, (unsigned long)regs->r8);
+    LOG_PANIC("==> r9=%lx r10=%lx r11=%lx r12=%lx", (unsigned long)regs->r9,
+              (unsigned long)regs->r10, (unsigned long)regs->r11, (unsigned long)regs->r12);
+    LOG_PANIC("==> r13=%lx r14=%lx r15=%lx rflags=%lx", (unsigned long)regs->r13,
+              (unsigned long)regs->r14, (unsigned long)regs->r15, (unsigned long)regs->rflags);
     uint64_t f = regs->rbp;
-    for (int i = 0; i < 6 && f && !(f & 7); i++) {
+    for (int i = 0; i < 10 && f >= 0xffff800000000000ULL && !(f & 7); i++) {
       uint64_t *fr = (uint64_t *)f;
       if (!is_kernel_text(fr[1]))
         break;
-      LOG_PANIC("==> bt#%d 0x%lx", i, (unsigned long)fr[1]);
+      sym[0] = 0;
+      kernel_symbolize(fr[1], sym, sizeof(sym));
+      LOG_PANIC("==> bt#%d 0x%lx %s", i, (unsigned long)fr[1], sym);
       f = fr[0];
     }
+    flight_dump(18);
   }
 
   serial_puts("\n=======================================================\n");

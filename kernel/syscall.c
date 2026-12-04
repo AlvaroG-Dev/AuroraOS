@@ -7,6 +7,7 @@
 
 #include "power.h"
 #include "syscall.h"
+#include "flight.h"
 #include "vdso.h"
 #include "gfx/theme.h"
 #include "rseq.h"
@@ -9507,6 +9508,43 @@ static inline uint64_t prof_rdtsc(void) {
   return ((uint64_t)hi << 32) | lo;
 }
 
+// [flight] Anota en el registrador de vuelo las syscalls que importan al
+// diagnosticar la GPU: ioctls DRM, y en procesos que ya usaron la GPU, su
+// mmap/munmap/mprotect/close, ademas de fork/exec/exit de cualquiera.
+// Devuelve 1 si hay que anotar tambien el retorno.
+static int flight_sys_enter(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3) {
+  process_t *p = process_current();
+  int pid = p ? (int)p->pid : 0;
+  switch ((int)num) {
+  case SYS_IOCTL:
+    if (((a2 >> 8) & 0xff) == 'd') {
+      flight_mark_gpu_pid(pid);
+      flight_rec("ioctl-drm", a1, a2, a3);
+      return 1;
+    }
+    return 0;
+  case SYS_MMAP:
+  case SYS_MUNMAP:
+  case SYS_MPROTECT:
+  case SYS_CLOSE:
+    if (flight_is_gpu_pid(pid)) {
+      flight_rec(num == SYS_MMAP ? "mmap" : num == SYS_MUNMAP ? "munmap" : num == SYS_CLOSE ? "close" : "mprotect", a1, a2, a3);
+      return num == SYS_MMAP;
+    }
+    return 0;
+  case SYS_FORK:
+  case SYS_VFORK:
+  case SYS_CLONE:
+  case SYS_EXECVE:
+  case SYS_EXIT:
+  case SYS_EXIT_GROUP:
+    flight_rec(num == SYS_EXECVE ? "execve" : num == SYS_EXIT || num == SYS_EXIT_GROUP ? "exit" : "fork/clone", a1, a2, a3);
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 uint64_t syscall_handler_c(registers_t *regs) {
   uint64_t num = regs->rax;
   uint64_t arg1 = regs->rdi;
@@ -9553,7 +9591,10 @@ uint64_t syscall_handler_c(registers_t *regs) {
 
   int pc_entry = cur ? cur->preempt_count : 0;
   uint64_t prof_t0 = prof_rdtsc();
+  int fl = flight_sys_enter(num, arg1, arg2, arg3);
   uint64_t ret = (uint64_t)fn(arg1, arg2, arg3, arg4, arg5);
+  if (fl)
+    flight_rec("sys-ret", num, ret, 0);
   if (num < PROF_NSYS) {
     __atomic_fetch_add(&g_prof_sys_cyc[num], prof_rdtsc() - prof_t0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_prof_sys_cnt[num], 1, __ATOMIC_RELAXED);

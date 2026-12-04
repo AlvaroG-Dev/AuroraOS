@@ -1,4 +1,5 @@
 // kernel/pf.c
+#include "flight.h"
 #include "pf.h"
 #include "cpu.h"
 #include "gdt.h"
@@ -1696,15 +1697,33 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
 // ---------------------------------------------------------------------------
 // [LinuxKPI L4] VMA_DEV: mapear y quitar paginas del driver.
 // ---------------------------------------------------------------------------
+// Un dev_proc con la raiz de tablas fuera de la RAM o desalineada es un proceso
+// ya liberado (o corrupto): escribir en esas "tablas" corrompe memoria ajena.
+// Mejor negarse y dejar constancia (flight + log) que seguir.
+static int vma_dev_proc_ok(vma_t *vma, const char *what, uint64_t addr) {
+  uint64_t pml4_phys = vma->dev_proc->pml4_phys;
+  if (pml4_phys && !(pml4_phys & 0xFFF) &&
+      pml4_phys < pmm_total_pages() * PAGE_SIZE)
+    return 1;
+  flight_rec("devproc-BAD", (uint64_t)vma->dev_proc, pml4_phys, addr);
+  LOG_ERR("[VMA-DEV] %s: dev_proc=%p con pml4_phys=0x%lx invalido (addr=0x%lx)",
+          what, (void *)vma->dev_proc, (unsigned long)pml4_phys,
+          (unsigned long)addr);
+  return 0;
+}
+
 int vma_dev_map_page(vma_t *vma, uint64_t addr, uint64_t phys) {
   if (!vma || vma->type != VMA_DEV || !vma->dev_proc || (addr & 0xFFF) ||
       addr < vma->start || addr >= vma->end)
     return -EINVAL;
+  if (!vma_dev_proc_ok(vma, "map", addr))
+    return -EFAULT;
   uint64_t *pml4 = (uint64_t *)phys_to_virt(vma->dev_proc->pml4_phys);
   uint64_t flags = vma->flags | PTE_PRESENT | PTE_SPECIAL | PTE_SHARED_OBJ |
                    (vma->dev_cache & (PTE_NOCACHE | PTE_WRITETHRU));
   uint64_t old = 0;
   int had = paging_get_pte_in(pml4, addr, &old) && (old & PTE_PRESENT);
+  flight_rec("devmap", addr, phys, vma->dev_proc->pid);
   if (paging_map_page_in(pml4, addr, phys & PTE_FRAME, flags) != 0)
     return -ENOMEM;
   if (had) {
@@ -1723,7 +1742,10 @@ void vma_dev_zap(vma_t *vma, uint64_t start, uint64_t end) {
     start = vma->start;
   if (end > vma->end)
     end = vma->end;
+  if (!vma_dev_proc_ok(vma, "zap", start))
+    return;
   uint64_t *pml4 = (uint64_t *)phys_to_virt(vma->dev_proc->pml4_phys);
+  flight_rec("devzap", start, end, vma->dev_proc->pid);
   int any = 0;
   for (uint64_t p = start & ~0xFFFULL; p < end; p += PAGE_SIZE)
     if (paging_unmap_page_in(pml4, p) == 0)

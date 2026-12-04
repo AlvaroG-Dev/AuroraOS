@@ -789,6 +789,16 @@ $(ISO_OUT): iso_root
 	@echo "[ISO] $(ISO_OUT) listo para CD/USB:"
 	@ls -lh $(ISO_OUT)
 
+# ISO de diagnostico para crocus (3D por hardware de la i915): igual que la ISO
+# normal pero con aur.gpu3d=1. Si el kernel cae, la pantalla muestra el panic
+# con simbolos, todos los registros y los ultimos eventos de GPU/fork/mmap.
+# Uso: make crocus-diag  ->  aurora-crocus-diag.iso
+CROCUS_DIAG_ISO ?= aurora-crocus-diag.iso
+crocus-diag:
+	@mkdir -p build
+	@awk '/^cmdline=/{print $$0 " aur.gpu3d=1"; d=1; next} {print} END{if(!d) print "cmdline=aur.gpu3d=1"}' $(AURORA_CONF) > build/aurora-crocus-diag.conf
+	$(MAKE) AURORA_CONF=build/aurora-crocus-diag.conf ISO_OUT=$(CROCUS_DIAG_ISO) $(CROCUS_DIAG_ISO)
+
 # ISO instaladora ligera (aurora-installer.iso): solo lo esencial para instalar.
 INSTALLER_ISO ?= aurora-installer.iso
 installer-iso:

@@ -49,15 +49,25 @@ OBJS = boot.o isr_stubs.o switch.o syscall.o syscall_entry.o main.o string.o ser
 		net/socket.o net/inet_socket.o net/socket_tests.o net/tcp.o net/tcp_tests.o net/dhcp.o acpi_aml.o acpi_pm.o acpi_button.o power.o efi_rt.o \
 		usb/usb_dma.o usb/usb_core.o usb/usb_urb.o usb/xhci/xhci_ring.o usb/xhci/xhci.o usb/xhci/xhci_cmd.o usb/xhci/xhci_port.o \
 		usb/xhci/xhci_control.o usb/usb_hid.o usb/usb_storage.o usb/usb_hub.o usb/hid_parser.o usb/usb_uas.o boot_splash.o kthread.o workqueue.o \
-		irq_threaded.o ksymtab.o ksymtab_exports.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/notify.o gfx/sysstatus.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o usb/usb_lkpi.o kmod_sys.o vmap.o
+		irq_threaded.o ksymtab.o ksymtab_exports.o flight.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/notify.o gfx/sysstatus.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o usb/usb_lkpi.o kmod_sys.o vmap.o
 
 		 
 TARGET  = kernel.elf
 
 all: $(TARGET)
 
-$(TARGET): $(OBJS) linker.ld
-	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+# Tabla de simbolos del kernel (ksyms.c): enlace previo con tabla vacia,
+# gen_ksyms.sh (nm) -> ksyms_gen.h y enlace final con la tabla. Los arrays son
+# de tamano fijo, asi que las direcciones del segundo enlace son las del primero.
+$(TARGET): $(OBJS) ksyms.c ksyms.h gen_ksyms.sh linker.ld
+	$(CC) $(CFLAGS) -DKSYMS_EMPTY -c ksyms.c -o ksyms_pre.o
+	$(LD) $(LDFLAGS) -o kernel.pre.elf $(OBJS) ksyms_pre.o
+	./gen_ksyms.sh kernel.pre.elf > ksyms_gen.h
+	$(CC) $(CFLAGS) -c ksyms.c -o ksyms.o
+	$(LD) $(LDFLAGS) -o $@ $(OBJS) ksyms.o
+	@nm -n kernel.pre.elf | grep -v 'ksyms\|__text_end' | awk '$$2 ~ /^[tT]$$/ {print $$1" "$$3}' > .ksyms_a.txt; \
+	 nm -n $@ | grep -v 'ksyms\|__text_end' | awk '$$2 ~ /^[tT]$$/ {print $$1" "$$3}' > .ksyms_b.txt; \
+	 cmp -s .ksyms_a.txt .ksyms_b.txt || echo "AVISO: la tabla de simbolos no coincide con el kernel final"; rm -f .ksyms_a.txt .ksyms_b.txt
 
 linker.ld: linker.ld.in memlayout.h
 	cpp -P -undef -D__LINKER__ -I. -x c $< -o $@
@@ -158,6 +168,6 @@ $(VDSO_BLOB_OBJ): $(VDSO_SO)
 
 clean:
 	rm -f $(OBJS) $(OBJS:.o=.d) $(TARGET) smp_trampoline.bin linker.ld \
-	      $(VDSO_OBJ) $(VDSO_SO) $(VDSO_BLOB_OBJ)
+	      $(VDSO_OBJ) $(VDSO_SO) $(VDSO_BLOB_OBJ) ksyms.o ksyms_pre.o ksyms_gen.h kernel.pre.elf
 
 .PHONY: all clean
