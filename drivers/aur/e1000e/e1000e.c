@@ -464,8 +464,11 @@ int main(int argc, char **argv) {
     if (fd_irq >= 0 && !have_msi)
       ioctl(fd_irq, AUR_IRQ_UNMASK, 0);
 
-    // Con IRQ dormimos indefinidamente; en polling, 2 ms.
-    int n = epoll_wait(epfd, events, 2, fd_irq >= 0 ? -1 : 2);
+    // Con IRQ dormimos como mucho 5 ms: si un aviso de la IRQ (MSI-X -> kthread ->
+    // epoll) se pierde, el paquete recibido esperaba hasta la siguiente
+    // transmision (el servidor contestaba en 18 ms y la pila lo veia 3 s despues,
+    // al retransmitir). En polling, 2 ms.
+    int n = epoll_wait(epfd, events, 2, fd_irq >= 0 ? 5 : 2);
     for (int i = 0; i < n; i++) {
       // TX: El kernel quiere enviar un paquete (DHCP, TCP, etc.)
       if (events[i].data.fd == fd_net0) {
