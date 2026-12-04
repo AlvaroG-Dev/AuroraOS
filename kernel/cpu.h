@@ -188,6 +188,12 @@ extern cpu_features_t g_cpu_features;
 
 void cpu_simd_init(void);
 
+// [SEC] Endurecimiento de CR4 por CPUID (SMEP/SMAP/UMIP). El BSP fija la
+// mascara tras paging_init(); cada AP la aplica a su propio CR4 (antes solo
+// el BSP tenia SMEP/SMAP).
+void cpu_harden_bsp(void);
+void cpu_harden_ap(int cpu);
+
 // Area de estado FPU/SSE/AVX que las entradas al kernel dejan en la pila (ver
 // isr_stubs.asm). El puntero esta en el slot justo debajo del registers_t.
 extern volatile uint32_t fpu_use_xsave, fpu_xsave_lo, fpu_xsave_hi,

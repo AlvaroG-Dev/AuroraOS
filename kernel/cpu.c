@@ -341,4 +341,70 @@ void cpu_hwp_init_ap(void) {
       wrmsr(MSR_IA32_PERF_CTL, ctl);
     }
   }
-}
+}
+// ============================================================================
+// [SEC] CR4: SMEP / SMAP / UMIP (se detecta por CPUID; sin la caracteristica
+// simplemente no se activa). Plan_Seguridad.md S2.
+// ============================================================================
+#include "cmdline.h"
+#include "string.h"
+
+#define CR4_UMIP (1ULL << 11)
+#define CR4_SMEP (1ULL << 20)
+#define CR4_SMAP (1ULL << 21)
+
+static uint64_t g_cr4_hardening;
+
+static uint64_t sec_read_cr4(void) {
+  uint64_t v;
+  __asm__ volatile("movq %%cr4, %0" : "=r"(v));
+  return v;
+}
+
+void cpu_harden_bsp(void) {
+  uint64_t cr4 = sec_read_cr4();
+  uint32_t a, b, c, d;
+  cpuid(0, 0, &a, &b, &c, &d);
+  int umip_hw = 0;
+  if (a >= 7) {
+    cpuid(7, 0, &a, &b, &c, &d);
+    umip_hw = (c >> 2) & 1;
+  }
+  // UMIP (sgdt/sidt/sldt/smsw/str prohibidos en ring 3): opt-in con sec.umip=1
+  // porque aun no se emulan (Linux los emula con valores falsos); algun
+  // programa antiguo o de Wine puede usarlos.
+  char v[8] = {0};
+  int want_umip = cmdline_get("sec.umip", v, sizeof(v)) == 1 && v[0] == '1';
+  if (umip_hw && want_umip) {
+    cr4 |= CR4_UMIP;
+    __asm__ volatile("movq %0, %%cr4" : : "r"(cr4));
+  }
+  g_cr4_hardening = cr4 & (CR4_UMIP | CR4_SMEP | CR4_SMAP);
+  LOG_INFO("[SEC] CPU0 CR4: SMEP=%d SMAP=%d UMIP=%d (UMIP hw=%d, sec.umip=%d)",
+           !!(cr4 & CR4_SMEP), !!(cr4 & CR4_SMAP), !!(cr4 & CR4_UMIP), umip_hw,
+           want_umip);
+}
+
+void cpu_harden_ap(int cpu) {
+  uint64_t cr4 = sec_read_cr4() | g_cr4_hardening;
+  __asm__ volatile("movq %0, %%cr4" : : "r"(cr4));
+  cr4 = sec_read_cr4();
+  LOG_INFO("[SEC] CPU%d CR4: SMEP=%d SMAP=%d UMIP=%d", cpu, !!(cr4 & CR4_SMEP),
+           !!(cr4 & CR4_SMAP), !!(cr4 & CR4_UMIP));
+}
+
+#include "test.h"
+static void sec_cr4_selftest(void) {
+  uint64_t cr4 = sec_read_cr4();
+  if (cpu_has_smep())
+    TEST_ASSERT(cr4 & CR4_SMEP, "SMEP: CR4.SMEP activo en CPU con SMEP");
+  else
+    TEST_ASSERT(!(cr4 & CR4_SMEP), "SMEP: CR4.SMEP apagado sin soporte");
+  if (cpu_has_smap())
+    TEST_ASSERT(cr4 & CR4_SMAP, "SMAP: CR4.SMAP activo en CPU con SMAP");
+  else
+    TEST_ASSERT(!(cr4 & CR4_SMAP), "SMAP: CR4.SMAP apagado sin soporte");
+  TEST_ASSERT(cpu_smap_enabled == !!(cr4 & CR4_SMAP),
+              "SMAP: stac/clac parcheados si y solo si no hay SMAP");
+}
+REGISTER_TEST("security: CR4 SMEP/SMAP coherente con CPUID", sec_cr4_selftest);

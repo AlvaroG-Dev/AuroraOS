@@ -1372,6 +1372,7 @@ void kmain(struct kernel_boot_info *kinfo) {
   uint64_t cr3;
   __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
   paging_init((uint64_t *)cr3, max_phys_addr);
+  cpu_harden_bsp();
   plog_attach(boot.plog_base, boot.plog_size);
 
   {

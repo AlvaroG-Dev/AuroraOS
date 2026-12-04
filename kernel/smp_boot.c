@@ -290,6 +290,9 @@ void ap_entry(void) {
   lapic_timer_init_ap();
   DIAG('J');
 
+  cpu_harden_ap(my_cpu);
+  DIAG('h');
+
   __sync_fetch_and_add(&smp_boot_params->aps_started, 1);
   __sync_fetch_and_add(&smp_boot_params->aps_ready, 1);
   DIAG('K');
