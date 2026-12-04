@@ -378,3 +378,33 @@ Architecture: amd64
 Version: 6.4+20240113-1ubuntu2
 Description: parte de la base de AuroraOS
 
+
+Package: systemd
+Status: install ok installed
+Priority: optional
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 255.4-1ubuntu8.99
+Description: no aplica en AuroraOS (sin systemd); marcado como instalado
+
+Package: systemd-sysv
+Status: install ok installed
+Priority: optional
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 255.4-1ubuntu8.99
+Description: no aplica en AuroraOS (sin systemd); marcado como instalado
+
+Package: udev
+Status: install ok installed
+Priority: optional
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 255.4-1ubuntu8.99
+Description: no aplica en AuroraOS (sin systemd); marcado como instalado
