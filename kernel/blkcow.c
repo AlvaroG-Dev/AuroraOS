@@ -9,6 +9,7 @@
 #include "heap.h"
 #include "klog.h"
 #include "mutex.h"
+#include "paging.h"
 #include "pmm.h"
 #include "string.h"
 #include "vfs.h"
@@ -37,6 +38,14 @@ typedef struct {
 } cow_t;
 
 static cow_t *g_cow;  // la raiz viva (unica instancia en uso)
+
+// Los trozos salen directamente de paginas fisicas (ventana de RAM), no del slab:
+// la region SLAB del kernel es de solo 256 MB y se agotaba con instalaciones grandes.
+static uint8_t *cow_page_alloc(void) {
+  uint64_t ph = pmm_alloc_page();
+  return ph ? (uint8_t *)phys_to_virt(ph) : NULL;
+}
+static void cow_page_free(uint8_t *p) { pmm_free_page(virt_to_phys(p)); }
 
 static uint8_t **cow_l2(cow_t *c, uint64_t ci, int create) {
   uint64_t i = ci / COW_L2;
@@ -111,7 +120,7 @@ static int cow_evict_one(cow_t *c) {
     if (w != COW_CHUNK)
       return -EIO;
     l2[ci % COW_L2] = COW_SPILLED;
-    kfree(ch);
+    cow_page_free(ch);
     c->used--;
     c->spilled++;
     return 0;
@@ -157,17 +166,17 @@ static int cow_write(cow_t *c, uint64_t sector, uint32_t count,
         return rr;
       }
       uint8_t **l2 = cow_l2(c, ci, 1);
-      uint8_t *nch = (uint8_t *)kmalloc(COW_CHUNK);
+      uint8_t *nch = cow_page_alloc();
       if (!l2 || !nch) {
         if (nch)
-          kfree(nch);
+          cow_page_free(nch);
         return -ENOMEM;
       }
       if (ch == COW_SPILLED) {
         // Recuperar el trozo del fichero (se escribira encima parcialmente).
         if (c->spill->ops->read(c->spill, ci * COW_CHUNK, COW_CHUNK, nch) !=
             COW_CHUNK) {
-          kfree(nch);
+          cow_page_free(nch);
           return -EIO;
         }
         c->spilled--;
@@ -179,7 +188,7 @@ static int cow_write(cow_t *c, uint64_t sector, uint32_t count,
           len = (uint32_t)(c->src->num_sectors - first);
         memset(nch, 0, COW_CHUNK);
         if (bdev_read(c->src, first, len, nch) != 0) {
-          kfree(nch);
+          cow_page_free(nch);
           return -EIO;
         }
       }
