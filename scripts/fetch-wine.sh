@@ -93,7 +93,8 @@ for d in alsa; do
 done
 
 # Comprobacion: todo NEEDED de Wine debe resolverse con libs/glibc + lo anterior.
-export LD_LIBRARY_PATH="$TREE/usr/lib/x86_64-linux-gnu:$GLIBC"
+# (readelf solo lee cabeceras: no hace falta LD_LIBRARY_PATH, y apuntarlo a libs/glibc rompe
+# sed/touch del host cuando su glibc es mas nueva que la 2.39 de la ISO)
 miss=0
 for f in "$TREE"/usr/lib/wine/x86_64-unix/*.so "$TREE"/usr/bin/wine "$TREE"/usr/bin/wineserver; do
     for n in $(readelf -d "$f" 2>/dev/null | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p'); do
