@@ -48,7 +48,10 @@ command -v zstd >/dev/null || { echo "[wine] falta zstd en el host: apt install 
 mkdir -p "$OUT/arch" "$OUT/debs"
 if [ ! -s "$PKG" ]; then
     echo "[wine] bajando wine $WINE_VER (Arch, ~80 MB)..."
-    curl -fL --retry 4 -o "$PKG.part" "$ARCH_MIRROR/extra/os/x86_64/wine-$WINE_VER-x86_64.pkg.tar.zst"
+    # El espejo solo guarda la ultima version (da 404 al salir otra): se cae al archivo historico.
+    F="wine-$WINE_VER-x86_64.pkg.tar.zst"
+    curl -fL --retry 4 -o "$PKG.part" "$ARCH_MIRROR/extra/os/x86_64/$F" ||
+        curl -fL --retry 4 -o "$PKG.part" "https://archive.archlinux.org/packages/w/wine/$F"
     mv "$PKG.part" "$PKG"
 fi
 rm -rf "$TREE"; mkdir -p "$TREE"
