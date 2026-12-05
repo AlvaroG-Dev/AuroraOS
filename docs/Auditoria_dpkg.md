@@ -26,11 +26,16 @@ del Makefile) y qué se rompe al instalar paquetes reales. Método:
 
 ## Riesgos conocidos (no corregidos)
 
-1. **`/etc` es un tmpfs de 4 MB con lista fija de semillas** (`kernel/tmpfs.c`), pero el estado de
-   dpkg persiste en `/usr/lib/aurora-apt` en el sistema instalado. Tras reiniciar, los conffiles y
-   `/etc/alternatives` instalados por paquetes **desaparecen** y dpkg cree que existen; una
-   actualización no los recrea. Recomendación: persistir `/etc` (superposición sobre el ext2) o
-   reproducirlo al arrancar. Es el riesgo estructural más importante.
+1. **(Resuelto) `/etc` y `/var` eran tmpfs** (`kernel/tmpfs.c`: 4 MB con lista fija de semillas),
+   pero el estado de dpkg persiste en `/usr/lib/aurora-apt` en el sistema instalado. Tras
+   reiniciar, los conffiles y `/etc/alternatives` desaparecían y dpkg creía que existían.
+   Ahora `aurora-boot` no enlaza el `/etc` ni el `/var` del kernel cuando la raíz es escribible
+   (ISO en vivo con COW o sistema instalado): se usan los de la raíz (disco), como en Linux. Los
+   tmpfs solo rellenan lo que falte (nunca pisan) y siguen para `/run`, `/tmp` y `/dev/shm`. En el
+   live, las cuentas de `/data/etc/{passwd,group,shadow}` mandan sobre las de la imagen. `/var`
+   recibe el esqueleto FHS (`log`, `lib`, `cache`, `spool`, `tmp` 1777, `run -> ../run`) y
+   `/var/lib/dpkg -> /usr/lib/aurora-apt/dpkg`. Con raíz de solo lectura (`ro`) todo sigue como
+   antes. **Sin probar en la ISO**: es un cambio de arranque.
 2. **Ficheros de la ISO que no vienen de dpkg** (python3, perl, git, curl, openssl, GTK/Mesa/Wayland
    en `precompiled/`): dpkg no los conoce, así que apt puede instalar el paquete Ubuntu encima
    (ya pasó con `libgtk-3-0t64` o `libdrm`). Funciona mientras la ABI coincida (glibc 2.39), pero

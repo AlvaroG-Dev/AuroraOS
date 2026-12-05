@@ -21,6 +21,7 @@
 // Sin raiz valida no hay init que ejecutar: se informa por /dev/kmsg y se
 // espera (el initrd no lleva shell).
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -246,6 +247,70 @@ static void save_mounts(void) {
 }
 
 
+// Copia src -> dst. overwrite=0: no toca lo que ya exista. 0 si copia.
+static int copy_file(const char *src, const char *dst, int overwrite) {
+  struct stat st, dt;
+  if (stat(src, &st) != 0 || !S_ISREG(st.st_mode))
+    return -1;
+  if (!overwrite && lstat(dst, &dt) == 0)
+    return -1;
+  int in = open(src, O_RDONLY);
+  if (in < 0)
+    return -1;
+  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 07777);
+  if (out < 0) {
+    close(in);
+    return -1;
+  }
+  char buf[4096];
+  ssize_t n;
+  int rc = 0;
+  while ((n = read(in, buf, sizeof(buf))) > 0)
+    if (write(out, buf, (size_t)n) != n) {
+      rc = -1;
+      break;
+    }
+  close(in);
+  close(out);
+  chmod(dst, st.st_mode & 07777);
+  return rc;
+}
+
+// Rellena dst con lo que le falte de src (recursivo; nunca sobreescribe).
+static void copy_missing(const char *src, const char *dst) {
+  struct stat st, dt;
+  if (lstat(src, &st) != 0)
+    return;
+  if (S_ISDIR(st.st_mode)) {
+    if (lstat(dst, &dt) != 0)
+      mkdir(dst, st.st_mode & 07777);
+    DIR *d = opendir(src);
+    if (!d)
+      return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char s[384], t[384];
+      snprintf(s, sizeof(s), "%s/%s", src, e->d_name);
+      snprintf(t, sizeof(t), "%s/%s", dst, e->d_name);
+      copy_missing(s, t);
+    }
+    closedir(d);
+  } else if (S_ISLNK(st.st_mode)) {
+    if (lstat(dst, &dt) != 0) {
+      char tg[384];
+      ssize_t n = readlink(src, tg, sizeof(tg) - 1);
+      if (n > 0) {
+        tg[n] = 0;
+        symlink(tg, dst);
+      }
+    }
+  } else if (S_ISREG(st.st_mode)) {
+    copy_file(src, dst, 0);
+  }
+}
+
 // Tras un apagado brusco el ext2 queda sucio y el kernel lo monta solo lectura (sin
 // escritura no arrancan ni el dock ni las apps). Se repara ANTES de montarlo, como
 // hace el initramfs de Linux. fsck.repair=0 en la linea de comandos lo desactiva.
@@ -364,11 +429,45 @@ int main(void) {
     say("[aurora-boot] pivot_root fallo (errno=%s)", strerror(errno));
     goto fail;
   }
+  // Raiz escribible: /etc y /var son los de la propia raiz (en disco, como en Linux). El
+  // kernel los habia montado como tmpfs sembrados; esos no se enlazan, solo se aprovechan
+  // para rellenar lo que falte. Solo /run, /tmp, /dev/shm, /proc, /sys, /dev y /data siguen
+  // siendo montajes aparte. Con raiz de solo lectura se conservan los tmpfs (no hay donde escribir).
+  int disk_etc = !ro;
   for (int i = 0; i < g_nmnt; i++) {
     char src[160];
+    if (disk_etc && (!strcmp(g_mnt[i], "/etc") || !strcmp(g_mnt[i], "/var")))
+      continue;
     snprintf(src, sizeof(src), "/oldroot%s", g_mnt[i]);
     mkdir(g_mnt[i], 0755);
     mount(src, g_mnt[i], NULL, MS_BIND, NULL);
+  }
+  if (disk_etc) {
+    mkdir("/etc", 0755);
+    copy_missing("/oldroot/etc", "/etc");
+    // Live: las cuentas guardadas en /data/etc (USB con persistencia) mandan sobre las de la imagen.
+    if (live) {
+      static const char *const acct[] = {"passwd", "group", "shadow"};
+      for (int i = 0; i < 3; i++) {
+        char s[64], d[64];
+        snprintf(s, sizeof(s), "/data/etc/%s", acct[i]);
+        snprintf(d, sizeof(d), "/etc/%s", acct[i]);
+        copy_file(s, d, 1);
+      }
+    }
+    // Esqueleto FHS de /var (lo que antes creaba el kernel en el tmpfs).
+    static const char *const vd[] = {"/var", "/var/tmp", "/var/log", "/var/lib", "/var/cache",
+                                     "/var/spool", "/var/mail", "/var/opt", "/var/backups", NULL};
+    for (int i = 0; vd[i]; i++)
+      mkdir(vd[i], !strcmp(vd[i], "/var/tmp") ? 01777 : 0755);
+    chmod("/var/tmp", 01777);
+    struct stat vs;
+    if (lstat("/var/run", &vs) != 0)
+      symlink("../run", "/var/run");
+    // Scripts de paquetes que miran /var/lib/dpkg a mano: apunta al estado real de AuroraOS.
+    if (lstat("/var/lib/dpkg", &vs) != 0)
+      symlink("../../usr/lib/aurora-apt/dpkg", "/var/lib/dpkg");
+    say("[aurora-boot] /etc y /var en la raiz (disco)%s", "");
   }
   say("[aurora-boot] raiz %s montada; ejecutando /usr/bin/init", dev);
   char *argv[] = {"init", NULL};
