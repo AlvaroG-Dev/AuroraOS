@@ -1,0 +1,5 @@
+#!/bin/sh
+# pidof sobre pgrep -x.
+rc=1
+for a; do case "$a" in -*) ;; *) p=$(pgrep -x "$a" 2>/dev/null | tr '\n' ' '); [ -n "$p" ] && { echo "${p% }"; rc=0; } ;; esac; done
+exit $rc

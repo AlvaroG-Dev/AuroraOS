@@ -408,3 +408,393 @@ Maintainer: AuroraOS <noreply@aurora.invalid>
 Architecture: amd64
 Version: 255.4-1ubuntu8.19
 Description: no aplica en AuroraOS (sin systemd); marcado como instalado
+
+Package: gcc-13-base
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 13.3.0-6ubuntu2~24.04.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libpam-runtime
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.5.3-5ubuntu5.7
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libaudit1
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1:3.1.2-2.1ubuntu0.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libcap-ng0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 0.8.4-2build2
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: lsb-base
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 11.6
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: sysvinit-utils
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 3.08-6ubuntu3
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: .index
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: apt
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2.8.4ubuntu0.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: base-passwd
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 3.6.3build1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: dpkg
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.22.6ubuntu6.6
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: gpgv
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2.4.4-2ubuntu17.6
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libapt-pkg6.0t64
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2.8.4ubuntu0.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libassuan0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2.5.6-1build1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libbz2-1.0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.0.8-5.1ubuntu0.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libcap2
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1:2.66-5ubuntu2.4
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libdebconfclient0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 0.271ubuntu3
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libffi8
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 3.4.6-1build1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libgcrypt20
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.10.3-2ubuntu0.2
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libgmp10
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2:6.3.0+dfsg-2ubuntu6.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libgnutls30t64
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 3.8.3-1.1ubuntu3.6
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libgpg-error0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.47-3build2.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libhogweed6t64
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 3.9.1-2.2build1.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libidn2-0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2.3.7-2build1.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: liblz4-1
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.9.4-1build1.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: liblzma5
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 5.6.1+really5.4.5-1ubuntu0.4
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libmd0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.1.0-2build1.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libnettle8t64
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 3.9.1-2.2build1.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libnpth0t64
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.6-3.1build1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libp11-kit0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 0.25.3-4ubuntu2.2
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libpcre2-8-0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 10.42-4ubuntu2.2
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libseccomp2
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2.5.5-1ubuntu3.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libselinux1
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 3.5-2ubuntu2.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libsystemd0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 255.4-1ubuntu8.19
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libtasn1-6
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 4.19.0-3ubuntu0.24.04.2
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libudev1
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 255.4-1ubuntu8.19
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libunistring5
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.1-2build1.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libxxhash0
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 0.8.2-2build1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: libzstd1
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.5.5+dfsg2-2build1.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
+Package: ubuntu-keyring
+Status: hold ok installed
+Priority: required
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 2023.11.28.1
+Description: parte de la base de AuroraOS (no gestionado por dpkg)

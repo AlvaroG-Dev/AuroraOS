@@ -1,0 +1,21 @@
+#!/bin/sh
+# run-parts minimo: ejecuta los ejecutables de un directorio en orden (--test lista, --exit-on-error, --arg=X, --regex=R, --lsbsysinit).
+test=0; stop=0; args=; dir=; rx=
+for a; do
+  case "$a" in
+    --test) test=1 ;; --exit-on-error) stop=1 ;; --arg=*) args="$args ${a#--arg=}" ;;
+    --regex=*) rx=${a#--regex=} ;; --lsbsysinit|--new-session|--report|-v|--verbose|--list|--umask=*|--reverse) ;;
+    -*) ;; *) dir=$a ;;
+  esac
+done
+[ -d "$dir" ] || { echo "run-parts: $dir no es un directorio" >&2; exit 1; }
+rc=0
+for f in "$dir"/*; do
+  [ -f "$f" ] && [ -x "$f" ] || continue
+  b=${f##*/}
+  if [ -n "$rx" ]; then echo "$b" | grep -Eq "$rx" || continue
+  else case "$b" in *[!a-zA-Z0-9_-]*) continue ;; esac; fi
+  if [ "$test" = 1 ]; then echo "$f"; continue; fi
+  "$f" $args || { rc=1; [ "$stop" = 1 ] && exit 1; }
+done
+exit $rc

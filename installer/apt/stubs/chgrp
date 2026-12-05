@@ -1,0 +1,13 @@
+#!/bin/sh
+# chgrp sobre chown (:grupo).
+opts=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -R|-h|-f|-c|-v|--recursive|--no-dereference) opts="$opts $1"; shift ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+grp=$1; shift
+[ -n "$grp" ] && [ $# -gt 0 ] || { echo "uso: chgrp [-R] grupo fichero..." >&2; exit 1; }
+exec chown $opts ":$grp" "$@"

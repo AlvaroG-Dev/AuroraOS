@@ -1,0 +1,18 @@
+#!/bin/sh
+# sha512sum sobre openssl dgst (formato "hash  fichero"; -c verifica).
+alg=sha512
+if [ "$1" = -c ] || [ "$1" = --check ]; then
+  shift; rc=0
+  cat "$@" | while IFS= read -r l; do
+    h=${l%% *}; f=${l#*  }
+    r=$(openssl dgst -$alg "$f" 2>/dev/null | sed 's/^.*= //')
+    if [ "$r" = "$h" ]; then echo "$f: OK"; else echo "$f: FAILED"; rc=1; fi
+  done
+  exit $rc
+fi
+if [ $# -eq 0 ]; then set -- /dev/stdin; fi
+for f; do
+  r=$(openssl dgst -$alg "$f" 2>/dev/null | sed 's/^.*= //') || exit 1
+  [ -n "$r" ] || { echo "sha512sum: $f: no se puede leer" >&2; exit 1; }
+  echo "$r  $f"
+done

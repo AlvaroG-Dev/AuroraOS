@@ -560,6 +560,10 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 755 installer/apt/stubs/deb-systemd-helper sysroot/usr/bin/deb-systemd-helper; \
 		for n in deb-systemd-invoke invoke-rc.d update-rc.d; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
 		for n in logger chage; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
+		for n in update-shells initctl ucfr udevadm update-initramfs dpkg-reconfigure debconf-set-selections locale-gen update-locale service systemd-machine-id-setup start-stop-daemon depmod setcap; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
+		for n in systemctl systemd-tmpfiles systemd-sysusers which run-parts ucf chgrp ischroot; do install -m 755 installer/apt/stubs/$$n sysroot/usr/bin/$$n; done; \
+		for n in lsb_release pidof runlevel arch sha512sum sha384sum sha224sum; do install -m 755 installer/apt/stubs/$$n sysroot/usr/bin/$$n; done; \
+		mkdir -p sysroot/usr/sbin; install -m 755 installer/apt/stubs/nologin sysroot/usr/sbin/nologin; \
 		mkdir -p sysroot/usr/sbin sysroot/sbin; \
 		for n in groupadd useradd usermod userdel groupdel; do install -m 755 installer/apt/stubs/$$n sysroot/usr/sbin/$$n; done; \
 		install -m 644 installer/apt/stubs/aurora-useradd-lib.sh $$A/aurora-useradd-lib.sh; \

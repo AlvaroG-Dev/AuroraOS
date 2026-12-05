@@ -4,6 +4,8 @@
 # En la ISO en vivo /usr es de solo lectura: el estado va a /var/lib/aurora-apt-state
 # (tmpfs /var, 1/4 de la RAM; /run es de solo 4 MB y no cabe) y solo funcionan update/search/show (no se puede instalar en una raiz ro).
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Sin terminal: nada de preguntas (debconf, listchanges, conffiles).
+export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true APT_LISTCHANGES_FRONTEND=none
 B=/usr/lib/aurora-apt
 S=$B
 if ! mkdir -p $B/.rw 2>/dev/null; then
@@ -63,7 +65,7 @@ soften() {
   done
 }
 if [ "$n" = dpkg ]; then
-  set -- "--admindir=$S/dpkg" "--path-exclude=/usr/sbin/pam-auth-update" "$@"
+  set -- "--admindir=$S/dpkg" "--path-exclude=/usr/sbin/pam-auth-update" "--force-confdef" "--force-confold" "$@"
   # dpkg -i hace desempaquetar+configurar en un solo proceso: se parte en dos para poder
   # envolver los scripts entre medias (apt ya lo hace asi por su cuenta).
   inst=0; c=$#

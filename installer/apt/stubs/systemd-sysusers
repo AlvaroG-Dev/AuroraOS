@@ -1,0 +1,32 @@
+#!/bin/sh
+# Mini systemd-sysusers sobre groupadd/useradd (tipos g, u, m). Sin argumentos: /usr/lib/sysusers.d/*.conf.
+files=
+for a; do case "$a" in -*) ;; *) files="$files $a" ;; esac; done
+[ -n "$files" ] || files=$(ls /usr/lib/sysusers.d/*.conf /etc/sysusers.d/*.conf 2>/dev/null)
+set -f
+for f in $files; do
+  [ -f "$f" ] || continue
+  while IFS= read -r l; do
+    case "$l" in ''|'#'*) continue ;; esac
+    eval "set -- $l" 2>/dev/null || continue
+    t=$1; name=$2; id=$3; gecos=$4; home=$5; shell=$6
+    case "$t" in
+      g) if ! getent group "$name" >/dev/null 2>&1; then
+           case "$id" in -|'') groupadd -r "$name" ;; *) groupadd -r -g "${id%%:*}" "$name" ;; esac
+         fi ;;
+      u|u+)
+        getent passwd "$name" >/dev/null 2>&1 && continue
+        uid=; gid=
+        case "$id" in -|'') ;; */*) ;; *:*) uid=${id%%:*}; gid=${id#*:} ;; *) uid=$id ;; esac
+        getent group "$name" >/dev/null 2>&1 || { if [ -n "$uid" ]; then groupadd -r -g "$uid" "$name"; else groupadd -r "$name"; fi; }
+        [ -z "$gid" ] && gid=$name
+        [ "$home" = - ] && home=; [ "$shell" = - ] && shell=
+        [ "$gecos" = - ] && gecos=
+        set -- -r -g "$gid" -d "${home:-/}" -s "${shell:-/usr/sbin/nologin}" -c "$gecos"
+        [ -n "$uid" ] && set -- "$@" -u "$uid"
+        useradd "$@" "$name" ;;
+      m) getent passwd "$name" >/dev/null 2>&1 && getent group "$id" >/dev/null 2>&1 && usermod -a -G "$id" "$name" ;;
+    esac
+  done < "$f"
+done
+exit 0
