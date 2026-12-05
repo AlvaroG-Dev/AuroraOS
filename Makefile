@@ -552,6 +552,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 644 installer/apt/apt.conf $$A/apt.conf; \
 		install -m 644 installer/apt/sources.list $$A/etc/sources.list; \
 		mkdir -p $$A/etc/trusted.gpg.d $$A/etc/sources.list.d $$A/etc/apt.conf.d $$A/etc/preferences.d; touch $$A/etc/apt.conf.d/.keep $$A/etc/sources.list.d/.keep $$A/etc/preferences.d/.keep; cp -f build/apt/root/etc/apt/trusted.gpg.d/*.gpg $$A/etc/trusted.gpg.d/ 2>/dev/null || true; \
+		if grep -q '^Package: [^a-z0-9]' installer/apt/status; then echo 'installer/apt/status: nombre de paquete invalido (dpkg no lo abriria)'; exit 1; fi; \
 		install -m 644 installer/apt/status $$A/dpkg/status; : > $$A/dpkg/available; mkdir -p $$A/dpkg/info $$A/dpkg/updates $$A/dpkg/alternatives; \
 		for p in $$(sed -n 's/^Package: //p' installer/apt/status); do : > $$A/dpkg/info/$$p.list; done; \
 		sed -n 's/^Package: //p' installer/apt/status > $$A/fake-packages; \

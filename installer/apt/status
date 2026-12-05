@@ -378,7 +378,6 @@ Architecture: amd64
 Version: 6.4+20240113-1ubuntu2
 Description: parte de la base de AuroraOS
 
-
 Package: systemd
 Status: hold ok installed
 Priority: optional
@@ -467,16 +466,6 @@ Installed-Size: 1
 Maintainer: AuroraOS <noreply@aurora.invalid>
 Architecture: amd64
 Version: 3.08-6ubuntu3
-Description: parte de la base de AuroraOS (no gestionado por dpkg)
-
-Package: .index
-Status: hold ok installed
-Priority: required
-Section: admin
-Installed-Size: 1
-Maintainer: AuroraOS <noreply@aurora.invalid>
-Architecture: amd64
-Version: 1
 Description: parte de la base de AuroraOS (no gestionado por dpkg)
 
 Package: apt
@@ -798,3 +787,4 @@ Maintainer: AuroraOS <noreply@aurora.invalid>
 Architecture: amd64
 Version: 2023.11.28.1
 Description: parte de la base de AuroraOS (no gestionado por dpkg)
+
