@@ -61,9 +61,10 @@ soften() {
   for f in $(grep -L AURORA-SOFT $S/dpkg/info/*.postinst $S/dpkg/info/*.prerm $S/dpkg/info/*.postrm 2>/dev/null); do
     b=${f##*/}; stem=${b%.*}; pkg=${stem%%:*}
     grep -qx "$pkg" $B/fake-packages 2>/dev/null && continue
-    mv -f "$f" "$f.aurora" || continue
-    printf '#!/bin/sh\n# AURORA-SOFT\n"$0.aurora" "$@"; rc=$?\n[ $rc -eq 0 ] || echo "AuroraOS: $0 devolvio $rc; se continua" >&2\nexit 0\n' > "$f"
-    chmod 755 "$f"
+    # Se escribe el envoltorio aparte y se cambia al final: si algo falla a mitad, el script
+    # original sigue en su sitio (dpkg no se queda sin postinst).
+    printf '#!/bin/sh\n# AURORA-SOFT\n"$0.aurora" "$@"; rc=$?\n[ $rc -eq 0 ] || echo "AuroraOS: $0 devolvio $rc; se continua" >&2\nexit 0\n' > "$f.soft" || { mv -f "$f.soft" "$f.soft.bad" 2>/dev/null; continue; }
+    chmod 755 "$f.soft" && cp -p "$f" "$f.aurora" && mv -f "$f.soft" "$f"
   done
 }
 if [ "$n" = dpkg ]; then

@@ -23,6 +23,7 @@ del Makefile) y qué se rompe al instalar paquetes reales. Método:
 | 7 | Sin terminal, dpkg/debconf podían preguntar | Bloqueos | `DEBIAN_FRONTEND=noninteractive`, `--force-confdef --force-confold` |
 | 8 | `.deb` descargados se quedaban en la raíz en RAM | Doble uso de espacio | `APT::Keep-Downloaded-Packages "false"` |
 | 9 | `root.img` con pocos inodos | `No space left` con GB libres | +1 inodo por 16 KiB de holgura (e24275d1) |
+| 10 | La ISO trae GTK, Mesa, X11, GLib... sin registrar: apt los descargaba y pisaba (200 paquetes para VS Code, libllvm incluida) | `scripts/gen-apt-status.py` registra en hold, al construir, los paquetes Ubuntu cuyas librerias `lib*.so.N` estan todas en el sysroot (indice Contents de Ubuntu, cacheado en `build/apt/contents`) |
 
 ## Riesgos conocidos (no corregidos)
 
