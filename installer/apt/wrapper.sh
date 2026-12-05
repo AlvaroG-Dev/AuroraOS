@@ -37,12 +37,14 @@ fi
 # Paquetes base que AuroraOS no implementa (systemd, udev...): constan como instalados y
 # retenidos (hold: apt no los actualiza ni los desempaqueta). Para no depender de una version
 # fija, antes de apt/apt-get se iguala su version a la candidata del repositorio, asi las
-# dependencias exactas (= version) entre paquetes de systemd siguen cumpliendose.
+# dependencias exactas (= version) entre paquetes de systemd siguen cumpliendose. Los *t64
+# (libgnutls30t64...) tambien "proveen" su nombre antiguo (libgnutls30 (= version)): los .deb
+# de terceros (code -> libcurl4 -> librtmp1) dependen del nombre sin t64.
 case "$n" in apt|apt-get)
   if [ -s $B/fake-packages ] && [ -f $S/dpkg/status ]; then
     $B/bin/apt-cache policy $(cat $B/fake-packages) 2>/dev/null | awk '/^[^ ].*:$/ {p=$0; sub(/:$/,"",p)} /^  Candidate: / && $2!="(none)" {print p, $2}' > $S/fake-cand
     if [ -s $S/fake-cand ]; then
-      awk 'NR==FNR {c[$1]=$2; next} /^Package: / {p=substr($0,10)} /^Version: / && (p in c) {print "Version: " c[p]; next} {print}' $S/fake-cand $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && [ -s $S/dpkg/status.new ] && mv -f $S/dpkg/status.new $S/dpkg/status
+      awk 'NR==FNR {c[$1]=$2; next} /^Package: / {p=substr($0,10)} /^Provides: / && (p in c) {next} /^Version: / && (p in c) {print "Version: " c[p]; if (p ~ /t64$/) print "Provides: " substr(p, 1, length(p) - 3) " (= " c[p] ")"; next} {print}' $S/fake-cand $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && [ -s $S/dpkg/status.new ] && mv -f $S/dpkg/status.new $S/dpkg/status
     fi
   fi ;;
 esac
