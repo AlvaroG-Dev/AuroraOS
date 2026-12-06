@@ -2749,6 +2749,7 @@ static int64_t k_arch_prctl(uint64_t code, uint64_t addr, uint64_t a3,
 // asignación de campos) funciona en CPUs sin SMAP, pero en CPUs con
 // SMAP (Haswell+, o QEMU con -cpu host) dispara un #PF en modo kernel
 // porque el kernel no puede tocar páginas de userland sin stac().
+extern char g_strace_comm[32];
 static int64_t k_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
                             uint64_t a4, uint64_t a5) {
   (void)a4;
@@ -2820,6 +2821,26 @@ static int64_t k_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
 
     pos += reclen;
     index++;
+  }
+
+  if (g_strace_comm[0] && pos > 0 && (f->node->name[0] == '/' || strlen(f->node->name) <= 3)) {
+    // Diagnostico: nombres que vera el usuario (Chromium sandbox).
+    char nm[96];
+    size_t o = 0;
+    for (size_t q = 0; q + 19 < pos && o + 8 < sizeof(nm) && q < 160;) {
+      uint8_t tmp[32];
+      uint16_t rl;
+      if (copy_from_user(tmp, (uint8_t *)dirp + q, 24) < 0) break;
+      rl = *(uint16_t *)(tmp + 16);
+      if (rl < 24) break;
+      for (int z = 19; z < 24 && tmp[z] && o + 2 < sizeof(nm); z++)
+        nm[o++] = (char)tmp[z];
+      nm[o++] = ',';
+      q += rl;
+    }
+    nm[o] = 0;
+    LOG_INFO("[GETDENTS-FD] %s names=%s type0 pos=%lu", f->node->name, nm,
+             (unsigned long)pos);
   }
 
   uint64_t dt = sched_get_ticks() - t0;

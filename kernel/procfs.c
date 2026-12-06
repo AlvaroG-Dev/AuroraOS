@@ -2473,8 +2473,15 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   if (!(dir->flags & VFS_DIRECTORY))
     return -ENOTDIR;
 
+  // Tras pivot_root /proc es un bind en /oldroot/proc (o similar): el nombre
+  // del nodo trae ese prefijo y sin quitarlo /proc/self/fd listaba la raiz.
+  const char *dname = dir->name;
+  if (strncmp(dname, "/oldroot/proc", 13) == 0 &&
+      (dname[13] == '\0' || dname[13] == '/'))
+    dname += 8;
+
   // [FIX] /proc/bus y /proc/bus/pci — antes del dispatcher de <pid>.
-  if (strcmp(dir->name, "/proc/bus") == 0) {
+  if (strcmp(dname, "/proc/bus") == 0) {
     if (index >= 1) {
       out->name[0] = '\0';
       out->type = 0;
@@ -2489,12 +2496,12 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/bus/pci") == 0)
+  if (strcmp(dname, "/proc/bus/pci") == 0)
     return procfs_readdir_bus_pci(index, out);
 
   // [FIX] /proc/bus/pci/<bus>/
-  if (strncmp(dir->name, "/proc/bus/pci/", 14) == 0) {
-    const char *rest = dir->name + 14;
+  if (strncmp(dname, "/proc/bus/pci/", 14) == 0) {
+    const char *rest = dname + 14;
     if (strlen(rest) == 2) {
       uint8_t bus;
       if (parse_hex_byte(rest, &bus) == 0)
@@ -2507,7 +2514,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
 
   // /proc/net
-  if (strcmp(dir->name, "/proc/net") == 0) {
+  if (strcmp(dname, "/proc/net") == 0) {
     static const char *l[] = {"dev", "route", "tcp", "udp", "tcpstats"};
     if (index >= 5) {
       out->name[0] = '\0';
@@ -2525,7 +2532,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
 
   // /proc/sys
-  if (strcmp(dir->name, "/proc/sys") == 0) {
+  if (strcmp(dname, "/proc/sys") == 0) {
     static const char *l[] = {"kernel", "vm"};
     if (index >= 2) {
       out->name[0] = '\0';
@@ -2541,7 +2548,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/sys/kernel") == 0) {
+  if (strcmp(dname, "/proc/sys/kernel") == 0) {
     static const char *l[] = {"hostname",    "printk",    "pid_max",
                               "threads-max", "osrelease", "random"};
     const size_t N = sizeof(l) / sizeof(l[0]);
@@ -2559,7 +2566,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/sys/kernel/random") == 0) {
+  if (strcmp(dname, "/proc/sys/kernel/random") == 0) {
     static const char *l[] = {"uuid", "boot_id"};
     if (index >= 2) {
       out->name[0] = '\0';
@@ -2575,7 +2582,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/sys/vm") == 0) {
+  if (strcmp(dname, "/proc/sys/vm") == 0) {
     static const char *l[] = {"overcommit_memory", "max_map_count",
                               "swap_low_pct", "swap_high_pct"};
     const size_t N = sizeof(l) / sizeof(l[0]);
@@ -2595,8 +2602,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
 
   // [FIX] /proc/<pid>/fd/ y /proc/<pid>/.
-  if (strncmp(dir->name, "/proc/", 6) == 0) {
-    const char *p = dir->name + 6;
+  if (strncmp(dname, "/proc/", 6) == 0) {
+    const char *p = dname + 6;
     const char *slash = p;
     while (*slash && *slash != '/')
       slash++;
