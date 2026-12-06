@@ -3064,8 +3064,19 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       if (*q != '\0' || fd_num < 0 || fd_num >= MAX_PROCESS_FDS)
         return NULL;
       process_t *proc = process_find_by_pid(pid);
-      if (!proc || !proc->fds[fd_num] || !proc->fds[fd_num]->node)
+      if (!proc || !proc->fds[fd_num])
         return NULL;
+      if (!proc->fds[fd_num]->node) {
+        // Socket, epoll u otro fd sin nodo VFS: objeto anonimo stat-eable.
+        vfs_node_t *an = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+        if (!an)
+          return NULL;
+        an->flags = VFS_FILE;
+        an->mode = S_IFREG | 0600;
+        an->nlink = 1;
+        memcpy(an->name, "anon_inode", 11);
+        return an;
+      }
 
       const char *target = proc->fds[fd_num]->node->name;
       if (!target || !target[0])
