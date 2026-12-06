@@ -2,8 +2,9 @@
 # Diagnostico de VS Code/Electron en AuroraOS: lo lanza, espera y deja todo en
 # /data/diag.txt (salida de code + lineas utiles de /data/aurora.log).
 OUT=/data/diag.txt
+# Uso: CODE_EXTRA="--js-flags=--jitless" aurora-diag-code [segundos]
 pkill -9 code 2>/dev/null
-code --no-sandbox --disable-gpu --user-data-dir /data/vsc >/data/code.out 2>&1 &
+code --no-sandbox --disable-gpu --user-data-dir /data/vsc $CODE_EXTRA >/data/code.out 2>&1 &
 sleep "${1:-60}"
 sync; sleep 5
 {
