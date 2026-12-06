@@ -3085,7 +3085,7 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       // Pipes, sockets, eventfd...: el nombre no es un path. En Linux el
       // enlace magico apunta al objeto y stat() funciona; aqui devolvemos un
       // nodo con el modo del original (Chromium hace fstatat a cada fd).
-      if (target[0] != '/') {
+      if (target[0] != '/' || !vfs_lookup(target)) {
         vfs_node_t *src = proc->fds[fd_num]->node;
         vfs_node_t *an = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
         if (!an)
