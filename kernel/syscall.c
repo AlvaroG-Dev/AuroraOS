@@ -6905,8 +6905,27 @@ static int64_t k_connect(uint64_t fd, uint64_t addr, uint64_t addrlen,
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  if (unix_fd_is_socket(proc, (int)fd))
-    return unix_sys_connect(proc, (int)fd, addr, addrlen);
+  if (unix_fd_is_socket(proc, (int)fd)) {
+    int64_t r = unix_sys_connect(proc, (int)fd, addr, addrlen);
+    if (r < 0 && r != -EINPROGRESS && addrlen > 2 && addrlen <= 110) {
+      // Diagnostico: a que socket Unix no se pudo conectar (D-Bus, X11...).
+      char sa[112];
+      memset(sa, 0, sizeof(sa));
+      if (copy_from_user(sa, (const void *)addr, addrlen) == 0) {
+        const char *pth = sa + 2;
+        char shown[110];
+        size_t k = 0;
+        if (!*pth)
+          shown[k++] = '@', pth++;
+        for (; k < sizeof(shown) - 1 && *pth; k++, pth++)
+          shown[k] = *pth;
+        shown[k] = 0;
+        LOG_INFO("[CONNECT-ERR] pid=%u path=%s ret=%ld", proc->pid, shown,
+                 (long)r);
+      }
+    }
+    return r;
+  }
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;

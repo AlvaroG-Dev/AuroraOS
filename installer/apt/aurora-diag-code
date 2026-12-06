@@ -15,7 +15,7 @@ sync; sleep 5
   ls -la /run/user/0 /tmp/.X11-unix 2>&1 | head -20
   echo "--- code.out ---"; tail -c 6000 /data/code.out
   echo "--- aurora.log ---"
-  grep -E 'SYSCALL-ERR|ISR|\[SIG\]|PF\]|SYSCALL-GAP|name=.code.' /data/aurora.log | grep -v 'PF-SLOW' | tail -60
+  grep -E 'CONNECT-ERR|SYSCALL-ERR|ISR|\[SIG\]|PF\]|SYSCALL-GAP|name=.code.' /data/aurora.log | grep -v 'PF-SLOW' | tail -60
 } > "$OUT" 2>&1
 pkill -9 code 2>/dev/null
 echo "Listo: $OUT ($(wc -l < $OUT) lineas)"
