@@ -3155,6 +3155,27 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
         return NULL;
       if (rest[4] && strchr(rest + 5, '/'))
         return NULL;
+      if (rest[4]) {
+        // task/<tid>: solo si el hilo existe y sigue vivo. Chromium (sandbox
+        // ThreadHelpers::StopThread) espera a que /proc/self/task/<tid>
+        // desaparezca tras parar un hilo y aborta con un FATAL si no.
+        uint32_t tid = 0;
+        const char *q = rest + 5;
+        if (!*q)
+          return NULL;
+        for (; *q >= '0' && *q <= '9'; q++)
+          tid = tid * 10 + (uint32_t)(*q - '0');
+        if (*q)
+          return NULL;
+        if (tid != (uint32_t)pid) {
+          task_t *tt = sched_find_tid_get(tid);
+          int ok = tt && tt->proc == proc;
+          if (tt)
+            task_put(tt);
+          if (!ok)
+            return NULL;
+        }
+      }
       vfs_node_t *tn = make_dir_node(rest[4] ? rest + 5 : "task");
       if (tn) {
         int nt = proc->team_size > 0 ? proc->team_size : 1;

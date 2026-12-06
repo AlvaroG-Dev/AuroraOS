@@ -9565,12 +9565,25 @@ uint64_t syscall_handler_c(registers_t *regs) {
   if (cur)
     cur->syscall_regs = regs;
 
-  char tr_path[96];
+  char tr_path[160];
   int tracing = 0;
   if (g_strace_comm[0] && process_current() &&
       strcmp(process_current()->name, g_strace_comm) == 0) {
     tracing = 1;
     strace_path(num, arg1, arg2, tr_path, sizeof(tr_path));
+    if (num == 1 && (arg1 == 1 || arg1 == 2) && arg2 && arg2 < USER_LIMIT) {
+      // write a stdout/stderr: texto (para ver los mensajes de error antes
+      // de que el proceso aborte).
+      size_t wn = arg3 < sizeof(tr_path) - 1 ? (size_t)arg3 : sizeof(tr_path) - 1;
+      if (copy_from_user(tr_path, (const void *)arg2, wn) == 0) {
+        for (size_t i = 0; i < wn; i++)
+          if (tr_path[i] < 32 || tr_path[i] > 126)
+            tr_path[i] = ' ';
+        tr_path[wn] = 0;
+      } else {
+        tr_path[0] = 0;
+      }
+    }
   }
 
   int pc_entry = cur ? cur->preempt_count : 0;
