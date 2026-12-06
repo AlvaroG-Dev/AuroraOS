@@ -88,3 +88,7 @@ uint64_t klog_line_count(void);
 // Lineas que ya salieron del ring: secuencia absoluta de la primera que queda.
 uint64_t klog_lines_gone(void);
 size_t klog_snapshot(char *out, size_t max_len);
+
+// Pausa/reanuda la escritura del log en vivo (/data/aurora.log) alrededor de un umount
+void klog_file_quiesce(const char *mnt);
+void klog_file_resume(void);

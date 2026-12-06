@@ -973,6 +973,30 @@ static void mount_boot_media(void) {
 // ---------------------------------------------------------------------------
 static char g_klog_file_path[128];
 
+// El desmontaje de /data (aurora-boot lo repara tras un apagado brusco) liberaba el
+// superbloque mientras este hilo tenia un inodo de aurora.log en la mano: el siguiente
+// write caia en memoria liberada (pánico #GP en los tests de arranque). El desmontaje
+// pide aqui pausa y espera a que acabe la escritura en curso.
+static mutex_t g_klog_io;
+static int g_klog_io_init, g_klog_paused;
+static void klog_io_init(void) {
+  if (!g_klog_io_init) {
+    mutex_init(&g_klog_io);
+    g_klog_io_init = 1;
+  }
+}
+void klog_file_quiesce(const char *mnt) {
+  klog_io_init();
+  size_t l = strlen(mnt);
+  if (!g_klog_file_path[0] || strncmp(g_klog_file_path, mnt, l) != 0 ||
+      (g_klog_file_path[l] != '/' && g_klog_file_path[l] != '\0'))
+    return;
+  mutex_lock(&g_klog_io);
+  g_klog_paused = 1;
+  mutex_unlock(&g_klog_io);
+}
+void klog_file_resume(void) { g_klog_paused = 0; }
+
 static void klog_file_sleep(uint64_t ms) {
   static completion_t never;
   static int init;
@@ -1057,7 +1081,9 @@ static int klog_file_task(void *arg) {
   for (;;) {
     size_t n;
     int wrote = 0;
-    while ((n = plog_cur_read(&pos, chunk, sizeof(chunk))) > 0) {
+    klog_io_init();
+    mutex_lock(&g_klog_io);
+    while (!g_klog_paused && (n = plog_cur_read(&pos, chunk, sizeof(chunk))) > 0) {
       vfs_node_t *node = vfs_lookup(g_klog_file_path);
       if (!node)
         break;
@@ -1069,6 +1095,7 @@ static int klog_file_task(void *arg) {
         node->ops->fsync(node);
       vfs_node_free(node);
     }
+    mutex_unlock(&g_klog_io);
     (void)wrote;
     klog_file_sleep(100);
   }

@@ -638,13 +638,17 @@ int vfs_umount_fs(const char *path) {
   if (ba.busy)
     return -EBUSY;
 
+  klog_file_quiesce(norm); // el hilo del log en vivo suelta su inodo antes de liberar el FS
   if (!is_bind && ops && ops->sync)
     ops->sync(priv);
   rc = vfs_umount(norm); // -EBUSY si hay mounts anidados
-  if (rc != 0)
+  if (rc != 0) {
+    klog_file_resume();
     return rc;
+  }
   if (!is_bind && ops && ops->umount)
     ops->umount(priv);
+  klog_file_resume();
   return 0;
 }
 
