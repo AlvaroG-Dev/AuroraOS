@@ -322,6 +322,27 @@ void user_diag_stack(registers_t *regs) {
            (unsigned long)regs->rsi, (unsigned long)regs->rdx,
            (unsigned long)regs->rax, (unsigned long)regs->rbx,
            (unsigned long)regs->rbp);
+  LOG_INFO("[ISR-DIAG] rcx=%lx r8=%lx r9=%lx r10=%lx r11=%lx r12=%lx r13=%lx r14=%lx r15=%lx",
+           (unsigned long)regs->rcx, (unsigned long)regs->r8,
+           (unsigned long)regs->r9, (unsigned long)regs->r10,
+           (unsigned long)regs->r11, (unsigned long)regs->r12,
+           (unsigned long)regs->r13, (unsigned long)regs->r14,
+           (unsigned long)regs->r15);
+  {
+    // Bytes de codigo realmente en memoria alrededor de rip (16 antes, 16
+    // desde rip): permite comparar con el fichero y detectar paginas de
+    // texto corruptas o saltos a mitad de instruccion.
+    uint8_t cb[32];
+    if (copy_from_user(cb, (const void *)(regs->rip - 16), 32) == 0)
+      LOG_INFO("[ISR-DIAG] code[rip-16]=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
+               " rip: %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+               cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7], cb[8],
+               cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15], cb[16],
+               cb[17], cb[18], cb[19], cb[20], cb[21], cb[22], cb[23], cb[24],
+               cb[25], cb[26], cb[27], cb[28], cb[29], cb[30], cb[31]);
+    else
+      LOG_INFO("[ISR-DIAG] code en rip no legible");
+  }
   int shown = 0;
   for (size_t i = 0; n >= 64 && i < n / 8 && shown < 24; i++) {
     if (st[i] >= 0x0000555555554000ULL && st[i] < 0x0000555580000000ULL) {
