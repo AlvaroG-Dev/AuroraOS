@@ -3079,6 +3079,9 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       }
 
       const char *target = proc->fds[fd_num]->node->name;
+      if (proc->fds[fd_num]->node->flags & VFS_DIRECTORY)
+        LOG_INFO("[FD-DIR] pid=%u fd=%d target=%s", (unsigned)pid, fd_num,
+                 target ? target : "?");
       if (!target || !target[0])
         target = "/";
 
@@ -3188,6 +3191,30 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     // <pid>/task y <pid>/task/<tid>: directorios. Chromium (sandbox/linux
     // ThreadHelpers::IsSingleThreaded) hace fstatat("self/task") y exige
     // st_nlink == 3 (. + .. + un hilo); sin esto Electron aborta con un CHECK.
+    // task/<tid>/<fichero>: mismo contenido que <pid>/<fichero> (comm, stat,
+    // status...); Chromium lee /proc/<pid>/task/<tid>/status.
+    if (strncmp(rest, "task/", 5) == 0) {
+      const char *q = rest + 5;
+      uint32_t tid = 0;
+      while (*q >= '0' && *q <= '9') {
+        tid = tid * 10 + (uint32_t)(*q - '0');
+        q++;
+      }
+      if (q > rest + 5 && *q == '/' && q[1] && !strchr(q + 1, '/')) {
+        process_t *tp = process_find_by_pid(pid);
+        int ok = tp && tid == (uint32_t)pid;
+        if (tp && !ok) {
+          task_t *tt = sched_find_tid_get(tid);
+          ok = tt && tt->proc == tp;
+          if (tt)
+            task_put(tt);
+        }
+        if (!ok)
+          return NULL;
+        rest = q + 1;
+      }
+    }
+
     if (strcmp(rest, "task") == 0 || strncmp(rest, "task/", 5) == 0) {
       process_t *proc = process_find_by_pid(pid);
       if (!proc)
