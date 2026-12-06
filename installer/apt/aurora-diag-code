@@ -1,11 +1,12 @@
 #!/bin/sh
 # Diagnostico de VS Code/Electron en AuroraOS: lo lanza, espera y deja todo en
 # /data/diag.txt (salida de code + lineas utiles de /data/aurora.log).
-OUT=/data/diag.txt
+D=/data; [ -w /data ] || D=/tmp
+OUT=$D/diag.txt
 # Uso: CODE_EXTRA="--js-flags=--jitless" aurora-diag-code [segundos]
 pkill -9 code 2>/dev/null
 export ELECTRON_ENABLE_LOGGING=1 ELECTRON_ENABLE_STACK_DUMPING=1
-code --no-sandbox --disable-gpu --enable-logging=stderr --v=0 --user-data-dir /data/vsc $CODE_EXTRA >/data/code.out 2>&1 &
+code --no-sandbox --disable-gpu --enable-logging=stderr --v=0 --user-data-dir $D/vsc $CODE_EXTRA >$D/code.out 2>&1 &
 sleep "${1:-60}"
 sync; sleep 5
 {
@@ -13,7 +14,7 @@ sync; sleep 5
   echo "--- entorno grafico ---"
   echo "WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR DISPLAY=$DISPLAY"
   ls -la /run/user/0 /tmp/.X11-unix 2>&1 | head -20
-  echo "--- code.out ---"; tail -c 6000 /data/code.out
+  echo "--- code.out ---"; tail -c 6000 $D/code.out
   echo "--- aurora.log ---"
   grep -E 'CONNECT-ERR|SYSCALL-ERR|ISR|\[SIG\]|PF\]|SYSCALL-GAP|name=.code.' /data/aurora.log | grep -v 'PF-SLOW' | tail -60
 } > "$OUT" 2>&1

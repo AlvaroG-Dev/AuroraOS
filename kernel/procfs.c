@@ -587,7 +587,7 @@ static char *gen_meminfo(size_t *out_len) {
 }
 
 static char *gen_stat(size_t *out_len) {
-  const size_t CAP = 512;
+  const size_t CAP = 1024;
   char *buf = (char *)kmalloc(CAP);
   if (!buf)
     return NULL;
@@ -597,6 +597,19 @@ static char *gen_stat(size_t *out_len) {
 
   size_t o = 0;
   o = kappend(buf, o, CAP, "cpu  0 0 0 0 0 0 0 0 0 0\n");
+  // Una linea por CPU, como Linux: glibc/Chromium cuentan CPUs con ellas.
+  {
+    int ncpu = smp_online_cpus();
+    if (ncpu < 1)
+      ncpu = 1;
+    if (ncpu > 64)
+      ncpu = 64;
+    for (int i = 0; i < ncpu; i++) {
+      char l[48];
+      snprintf(l, sizeof(l), "cpu%d 0 0 0 0 0 0 0 0 0 0\n", i);
+      o = kappend(buf, o, CAP, l);
+    }
+  }
   o = kappend(buf, o, CAP, "btime 0\n");
   o = kappend(buf, o, CAP, "processes 0\n");
   o = kappend(buf, o, CAP, "procs_running 1\n");
