@@ -306,6 +306,28 @@ int blkcow_set_spill(const char *path) {
   return 0;
 }
 
+
+// Libera RAM expulsando trozos de la capa COW al disco de paso: lo llaman kswapd
+// (para mantener un margen libre) y el fallo de pagina cuando un proceso se queda
+// sin memoria. Sin esto la capa se quedaba con toda la RAM libre (solo cedia al
+// escribir) y los procesos (Electron/V8) morian por falta de memoria.
+// `min_free_pages`: se expulsa hasta que haya al menos esa RAM libre.
+// Devuelve las paginas liberadas.
+size_t blkcow_reclaim(uint64_t min_free_pages) {
+  cow_t *c = g_cow;
+  if (!c || !c->spill)
+    return 0;
+  size_t freed = 0;
+  mutex_lock(&c->lock);
+  while (c->spill && pmm_free_pages_count() < min_free_pages) {
+    if (cow_evict_one(c) != 0)
+      break;
+    freed += COW_CHUNK / 4096;
+  }
+  mutex_unlock(&c->lock);
+  return freed;
+}
+
 // Estado para /proc/sys/vm/cow_spill: 0 sin fichero, 1 activo.
 int blkcow_spill_state(uint64_t *ram_mib, uint64_t *disk_mib) {
   cow_t *c = g_cow;

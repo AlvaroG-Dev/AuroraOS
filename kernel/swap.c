@@ -4,6 +4,7 @@
 #include "block.h"
 #include "heap.h"
 #include "klog.h"
+#include "blkcow.h"
 #include "mutex.h"
 #include "paging.h"
 #include "pf.h"
@@ -733,6 +734,10 @@ void kswapd_main(void) {
       uint64_t fp = pmm_free_pages_count();
       if (g_swap_high_wm && fp < g_swap_high_wm)
         bc_reclaim((size_t)(g_swap_high_wm - fp) * 4096);
+      // La capa COW de la raiz tambien devuelve RAM (al disco de paso): se
+      // mantienen ~768 MiB libres para los procesos.
+      if (fp < 196608)
+        blkcow_reclaim(196608);
     }
 
     if (swap_device_count() == 0)

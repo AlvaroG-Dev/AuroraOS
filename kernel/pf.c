@@ -4,6 +4,7 @@
 #include "gdt.h"
 #include "heap.h"
 #include "klog.h"
+#include "blkcow.h"
 #include "mutex.h"
 #include "paging.h"
 #include "pmm.h"
@@ -749,6 +750,11 @@ static int handle_page_fault_inner(registers_t *regs) {
       mm_unlock(proc);
       vma = &vcopy;
       if (pmm_free_pages_count() < 64) {
+        // Antes de matar: devolver RAM de la capa COW de la raiz (disco de paso).
+        if (blkcow_reclaim(65536) > 0) {
+          pf_resolved++;
+          return 1;
+        }
         LOG_ERR("[PF] PID=%u addr=%p: OOM (sin páginas libres ni swap)",
                 proc->pid, (void *)cr2);
         kill_current_process(regs, "out of memory");

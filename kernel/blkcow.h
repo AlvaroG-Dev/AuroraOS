@@ -13,4 +13,5 @@ block_device_t *blkcow_create(block_device_t *src);
 int blkcow_set_spill(const char *path);
 // 1 activo, 0 sin fichero, -1 sin capa COW. Rellena MiB en RAM / en disco.
 int blkcow_spill_state(uint64_t *ram_mib, uint64_t *disk_mib);
+size_t blkcow_reclaim(uint64_t min_free_pages);
 #endif
