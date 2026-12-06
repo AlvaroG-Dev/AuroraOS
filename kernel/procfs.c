@@ -2875,6 +2875,10 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       return make_dir_node("vm");
     if (strcmp(rest, "kernel/random") == 0)
       return make_dir_node("random");
+    if (strcmp(rest, "fs") == 0)
+      return make_dir_node("fs");
+    if (strcmp(rest, "fs/inotify") == 0)
+      return make_dir_node("inotify");
 
     // Fichero concreto: buscar en sysctl
     const sysctl_entry_t *e = sysctl_lookup(rest);

@@ -334,7 +334,22 @@ static int sysctl_cow_spill_write(const char *buf, size_t len) {
 // ---------------------------------------------------------------------------
 // Tabla
 // ---------------------------------------------------------------------------
+static int sysctl_inotify_watches_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, 65536);
+}
+static int sysctl_inotify_instances_read(char *buf, size_t cap,
+                                         size_t *out_len) {
+  return emit_u64(buf, cap, out_len, 128);
+}
+static int sysctl_inotify_events_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, 16384);
+}
+
 static const sysctl_entry_t g_entries[] = {
+    {"fs/inotify/max_user_watches", 0444, sysctl_inotify_watches_read, NULL},
+    {"fs/inotify/max_user_instances", 0444, sysctl_inotify_instances_read,
+     NULL},
+    {"fs/inotify/max_queued_events", 0444, sysctl_inotify_events_read, NULL},
     {"kernel/hostname", 0644, sysctl_hostname_read, sysctl_hostname_write},
     {"kernel/printk", 0644, sysctl_printk_read, sysctl_printk_write},
     {"kernel/pid_max", 0644, sysctl_pid_max_read, sysctl_pid_max_write},
