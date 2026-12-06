@@ -10,6 +10,10 @@ if [ ! -S /run/user/0/wayland-0 ]; then
 fi
 ls -la /run/user/0 /tmp/.X11-unix 2>&1 | head
 [ -x /usr/bin/code ] || { aurora-pkg install /opt/vscode.deb > /tmp/pkg.log 2>&1; echo "VSC: install rc=$?"; tail -5 /tmp/pkg.log; }
+# Comprobacion de lectura del fichero (ext2/cache): 4 KiB por pagina muestreada.
+for pg in 14360 14361 14362 14363 14364 14365 14366 14367 14368 14369 14370 14371 14372 14373 14374 14375 14376 14377 14378 14379 14380 14381 14382 14383 20000 30000 50000; do
+  echo "VSC-CK $pg $(dd if=/usr/share/code/code bs=4096 skip=$pg count=1 2>/dev/null | cksum)"
+done
 echo "VSC: lanzando"
 export ELECTRON_ENABLE_LOGGING=1
 [ -n "$STRACE" ] && echo "strace=code" > /dev/kmsg

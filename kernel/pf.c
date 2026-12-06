@@ -438,6 +438,15 @@ private_copy:;
   return 1;
 }
 
+// Con varios hilos, dos fallos de la misma pagina no presente se serializan en
+// mm_lock: el segundo no debe volver a crear la pagina (pisaria el PTE del
+// primero y los datos que el hilo ya escribio se perderian como un cero).
+static int pte_already_present(struct process *proc, uint64_t addr) {
+  uint64_t raw = 0;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+  return paging_get_pte_in(pml4, addr & ~0xFFFULL, &raw) && (raw & PTE_PRESENT);
+}
+
 // ---------------------------------------------------------------------------
 // Resolver un fallo como demand paging (para el path de kernel).
 // Devuelve 1 si resolvió, 0 si no.
@@ -448,6 +457,10 @@ static int pf_try_demand_paging(struct process *proc, uint64_t cr2,
     return 0;
 
   mm_lock(proc);
+  if (pte_already_present(proc, cr2)) {
+    mm_unlock(proc);
+    return 1;
+  }
   int ok = try_stack_growth(proc, cr2, err) || try_heap_demand(proc, cr2);
   if (!ok) {
     vma_t *vma = vma_find(proc, cr2);
@@ -733,6 +746,12 @@ static int handle_page_fault_inner(registers_t *regs) {
     // Bajo mm_lock: otro hilo puede estar haciendo munmap/mmap del mismo
     // rango a la vez y el VMA dejaria de existir mientras lo usamos.
     mm_lock(proc);
+    if (pte_already_present(proc, cr2)) {
+      // Otro hilo ya la mapeo mientras esperabamos el cerrojo: reintentar.
+      mm_unlock(proc);
+      pf_resolved++;
+      return 1;
+    }
     if (try_stack_growth(proc, cr2, err) || try_heap_demand(proc, cr2)) {
       mm_unlock(proc);
       pf_resolved++;

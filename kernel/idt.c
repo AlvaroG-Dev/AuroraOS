@@ -343,6 +343,24 @@ void user_diag_stack(registers_t *regs) {
     else
       LOG_INFO("[ISR-DIAG] code en rip no legible");
   }
+  {
+    // Hash FNV-1a de las paginas de codigo alrededor de rip (mismo calculo
+    // offline sobre el fichero: detecta paginas de texto desplazadas/corruptas).
+    static uint8_t pgbuf[4096];
+    uint64_t base = regs->rip & ~0xFFFULL;
+    for (int k = -12; k <= 12; k++) {
+      uint64_t va = base + (int64_t)k * 4096;
+      if (va < 0x0000555555554000ULL || va >= 0x0000555580000000ULL)
+        continue;
+      if (copy_from_user(pgbuf, (const void *)va, 4096) != 0)
+        continue;
+      uint64_t h = 0xcbf29ce484222325ULL;
+      for (int b = 0; b < 4096; b++)
+        h = (h ^ pgbuf[b]) * 0x100000001b3ULL;
+      LOG_INFO("[ISR-DIAG] pg+%d va=%lx fnv=%016lx", k, (unsigned long)va,
+               (unsigned long)h);
+    }
+  }
   int shown = 0;
   for (size_t i = 0; n >= 64 && i < n / 8 && shown < 24; i++) {
     if (st[i] >= 0x0000555555554000ULL && st[i] < 0x0000555580000000ULL) {
