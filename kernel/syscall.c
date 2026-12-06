@@ -2083,21 +2083,6 @@ static int64_t k_pipe_impl(uint64_t fds_ptr, int *out_rd, int *out_wr) {
   }
 
   int rd = -1, wr = -1;
-  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
-    if (!proc->fds[i]) {
-      if (rd < 0)
-        rd = i;
-      else {
-        wr = i;
-        break;
-      }
-    }
-  }
-  if (rd < 0 || wr < 0) {
-    LOG_ERR("[PIPE] return -EMFILE (rd=%d wr=%d)", rd, wr);
-    return -EMFILE;
-  }
-
   vfs_node_t *re = NULL, *we = NULL;
   int rc = vfs_pipe_create(&re, &we);
   if (rc != 0) {
@@ -2127,10 +2112,20 @@ static int64_t k_pipe_impl(uint64_t fds_ptr, int *out_rd, int *out_wr) {
   wait_queue_init(&wfd->read_wq);
   wait_queue_init(&wfd->write_wq);
 
-  proc->fds[rd] = rfd;
-  proc->fds[wr] = wfd;
-  fd_cloexec_clr(proc, rd);
-  fd_cloexec_clr(proc, wr);
+  // Instalacion bajo fd_lock: elegir los numeros sin cerrojo daba el mismo fd
+  // a dos hilos que creaban pipes/abrian ficheros a la vez.
+  rd = vfs_fd_install_ref(proc, rfd, 0);
+  if (rd < 0) {
+    vfs_fd_put_ref(rfd);
+    vfs_fd_put_ref(wfd);
+    return rd;
+  }
+  wr = vfs_fd_install_ref(proc, wfd, 0);
+  if (wr < 0) {
+    vfs_close_for_proc(proc, rd);
+    vfs_fd_put_ref(wfd);
+    return wr;
+  }
 
   int user_fds[2] = {rd, wr};
   if (copy_to_user((void *)fds_ptr, user_fds, sizeof(user_fds)) < 0) {
@@ -4319,16 +4314,20 @@ static int64_t k_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a4,
     if (minfd < 0 || minfd >= MAX_PROCESS_FDS)
       return -EINVAL;
     int free_fd = -1;
+    mutex_lock(&proc->fd_lock);
     for (int i = minfd; i < MAX_PROCESS_FDS; i++) {
       if (!proc->fds[i]) {
         free_fd = i;
         break;
       }
     }
-    if (free_fd < 0)
+    if (free_fd < 0) {
+      mutex_unlock(&proc->fd_lock);
       return -EMFILE;
+    }
     __atomic_fetch_add(&f->ref_count, 1, __ATOMIC_ACQ_REL);
     proc->fds[free_fd] = f;
+    mutex_unlock(&proc->fd_lock);
     // [FD_CLOEXEC] POSIX: F_DUPFD limpia CLOEXEC en el nuevo fd.
     // F_DUPFD_CLOEXEC lo pone.
     if (cmd == F_DUPFD_CLOEXEC)

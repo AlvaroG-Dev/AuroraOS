@@ -3173,21 +3173,17 @@ file_descriptor_t *vfs_create_stdio_fd(int stdio_type) {
 // ===========================================================================
 // FDs por proceso
 // ===========================================================================
+static void fd_put(file_descriptor_t *f);
 static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
                          int nofollow) {
   process_t *proc = (process_t *)proc_ptr;
   if (!proc || !path)
     return -EINVAL;
 
-  int free_fd = -1;
-  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
-    if (!proc->fds[i]) {
-      free_fd = i;
-      break;
-    }
-  }
-  if (free_fd == -1)
-    return -EMFILE;
+  // El fd definitivo se elige al final, bajo fd_lock (vfs_fd_install_ref):
+  // elegirlo aqui sin cerrojo hacia que dos hilos abriendo a la vez
+  // recibieran el mismo numero y uno pisara al otro (Chromium: "FD
+  // ownership violation").
 
   // Escritura/creación/truncado en un mount de solo lectura.
   if ((flags & (O_WRONLY | O_RDWR | O_CREAT | 0x200 /*O_TRUNC*/)) &&
@@ -3197,6 +3193,17 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   // /dev/ptmx y /dev/pts/N crean recursos frescos en cada open. La
   // firma de ops->open no permite pasar contexto por-open, así que
   // interceptamos aquí.
+  int free_fd = -1;
+  if (strcmp(path, "/dev/ptmx") == 0 || strncmp(path, "/dev/pts/", 9) == 0) {
+    for (int i = 0; i < MAX_PROCESS_FDS; i++) {
+      if (!proc->fds[i]) {
+        free_fd = i;
+        break;
+      }
+    }
+    if (free_fd == -1)
+      return -EMFILE;
+  }
   if (strcmp(path, "/dev/ptmx") == 0) {
     int rc = pty_open_master_fd(proc, free_fd);
     return rc == 0 ? free_fd : rc;
@@ -3265,7 +3272,11 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   fd_entry->ref_count = 1;
   fd_init_wqs(fd_entry);
 
-  proc->fds[free_fd] = fd_entry;
+  free_fd = vfs_fd_install_ref(proc, fd_entry, 0);
+  if (free_fd < 0) {
+    fd_put(fd_entry);
+    return free_fd;
+  }
   return free_fd;
 }
 
