@@ -1345,12 +1345,42 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
         candidate = (hit->end + 0xFFFULL) & ~0xFFFULL;
       }
       uint64_t end = candidate + len;
+      int bumped = 1;
       if (end < candidate || end > 0x00007F0000000000ULL ||
-          (low32 && end > 0x0000000080000000ULL))
-        return -ENOMEM;
+          (low32 && end > 0x0000000080000000ULL)) {
+        if (low32)
+          return -ENOMEM;
+        // Ventana agotada (el bump nunca reutiliza huecos liberados, y V8/
+        // Electron reserva y recorta bloques de GiB): primer hueco libre en
+        // la ventana y, si no, en la zona baja 0x1000_0000_0000..0x5000_0000_0000
+        // (libre: el PIE esta en 0x5555... y la pila en 0x7fff...).
+        static const uint64_t rng[2][2] = {
+            {0x00007e0000000000ULL, 0x00007F0000000000ULL},
+            {0x0000100000000000ULL, 0x0000500000000000ULL}};
+        uint64_t found = 0;
+        for (int r = 0; r < 2 && !found; r++) {
+          uint64_t c = rng[r][0];
+          for (vma_t *v = proc->vma_list; v && !found; v = v->next) {
+            if (v->end <= c)
+              continue;
+            if (v->start >= rng[r][1])
+              break;
+            if (v->start >= c && v->start - c >= len)
+              found = c;
+            else
+              c = (v->end + 0xFFFULL) & ~0xFFFULL;
+          }
+          if (!found && rng[r][1] > c && rng[r][1] - c >= len)
+            found = c;
+        }
+        if (!found)
+          return -ENOMEM;
+        candidate = found;
+        bumped = 0;
+      }
       base = candidate;
-      if (!low32)
-        proc->next_mmap_addr = end;
+      if (!low32 && bumped)
+        proc->next_mmap_addr = candidate + len;
     }
   }
 
