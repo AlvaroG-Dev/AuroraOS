@@ -2410,7 +2410,7 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
 
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
-    "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", // ← AÑADIR
+    "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
 };
 #define PROCFS_N_PID_ENTRIES                                                   \
   (sizeof(procfs_pid_entries) / sizeof(procfs_pid_entries[0]))
@@ -2625,8 +2625,22 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         size_t l = strlen(n);
         memcpy(out->name, n, l);
         out->name[l] = '\0';
-        out->type = (strcmp(n, "fd") == 0) ? VFS_DIRECTORY : VFS_FILE;
+        out->type = (strcmp(n, "fd") == 0 || strcmp(n, "task") == 0)
+                        ? VFS_DIRECTORY
+                        : VFS_FILE;
         out->size = 0;
+        return 0;
+      }
+      // /proc/<pid>/task: solo el hilo principal (tid == pid).
+      if (strcmp(slash, "/task") == 0) {
+        out->size = 0;
+        if (index == 0 && process_find_by_pid(pid_v)) {
+          kfmt_u64(out->name, sizeof(out->name), pid_v);
+          out->type = VFS_DIRECTORY;
+        } else {
+          out->name[0] = '\0';
+          out->type = 0;
+        }
         return 0;
       }
     }
@@ -3117,6 +3131,23 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
         return NULL;
       empty[0] = '\0';
       return make_file_node("ctty", empty, 0);
+    }
+
+    // <pid>/task y <pid>/task/<tid>: directorios. Chromium (sandbox/linux
+    // ThreadHelpers::IsSingleThreaded) hace fstatat("self/task") y exige
+    // st_nlink == 3 (. + .. + un hilo); sin esto Electron aborta con un CHECK.
+    if (strcmp(rest, "task") == 0 || strncmp(rest, "task/", 5) == 0) {
+      process_t *proc = process_find_by_pid(pid);
+      if (!proc)
+        return NULL;
+      if (rest[4] && strchr(rest + 5, '/'))
+        return NULL;
+      vfs_node_t *tn = make_dir_node(rest[4] ? rest + 5 : "task");
+      if (tn) {
+        int nt = proc->team_size > 0 ? proc->team_size : 1;
+        tn->nlink = rest[4] ? 2 : (uint32_t)(2 + nt);
+      }
+      return tn;
     }
 
     // <pid>/fd — directorio.
