@@ -883,6 +883,29 @@ void pf_init(void) {
 //         es error: MAP_FIXED sobre hueco es lo normal).
 //   < 0   -ENOMEM si falla el split de un VMA (nada se modifica).
 // ---------------------------------------------------------------------------
+// Marcos a liberar tras invalidar el TLB de TODAS las CPUs: otro hilo del
+// proceso puede conservar la traduccion y escribir en un marco ya liberado y
+// reasignado (V8/Electron descartan y desmapean memoria con otros hilos vivos).
+typedef struct {
+  uint64_t p[64];
+  int n;
+} free_batch_t;
+
+static void fb_flush(struct process *proc, free_batch_t *fb) {
+  if (!fb->n)
+    return;
+  if (proc->team_size > 1 || proc != process_current())
+    paging_invalidate_tlb_global(0);
+  while (fb->n)
+    pmm_free_page(fb->p[--fb->n]);
+}
+
+static void fb_add(struct process *proc, free_batch_t *fb, uint64_t phys) {
+  fb->p[fb->n++] = phys;
+  if (fb->n == 64)
+    fb_flush(proc, fb);
+}
+
 int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
   if (!proc || start >= end)
     return -EINVAL;
@@ -929,6 +952,7 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
     uint64_t unmap_start = start > v->start ? start : v->start;
     uint64_t unmap_end = end < v->end ? end : v->end;
 
+    free_batch_t fb = {.n = 0};
     for (uint64_t p = unmap_start; p < unmap_end; p += PAGE_SIZE) {
       uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
 
@@ -946,13 +970,14 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
         paging_unmap_page_in(pml4, p);
         // [FASE 4.3] No liberar física de VMA_MMIO (BAR PCI)
         if (v->type != VMA_MMIO && v->type != VMA_SHARED && v->type != VMA_DEV)
-          pmm_free_page(phys);
+          fb_add(proc, &fb, phys);
         // MAP_PRIVATE de fichero: las copias propias (COW) si son del proceso.
         else if (v->type == VMA_SHARED && (v->pad & VMA_F_PRIVRO) &&
                  !(praw & (PTE_SPECIAL | PTE_SHARED_OBJ)))
-          pmm_free_page(phys);
+          fb_add(proc, &fb, phys);
       }
     }
+    fb_flush(proc, &fb);
 
     if (start <= v->start && end >= v->end) {
       *pp = v->next;
@@ -1709,6 +1734,11 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
   case MADV_FREE: {
     uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
     uint64_t freed = 0, skipped = 0;
+    // Los marcos se liberan en lotes DESPUES de invalidar el TLB de todas las
+    // CPUs: otro hilo del proceso (V8/Electron descarta paginas con
+    // MADV_DONTNEED mientras otros hilos corren) podia seguir escribiendo en un
+    // marco ya liberado y reasignado -> corrupcion del heap.
+    free_batch_t fb = {.n = 0};
     for (uint64_t p = start; p < end; p += PAGE_SIZE) {
       // Páginas fuera de VMA (brk, principalmente): intocables.
       if (!vma_find(proc, p)) {
@@ -1726,10 +1756,11 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
       uint64_t phys = paging_get_phys_in(pml4, p);
       if (phys) {
         paging_unmap_page_in(pml4, p);
-        pmm_free_page(phys);
+        fb_add(proc, &fb, phys);
         freed++;
       }
     }
+    fb_flush(proc, &fb);
     LOG_TRACE("[MADV] pid=%u [%p,%p) advice=%lu free=%lu skip=%lu", proc->pid,
               (void *)start, (void *)end, (unsigned long)advice,
               (unsigned long)freed, (unsigned long)skipped);
