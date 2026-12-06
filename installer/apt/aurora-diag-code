@@ -1,0 +1,16 @@
+#!/bin/sh
+# Diagnostico de VS Code/Electron en AuroraOS: lo lanza, espera y deja todo en
+# /data/diag.txt (salida de code + lineas utiles de /data/aurora.log).
+OUT=/data/diag.txt
+pkill -9 code 2>/dev/null
+code --no-sandbox --disable-gpu --user-data-dir /data/vsc >/data/code.out 2>&1 &
+sleep "${1:-60}"
+sync; sleep 5
+{
+  echo "--- free/df ---"; free -m; df -h / /data /tmp
+  echo "--- code.out ---"; tail -c 6000 /data/code.out
+  echo "--- aurora.log ---"
+  grep -E 'ISR|\[SIG\]|PF\]|SYSCALL-GAP|name=.code.' /data/aurora.log | grep -v 'PF-SLOW' | tail -120
+} > "$OUT" 2>&1
+pkill -9 code 2>/dev/null
+echo "Listo: $OUT ($(wc -l < $OUT) lineas)"
