@@ -234,6 +234,7 @@ NVIDIA_DEP := $(if $(filter 1,$(WITH_NVIDIA)),nvidia)
 
 initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) assets-check | env
 	@echo "[Makefile] Preparando estructura de sysroot/..."
+	@mkdir -p sysroot/usr/local/bin sysroot/usr/local/sbin sysroot/usr/local/lib sysroot/usr/local/share sysroot/usr/local/etc sysroot/usr/local/include sysroot/usr/local/src
 	@mkdir -p sysroot/bin sysroot/sbin \
 	          sysroot/usr/bin sysroot/usr/sbin \
 	          sysroot/lib sysroot/lib64 \
