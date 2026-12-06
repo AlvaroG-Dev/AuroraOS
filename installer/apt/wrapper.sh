@@ -44,7 +44,7 @@ case "$n" in apt|apt-get)
   if [ -s $B/fake-packages ] && [ -f $S/dpkg/status ]; then
     $B/bin/apt-cache policy $(cat $B/fake-packages) 2>/dev/null | awk '/^[^ ].*:$/ {p=$0; sub(/:$/,"",p)} /^  Candidate: / && $2!="(none)" {print p, $2}' > $S/fake-cand
     if [ -s $S/fake-cand ]; then
-      awk 'NR==FNR {c[$1]=$2; next} /^Package: / {p=substr($0,10)} /^Provides: / && (p in c) {next} /^Version: / && (p in c) {print "Version: " c[p]; if (p ~ /t64$/) print "Provides: " substr(p, 1, length(p) - 3) " (= " c[p] ")"; next} {print}' $S/fake-cand $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && [ -s $S/dpkg/status.new ] && mv -f $S/dpkg/status.new $S/dpkg/status
+      awk 'NR==FNR {c[$1]=$2; next} /^Package: / {p=substr($0,10)} /^Provides: / && (p in c) {next} /^Version: / && (p in c) {print "Version: " c[p]; if (p ~ /t64$/) print "Provides: " substr(p, 1, length(p) - 3) " (= " c[p] ")"; next} {print}' $S/fake-cand $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && [ -s $S/dpkg/status.new ] && mv -f $S/dpkg/status.new $S/dpkg/status || echo "AuroraOS: aviso: no se pudieron igualar las versiones de los paquetes base" >&2
     fi
   fi ;;
 esac

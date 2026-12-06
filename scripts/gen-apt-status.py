@@ -62,9 +62,20 @@ try:
     # igualar a la candidata antes de cada apt); si no, "1".
     ver = {}
     idx = os.path.join(os.path.dirname(os.path.abspath(cache)), "debs", ".index")
+    if not os.path.isdir(idx):  # aun no se ha bajado ningun .deb: se pide el indice aqui
+        idx = os.path.join(cache, "index")
+        os.makedirs(idx, exist_ok=True)
     for suite in ("noble-updates", "noble-security", "noble"):
         for comp in ("main", "universe"):
             f = os.path.join(idx, f"{suite}-{comp}.gz")
+            if not os.path.exists(f) or time.time() - os.path.getmtime(f) > MAX_AGE:
+                try:
+                    u = f"{MIRROR}/dists/{suite}/{comp}/binary-amd64/Packages.gz"
+                    with urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=120) as r, open(f + ".part", "wb") as o:
+                        shutil.copyfileobj(r, o)
+                    os.replace(f + ".part", f)
+                except Exception:
+                    pass
             if not os.path.exists(f):
                 continue
             with gzip.open(f, "rt", errors="replace") as g:
@@ -74,12 +85,22 @@ try:
                         name = line[9:].strip()
                     elif line.startswith("Version: ") and name:
                         ver.setdefault(name, line[9:].strip())
+    # Los *t64 proveen su nombre antiguo con version (libasound2 (= v)): los .deb de terceros
+    # (code, etc.) dependen de ese nombre. El wrapper lo vuelve a igualar antes de cada apt,
+    # pero se deja ya puesto por si ese paso falla.
+    def prov(block):
+        m = re.search(r"^Package: (\S+)", block, re.M)
+        v = re.search(r"^Version: (\S+)", block, re.M)
+        if not m or not v or not m.group(1).endswith("t64") or re.search(r"^Provides:", block, re.M):
+            return block
+        return block.rstrip("\n") + f"\nProvides: {m.group(1)[:-3]} (= {v.group(1)})\n"
+    blocks = [prov(b) for b in re.split(r"\n{2,}", open(base).read().strip("\n"))]
+    for p in new:
+        blocks.append(prov(f"Package: {p}\nStatus: hold ok installed\nPriority: optional\nSection: libs\n"
+                           f"Installed-Size: 1\nMaintainer: AuroraOS <noreply@aurora.invalid>\nArchitecture: amd64\n"
+                           f"Version: {ver.get(p, '1')}\nDescription: ya incluido en la ISO de AuroraOS (no gestionado por dpkg)"))
     with open(out, "w") as o:
-        o.write(open(base).read().rstrip("\n") + "\n\n")
-        for p in new:
-            o.write(f"Package: {p}\nStatus: hold ok installed\nPriority: optional\nSection: libs\n"
-                    f"Installed-Size: 1\nMaintainer: AuroraOS <noreply@aurora.invalid>\nArchitecture: amd64\n"
-                    f"Version: {ver.get(p, '1')}\nDescription: ya incluido en la ISO de AuroraOS (no gestionado por dpkg)\n\n")
+        o.write("\n\n".join(b.rstrip("\n") for b in blocks) + "\n\n")
     print(f"[apt-status] {len(new)} paquetes de la ISO registrados en hold", file=sys.stderr)
 except Exception as e:
     print(f"[apt-status] AVISO: {e}; se usa installer/apt/status tal cual", file=sys.stderr)
