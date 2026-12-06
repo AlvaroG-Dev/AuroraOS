@@ -1476,6 +1476,8 @@ static int resize_buffer(int w, int h) {
   return 0;
 }
 
+static int g_press_seen; // este panel recibio la pulsacion del clic (no solo el soltar)
+
 static void close_panel(void) {
   if (g_win >= 0)
     sys_win_destroy(g_win);
@@ -1557,11 +1559,17 @@ int main(int argc, char **argv) {
           clamp_scroll();
           g_dirty = 1;
         } else if (btn == 0 && !motion && !released) {
+          g_press_seen = 1;
           g_pressed = cell_at(ev.x, ev.y);
           if (g_pressed >= 0)
             g_sel = g_pressed;
           g_dirty = 1;
         } else if (btn == 0 && !motion && released) {
+          // El soltar del clic que abrio el panel (en el Dock) llega aqui sin su pulsacion:
+          // no es "clic en el vacio" y no debe cerrarlo.
+          if (!g_press_seen)
+            continue;
+          g_press_seen = 0;
           int k = cell_at(ev.x, ev.y);
           if (k >= 0 && k == g_pressed)
             launch(&g_apps[g_vis[k]]);

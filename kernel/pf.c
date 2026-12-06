@@ -1656,6 +1656,21 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
   case MADV_WILLNEED:
   case MADV_DONTDUMP:
   case MADV_DODUMP:
+  // Pistas sin efecto aqui (no hay KSM, THP ni volcados). Con EINVAL, V8/Chromium
+  // reintentaba reservas de 4 GiB una tras otra hasta agotar la ventana de mmap
+  // ("Fatal process out of memory: SegmentedTable::InitializeTable").
+  case 10: // MADV_DONTFORK
+  case 11: // MADV_DOFORK
+  case 12: // MADV_MERGEABLE
+  case 13: // MADV_UNMERGEABLE
+  case 14: // MADV_HUGEPAGE
+  case 15: // MADV_NOHUGEPAGE
+  case 18: // MADV_WIPEONFORK
+  case 19: // MADV_KEEPONFORK
+  case 20: // MADV_COLD
+  case 21: // MADV_PAGEOUT
+  case 22: // MADV_POPULATE_READ
+  case 23: // MADV_POPULATE_WRITE
     return 0;
 
   case MADV_DONTNEED:
