@@ -587,6 +587,7 @@ void kill_current_process(registers_t *regs, const char *reason) {
 // ---------------------------------------------------------------------------
 volatile uint64_t g_pf_per_pid[128] = {0};
 
+extern void user_diag_stack(registers_t *regs);
 static int handle_page_fault_inner(registers_t *regs) {
   uint64_t cr2 = read_cr2();
   uint64_t err = regs->error_code;
@@ -790,6 +791,7 @@ static int handle_page_fault_inner(registers_t *regs) {
                   (unsigned long)(where[i] - cv->start + cv->file_offset));
       }
     }
+    user_diag_stack(regs);
     signal_force_fault(SIGSEGV, 1 /* SEGV_MAPERR */, cr2, regs);
     return 1;
   }

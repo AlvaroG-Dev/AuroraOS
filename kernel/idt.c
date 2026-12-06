@@ -309,6 +309,30 @@ void idt_init(void) {
 // ---------------------------------------------------------------------------
 // ISR handler principal
 // ---------------------------------------------------------------------------
+// Diagnostico (Electron/V8 abortan con int3/ud2 o SIGSEGV sin dejar mensaje):
+// registros y direcciones de retorno halladas en lo alto de la pila (las que
+// caen en el binario PIE 0x5555_5555_4000..0x5555_8000_0000).
+void user_diag_stack(registers_t *regs) {
+  uint64_t st[256];
+  size_t n = sizeof(st);
+  while (n >= 64 && copy_from_user(st, (const void *)regs->rsp, n) != 0)
+    n /= 2;
+  LOG_INFO("[ISR-DIAG] rip=%lx rdi=%lx rsi=%lx rdx=%lx rax=%lx rbx=%lx rbp=%lx",
+           (unsigned long)regs->rip, (unsigned long)regs->rdi,
+           (unsigned long)regs->rsi, (unsigned long)regs->rdx,
+           (unsigned long)regs->rax, (unsigned long)regs->rbx,
+           (unsigned long)regs->rbp);
+  int shown = 0;
+  for (size_t i = 0; n >= 64 && i < n / 8 && shown < 24; i++) {
+    if (st[i] >= 0x0000555555554000ULL && st[i] < 0x0000555580000000ULL) {
+      LOG_INFO("[ISR-DIAG] pila[%lu]=%lx (code+%lx)", (unsigned long)i,
+               (unsigned long)st[i],
+               (unsigned long)(st[i] - 0x0000555555554000ULL));
+      shown++;
+    }
+  }
+}
+
 void isr_handler(registers_t *regs) {
   // [DEBUG] Escribir al puerto 0xE9 sin locks ni buffers.
   {
@@ -374,28 +398,8 @@ void isr_handler(registers_t *regs) {
                (unsigned long)regs->int_num,
                (regs->int_num < 32) ? exception_names[regs->int_num] : "?",
                (void *)regs->rip, (unsigned long)regs->error_code, sig);
-      if (regs->int_num == 3 || regs->int_num == 6) {
-        // Diagnostico (Electron/V8 abortan con int3/ud2 sin dejar mensaje):
-        // registros y direcciones de retorno halladas en lo alto de la pila
-        // (las que caen en el binario PIE 0x5555_5555_4000..0x5555_8000_0000).
-        uint64_t st[256];
-        size_t n = sizeof(st);
-        while (n >= 64 && copy_from_user(st, (const void *)regs->rsp, n) != 0)
-          n /= 2;
-        LOG_INFO("[ISR-DIAG] rdi=%lx rsi=%lx rdx=%lx rax=%lx rbx=%lx rbp=%lx",
-                 (unsigned long)regs->rdi, (unsigned long)regs->rsi,
-                 (unsigned long)regs->rdx, (unsigned long)regs->rax,
-                 (unsigned long)regs->rbx, (unsigned long)regs->rbp);
-        int shown = 0;
-        for (size_t i = 0; n >= 64 && i < n / 8 && shown < 24; i++) {
-          if (st[i] >= 0x0000555555554000ULL && st[i] < 0x0000555580000000ULL) {
-            LOG_INFO("[ISR-DIAG] pila[%lu]=%lx (code+%lx)", (unsigned long)i,
-                     (unsigned long)st[i],
-                     (unsigned long)(st[i] - 0x0000555555554000ULL));
-            shown++;
-          }
-        }
-      }
+      if (regs->int_num == 3 || regs->int_num == 6)
+        user_diag_stack(regs);
       signal_force_fault(sig, code, (regs->int_num == 3) ? 0 : regs->rip, regs);
       return;
     }
