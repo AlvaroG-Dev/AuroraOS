@@ -5300,6 +5300,21 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     ret = rc;
     goto out;
   }
+  // execve("/proc/self/exe") (Chromium/Electron relanzan asi sus procesos
+  // hijo): hay que resolverlo ANTES de guardar exe_path, o el enlace
+  // /proc/self/exe pasa a apuntarse a si mismo y el exec da ENOENT.
+  {
+    char pidpath[40];
+    snprintf(pidpath, sizeof(pidpath), "/proc/%u/exe", (unsigned)proc->pid);
+    if ((strcmp(path, "/proc/self/exe") == 0 || strcmp(path, pidpath) == 0) &&
+        proc->exe_path[0]) {
+      size_t el = strlen(proc->exe_path);
+      if (el >= sizeof(path))
+        el = sizeof(path) - 1;
+      memcpy(path, proc->exe_path, el);
+      path[el] = '\0';
+    }
+  }
   process_set_exe_path(proc, path); // ← NUEVO
   LOG_INFO("[EXECVE] pid=%u path=%s", proc->pid, path);
 
