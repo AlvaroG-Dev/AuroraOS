@@ -1382,7 +1382,7 @@ void sched_dump_tasks(void) {
   int n = 0;
   if (t) {
     do {
-      if (t->state != TASK_RUNNING && t->state != TASK_DEAD) {
+      if (t->state != TASK_DEAD) { /* incluye RUNNING: el que tiene un cerrojo suele estar ahi */
         uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
         int k = 0;
         uint64_t sp = t->rsp;
