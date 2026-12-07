@@ -21,12 +21,15 @@ struct bc_buf {
   int refs;
   uint8_t dirty;
   uint8_t datablk; // contenido de fichero: se escribe antes que los metadatos
+  uint8_t loading; // la lectura del disco sigue en curso (sin g_bc_lock)
+  uint8_t err;     // la lectura fallo: el buffer ya no esta en la cache
   uint8_t *data;
   struct bc_buf *hnext;
   struct bc_buf *prev, *next; // LRU: head = más reciente
 };
 
 static mutex_t g_bc_lock;
+static wait_queue_t g_bc_loadq;
 static int g_bc_inited;
 static bc_buf_t *g_hash[BC_HASH_BUCKETS];
 static bc_buf_t *g_lru_head, *g_lru_tail;
@@ -84,6 +87,7 @@ void bc_init(void) {
   if (g_bc_inited)
     return;
   mutex_init(&g_bc_lock);
+  wait_queue_init(&g_bc_loadq);
   g_bc_inited = 1;
 }
 
@@ -190,6 +194,18 @@ static int bc_args_ok(block_device_t *bdev, uint32_t bs) {
   return bs >= bdev->sector_size && (bs % bdev->sector_size) == 0;
 }
 
+static bool bc_not_loading(void *arg) {
+  return !((volatile bc_buf_t *)arg)->loading;
+}
+
+// Suelta una referencia de un buffer cuya lectura fallo (ya fuera de la cache).
+static void bc_release_orphan_locked(bc_buf_t *b) {
+  if (--b->refs <= 0) {
+    kfree(b->data);
+    kfree(b);
+  }
+}
+
 static bc_buf_t *bc_get_impl(block_device_t *bdev, uint64_t blk, uint32_t bs,
                              int read) {
   if (!bc_args_ok(bdev, bs))
@@ -210,6 +226,18 @@ static bc_buf_t *bc_get_impl(block_device_t *bdev, uint64_t blk, uint32_t bs,
     b->refs++;
     lru_unlink(b);
     lru_push_front(b);
+    if (b->loading) {
+      // Otro hilo lee este bloque: esperar SIN g_bc_lock (la E/S puede
+      // necesitar cerrojos que quien los tenga pida despues g_bc_lock).
+      mutex_unlock(&g_bc_lock);
+      wait_event(&g_bc_loadq, bc_not_loading, b);
+      mutex_lock(&g_bc_lock);
+      if (b->err) {
+        bc_release_orphan_locked(b);
+        mutex_unlock(&g_bc_lock);
+        return NULL;
+      }
+    }
     mutex_unlock(&g_bc_lock);
     return b;
   }
@@ -236,24 +264,39 @@ static bc_buf_t *bc_get_impl(block_device_t *bdev, uint64_t blk, uint32_t bs,
   b->blk = blk;
   b->bs = bs;
   b->data = data;
-  if (read) {
-    uint32_t ss = bdev->sector_size;
-    if (bdev_read(bdev, blk * (uint64_t)(bs / ss), bs / ss, data) != 0) {
-      LOG_ERR("[BCACHE] error leyendo %s bloque %llu", bdev->name,
-              (unsigned long long)blk);
-      kfree(data);
-      kfree(b);
-      mutex_unlock(&g_bc_lock);
-      return NULL;
-    }
-  }
   b->refs = 1;
+  b->loading = read ? 1 : 0;
   uint32_t h = bc_hash(bdev, blk);
   b->hnext = g_hash[h];
   g_hash[h] = b;
   lru_push_front(b);
   g_bytes += bs;
   g_stats.bufs++;
+  if (read) {
+    // La lectura va SIN g_bc_lock: en la raiz con capa COW puede acabar en el
+    // fichero de paso (otro ext2) y su cerrojo lo tiene quien espera g_bc_lock.
+    uint32_t ss = bdev->sector_size;
+    mutex_unlock(&g_bc_lock);
+    int rc = bdev_read(bdev, blk * (uint64_t)(bs / ss), bs / ss, data);
+    mutex_lock(&g_bc_lock);
+    b->loading = 0;
+    if (rc != 0) {
+      LOG_ERR("[BCACHE] error leyendo %s bloque %llu", bdev->name,
+              (unsigned long long)blk);
+      b->err = 1;
+      // Fuera de la cache ya: quien aun lo espere lo soltara y se libera.
+      hash_remove(b);
+      lru_unlink(b);
+      g_bytes -= b->bs;
+      if (g_stats.bufs)
+        g_stats.bufs--;
+      wake_up_all(&g_bc_loadq);
+      bc_release_orphan_locked(b);
+      mutex_unlock(&g_bc_lock);
+      return NULL;
+    }
+    wake_up_all(&g_bc_loadq);
+  }
   mutex_unlock(&g_bc_lock);
   return b;
 }
@@ -279,7 +322,7 @@ bc_buf_t *bc_get_cached(block_device_t *bdev, uint64_t blk, uint32_t bs) {
     return NULL;
   mutex_lock(&g_bc_lock);
   bc_buf_t *b = hash_find(bdev, blk);
-  if (b && b->bs == bs) {
+  if (b && b->bs == bs && !b->loading) {
     g_stats.hits++;
     b->refs++;
     lru_unlink(b);
@@ -330,13 +373,20 @@ int bc_readahead(block_device_t *bdev, uint64_t blk, uint32_t count,
     return 0;
   }
   uint32_t ss = bdev->sector_size;
-  if (bdev_read(bdev, blk * (uint64_t)(bs / ss), n * (bs / ss), tmp) != 0) {
+  // Lectura sin g_bc_lock (ver bc_get_impl); luego se insertan los bloques que
+  // nadie haya cargado entre tanto.
+  mutex_unlock(&g_bc_lock);
+  int rrc = bdev_read(bdev, blk * (uint64_t)(bs / ss), n * (bs / ss), tmp);
+  mutex_lock(&g_bc_lock);
+  if (rrc != 0) {
     kfree(tmp);
     mutex_unlock(&g_bc_lock);
     return 0;
   }
   uint32_t loaded = 0;
   for (uint32_t i = 0; i < n; i++) {
+    if (hash_find(bdev, blk + i))
+      continue;
     bc_buf_t *b = kzalloc(sizeof(*b));
     uint8_t *data = b ? kmalloc(bs) : NULL;
     if (!b || !data) {
