@@ -1382,7 +1382,7 @@ void sched_dump_tasks(void) {
   int n = 0;
   if (t) {
     do {
-      if (t->state != TASK_RUNNING && t->state != TASK_DEAD && t->proc) {
+      if (t->state != TASK_RUNNING && t->state != TASK_DEAD) {
         uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
         int k = 0;
         uint64_t sp = t->rsp;
@@ -1394,7 +1394,8 @@ void sched_dump_tasks(void) {
           }
         }
         LOG_INFO("[TASKS] id=%u tid=%u pid=%u '%s' st=%d wq=%lx : %lx %lx %lx %lx %lx %lx",
-                 t->id, t->tid, t->proc->pid, t->proc->name, (int)t->state,
+                 t->id, t->tid, t->proc ? t->proc->pid : 0u,
+                 t->proc ? t->proc->name : "(kthread)", (int)t->state,
                  (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3],
                  ra[4], ra[5]);
         n++;

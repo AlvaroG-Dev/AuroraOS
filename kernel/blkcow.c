@@ -9,6 +9,7 @@
 #include "heap.h"
 #include "klog.h"
 #include "mutex.h"
+#include "sched.h"
 #include "paging.h"
 #include "pmm.h"
 #include "string.h"
@@ -35,6 +36,10 @@ typedef struct {
   vfs_node_t *spill;   // fichero de paso a disco (NULL = solo RAM)
   uint64_t spilled;    // trozos que viven solo en el fichero
   uint64_t hand;       // reloj de expulsion (indice de trozo)
+  // Expulsion en curso (E/S al fichero de paso SIN el cerrojo, ver cow_evict_one).
+  int evicting;
+  uint64_t evict_ci;
+  int evict_dirty;     // alguien reescribio el trozo mientras se expulsaba
 } cow_t;
 
 static cow_t *g_cow;  // la raiz viva (unica instancia en uso)
@@ -70,8 +75,13 @@ static int cow_read(cow_t *c, uint64_t sector, uint32_t count, uint8_t *buf) {
       n = count;
     uint8_t *ch = cow_get(c, ci);
     if (ch == COW_SPILLED) {
-      int64_t got = c->spill->ops->read(c->spill, ci * COW_CHUNK + (uint64_t)in * ss,
-                                        (size_t)n * ss, buf);
+      // La E/S al fichero de paso va SIN c->lock: el fichero vive en un ext2 cuyo
+      // cerrojo puede tener quien espera c->lock (ABBA: cuelga execve y todo).
+      vfs_node_t *sp = c->spill;
+      mutex_unlock(&c->lock);
+      int64_t got = sp->ops->read(sp, ci * COW_CHUNK + (uint64_t)in * ss,
+                                  (size_t)n * ss, buf);
+      mutex_lock(&c->lock);
       if (got != (int64_t)((size_t)n * ss))
         return -EIO;
     } else if (ch) {
@@ -99,8 +109,15 @@ static int cow_read(cow_t *c, uint64_t sector, uint32_t count, uint8_t *buf) {
   return 0;
 }
 
-// Escribe el trozo `ch` (en RAM) al fichero y lo libera. 0 si lo logra.
+// Expulsa un trozo al fichero de paso. Se llama con c->lock cogido y vuelve con
+// el cerrojo cogido, pero la E/S al fichero se hace SIN el cerrojo (el ext2 del
+// fichero puede estar cogido por quien espera c->lock: ABBA). Mientras tanto
+// el trozo sigue en RAM y legible; si alguien lo reescribe (evict_dirty) se
+// conserva en RAM. Devuelve 0 si libero un trozo, 1 si lo conservo (reescrito),
+// -EAGAIN si ya hay otra expulsion en curso, <0 en error.
 static int cow_evict_one(cow_t *c) {
+  if (c->evicting)
+    return -EAGAIN;
   uint64_t scanned = 0;
   while (scanned < c->nchunks) {
     uint64_t ci = c->hand;
@@ -116,9 +133,18 @@ static int cow_evict_one(cow_t *c) {
     scanned++;
     if (!ch || ch == COW_SPILLED)
       continue;
-    int64_t w = c->spill->ops->write(c->spill, ci * COW_CHUNK, COW_CHUNK, ch);
+    vfs_node_t *sp = c->spill;
+    c->evicting = 1;
+    c->evict_ci = ci;
+    c->evict_dirty = 0;
+    mutex_unlock(&c->lock);
+    int64_t w = sp->ops->write(sp, ci * COW_CHUNK, COW_CHUNK, ch);
+    mutex_lock(&c->lock);
+    c->evicting = 0;
     if (w != COW_CHUNK)
       return -EIO;
+    if (c->evict_dirty)
+      return 1;
     l2[ci % COW_L2] = COW_SPILLED;
     cow_page_free(ch);
     c->used--;
@@ -130,16 +156,26 @@ static int cow_evict_one(cow_t *c) {
 
 // Garantiza memoria libre para un trozo nuevo: sin fichero, falla al llegar a la
 // reserva; con fichero, expulsa trozos antiguos hasta recuperar margen.
+// Devuelve 0 (hay memoria, el cerrojo no se solto), 1 (se expulso algo: el
+// cerrojo se solto y el estado cambio, el llamante debe reevaluar) o <0.
 static int cow_room(cow_t *c) {
   if (pmm_free_pages_count() >= COW_RESERVE_PAGES)
     return 0;
   if (!c->spill)
     return -ENOSPC;
-  while (pmm_free_pages_count() < COW_RESERVE_PAGES + COW_SPILL_HEADROOM_PAGES) {
-    if (cow_evict_one(c) != 0)
+  for (int tries = 0; tries < 64; tries++) {
+    int r = cow_evict_one(c);
+    if (r >= 0)
+      return 1;
+    if (r != -EAGAIN)
       break;
+    mutex_unlock(&c->lock);  // otra expulsion en curso: ceder y reintentar
+    sched_yield();
+    mutex_lock(&c->lock);
+    if (pmm_free_pages_count() >= COW_RESERVE_PAGES)
+      return 1;
   }
-  return pmm_free_pages_count() >= COW_RESERVE_PAGES ? 0 : -ENOSPC;
+  return pmm_free_pages_count() >= COW_RESERVE_PAGES ? 1 : -ENOSPC;
 }
 
 static int cow_write(cow_t *c, uint64_t sector, uint32_t count,
@@ -156,6 +192,8 @@ static int cow_write(cow_t *c, uint64_t sector, uint32_t count,
       // Sin tope fijo: se escribe en RAM mientras quede reserva libre para el resto
       // del sistema; con fichero de paso a disco se expulsan trozos antiguos.
       int rr = cow_room(c);
+      if (rr == 1)
+        continue;  // el cerrojo se solto: reevaluar el trozo desde cero
       if (rr != 0) {
         if (!c->warned) {
           c->warned = 1;
@@ -173,11 +211,19 @@ static int cow_write(cow_t *c, uint64_t sector, uint32_t count,
         return -ENOMEM;
       }
       if (ch == COW_SPILLED) {
-        // Recuperar el trozo del fichero (se escribira encima parcialmente).
-        if (c->spill->ops->read(c->spill, ci * COW_CHUNK, COW_CHUNK, nch) !=
-            COW_CHUNK) {
+        // Recuperar el trozo del fichero (se escribira encima parcialmente),
+        // sin c->lock durante la E/S.
+        vfs_node_t *sp = c->spill;
+        mutex_unlock(&c->lock);
+        int64_t got = sp->ops->read(sp, ci * COW_CHUNK, COW_CHUNK, nch);
+        mutex_lock(&c->lock);
+        if (got != COW_CHUNK) {
           cow_page_free(nch);
           return -EIO;
+        }
+        if (cow_get(c, ci) != COW_SPILLED) {  // otro lo trajo a RAM entre tanto
+          cow_page_free(nch);
+          continue;
         }
         c->spilled--;
       } else {
@@ -196,6 +242,8 @@ static int cow_write(cow_t *c, uint64_t sector, uint32_t count,
       l2[ci % COW_L2] = ch;
       c->used++;
     }
+    if (c->evicting && c->evict_ci == ci)
+      c->evict_dirty = 1;
     memcpy(ch + (uint64_t)in * ss, buf, (size_t)n * ss);
     sector += n;
     buf += (size_t)n * ss;
@@ -319,10 +367,13 @@ size_t blkcow_reclaim(uint64_t min_free_pages) {
     return 0;
   size_t freed = 0;
   mutex_lock(&c->lock);
-  while (c->spill && pmm_free_pages_count() < min_free_pages) {
-    if (cow_evict_one(c) != 0)
+  for (int guard = 0; c->spill && pmm_free_pages_count() < min_free_pages &&
+                      guard < 1000000; guard++) {
+    int r = cow_evict_one(c);
+    if (r < 0)
       break;
-    freed += COW_CHUNK / 4096;
+    if (r == 0)
+      freed += COW_CHUNK / 4096;
   }
   mutex_unlock(&c->lock);
   return freed;
