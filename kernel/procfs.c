@@ -697,10 +697,7 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   for (vma_t *v = p->vma_list; v; v = v->next) {
     vm_size += (v->end - v->start);
     if (pml4) {
-      for (uint64_t pg = v->start; pg < v->end; pg += PAGE_SIZE) {
-        if (paging_get_phys_in(pml4, pg))
-          vm_rss_pages++;
-      }
+      vm_rss_pages += paging_count_present_in(pml4, v->start, v->end);
     }
   }
 
@@ -1128,11 +1125,7 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
     uint64_t sz = v->end - v->start;
     vm_size += sz;
     if (pml4) {
-      uint64_t present = 0;
-      for (uint64_t pg = v->start; pg < v->end; pg += PAGE_SIZE) {
-        if (paging_get_phys_in(pml4, pg))
-          present++;
-      }
+      uint64_t present = paging_count_present_in(pml4, v->start, v->end);
       vm_rss += present * PAGE_SIZE;
     }
     switch (v->type) {

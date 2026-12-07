@@ -711,6 +711,60 @@ out:
   return ret;
 }
 
+// Paginas presentes en [start,end) saltando los niveles vacios de la tabla:
+// coste proporcional a lo mapeado, no al tamano del rango (V8/Electron reserva
+// terabytes y recorrer pagina a pagina dejaba la CPU minutos con IRQs apagadas).
+uint64_t paging_count_present_in(uint64_t *pml4, uint64_t start,
+                                 uint64_t end) {
+  uint64_t n = 0;
+  if (!pml4)
+    return 0;
+  uint64_t va = start & ~0xFFFULL;
+  while (va < end) {
+    if (!paging_is_canonical(va))
+      break;
+    uint64_t e4 = pml4[PML4_INDEX(va)];
+    if (!(e4 & PTE_PRESENT)) {
+      uint64_t nx = (va & ~((1ULL << 39) - 1)) + (1ULL << 39);
+      if (nx <= va)
+        break;
+      va = nx;
+      continue;
+    }
+    uint64_t *pdpt = (uint64_t *)phys_to_virt(e4 & PTE_FRAME);
+    uint64_t e3 = pdpt[PDPT_INDEX(va)];
+    if (!(e3 & PTE_PRESENT)) {
+      va = (va & ~((1ULL << 30) - 1)) + (1ULL << 30);
+      continue;
+    }
+    if (e3 & PTE_HUGE) {
+      uint64_t nx = (va & ~((1ULL << 30) - 1)) + (1ULL << 30);
+      uint64_t hi = nx < end ? nx : end;
+      n += (hi - va) >> 12;
+      va = nx;
+      continue;
+    }
+    uint64_t *pd = (uint64_t *)phys_to_virt(e3 & PTE_FRAME);
+    uint64_t e2 = pd[PD_INDEX(va)];
+    uint64_t nx2 = (va & ~((1ULL << 21) - 1)) + (1ULL << 21);
+    if (!(e2 & PTE_PRESENT)) {
+      va = nx2;
+      continue;
+    }
+    if (e2 & PTE_HUGE) {
+      uint64_t hi = nx2 < end ? nx2 : end;
+      n += (hi - va) >> 12;
+      va = nx2;
+      continue;
+    }
+    uint64_t *pt = (uint64_t *)phys_to_virt(e2 & PTE_FRAME);
+    for (; va < nx2 && va < end; va += 4096)
+      if (pt[PT_INDEX(va)] & PTE_PRESENT)
+        n++;
+  }
+  return n;
+}
+
 uint64_t paging_get_phys_in(uint64_t *pml4, uint64_t virt) {
   if (!pml4 || !paging_is_canonical(virt))
     return 0;
