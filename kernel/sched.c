@@ -1373,3 +1373,35 @@ void __sched_canary_check(void) {
     }
   }
 }
+
+// Diagnostico: `tasks` en /dev/kmsg vuelca las tareas no ejecutandose con una
+// cadena de direcciones de codigo del kernel hallada en su pila (donde duermen).
+void sched_dump_tasks(void) {
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  task_t *t = task_list_head;
+  int n = 0;
+  if (t) {
+    do {
+      if (t->state != TASK_RUNNING && t->state != TASK_DEAD && t->proc) {
+        uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
+        int k = 0;
+        uint64_t sp = t->rsp;
+        if (sp >= 0xffff800000000000ULL && !(sp & 7)) {
+          for (int i = 0; i < 160 && k < 6; i++) {
+            uint64_t w = ((uint64_t *)sp)[i];
+            if (w >= 0xffffffff81000000ULL && w < 0xffffffff81250000ULL)
+              ra[k++] = w;
+          }
+        }
+        LOG_INFO("[TASKS] id=%u tid=%u pid=%u '%s' st=%d wq=%lx : %lx %lx %lx %lx %lx %lx",
+                 t->id, t->tid, t->proc->pid, t->proc->name, (int)t->state,
+                 (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3],
+                 ra[4], ra[5]);
+        n++;
+      }
+      t = t->next;
+    } while (t && t != task_list_head);
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  LOG_INFO("[TASKS] fin (%d tareas)", n);
+}

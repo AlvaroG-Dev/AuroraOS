@@ -19,8 +19,10 @@ export ELECTRON_ENABLE_LOGGING=1
 [ -n "$STRACE" ] && echo "strace=code" > /dev/kmsg
 code --no-sandbox --disable-gpu --user-data-dir /tmp/vsc ${CODE_EXTRA} > /tmp/code.out 2>&1 &
 sleep ${VSC_WAIT:-500}
+echo tasks > /dev/kmsg
 echo "VSC: SHOT1"
 sleep ${VSC_WAIT:-500}
+echo tasks > /dev/kmsg
 echo "VSC: SHOT2"
 sleep 30
 tail -40 /tmp/code.out

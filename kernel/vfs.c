@@ -2213,6 +2213,11 @@ static int64_t dev_kmsg_write(vfs_node_t *node, uint64_t offset, size_t size,
     g_strace_comm[n] = 0;
     return (int64_t)size;
   }
+  if (size >= 5 && memcmp(buf, "tasks", 5) == 0) {
+    extern void sched_dump_tasks(void);
+    sched_dump_tasks();
+    return (int64_t)size;
+  }
   klog_write_raw((const char *)buf, size);
   return (int64_t)size;
 }
