@@ -100,6 +100,35 @@ def mon_save(cmd, path):
         pass
     open(path, 'wb').write(out)
 
+def mon_text(cmd, wait=1.5):
+    s.send((cmd + '\n').encode())
+    time.sleep(wait)
+    out = b''
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            out += d
+    except Exception:
+        pass
+    return out.decode('latin1')
+
+def stackdump(path):
+    import re
+    out = ''
+    for rnd in range(2):
+        regs = mon_text('info registers -a')
+        out += '=== ronda %d\n' % rnd + regs
+        cpus = re.split(r'CPU#(\d+)', regs)
+        for k in range(1, len(cpus), 2):
+            m = re.search(r'RSP=([0-9a-f]+)', cpus[k + 1])
+            if m:
+                mon_text('cpu ' + cpus[k], 0.3)
+                out += '--- pila cpu%s\n' % cpus[k] + mon_text('x/96gx 0x' + m.group(1), 1.0)
+        time.sleep(3)
+    open(path, 'wb').write(out.encode('latin1'))
+
 def log():
     try:
         return open(a.log, 'rb').read().decode('latin1')
@@ -117,6 +146,8 @@ try:
                 c = c.strip()
                 if c.startswith('sleep '):
                     time.sleep(float(c.split()[1]))
+                elif c.startswith('stackdump '):
+                    stackdump(c.split(None, 1)[1])
                 elif c.startswith('regs '):
                     mon_save('info registers -a', c.split(None, 1)[1])
                 elif c.startswith('shot '):
