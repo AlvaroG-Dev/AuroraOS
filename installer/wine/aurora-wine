@@ -40,7 +40,11 @@ esac
 # Wine se quedan esperando para siempre al crear el prefijo (PC con RTX 4060,
 # 2026-11-20). Por omisión Wine va por software (Mesa) con una NVIDIA;
 # AURORA_WINE_GPU=1 la usa. AURORA_WINE_GPU=0 fuerza software con cualquier GPU.
-case "$drv" in nvidia*) gpu_def=0 ;; *) gpu_def=1 ;; esac
+# Con i915 (Portege, 2026-12-03) tampoco: Xwayland no da DRI3 ("Could not
+# get DRI3 device") y el explorer.exe se queda sin driver grafico (nodrv:
+# "The explorer process failed to start"), asi que no sale ninguna ventana.
+# Por omision, software con cualquier GPU (lo probado en QEMU).
+gpu_def=0
 wine_sw() {
     export VK_LOADER_DRIVERS_DISABLE='*nvidia*'
     export __GLX_VENDOR_LIBRARY_NAME=mesa
@@ -186,6 +190,7 @@ escritorio() {
     log "escritorio: ${res:-sin respuesta} ($(( $(date +%s) - t0 )) s)"
     rm -f "$listo"
 }
+hay_explorer && log "escritorio: ya hay un explorer.exe ($(cat /proc/[0-9]*/comm 2>/dev/null | grep -i 'exe\|wine' | tr '\n' ' '))"
 if [ -f "$SHARE/aurora-desktop.exe" ] && ! hay_explorer; then
     for intento in 1 2 3; do
         escritorio
