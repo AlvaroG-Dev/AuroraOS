@@ -1752,12 +1752,8 @@ static int gen_pid_smaps_cb(process_t *p, void *arg) {
 
     // --- Rss ---
     uint64_t pages_present = 0;
-    if (pml4) {
-      for (uint64_t page = v->start; page < v->end; page += PAGE_SIZE) {
-        if (paging_get_phys_in(pml4, page))
-          pages_present++;
-      }
-    }
+    if (pml4)
+      pages_present = paging_count_present_in(pml4, v->start, v->end);
     uint64_t size_kb = (v->end - v->start) / 1024;
     uint64_t rss_kb = pages_present * 4;
 
