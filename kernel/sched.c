@@ -1406,3 +1406,52 @@ void sched_dump_tasks(void) {
   spin_unlock_irqrestore(&sched_lock, flags);
   LOG_INFO("[TASKS] fin (%d tareas)", n);
 }
+
+
+// --- Diagnostico de cerrojos colgados (mutex_lock espera > 10 s) ---
+uint32_t sched_current_id(void) {
+  task_t *t = sched_current();
+  return t ? t->id : 0;
+}
+
+static void dump_task_chain(task_t *t, const char *tag) {
+  uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
+  int k = 0;
+  uint64_t sp = t->rsp;
+  if (t->state != TASK_RUNNING && sp >= 0xffff800000000000ULL && !(sp & 7)) {
+    for (int i = 0; i < 160 && k < 6; i++) {
+      uint64_t w = ((uint64_t *)sp)[i];
+      if (w >= 0xffffffff81000000ULL && w < 0xffffffff81250000ULL)
+        ra[k++] = w;
+    }
+  }
+  LOG_WARN("[MUTEX-STALL] %s id=%u pid=%u '%s' st=%d wq=%lx : %lx %lx %lx %lx %lx %lx",
+           tag, t->id, t->proc ? t->proc->pid : 0u,
+           t->proc ? t->proc->name : "(kthread)", (int)t->state,
+           (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3], ra[4], ra[5]);
+}
+
+void mutex_stall_report(mutex_t *m) {
+  static volatile int reports;
+  if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) >= 6)
+    return;
+  uint32_t oid = m->owner_id;
+  task_t *me = sched_current();
+  LOG_WARN("[MUTEX-STALL] m=%lx espera id=%u > 10 s; dueno id=%u tomado desde %lx",
+           (unsigned long)m, me ? me->id : 0u, oid, (unsigned long)m->owner_ra);
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  int found = 0;
+  task_t *t = task_list_head;
+  if (t) {
+    do {
+      if (oid && t->id == oid && t->state != TASK_DEAD) {
+        dump_task_chain(t, "DUENO");
+        found = 1;
+      }
+      t = t->next;
+    } while (t && t != task_list_head);
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  if (!found)
+    LOG_WARN("[MUTEX-STALL] el dueno id=%u ya no existe (cerrojo perdido) o es 0", oid);
+}
