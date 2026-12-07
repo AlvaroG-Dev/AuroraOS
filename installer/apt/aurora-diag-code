@@ -1,22 +1,41 @@
 #!/bin/sh
 # Diagnostico de VS Code/Electron en AuroraOS: lo lanza, espera y deja todo en
 # /data/diag.txt (salida de code + lineas utiles de /data/aurora.log).
+# Cada paso avisa por pantalla y tiene limite de tiempo, para ver donde se atasca.
 D=/data; [ -w /data ] || D=/tmp
 OUT=$D/diag.txt
+T=/tmp/diag-code.txt
 # Uso: CODE_EXTRA="--js-flags=--jitless" aurora-diag-code [segundos]
+say() { echo "[diag] $*"; echo "[diag] $*" >> $T; }
+: > $T
+say "matando code previo"
 pkill -9 code 2>/dev/null
 export ELECTRON_ENABLE_LOGGING=1 ELECTRON_ENABLE_STACK_DUMPING=1
+say "lanzando code"
 code --no-sandbox --disable-gpu --enable-logging=stderr --v=0 --user-data-dir $D/vsc $CODE_EXTRA >$D/code.out 2>&1 &
-sleep "${1:-60}"
-sync; sleep 5
+N="${1:-60}"
+i=0
+while [ $i -lt $N ]; do
+  sleep 10; i=$((i+10))
+  say "t=${i}s"
+  # Volcado de tareas del nucleo (quedan en aurora.log): sirve si luego se atasca.
+  [ $((i % 30)) -eq 0 ] && echo tasks > /dev/kmsg
+done
+echo tasks > /dev/kmsg
+say "sync"
+timeout 30 sync || say "sync tardo mas de 30 s"
 {
-  echo "--- free/df ---"; free -m; df -h / /data /tmp
+  echo "--- free/df ---"
+  say "free"; timeout 10 free -m
+  say "df"; timeout 10 df -h / /data /tmp
   echo "--- entorno grafico ---"
   echo "WAYLAND_DISPLAY=$WAYLAND_DISPLAY XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR DISPLAY=$DISPLAY"
   ls -la /run/user/0 /tmp/.X11-unix 2>&1 | head -20
   echo "--- code.out ---"; tail -c 6000 $D/code.out
+  echo "--- progreso ---"; cat $T
   echo "--- aurora.log ---"
-  grep -E 'CONNECT-ERR|SYSCALL-ERR|ISR|\[SIG\]|PF\]|SYSCALL-GAP|name=.code.' /data/aurora.log | grep -v 'PF-SLOW' | tail -60
+  grep -E 'CONNECT-ERR|SYSCALL-ERR|ISR|\[SIG\]|PF\]|SYSCALL-GAP|name=.code.|SPIN|TASKS' /data/aurora.log | grep -v 'PF-SLOW' | tail -120
 } > "$OUT" 2>&1
+say "matando code"
 pkill -9 code 2>/dev/null
 echo "Listo: $OUT ($(wc -l < $OUT) lineas)"
