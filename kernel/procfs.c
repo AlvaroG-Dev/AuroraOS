@@ -14,6 +14,7 @@
 #include "bootdev.h"
 #include "block.h"
 #include "cpu.h"
+#include "bcache.h"
 #include "heap.h"
 #include "kmod_sys.h"
 #include "klog.h"
@@ -929,6 +930,14 @@ static char *gen_vmstat(size_t *out_len) {
 
   // --- Zonas / free lists ---
   VM("nr_free_pages", free_pages);
+  { // cache de bloques (ext2/fat): aciertos/fallos, para medir lecturas del medio
+    struct bc_stats bs;
+    bc_get_stats(&bs);
+    VM("aurora_bcache_hits", bs.hits);
+    VM("aurora_bcache_misses", bs.misses);
+    VM("aurora_bcache_evictions", bs.evictions);
+    VM("aurora_bcache_bufs", bs.bufs);
+  }
   VM("nr_zone_inactive_anon", 0);
   VM("nr_zone_active_anon", 0);
   VM("nr_zone_inactive_file", 0);
@@ -1631,7 +1640,7 @@ static int gen_pid_maps_cb(process_t *p, void *arg) {
     uint64_t dev = 0;
     uint64_t ino = 0;
     if (v->file_node) {
-      dev = fs_dev_id(v->file_node->fs);
+      dev = fs_dev_id(vfs_node_sb(v->file_node));
       ino = v->file_node->inode;
     }
     o = kappend(buf, o, cap, "0:");
@@ -1714,7 +1723,7 @@ static int gen_pid_smaps_cb(process_t *p, void *arg) {
     uint64_t dev = 0;
     uint64_t ino = 0;
     if (v->file_node) {
-      dev = fs_dev_id(v->file_node->fs);
+      dev = fs_dev_id(vfs_node_sb(v->file_node));
       ino = v->file_node->inode;
     }
     o = kappend(buf, o, cap, "0:");
@@ -2058,7 +2067,7 @@ static char *gen_mountinfo(size_t *out_len) {
   // vez (deadlock).
   for (size_t i = 0; i < cc.n; i++) {
     vfs_node_t *n = vfs_lookup(entries[i].path);
-    entries[i].dev = n ? fs_dev_id(n->fs) : 31;
+    entries[i].dev = n ? fs_dev_id(vfs_node_sb(n)) : 31;
     if (n)
       vfs_node_free(n);
   }

@@ -1,6 +1,8 @@
 // kernel/pf.c
+#include "flight.h"
 #include "pf.h"
 #include "cpu.h"
+#include "ext2.h"
 #include "gdt.h"
 #include "heap.h"
 #include "klog.h"
@@ -1444,17 +1446,21 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
       v->type = VMA_SHARED;
       if (tarfs)
         v->pad = VMA_F_PRIVRO;
+      else if (f->node->fs && f->node->fs->name &&
+               strcmp(f->node->fs->name, "ext2") == 0)
+        ext2_mmap_shared_note(f->node);
       return (int64_t)base;
     }
-    // MAP_PRIVATE de solo lectura sobre tmpfs/memfd: comparte las paginas del
-    // fichero (como la page cache de Linux), asi ve lo que otro proceso
-    // escribe despues. Wine mapea asi la memoria de sesion de wineserver
-    // (vistas PAGE_READONLY): con una copia al primer fallo los clientes
-    // leian objetos viejos ("Session object id doesn't match").
+    // MAP_PRIVATE de fichero con get_page (tmpfs/memfd/ext2): comparte las
+    // paginas del fichero (como la page cache de Linux) y copia al escribir.
+    // Asi ve lo que otro proceso escribe despues: Wine mapea asi la memoria
+    // de sesion de wineserver (vistas PAGE_READONLY; con una copia al primer
+    // fallo los clientes leian objetos viejos, "Session object id doesn't
+    // match"). Con la raiz en ext2, ademas, cada biblioteca (libc, Mesa, las
+    // DLL de Wine...) esta una sola vez en memoria para todos los procesos y
+    // solo el primero la lee del disco.
     if (!(flags & MMAP_MAP_SHARED) &&
         (f->node->flags & VFS_FILE) && f->node->ops && f->node->ops->get_page &&
-        !(f->node->fs && f->node->fs->name &&
-          strcmp(f->node->fs->name, "ext2") == 0) &&
         !(offset & 0xFFFULL)) {
       vma_t *v = vma_create_file(proc, base, base + len, pte_flags, f, offset);
       if (!v)
@@ -1696,15 +1702,33 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
 // ---------------------------------------------------------------------------
 // [LinuxKPI L4] VMA_DEV: mapear y quitar paginas del driver.
 // ---------------------------------------------------------------------------
+// Un dev_proc con la raiz de tablas fuera de la RAM o desalineada es un proceso
+// ya liberado (o corrupto): escribir en esas "tablas" corrompe memoria ajena.
+// Mejor negarse y dejar constancia (flight + log) que seguir.
+static int vma_dev_proc_ok(vma_t *vma, const char *what, uint64_t addr) {
+  uint64_t pml4_phys = vma->dev_proc->pml4_phys;
+  if (pml4_phys && !(pml4_phys & 0xFFF) &&
+      pml4_phys < pmm_total_pages() * PAGE_SIZE)
+    return 1;
+  flight_rec("devproc-BAD", (uint64_t)vma->dev_proc, pml4_phys, addr);
+  LOG_ERR("[VMA-DEV] %s: dev_proc=%p con pml4_phys=0x%lx invalido (addr=0x%lx)",
+          what, (void *)vma->dev_proc, (unsigned long)pml4_phys,
+          (unsigned long)addr);
+  return 0;
+}
+
 int vma_dev_map_page(vma_t *vma, uint64_t addr, uint64_t phys) {
   if (!vma || vma->type != VMA_DEV || !vma->dev_proc || (addr & 0xFFF) ||
       addr < vma->start || addr >= vma->end)
     return -EINVAL;
+  if (!vma_dev_proc_ok(vma, "map", addr))
+    return -EFAULT;
   uint64_t *pml4 = (uint64_t *)phys_to_virt(vma->dev_proc->pml4_phys);
   uint64_t flags = vma->flags | PTE_PRESENT | PTE_SPECIAL | PTE_SHARED_OBJ |
                    (vma->dev_cache & (PTE_NOCACHE | PTE_WRITETHRU));
   uint64_t old = 0;
   int had = paging_get_pte_in(pml4, addr, &old) && (old & PTE_PRESENT);
+  flight_rec("devmap", addr, phys, vma->dev_proc->pid);
   if (paging_map_page_in(pml4, addr, phys & PTE_FRAME, flags) != 0)
     return -ENOMEM;
   if (had) {
@@ -1723,7 +1747,10 @@ void vma_dev_zap(vma_t *vma, uint64_t start, uint64_t end) {
     start = vma->start;
   if (end > vma->end)
     end = vma->end;
+  if (!vma_dev_proc_ok(vma, "zap", start))
+    return;
   uint64_t *pml4 = (uint64_t *)phys_to_virt(vma->dev_proc->pml4_phys);
+  flight_rec("devzap", start, end, vma->dev_proc->pid);
   int any = 0;
   for (uint64_t p = start & ~0xFFFULL; p < end; p += PAGE_SIZE)
     if (paging_unmap_page_in(pml4, p) == 0)

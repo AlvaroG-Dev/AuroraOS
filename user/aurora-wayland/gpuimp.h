@@ -11,4 +11,6 @@ const uint8_t *gpuimp_read(void **hp, int fd, int w, int h, uint32_t stride, uin
                            uint32_t fourcc, uint64_t modifier);
 void gpuimp_release(void *hp);
 int gpuimp_query_modifiers(uint32_t fourcc, uint64_t *mods, int max);
+const char *gpuimp_driver(void);
+const char *gpuimp_egl_vendor(void);
 #endif

@@ -3107,3 +3107,6 @@ void compositor_thread(void) {
     }
   }
 }
+
+/* Fotogramas presentados por KMS (kernel/hangdump.c vigila que avance). */
+uint32_t compositor_kms_flips(void) { return g_kms_st.flips; }

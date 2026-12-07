@@ -105,3 +105,4 @@ build/mbr_sig.*
 !/user/glibc/Makefile
 !/user/glibc/aurora-note.c
 !/user/glibc/apps
+kernel/ksyms_gen.h

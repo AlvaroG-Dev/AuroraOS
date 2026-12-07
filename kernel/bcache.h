@@ -67,6 +67,7 @@ void bc_set_journal(block_device_t *bdev, bc_commit_fn commit, bc_done_fn done,
 // Cota de memoria en bytes (por defecto 16 MiB). Expulsa lo que sobre.
 void bc_set_limit(size_t bytes);
 // Cota según la RAM (1/4, 16..512 MiB) y reclamo bajo presión de memoria.
+size_t bc_get_limit(void);
 void bc_autosize(void);
 size_t bc_reclaim(size_t bytes);
 

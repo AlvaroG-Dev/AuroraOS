@@ -11,6 +11,7 @@
 //
 // No es Weston ni un escritorio aparte: no hay scanout propio (no toca DRM).
 #define _GNU_SOURCE
+#include <poll.h>
 #include <dirent.h>
 #include <pwd.h>
 #include <errno.h>
@@ -339,6 +340,7 @@ struct surface {
   struct wl_list pfb;     /* wp_presentation_feedback pendientes (del siguiente commit) */
   struct wl_list flink;   /* en g_frame_q mientras espera su "vsync" */
   int fq;                 /* 1 = en g_frame_q */
+  uint64_t gpu_hash;      /* huella de la ultima lectura de un dmabuf de GPU (diagnostico) */
   struct wl_resource *sync_res;           /* wp_linux_drm_syncobj_surface_v1 (explicit sync) */
   struct sync_tl *sync_acq, *sync_rel;    /* puntos pendientes del siguiente commit */
   uint64_t sync_acq_pt, sync_rel_pt;
@@ -2100,13 +2102,40 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
         wl_shm_buffer_end_access(shm);
         ingested = 1;
       } else if (db && db->gpu && tree_member) {
+        /* Fence implicito: solo se cuenta si la GPU del cliente aun escribia el
+         * buffer (POLLIN del dmabuf). No se espera aqui: el import por EGL en la
+         * misma GPU ya ordena la lectura tras la escritura, y esperar en el hilo
+         * del compositor (hasta 50 ms por commit) hacia ir a tirones el mover y
+         * escribir en las ventanas de Wine (Portege, 2026-12-04). */
+        static int n_wait, n_same, n_rd;
+        struct pollfd pf = {.fd = db->fd, .events = POLLIN};
+        if (poll(&pf, 1, 0) == 0)
+          n_wait++;
+        int dmg_cli = s->dmg_x1 > s->dmg_x0 && s->dmg_y1 > s->dmg_y0;
         const uint8_t *px = gpuimp_read(&db->gh, db->fd, db->w, db->h, (uint32_t)db->stride,
                                         (uint32_t)db->offset, db->format, db->modifier);
         if (px) {
+          /* Diagnostico: el cliente dice que cambio algo y leemos lo mismo que
+           * la vez anterior = lectura desfasada (cache del import o sin sync). */
+          uint64_t hsh = 1469598103934665603ull;
+          const uint64_t *q = (const uint64_t *)px;
+          size_t nq = (size_t)db->w * db->h / 2;
+          for (size_t i = 0; i < nq; i++)
+            hsh = (hsh ^ q[i]) * 1099511628211ull;
+          n_rd++;
+          if (dmg_cli && s->has_content && hsh == s->gpu_hash && db->w == s->buf_w &&
+              db->h == s->buf_h && n_same++ < 1)
+            fprintf(stderr, "[aurora-wayland] gpuimp: lectura igual a la anterior con dano del cliente "
+                            "(%dx%d, dano %d,%d-%d,%d)\n", db->w, db->h, s->dmg_x0, s->dmg_y0, s->dmg_x1,
+                    s->dmg_y1);
+          s->gpu_hash = hsh;
           ingest_dmg = surface_ingest(s, px, db->w, db->h, db->w * 4,
                                       db->format == DRM_FMT_ARGB8888);
           ingested = 1;
         }
+        if (n_rd && n_rd % 300 == 0)
+          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas, %d con la GPU aun escribiendo, "
+                          "%d iguales a la anterior\n", n_rd, n_wait, n_same);
       } else if (db && tree_member && dmabuf_buf_map(db)) {
         ingest_dmg = surface_ingest(s, db->map + db->offset, db->w, db->h,
                                     db->stride, db->format == DRM_FMT_ARGB8888);
@@ -4798,13 +4827,66 @@ static void xwm_ready(void) {
 
 
 
+/* Antes de arrancar Xwayland con glamor: prueba en un proceso hijo si el EGL de
+ * la GPU funciona y da modificadores (el compositor aun no ha iniciado su EGL:
+ * la tabla dmabuf se construye al llegar el primer cliente, asi que antes
+ * g_gpu_mods_n siempre era 0 aqui). En un hijo para que un fallo de Mesa no
+ * tumbe el compositor. Devuelve el numero de modificadores (0 = sin EGL). */
+static int xglamor_probe(void) {
+  static int res = -1;
+  if (res >= 0)
+    return res;
+  if (g_dmabuf_tab_built)
+    return res = g_gpu_mods_n;
+  /* Solo GPUs con driver 3D (en QEMU/bochs no hay nada que probar, y cargar
+   * Mesa alli tarda mas que el plazo). */
+  static const char *const gpus[] = {"i915", "xe", "amdgpu", "radeon", "nouveau", "nvidia"};
+  const char *drv = gpuimp_driver();
+  int known = 0;
+  for (unsigned i = 0; i < sizeof(gpus) / sizeof(gpus[0]); i++)
+    if (!strncmp(drv, gpus[i], strlen(gpus[i])))
+      known = 1;
+  if (!known)
+    return res = 0;
+  pid_t p = fork();
+  if (p == 0) {
+    uint64_t m[64];
+    int n = gpuimp_query_modifiers(DRM_FMT_XRGB8888, m, 64);
+    _exit(n > 0 ? (n > 100 ? 100 : n) : 0);
+  }
+  res = 0;
+  if (p > 0) {
+    int st = 0;
+    for (int i = 0; i < 600; i++) { /* 30 s como mucho (Mesa en frio desde USB) */
+      pid_t r = waitpid(p, &st, WNOHANG);
+      if (r == p) {
+        if (WIFEXITED(st))
+          res = WEXITSTATUS(st);
+        else
+          fprintf(stderr, "[aurora-wayland] glamor: la prueba de EGL murio (senal %d)\n",
+                  WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+        return res;
+      }
+      usleep(50000);
+    }
+    kill(p, SIGKILL);
+    waitpid(p, &st, 0);
+    fprintf(stderr, "[aurora-wayland] glamor: la prueba de EGL no acabo en 30 s\n");
+  }
+  return res;
+}
+
 static void xwm_spawn(void) {
   int sv[2];
   /* Sin GPU con EGL (QEMU/bochs: 0 modificadores) glamor no puede arrancar: Xwayland moria
    con SIGSEGV antes del reintento con -shm. AW_XGLAMOR=1 lo fuerza. */
-  int want_glamor = !g_x_glamor_failed &&
-                    (getenv("AW_XGLAMOR") || (g_gpu_mods_n > 0 && access("/usr/share/aurora/xglamor", F_OK) == 0));
+  int sw = access("/usr/share/aurora/xglamor", F_OK) == 0;
+  int mods = (!g_x_glamor_failed && sw && !getenv("AW_XGLAMOR")) ? xglamor_probe() : 0;
+  int want_glamor = !g_x_glamor_failed && (getenv("AW_XGLAMOR") || mods > 0);
   g_x_glamor_cur = want_glamor;
+  fprintf(stderr, "[aurora-wayland] Xwayland: %s (GPU %s, EGL %s, interruptor %s, %d modificadores%s)\n",
+          want_glamor ? "glamor (DRI3)" : "-shm (sin glamor)", *gpuimp_driver() ? gpuimp_driver() : "?",
+          gpuimp_egl_vendor(), sw ? "si" : "no", mods, g_x_glamor_failed ? ", glamor fallo antes" : "");
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
     perror("[aurora-wayland] xwm socketpair");
     return;
@@ -4846,10 +4928,11 @@ static void xwm_spawn(void) {
       execl("/usr/bin/Xwayland", "Xwayland", disp, "-rootless", "-shm", "-noreset",
             "-nolock", "-verbose", "10", "-wm", wmfd,
             (char *)NULL);
-    if (want_glamor) { /* experimental: GLX acelerado (glamor+DRI3) con la GPU NVIDIA */
-      setenv("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/10_nvidia.json", 0);
+    if (want_glamor) { /* GLX acelerado (glamor+DRI3): NVIDIA o Mesa segun la GPU */
+      setenv("__EGL_VENDOR_LIBRARY_FILENAMES", gpuimp_egl_vendor(), 0);
       setenv("GBM_BACKENDS_PATH", "/usr/lib/x86_64-linux-gnu/gbm", 0);
-      setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 0);
+      setenv("__GLX_VENDOR_LIBRARY_NAME",
+             strncmp(gpuimp_driver(), "nvidia", 6) == 0 ? "nvidia" : "mesa", 0);
       /* Xwayland 23: glamor es el modo por defecto; solo -shm lo desactiva. */
       execl("/usr/bin/Xwayland", "Xwayland", disp, "-rootless", "-noreset",
             "-nolock", "-wm", wmfd, (char *)NULL);

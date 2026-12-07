@@ -128,6 +128,8 @@ static int lkpi_avma_open(struct aurora_vma *nv, struct aurora_vma *old)
 	lkpi_vma_sync(o);
 	memcpy(&l->vma, &o->vma, sizeof(l->vma));
 	l->avma = nv;
+	if (l->vma.vm_file)	/* el VMA hijo tiene su propia referencia al fichero */
+		lkpi_get_file(l->vma.vm_file);
 	xa_init(&l->pages);
 	nv->dev_priv = l;
 	lkpi_vma_sync(l);
@@ -165,6 +167,7 @@ static void lkpi_avma_close(struct aurora_vma *avma)
 	struct address_space *mapping = l->vma.vm_file ? l->vma.vm_file->f_mapping : NULL;
 	unsigned long idx;
 	struct page *page;
+	struct file *held;
 
 	lkpi_vma_sync(l);
 	if (l->vma.vm_ops && l->vma.vm_ops->close)
@@ -178,7 +181,10 @@ static void lkpi_avma_close(struct aurora_vma *avma)
 		put_page(page);
 	xa_destroy(&l->pages);
 	avma->dev_priv = NULL;
+	held = l->vma.vm_file;
 	kfree(l);
+	if (held)
+		lkpi_fput(held);
 }
 
 static const struct aurora_vma_dev_ops lkpi_avma_ops = {
@@ -223,11 +229,13 @@ int lkpi_file_mmap(struct file *file, struct aurora_process *proc, struct aurora
 	l->vma.vm_mm = current->mm;
 	l->vma.__lkpi_avma = avma;
 	avma->dev_priv = l;
+	lkpi_get_file(file);	/* la referencia del VMA (vma_set_file la traslada) */
 	rc = file->f_op->mmap(file, &l->vma);
 	if (rc) {
 		unsigned long idx;
 		struct page *page;
 
+		lkpi_fput(l->vma.vm_file ? l->vma.vm_file : file);
 		xa_for_each(&l->pages, idx, page)
 			put_page(page);
 		xa_destroy(&l->pages);
@@ -239,9 +247,23 @@ int lkpi_file_mmap(struct file *file, struct aurora_process *proc, struct aurora
 	avma->dev_cache = lkpi_prot_cache(l->vma.vm_page_prot);
 	if (l->vma.vm_flags & (VM_DONTCOPY | VM_WIPEONFORK))
 		avma->dev_flags |= AURORA_VMA_DEV_DONTCOPY;
-	mutex_lock(&file->f_mapping->i_mmap_mutex);
-	list_add(&l->vma.__lkpi_mapping, &file->f_mapping->i_mmap);
-	mutex_unlock(&file->f_mapping->i_mmap_mutex);
+	/*
+	 * El VMA lleva una referencia a su vm_file (la de mmap_region en Linux).
+	 * Si el driver lo cambia con vma_set_file(), esa funcion toma la del
+	 * nuevo y suelta la del viejo. El VMA va a la lista del f_mapping del
+	 * vm_file FINAL (la que recorre la revocacion con unmap_mapping_range).
+	 */
+	if (!l->vma.vm_file)
+		l->vma.vm_file = file;
+	if (l->vma.vm_file != file)
+		pr_info("[MMAP-DBG] el driver cambio vm_file: %px -> %px\n", file, l->vma.vm_file);
+	{
+		struct address_space *mp = l->vma.vm_file->f_mapping;
+
+		mutex_lock(&mp->i_mmap_mutex);
+		list_add(&l->vma.__lkpi_mapping, &mp->i_mmap);
+		mutex_unlock(&mp->i_mmap_mutex);
+	}
 	avma->dev_ops = &lkpi_avma_ops;
 	return 0;
 }
@@ -367,3 +389,17 @@ int lkpi_vm_munmap(unsigned long start, size_t len)
 	return (int)lkpi_vfs_munmap_current(start, len);
 }
 EXPORT_SYMBOL(lkpi_vm_munmap);
+
+/* vma_set_file() de Linux: ref al nuevo, suelta la del viejo. */
+void lkpi_vma_set_file(struct vm_area_struct *vma, struct file *file)
+{
+	struct file *old = vma->vm_file;
+
+	if (old == file)
+		return;
+	lkpi_get_file(file);
+	vma->vm_file = file;
+	if (old)
+		lkpi_fput(old);
+}
+EXPORT_SYMBOL(lkpi_vma_set_file);

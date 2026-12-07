@@ -579,6 +579,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		cp -f installer/wine/desktop-wait/aurora-desktop.exe sysroot/usr/share/aurora/wine/ 2>/dev/null || true; \
 		for f in installer/wine/*.desktop; do if [ -e "$$f" ]; then install -m 644 "$$f" sysroot/usr/share/applications/; fi; done; \
 		for f in installer/wine/aurora-wine installer/wine/aurora-wine-diag; do if [ -e "$$f" ]; then install -m 755 "$$f" sysroot/usr/bin/; fi; done; \
+		bash scripts/make-wine-prefix.sh sysroot; \
 	fi
 
 # ---------------------------------------------------------------------------
@@ -788,6 +789,19 @@ $(ISO_OUT): iso_root
 
 	@echo "[ISO] $(ISO_OUT) listo para CD/USB:"
 	@ls -lh $(ISO_OUT)
+
+# ISO de diagnostico para crocus (3D por hardware de la i915): igual que la ISO
+# normal pero con aur.gpu3d=1. Si el kernel cae, la pantalla muestra el panic
+# con simbolos, todos los registros y los ultimos eventos de GPU/fork/mmap.
+# Uso: make crocus-diag  ->  aurora-crocus-diag.iso
+CROCUS_DIAG_ISO ?= aurora-crocus-diag.iso
+crocus-diag:
+	@# vma_set_file() cambio de inline a funcion en un .h que las reglas de linuxkpi
+	@# no vigilan: sin limpiar, el i915 seguiria usando la version vieja.
+	$(MAKE) --no-print-directory linuxkpi-clean
+	@mkdir -p build
+	@awk '/^cmdline=/{print $$0 " aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1 aur.hangdump=1"; d=1; next} {print} END{if(!d) print "cmdline=aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1 aur.hangdump=1"}' $(AURORA_CONF) > build/aurora-crocus-diag.conf
+	$(MAKE) --no-print-directory AURORA_CONF=build/aurora-crocus-diag.conf ISO_OUT=$(CROCUS_DIAG_ISO) $(CROCUS_DIAG_ISO)
 
 # ISO instaladora ligera (aurora-installer.iso): solo lo esencial para instalar.
 INSTALLER_ISO ?= aurora-installer.iso

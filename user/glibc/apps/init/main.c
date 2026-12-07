@@ -325,11 +325,13 @@ static int lock_wanted(void) {
 // Precarga: mientras se ve el bloqueo se leen las apps y bibliotecas del
 // escritorio para que la cache de bloques las tenga (el medio puede ser una ISO
 // fria: cada fallo de pagina costaba decenas de ms). Hijo con prioridad minima;
-// aur.preload=0 lo desactiva. Tope de 256 MiB.
+// aur.preload=0 lo desactiva. Tope de 384 MiB.
+static long long g_preload_max = 12 << 20; // tamano maximo por fichero
+
 static void preload_file(const char *path, long long *budget) {
   static char buf[1 << 20];
   struct stat st;
-  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (12 << 20) ||
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > g_preload_max ||
       st.st_size > *budget)
     return;
   int fd = open(path, O_RDONLY);
@@ -369,7 +371,7 @@ static void spawn_preload(void) {
   if (fork() != 0)
     return;
   nice(19);
-  long long budget = 256LL << 20;
+  long long budget = 384LL << 20;
   static const char *bins[] = {
       "/usr/bin/aurora-wayland", "/usr/bin/Xwayland", "/usr/bin/xkbcomp",
       "/usr/bin/terminal", "/usr/bin/bash", "/bin/sh", "/usr/bin/ls",
@@ -378,6 +380,56 @@ static void spawn_preload(void) {
       "/usr/bin/monitor", NULL};
   for (int i = 0; bins[i]; i++)
     preload_file(bins[i], &budget);
+  // Wine: lo que cargan su escritorio (explorer) y una app sencilla. Desde un
+  // pendrive cada fallo de pagina cuesta ~20 ms y abrir la primera app de
+  // Wine tardaba minutos (Portege, 2026-12-03). Mesa por software (Wine va
+  // por llvmpipe salvo con glamor) entra con un tope mayor.
+  if (access("/usr/bin/wineserver", X_OK) == 0) {
+    static const char *wine_unix[] = {
+        "/usr/bin/wine", "/usr/bin/wineserver", "/usr/bin/aurora-wine",
+        "/usr/lib/wine/x86_64-unix/wine-preloader", "/usr/lib/wine/x86_64-unix/wine",
+        "/usr/lib/wine/x86_64-unix/ntdll.so", "/usr/lib/wine/x86_64-unix/win32u.so",
+        "/usr/lib/wine/x86_64-unix/winex11.so", "/usr/lib/wine/x86_64-unix/ws2_32.so",
+        "/usr/lib/wine/x86_64-unix/dnsapi.so", "/usr/lib/wine/x86_64-unix/nsiproxy.so",
+        "/usr/lib/wine/x86_64-unix/winevulkan.so", "/usr/lib/wine/x86_64-unix/opengl32.so",
+        "/usr/lib/wine/x86_64-unix/crypt32.so", "/usr/lib/wine/x86_64-unix/dwrite.so",
+        "/usr/lib/wine/x86_64-unix/mountmgr.so", "/usr/lib/wine/x86_64-unix/winebus.so",
+        "/usr/lib/wine/x86_64-unix/wineusb.so", "/usr/lib/wine/x86_64-unix/winebth.so",
+        "/usr/lib/wine/x86_64-unix/secur32.so",
+        NULL};
+    static const char *wine_win[] = {
+        "ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll",
+        "user32.dll", "win32u.dll", "gdi32.dll", "advapi32.dll", "sechost.dll",
+        "rpcrt4.dll", "cryptbase.dll", "combase.dll", "ole32.dll", "oleaut32.dll",
+        "shell32.dll", "shlwapi.dll", "shcore.dll", "comctl32.dll", "comdlg32.dll",
+        "uxtheme.dll", "imm32.dll", "explorer.exe", "start.exe", "services.exe",
+        "winedevice.exe", "plugplay.exe", "rpcss.exe", "svchost.exe", "conhost.exe",
+        "wineboot.exe", "rundll32.exe", "notepad.exe", "winex11.drv", "setupapi.dll",
+        "cfgmgr32.dll", "ws2_32.dll", "iphlpapi.dll", "nsi.dll", "dnsapi.dll",
+        "nsiproxy.sys", "ntoskrnl.exe", "userenv.dll", "version.dll", "mpr.dll",
+        "wininet.dll", "msctf.dll", "dwmapi.dll", "opengl32.dll", "winevulkan.dll",
+        "coml2.dll", "bcrypt.dll", "crypt32.dll", "dwrite.dll", "propsys.dll",
+        "windowscodecs.dll", "netapi32.dll", "wevtsvc.dll", NULL};
+    for (int i = 0; wine_unix[i]; i++)
+      preload_file(wine_unix[i], &budget);
+    for (int i = 0; wine_win[i]; i++) {
+      char p[256];
+      snprintf(p, sizeof(p), "/usr/lib/wine/x86_64-windows/%s", wine_win[i]);
+      preload_file(p, &budget);
+    }
+    g_preload_max = 64 << 20;
+    DIR *d = opendir("/usr/lib/x86_64-linux-gnu");
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+      if (!strncmp(e->d_name, "libgallium", 10)) {
+        char p[512];
+        snprintf(p, sizeof(p), "/usr/lib/x86_64-linux-gnu/%s", e->d_name);
+        preload_file(p, &budget);
+      }
+    if (d)
+      closedir(d);
+    g_preload_max = 12 << 20;
+  }
   preload_dir("/lib/x86_64-linux-gnu", &budget);
   preload_dir("/usr/lib/x86_64-linux-gnu", &budget);
   _exit(0);

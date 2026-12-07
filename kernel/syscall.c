@@ -7,6 +7,7 @@
 
 #include "power.h"
 #include "syscall.h"
+#include "flight.h"
 #include "vdso.h"
 #include "gfx/theme.h"
 #include "rseq.h"
@@ -328,7 +329,7 @@ static int resolve_user_path(process_t *proc, const char *uptr, char *out,
 // mismo FS comparten el mismo ops, así que todos comparten el device.
 // El primer slot es 32 (antes de 32 reservamos para el FS "desconocido").
 // ---------------------------------------------------------------------------
-#define FS_DEV_MAX 16
+#define FS_DEV_MAX 64
 static const void *g_fs_dev_tab[FS_DEV_MAX];
 
 uint64_t fs_dev_id(const void *fs) {
@@ -351,7 +352,7 @@ uint64_t fs_dev_id(const void *fs) {
 
 // Traduce un vfs_stat_t de Aurora al struct stat de Linux.
 //
-// `dev` debe ser el device id del FS (fs_dev_id(node->fs)), no un valor
+// `dev` debe ser el device id del FS (fs_dev_id(vfs_node_sb(node))), no un valor
 // fijo, o df confunde todos los mounts con el mismo FS.
 static void vfs_to_linux_stat(const vfs_stat_t *vs, uint64_t size, uint64_t dev,
                               linux_stat_t *out) {
@@ -725,7 +726,7 @@ static int64_t k_fstat(uint64_t fd, uint64_t statbuf, uint64_t a3, uint64_t a4,
   uint64_t dev = 31;
   if ((int)fd >= 0 && (int)fd < MAX_PROCESS_FDS && proc->fds[fd] &&
       proc->fds[fd]->node)
-    dev = fs_dev_id(proc->fds[fd]->node->fs);
+    dev = fs_dev_id(vfs_node_sb(proc->fds[fd]->node));
 
   linux_stat_t ls;
   vfs_to_linux_stat(&vs, vs.size, dev, &ls);
@@ -764,7 +765,7 @@ static int64_t do_stat_path(process_t *proc, const char *upath,
       .blocks = node->blocks,
   };
   // [df] Capturar el device ANTES de liberar el nodo.
-  uint64_t dev = fs_dev_id(node->fs);
+  uint64_t dev = fs_dev_id(vfs_node_sb(node));
   vfs_node_free(node);
 
   linux_stat_t ls;
@@ -873,7 +874,7 @@ static int64_t k_fstatat(uint64_t dfd, uint64_t path, uint64_t statbuf,
       .blocks = node->blocks,
   };
   // [df] Capturar el device ANTES de liberar el nodo.
-  uint64_t dev = fs_dev_id(node->fs);
+  uint64_t dev = fs_dev_id(vfs_node_sb(node));
   vfs_node_free(node);
 
   linux_stat_t ls;
@@ -3340,6 +3341,8 @@ struct k_ifconf {
 #define SIOCSIFNETMASK 0x891C
 #define SIOCGIFMTU 0x8921
 #define SIOCGIFHWADDR 0x8927
+#define SIOCGIFNAME 0x8910
+#define SIOCGIFINDEX 0x8933
 
 // Flags de ifconfig (linux/if.h)
 #define IFF_UP 0x1
@@ -3397,8 +3400,10 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   process_t *proc = process_current();
   if (!proc)
     return -ENOTTY;
+  // Como en Linux, los ioctls de interfaz valen en cualquier socket: glibc
+  // (if_nametoindex, __opensock) abre un AF_UNIX antes que un AF_INET.
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
-  if (!s)
+  if (!s && !unix_fd_is_socket(proc, (int)fd) && !nl_fd_is_socket(proc, (int)fd))
     return -ENOTTY;
 
   // ---------------------------------------------------------------------
@@ -3455,6 +3460,31 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   int rc = k_ifreq_read(arg, &r);
   if (rc != 0)
     return rc;
+
+  // SIOCGIFNAME: indice -> nombre. Los indices son la posicion en la lista
+  // de interfaces + 1 (los mismos que da NETLINK_ROUTE).
+  if (req == SIOCGIFNAME) {
+    int32_t idx = r.ifr_ifru.ifr_ifindex;
+    netif_t *p = idx > 0 ? netif_get_by_index(idx - 1) : NULL;
+    if (!p)
+      return -ENODEV;
+    memset(r.ifr_name, 0, sizeof(r.ifr_name));
+    size_t nl = strlen(p->name);
+    memcpy(r.ifr_name, p->name, nl > 15 ? 15 : nl);
+    return k_ifreq_write(arg, &r);
+  }
+  if (req == SIOCGIFINDEX) {
+    for (int i = 0; i < 64; i++) {
+      netif_t *p = netif_get_by_index(i);
+      if (!p)
+        break;
+      if (strcmp(p->name, r.ifr_name) == 0) {
+        r.ifr_ifru.ifr_ifindex = i + 1;
+        return k_ifreq_write(arg, &r);
+      }
+    }
+    return -ENODEV;
+  }
 
   // Si el nombre está vacío, usar el primero. Linux devuelve el nombre
   // en ifr_name para el caso "sin argumento".
@@ -4242,7 +4272,7 @@ static int64_t k_fcntl_lock(process_t *proc, file_descriptor_t *f, uint64_t cmd,
   if (e <= s && e != UINT64_MAX)
     return -EINVAL;
 
-  void *fs = (void *)f->node->fs;
+  void *fs = (void *)vfs_node_sb(f->node);
   uint64_t ino = (uint64_t)f->node->inode;
   uint64_t owner = ofd ? (uint64_t)(uintptr_t)f : (uint64_t)proc->pid;
   uint32_t pid = ofd ? 0 : proc->pid;
@@ -4881,7 +4911,7 @@ static int64_t k_statx(uint64_t dfd, uint64_t path_uptr, uint64_t flags,
     int rc = vfs_fstat_for_proc(proc, kdfd, &vs);
     if (rc != 0)
       return rc;
-    uint64_t dev = fs_dev_id(proc->fds[kdfd]->node->fs);
+    uint64_t dev = fs_dev_id(vfs_node_sb(proc->fds[kdfd]->node));
     struct k_statx sx;
     vfs_to_statx(&vs, vs.size, dev, &sx);
     if (copy_to_user((void *)statxbuf, &sx, sizeof(sx)) < 0)
@@ -4955,7 +4985,7 @@ static int64_t k_statx(uint64_t dfd, uint64_t path_uptr, uint64_t flags,
       .ctime_sec = node->ctime_sec,
       .blocks = node->blocks,
   };
-  uint64_t dev = fs_dev_id(node->fs);
+  uint64_t dev = fs_dev_id(vfs_node_sb(node));
   vfs_node_free(node);
 
   struct k_statx sx;
@@ -6739,7 +6769,7 @@ static int flock_scan_cb(process_t *p, void *arg) {
       continue;
     if (f->node->inode != ctx->node->inode)
       continue;
-    if (f->node->fs != ctx->node->fs)
+    if (vfs_node_sb(f->node) != vfs_node_sb(ctx->node))
       continue;
     // Mismo inodo, otro fd con lock.
     if (f->flock_mode == 2) { // EX ajeno
@@ -6914,7 +6944,7 @@ static int64_t k_sendto(uint64_t fd, uint64_t buf, uint64_t len, uint64_t flags,
   if (unix_fd_is_socket(proc, (int)fd))
     return unix_sys_sendto(proc, (int)fd, buf, len, flags, addr, addrlen);
   if (nl_fd_is_socket(proc, (int)fd))
-    return nl_sys_sendto(proc, (int)fd, len);
+    return nl_sys_sendto(proc, (int)fd, buf, len);
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
@@ -9478,6 +9508,43 @@ static inline uint64_t prof_rdtsc(void) {
   return ((uint64_t)hi << 32) | lo;
 }
 
+// [flight] Anota en el registrador de vuelo las syscalls que importan al
+// diagnosticar la GPU: ioctls DRM, y en procesos que ya usaron la GPU, su
+// mmap/munmap/mprotect/close, ademas de fork/exec/exit de cualquiera.
+// Devuelve 1 si hay que anotar tambien el retorno.
+static int flight_sys_enter(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3) {
+  process_t *p = process_current();
+  int pid = p ? (int)p->pid : 0;
+  switch ((int)num) {
+  case SYS_IOCTL:
+    if (((a2 >> 8) & 0xff) == 'd') {
+      flight_mark_gpu_pid(pid);
+      flight_rec("ioctl-drm", a1, a2, a3);
+      return 1;
+    }
+    return 0;
+  case SYS_MMAP:
+  case SYS_MUNMAP:
+  case SYS_MPROTECT:
+  case SYS_CLOSE:
+    if (flight_is_gpu_pid(pid)) {
+      flight_rec(num == SYS_MMAP ? "mmap" : num == SYS_MUNMAP ? "munmap" : num == SYS_CLOSE ? "close" : "mprotect", a1, a2, a3);
+      return num == SYS_MMAP;
+    }
+    return 0;
+  case SYS_FORK:
+  case SYS_VFORK:
+  case SYS_CLONE:
+  case SYS_EXECVE:
+  case SYS_EXIT:
+  case SYS_EXIT_GROUP:
+    flight_rec(num == SYS_EXECVE ? "execve" : num == SYS_EXIT || num == SYS_EXIT_GROUP ? "exit" : "fork/clone", a1, a2, a3);
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 uint64_t syscall_handler_c(registers_t *regs) {
   uint64_t num = regs->rax;
   uint64_t arg1 = regs->rdi;
@@ -9524,7 +9591,10 @@ uint64_t syscall_handler_c(registers_t *regs) {
 
   int pc_entry = cur ? cur->preempt_count : 0;
   uint64_t prof_t0 = prof_rdtsc();
+  int fl = flight_sys_enter(num, arg1, arg2, arg3);
   uint64_t ret = (uint64_t)fn(arg1, arg2, arg3, arg4, arg5);
+  if (fl)
+    flight_rec("sys-ret", num, ret, 0);
   if (num < PROF_NSYS) {
     __atomic_fetch_add(&g_prof_sys_cyc[num], prof_rdtsc() - prof_t0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_prof_sys_cnt[num], 1, __ATOMIC_RELAXED);
