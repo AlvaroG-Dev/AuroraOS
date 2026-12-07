@@ -5331,6 +5331,11 @@ static int64_t k_wait4(uint64_t pid, uint64_t status_ptr, uint64_t options,
 // interrupciones y el que dormia con el cerrojo nunca despertaba: cuelgue total
 // (visto en `./configure`, que lanza muchos procesos).
 static mutex_t g_execve_lock = {0};
+// Diagnostico: quien tiene el cerrojo de execve y desde cuando (ticks). Lo
+// vigila execve_hold_watchdog() desde el tick de 5 s.
+extern volatile uint64_t tick_count;
+volatile uint64_t g_execve_since = 0;
+volatile uint32_t g_execve_holder = 0;
 
 static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
                         uint64_t a4, uint64_t a5) {
@@ -5341,6 +5346,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     return -EFAULT;
 
   mutex_lock(&g_execve_lock);
+  g_execve_holder = proc->pid;
+  g_execve_since = tick_count;
   int64_t ret = -EFAULT;
 
   char path[VFS_PATH_MAX];
@@ -5628,6 +5635,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   ret = 0;
 
 out:
+  g_execve_since = 0;
+  g_execve_holder = 0;
   mutex_unlock(&g_execve_lock);
   return ret;
 }

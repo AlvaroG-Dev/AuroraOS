@@ -93,6 +93,21 @@ void time_tick(void) {
     ip_frag_timer_tick();
     ahci_poll_ports();
 
+    // [DIAG] Cerrojo de execve retenido > 10 s: vuelca quien lo tiene y las
+    // tareas dormidas (direcciones simbolizables con addr2line sobre kernel.elf).
+    if ((tick_count % (5 * KERNEL_HZ)) == 0) {
+      extern volatile uint64_t g_execve_since;
+      extern volatile uint32_t g_execve_holder;
+      extern void sched_dump_tasks(void);
+      static int execve_dumps;
+      uint64_t since = g_execve_since;
+      if (since && tick_count - since > 10 * KERNEL_HZ && execve_dumps < 4) {
+        execve_dumps++;
+        LOG_WARN("[EXECVE-HOLD] pid=%u lleva %lu s con g_execve_lock",
+                 g_execve_holder, (unsigned long)((tick_count - since) / KERNEL_HZ));
+        sched_dump_tasks();
+      }
+    }
     // [DIAG] Dump periódico cada 5 s.
     if ((tick_count % (5 * KERNEL_HZ)) == 0) {
       LOG_INFO("[TICKS] cpu0=%lu cpu1=%lu cpu2=%lu cpu3=%lu | "
