@@ -348,7 +348,7 @@ void user_diag_stack(registers_t *regs) {
     // offline sobre el fichero: detecta paginas de texto desplazadas/corruptas).
     static uint8_t pgbuf[4096];
     uint64_t base = regs->rip & ~0xFFFULL;
-    for (int k = -12; k <= 12; k++) {
+    for (int k = 0; k <= 0; k++) {
       uint64_t va = base + (int64_t)k * 4096;
       if (va < 0x0000555555554000ULL || va >= 0x0000555580000000ULL)
         continue;
@@ -361,6 +361,10 @@ void user_diag_stack(registers_t *regs) {
                (unsigned long)h);
     }
   }
+  for (size_t i = 0; i + 3 < n / 8 && i < 40; i += 4)
+    LOG_INFO("[ISR-DIAG] raw[%lu] %lx %lx %lx %lx", (unsigned long)i,
+             (unsigned long)st[i], (unsigned long)st[i + 1],
+             (unsigned long)st[i + 2], (unsigned long)st[i + 3]);
   int shown = 0;
   for (size_t i = 0; n >= 64 && i < n / 8 && shown < 24; i++) {
     if (st[i] >= 0x0000555555554000ULL && st[i] < 0x0000555580000000ULL) {
