@@ -86,6 +86,20 @@ def mon(cmd):
     except Exception:
         pass
 
+def mon_save(cmd, path):
+    s.send((cmd + '\n').encode())
+    time.sleep(1.5)
+    out = b''
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            out += d
+    except Exception:
+        pass
+    open(path, 'wb').write(out)
+
 def log():
     try:
         return open(a.log, 'rb').read().decode('latin1')
@@ -103,6 +117,8 @@ try:
                 c = c.strip()
                 if c.startswith('sleep '):
                     time.sleep(float(c.split()[1]))
+                elif c.startswith('regs '):
+                    mon_save('info registers -a', c.split(None, 1)[1])
                 elif c.startswith('shot '):
                     mon('screendump ' + c.split(None, 1)[1])
                 elif c:
