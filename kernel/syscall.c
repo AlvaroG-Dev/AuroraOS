@@ -9531,19 +9531,21 @@ static const syscall_entry_t aurora_table[] = {
 // "strace=NOMBRE" en /dev/kmsg y se desactiva con "strace=".
 char g_strace_comm[32];
 
-// Anillo de las ultimas syscalls por hilo (indexado por id de tarea, 256
-// anillos): diagnostico de caidas, se vuelca con [LASTSYS].
+// Anillo de las ultimas syscalls por proceso (indexado por pid, 64
+// anillos; sin ruido: epoll/futex/gettid/reloj): diagnostico de caidas, se vuelca con [LASTSYS].
+#define SYSRING_N 160
 typedef struct {
-  uint32_t owner;
+  uint32_t owner; // pid
   uint32_t pos;
   struct {
     uint16_t num;
-    uint64_t a1, a2;
+    uint16_t tid;
+    uint64_t a1, a2, a3;
     int64_t ret;
     char path[40];
-  } e[24];
+  } e[SYSRING_N];
 } sysring_t;
-static sysring_t g_sysring[256];
+static sysring_t g_sysring[64];
 
 static void strace_path(uint64_t num, uint64_t a1, uint64_t a2, char *out,
                         size_t n) {
@@ -9584,18 +9586,18 @@ void sysring_dump_current(void) {
   }
   cl[o] = 0;
   LOG_ERR("[LASTSYS] pid=%u tid=%u cmd: %s", p->pid, t->id, cl);
-  sysring_t *r = &g_sysring[t->id & 255];
-  if (r->owner != t->id)
+  sysring_t *r = &g_sysring[p->pid & 63];
+  if (r->owner != p->pid)
     return;
-  for (uint32_t k = 0; k < 24; k++) {
-    uint32_t i = (r->pos + k) % 24;
-    if (r->pos < 24 && i >= r->pos)
+  for (uint32_t k = 0; k < SYSRING_N; k++) {
+    uint32_t i = (r->pos + k) % SYSRING_N;
+    if (r->pos < SYSRING_N && i >= r->pos)
       continue;
     uint16_t n = r->e[i].num;
-    LOG_ERR("[LASTSYS]  %s(%u) a=%lx,%lx -> %ld %s",
+    LOG_ERR("[LASTSYS] t%u %s(%u) a=%lx,%lx,%lx -> %ld %s", r->e[i].tid,
             n < (uint64_t)LINUX_TABLE_N && linux_table[n].name ? linux_table[n].name : "?",
             n, (unsigned long)r->e[i].a1, (unsigned long)r->e[i].a2,
-            (long)r->e[i].ret, r->e[i].path);
+            (unsigned long)r->e[i].a3, (long)r->e[i].ret, r->e[i].path);
   }
 }
 
@@ -9712,17 +9714,21 @@ uint64_t syscall_handler_c(registers_t *regs) {
     sched_preempt_fix(pc_entry, "syscall");
   }
 
-  if (cur) {
-    // Anillo de las ultimas syscalls (se vuelca si el hilo muere con SIGSEGV).
-    sysring_t *r = &g_sysring[cur->id & 255];
-    if (r->owner != cur->id) {
-      r->owner = cur->id;
+  if (cur && cur->proc && num != 232 && num != 186 && num != 202 &&
+      num != 228 && num != 230 && num != 7 && num != 23 && num != 35) {
+    // Anillo de las ultimas syscalls (se vuelca si el proceso muere con SIGSEGV).
+    uint32_t rpid = ((process_t *)cur->proc)->pid;
+    sysring_t *r = &g_sysring[rpid & 63];
+    if (r->owner != rpid) {
+      r->owner = rpid;
       r->pos = 0;
     }
-    uint32_t sp = r->pos++ % 24;
+    uint32_t sp = r->pos++ % SYSRING_N;
     r->e[sp].num = (uint16_t)num;
+    r->e[sp].tid = (uint16_t)cur->id;
     r->e[sp].a1 = arg1;
     r->e[sp].a2 = arg2;
+    r->e[sp].a3 = arg3;
     r->e[sp].ret = (int64_t)ret;
     r->e[sp].path[0] = 0;
     switch (num) {
