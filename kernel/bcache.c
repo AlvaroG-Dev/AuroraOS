@@ -148,6 +148,42 @@ static int bc_write_locked(bc_buf_t *b) {
   return 0;
 }
 
+// Escribe un bufer sucio SIN g_bc_lock durante la E/S (lo toma y suelta aqui;
+// el bufer debe estar fijado con refs>0). La raiz con capa COW puede acabar
+// escribiendo en el fichero de paso de /data, cuyo cerrojo ext2 tiene quien
+// espera g_bc_lock (ext2_flushd): con el cerrojo tomado era un ABBA.
+static int bc_write_unlocked(bc_buf_t *b) {
+  uint32_t bs = b->bs, ss = b->bdev->sector_size;
+  uint8_t was_data = b->datablk;
+  uint8_t *copy = kmalloc(bs);
+  if (!copy)
+    return bc_write_locked(b);
+  memcpy(copy, b->data, bs);
+  b->dirty = 0;
+  b->datablk = 0;
+  if (g_stats.dirty)
+    g_stats.dirty--;
+  block_device_t *bd = b->bdev;
+  uint64_t lba = b->blk * (uint64_t)(bs / ss);
+  mutex_unlock(&g_bc_lock);
+  int r = bdev_write(bd, lba, bs / ss, copy);
+  mutex_lock(&g_bc_lock);
+  kfree(copy);
+  if (r != 0) {
+    LOG_ERR("[BCACHE] error escribiendo %s bloque %llu", bd->name,
+            (unsigned long long)b->blk);
+    if (!b->dirty) {
+      b->dirty = 1;
+      g_stats.dirty++;
+    }
+    if (was_data)
+      b->datablk = 1;
+    return -EIO;
+  }
+  g_stats.writes++;
+  return 0;
+}
+
 static void bc_free_locked(bc_buf_t *b) {
   hash_remove(b);
   lru_unlink(b);
@@ -535,6 +571,8 @@ static int bc_sync_locked(block_device_t *bdev) {
         arr[n++] = b;
     if (n == 0)
       break;
+    for (uint32_t k = 0; k < n; k++)
+      arr[k]->refs++; // fijados: g_bc_lock se suelta durante la E/S
     if (phase == 0) {
       wrote_data = 1;
       for (uint32_t k = 0; k < n; k++) {
@@ -555,7 +593,7 @@ static int bc_sync_locked(block_device_t *bdev) {
              arr[i + run]->blk == arr[i]->blk + run)
         run++;
       if (run == 1) {
-        if (bc_write_locked(arr[i]) == 0)
+        if (bc_write_unlocked(arr[i]) == 0)
           progress++;
         else
           rc = -EIO;
@@ -563,24 +601,40 @@ static int bc_sync_locked(block_device_t *bdev) {
         uint32_t bs = arr[i]->bs, ss = arr[i]->bdev->sector_size;
         for (uint32_t k = 0; k < run; k++)
           memcpy(tmp + (size_t)k * bs, arr[i + k]->data, bs);
-        if (bdev_write(arr[i]->bdev, arr[i]->blk * (uint64_t)(bs / ss),
-                       run * (bs / ss), tmp) == 0) {
-          for (uint32_t k = 0; k < run; k++) {
-            arr[i + k]->dirty = 0;
-            arr[i + k]->datablk = 0;
-            if (g_stats.dirty)
-              g_stats.dirty--;
-          }
+        uint8_t wasd[BC_RA_MAX];
+        for (uint32_t k = 0; k < run; k++) {
+          wasd[k] = arr[i + k]->datablk;
+          arr[i + k]->dirty = 0;
+          arr[i + k]->datablk = 0;
+          if (g_stats.dirty)
+            g_stats.dirty--;
+        }
+        block_device_t *rbd = arr[i]->bdev;
+        uint64_t rblk = arr[i]->blk;
+        mutex_unlock(&g_bc_lock);
+        int wr = bdev_write(rbd, rblk * (uint64_t)(bs / ss), run * (bs / ss), tmp);
+        mutex_lock(&g_bc_lock);
+        if (wr == 0) {
           g_stats.writes += run;
           progress += run;
         } else {
           LOG_ERR("[BCACHE] error escribiendo %s bloques %llu..+%u",
-                  arr[i]->bdev->name, (unsigned long long)arr[i]->blk, run);
+                  rbd->name, (unsigned long long)rblk, run);
+          for (uint32_t k = 0; k < run; k++) {
+            if (!arr[i + k]->dirty) {
+              arr[i + k]->dirty = 1;
+              g_stats.dirty++;
+            }
+            if (wasd[k])
+              arr[i + k]->datablk = 1;
+          }
           rc = -EIO;
         }
       }
       i += run;
     }
+    for (uint32_t k = 0; k < n; k++)
+      arr[k]->refs--;
     if (progress == 0 || n < BC_SYNC_BATCH)
       break; // sin avance (error persistente) o ya no quedan más
    }
