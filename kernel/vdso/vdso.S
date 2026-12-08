@@ -105,8 +105,9 @@ __vdso_gettimeofday:
 .Lgtod_tz:
     test    %rsi, %rsi
     jz      .Lgtod_ok
+    // struct timezone son 8 bytes (2 int). Escribir 16 pisaba la variable
+    // vecina de la pila del llamador (Chromium: observador nulo -> SIGSEGV).
     movq    $0, (%rsi)
-    movq    $0, 8(%rsi)
 .Lgtod_ok:
     xor     %eax, %eax
     ret
