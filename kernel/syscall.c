@@ -9531,6 +9531,20 @@ static const syscall_entry_t aurora_table[] = {
 // "strace=NOMBRE" en /dev/kmsg y se desactiva con "strace=".
 char g_strace_comm[32];
 
+// Anillo de las ultimas syscalls por hilo (indexado por id de tarea, 256
+// anillos): diagnostico de caidas, se vuelca con [LASTSYS].
+typedef struct {
+  uint32_t owner;
+  uint32_t pos;
+  struct {
+    uint16_t num;
+    uint64_t a1, a2;
+    int64_t ret;
+    char path[40];
+  } e[24];
+} sysring_t;
+static sysring_t g_sysring[256];
+
 static void strace_path(uint64_t num, uint64_t a1, uint64_t a2, char *out,
                         size_t n) {
   out[0] = 0;
@@ -9549,6 +9563,40 @@ static void strace_path(uint64_t num, uint64_t a1, uint64_t a2, char *out,
   if (p && p < USER_LIMIT)
     (void)strncpy_from_user(out, (const char *)p, n);
   out[n - 1] = 0;
+}
+
+// Vuelca las ultimas syscalls del hilo actual y la linea de comandos de su
+// proceso (se llama desde el fallo de pagina fatal).
+void sysring_dump_current(void) {
+  task_t *t = sched_current();
+  process_t *p = process_current();
+  if (!t || !p)
+    return;
+  char cl[200];
+  size_t o = 0;
+  for (int i = 0; i < p->argc && i < PROCESS_ARGV_MAX && p->argv[i]; i++) {
+    size_t n = strlen(p->argv[i]);
+    if (o + n + 2 >= sizeof(cl))
+      break;
+    memcpy(cl + o, p->argv[i], n);
+    o += n;
+    cl[o++] = ' ';
+  }
+  cl[o] = 0;
+  LOG_ERR("[LASTSYS] pid=%u tid=%u cmd: %s", p->pid, t->id, cl);
+  sysring_t *r = &g_sysring[t->id & 255];
+  if (r->owner != t->id)
+    return;
+  for (uint32_t k = 0; k < 24; k++) {
+    uint32_t i = (r->pos + k) % 24;
+    if (r->pos < 24 && i >= r->pos)
+      continue;
+    uint16_t n = r->e[i].num;
+    LOG_ERR("[LASTSYS]  %s(%u) a=%lx,%lx -> %ld %s",
+            n < (uint64_t)LINUX_TABLE_N && linux_table[n].name ? linux_table[n].name : "?",
+            n, (unsigned long)r->e[i].a1, (unsigned long)r->e[i].a2,
+            (long)r->e[i].ret, r->e[i].path);
+  }
 }
 
 // Volcado de los primeros bytes de un sendmsg/recvmsg trazado: con Wayland son
@@ -9662,6 +9710,40 @@ uint64_t syscall_handler_c(registers_t *regs) {
                (unsigned long)num, pc_entry, cur->preempt_count);
     }
     sched_preempt_fix(pc_entry, "syscall");
+  }
+
+  if (cur) {
+    // Anillo de las ultimas syscalls (se vuelca si el hilo muere con SIGSEGV).
+    sysring_t *r = &g_sysring[cur->id & 255];
+    if (r->owner != cur->id) {
+      r->owner = cur->id;
+      r->pos = 0;
+    }
+    uint32_t sp = r->pos++ % 24;
+    r->e[sp].num = (uint16_t)num;
+    r->e[sp].a1 = arg1;
+    r->e[sp].a2 = arg2;
+    r->e[sp].ret = (int64_t)ret;
+    r->e[sp].path[0] = 0;
+    switch (num) {
+    case 2: case 4: case 6: case 21: case 89: case 59: case 257: case 262:
+    case 267: case 332: {
+      uint64_t pp = (num == 257 || num == 262 || num == 267 || num == 332)
+                        ? arg2
+                        : arg1;
+      char tmp[128];
+      if (pp && pp < USER_LIMIT &&
+          strncpy_from_user(tmp, (const char *)pp, sizeof(tmp)) >= 0) {
+        tmp[sizeof(tmp) - 1] = 0;
+        size_t l = strlen(tmp);
+        size_t off = l > 39 ? l - 39 : 0;
+        memcpy(r->e[sp].path, tmp + off, l - off + 1);
+      }
+      break;
+    }
+    default:
+      break;
+    }
   }
 
   if (tracing && (num == 46 || num == 47))

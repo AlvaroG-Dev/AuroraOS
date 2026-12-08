@@ -18,6 +18,7 @@
 #include "uaccess.h"
 #include "vfs.h"
 #include <stddef.h>
+void sysring_dump_current(void);
 
 // ---------------------------------------------------------------------------
 // Estadísticas
@@ -817,6 +818,7 @@ static int handle_page_fault_inner(registers_t *regs) {
       }
     }
     user_diag_stack(regs);
+    sysring_dump_current();
     signal_force_fault(SIGSEGV, 1 /* SEGV_MAPERR */, cr2, regs);
     return 1;
   }
