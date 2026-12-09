@@ -9203,11 +9203,126 @@ static int64_t a_fs_check(uint64_t path_ptr, uint64_t result_ptr, uint64_t a3,
   return 0;
 }
 
+// ---------- getdents (78): formato antiguo linux_dirent ----------
+// glibc usa getdents64, pero binarios estaticos antiguos, Go y algunos
+// sandboxes llaman a getdents. linux_dirent = {ino u64, off u64, reclen u16,
+// name[], d_type en el ultimo byte del registro}: igual de largo que
+// linux_dirent64 (el nombre empieza un byte antes), asi que se convierte en
+// su sitio lo que ha escrito k_getdents64.
+static int64_t k_getdents_old(uint64_t fd, uint64_t dirp, uint64_t count,
+                              uint64_t a4, uint64_t a5) {
+  if (count > 65536)
+    count = 65536;
+  int64_t n = k_getdents64(fd, dirp, count, a4, a5);
+  if (n <= 0)
+    return n;
+  uint8_t *kb = (uint8_t *)kmalloc((size_t)n);
+  if (!kb)
+    return -ENOMEM;
+  if (copy_from_user(kb, (void *)dirp, (size_t)n) < 0) {
+    kfree(kb);
+    return -EFAULT;
+  }
+  int64_t pos = 0;
+  while (pos + 19 <= n) {
+    uint8_t *r = kb + pos;
+    uint16_t reclen = *(uint16_t *)(r + 16);
+    if (reclen < 20 || pos + reclen > n)
+      break;
+    uint8_t type = r[18];
+    size_t namelen = 0;
+    while (namelen < (size_t)reclen - 19 && r[19 + namelen])
+      namelen++;
+    memmove(r + 18, r + 19, namelen);
+    r[18 + namelen] = '\0';
+    r[reclen - 1] = type;
+    pos += reclen;
+  }
+  int rc = copy_to_user((void *)dirp, kb, (size_t)n);
+  kfree(kb);
+  return rc < 0 ? -EFAULT : n;
+}
+
+// ---------- sched_getattr (315) / sched_setattr (314) ----------
+// Mismo modelo que sched_setscheduler: todo SCHED_OTHER; las politicas de
+// tiempo real se aceptan sin efecto (como k_sched_setscheduler).
+static int64_t sched_attr_check_pid(uint64_t pid) {
+  if ((int64_t)pid < 0)
+    return -EINVAL;
+  if (pid && !process_find_by_pid((uint32_t)pid)) {
+    task_t *t = sched_find_tid_get((uint32_t)pid);
+    if (!t)
+      return -ESRCH;
+    task_put(t);
+  }
+  return 0;
+}
+static int64_t k_sched_getattr(uint64_t pid, uint64_t attr, uint64_t size,
+                               uint64_t flags, uint64_t a5) {
+  (void)a5;
+  if (flags || size < 48 || size > 4096)
+    return -EINVAL;
+  int64_t r = sched_attr_check_pid(pid);
+  if (r < 0)
+    return r;
+  uint8_t a[56];
+  memset(a, 0, sizeof(a));
+  *(uint32_t *)(a + 0) = 56; // size
+  // policy = SCHED_OTHER (0), nice 0, prioridad 0: todo a cero
+  size_t n = size < sizeof(a) ? (size_t)size : sizeof(a);
+  if (!access_ok((void *)attr, n) || copy_to_user((void *)attr, a, n) < 0)
+    return -EFAULT;
+  return 0;
+}
+static int64_t k_sched_setattr(uint64_t pid, uint64_t attr, uint64_t flags,
+                               uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  if (flags || !attr)
+    return -EINVAL;
+  int64_t r = sched_attr_check_pid(pid);
+  if (r < 0)
+    return r;
+  uint8_t a[24];
+  if (copy_from_user(a, (void *)attr, sizeof(a)) < 0)
+    return -EFAULT;
+  uint32_t sz = *(uint32_t *)(a + 0);
+  uint32_t pol = *(uint32_t *)(a + 4) & ~0x40000000u;
+  uint32_t prio = *(uint32_t *)(a + 20);
+  if (sz < 48)
+    return -EINVAL;
+  if (pol == K_SCHED_FIFO || pol == K_SCHED_RR)
+    return (prio >= 1 && prio <= 99) ? 0 : -EINVAL;
+  if (pol == K_SCHED_OTHER || pol == K_SCHED_BATCH || pol == K_SCHED_IDLE)
+    return prio == 0 ? 0 : -EINVAL;
+  return -EINVAL; // SCHED_DEADLINE y desconocidas
+}
+
+// ---------- get_robust_list (274) ----------
+// set_robust_list es un no-op, asi que no hay lista que devolver: cabeza NULL
+// y longitud 24 (sizeof(struct robust_list_head)).
+static int64_t k_get_robust_list(uint64_t pid, uint64_t head_pp, uint64_t len_p,
+                                 uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  int64_t r = sched_attr_check_pid(pid);
+  if (r < 0)
+    return r;
+  uint64_t head = 0;
+  uint64_t len = 24;
+  if (copy_to_user((void *)head_pp, &head, sizeof(head)) < 0 ||
+      copy_to_user((void *)len_p, &len, sizeof(len)) < 0)
+    return -EFAULT;
+  return 0;
+}
+
 // ===========================================================================
 // Tablas y dispatcher
 // ===========================================================================
 static const syscall_entry_t linux_table[] = {
     [SYS_READ] = {k_read, "read"},
+    [78] = {k_getdents_old, "getdents"},
+    [274] = {k_get_robust_list, "get_robust_list"},
+    [314] = {k_sched_setattr, "sched_setattr"},
+    [315] = {k_sched_getattr, "sched_getattr"},
     [SYS_WRITE] = {k_write, "write"},
     [SYS_PREAD64] = {k_pread64, "pread64"},
     [SYS_PWRITE64] = {k_pwrite64, "pwrite64"},

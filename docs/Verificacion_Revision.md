@@ -92,3 +92,17 @@ Todas las demás tienen 0 commits por delante (ya integradas en `main`); entre e
 - Suite de kernel en QEMU: 218 registrados, 215 pasan, 3 fallan (conocidos, no relacionados), 14 omitidos.
 - `rusage_test` en QEMU: OK.
 - No ejecutado: `lkpi_test` completo ni la suite con `lkpi.auto=off`; PC real y Portégé sin probar.
+
+## Anexo: auditoría de syscalls (2026-12-09, segunda pasada)
+
+Se cruzó la tabla de `kernel/syscall.c` con la lista de syscalls x86-64 de Linux (0-335). Faltaban 65 números; la mayoría son obsoletos (`create_module`, `nfsservctl`, `tuxcall`...) o grandes (`ptrace`, `seccomp`, `bpf`, `io_setup`/AIO, `mq_*`, `perf_event_open`, `userfaultfd`, `process_vm_readv/writev`, `setns`, `chroot`), que **no** se tocan en una pasada sin romper nada. Se añadieron los pequeños y seguros:
+
+| Syscall | Detalle |
+|---|---|
+| `getdents` (78) | formato antiguo `linux_dirent`, convertido en su sitio a partir de `getdents64` (mismo tamaño de registro) |
+| `sched_getattr` (315), `sched_setattr` (314) | mismo modelo que `sched_setscheduler`: SCHED_OTHER; tiempo real aceptado sin efecto; `SCHED_DEADLINE` y políticas desconocidas dan `EINVAL` |
+| `get_robust_list` (274) | cabeza nula y longitud 24 (`set_robust_list` sigue siendo no-op) |
+
+Prueba: `tests/compat/syscalls3_test.c` (`SYSCALLS3-TEST: OK` en QEMU). Suite del kernel tras los cambios: 218 registrados, 217 pasan, 1 falla, 14 omitidos (mejor que la pasada anterior, que tuvo 3 fallos; los fallos de `irq`/`devtmpfs`/`evdev` parecen intermitentes, no se han tocado).
+
+**Memoria:** se revisaron `mmap`/`mremap`/`madvise`/`msync`/`mincore`/`mlock`. El estado es coherente (mincore ya devuelve `ENOMEM` en rangos sin mapear, madvise acepta los consejos usados por V8, mlock es no-op porque no hay swap de anónimas). No se cambió nada: sin un fallo reproducible, modificar el gestor de memoria arriesga más de lo que aporta. Ideas para después, con prueba previa: `RUSAGE_CHILDREN` acumulado, `majflt` también para lecturas de fichero, `getpriority/setpriority` reales (hoy devuelven constantes), `chroot` por proceso.
