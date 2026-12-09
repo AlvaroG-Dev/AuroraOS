@@ -3390,7 +3390,10 @@ int vfs_close_for_proc(void *proc_ptr, int fd) {
 
   // [fcntl POSIX locks] cerrar cualquier fd suelta los locks del proceso.
   if (f->node)
-    posix_lock_release_file(proc->pid, (void *)f->node->fs, f->node->inode);
+    // Misma clave que k_fcntl_lock (vfs_node_sb): con n->fs el cierre nunca
+    // encontraba el lock en ext2 y apt dejaba /var/lib/dpkg/lock tomado.
+    posix_lock_release_file(proc->pid, (void *)vfs_node_sb(f->node),
+                            f->node->inode);
   fd_put(f);
   return 0;
 }
