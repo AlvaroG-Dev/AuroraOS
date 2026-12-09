@@ -30,6 +30,28 @@
 #include "wait.h"
 #include <stddef.h>
 
+// Diagnostico de memoria agotada: quien tiene las paginas (RSS por proceso).
+static int mem_hog_cb(process_t *p, void *arg) {
+  (void)arg;
+  if (!p->pml4_phys)
+    return 0;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
+  uint64_t rss = 0;
+  for (vma_t *v = p->vma_list; v; v = v->next)
+    rss += paging_count_present_in(pml4, v->start, v->end);
+  if (rss >= 5000) // >= 20 MiB
+    LOG_WARN("[MEMHOG] pid=%u '%s' rss=%lu MiB", p->pid, p->comm,
+             (unsigned long)(rss / 256));
+  return 0;
+}
+void mem_hog_report(void) {
+  LOG_WARN("[MEMHOG] libres=%lu MiB de %lu MiB", 
+           (unsigned long)(pmm_free_pages_count() / 256),
+           (unsigned long)(pmm_total_usable_pages() / 256));
+  process_for_each(mem_hog_cb, NULL);
+}
+
+
 #define USER_STACK_BASE 0x00007FFFF0000000ULL
 #define USER_STACK_PAGES 4
 #define USER_STACK_SIZE (USER_STACK_PAGES * PAGE_SIZE)
@@ -2604,6 +2626,8 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
                          &interp_len, exe_segs, &n_exe_segs, ELF_MAX_SEGMENTS);
   if (rc != 0) {
     LOG_WARN("[EXECVE-TRACE] pid=%u elf_load_streaming failed rc=%d", tpid, rc);
+    if (rc == -ENOMEM || pmm_free_pages_count() < 2048)
+      mem_hog_report();
     vfs_node_free(exe_node);
     paging_free_user_space(new_pml4_phys);
     return rc == -ENOMEM ? -ENOMEM : -ENOEXEC;
