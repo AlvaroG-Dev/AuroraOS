@@ -298,6 +298,8 @@ static int try_heap_demand(struct process *proc, uint64_t fault_addr) {
 uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
 static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_addr,
                                uint64_t err_code);
+#define PF_AROUND_PAGES 16
+static int pte_already_present(struct process *proc, uint64_t addr);
 static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
                           uint64_t err_code) {
   uint32_t lo, hi;
@@ -373,6 +375,9 @@ static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_
 
 private_copy:;
   uint64_t page = fault_addr & ~0xFFFULL;
+  uint8_t *around_buf = NULL;
+  uint64_t around_n = 0;
+  int64_t around_len = 0;
   uint32_t lo, hi;
   uint64_t freq = klog_get_tsc_freq();
 
@@ -400,9 +405,38 @@ private_copy:;
       return 0;
     }
     uint64_t file_off = vma->file_offset + (page - vma->start);
-    int64_t r =
-        f->node->ops->read(f->node, file_off, PAGE_SIZE, phys_to_virt(phys));
+    // Fault-around: en mapeos de solo lectura (codigo, bibliotecas) se lee un
+    // bloque de hasta 64 KiB con UNA lectura y se mapean las paginas
+    // siguientes: Electron (224 MB de binario) pasaba de un fallo de 5-90 ms
+    // por cada 4 KiB a uno por cada 64 KiB.
+    uint64_t npg = 1;
+    if (vma->type == VMA_FILE && !(vma->flags & PTE_WRITABLE) && !is_write) {
+      uint64_t room = (vma->end - page) / PAGE_SIZE;
+      npg = room < PF_AROUND_PAGES ? room : PF_AROUND_PAGES;
+      if (npg > 1)
+        around_buf = kmalloc(npg * PAGE_SIZE);
+      if (!around_buf)
+        npg = 1;
+    }
+    int64_t r;
+    if (around_buf) {
+      around_n = npg;
+      around_len = f->node->ops->read(f->node, file_off, npg * PAGE_SIZE, around_buf);
+      if (around_len < 0) {
+        kfree(around_buf);
+        around_buf = NULL;
+        around_len = 0;
+      } else {
+        size_t c = (uint64_t)around_len < PAGE_SIZE ? (size_t)around_len : PAGE_SIZE;
+        memcpy(phys_to_virt(phys), around_buf, c);
+      }
+      r = around_buf ? 0 : f->node->ops->read(f->node, file_off, PAGE_SIZE,
+                                              phys_to_virt(phys));
+    } else {
+      r = f->node->ops->read(f->node, file_off, PAGE_SIZE, phys_to_virt(phys));
+    }
     if (r < 0) {
+      kfree(around_buf);
       pmm_free_page(phys);
       return 0;
     }
@@ -414,8 +448,31 @@ private_copy:;
   uint64_t map_flags = vma->flags | PTE_PRESENT;
   if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), page, phys,
                          map_flags) != 0) {
+    kfree(around_buf);
     pmm_free_page(phys);
     return 0;
+  }
+  if (around_buf) {
+    for (uint64_t k = 1; k < around_n; k++) {
+      if ((uint64_t)around_len <= k * PAGE_SIZE)
+        break; // el resto es pasado el final del fichero: fallo normal
+      uint64_t va = page + k * PAGE_SIZE;
+      if (pte_already_present(proc, va))
+        continue;
+      uint64_t np = pmm_alloc_page();
+      if (!np)
+        break;
+      uint64_t left = (uint64_t)around_len - k * PAGE_SIZE;
+      memset(phys_to_virt(np), 0, PAGE_SIZE);
+      memcpy(phys_to_virt(np), around_buf + k * PAGE_SIZE,
+             left < PAGE_SIZE ? left : PAGE_SIZE);
+      if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), va, np,
+                             map_flags) != 0) {
+        pmm_free_page(np);
+        break;
+      }
+    }
+    kfree(around_buf);
   }
 
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
