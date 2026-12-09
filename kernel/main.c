@@ -1,6 +1,7 @@
 // kernel/main.c
 // Punto de entrada del kernel Aurora OS.
 
+#include "flight.h"
 #include "power.h"
 #include "../bootloader/include/kernel_boot_info.h"
 #include "cmdline.h"
@@ -1007,6 +1008,17 @@ static void klog_file_sleep(uint64_t ms) {
   wait_for_completion_timeout(&never, ms);
 }
 
+// aur.panic_test=1: provoca un #GP en el kernel a los 5 s para comprobar como
+// sale el panic (simbolos, registros, registrador de vuelo) sin tener la GPU.
+static int panic_test_task(void *arg) {
+  (void)arg;
+  klog_file_sleep(5000);
+  flight_rec("panic_test", 1, 2, 3);
+  LOG_WARN("[PANIC-TEST] desreferenciando un puntero no canonico");
+  volatile uint64_t *bad = (volatile uint64_t *)0x8000000000001000ULL;
+  return (int)*bad;
+}
+
 static int klog_file_task(void *arg) {
   (void)arg;
   // Esperar a /data: el USB puede enumerarse tarde. Solo se reintenta el
@@ -1105,6 +1117,11 @@ static int klog_file_task(void *arg) {
 static void klog_file_start(void) {
   // Sin `klog.file=` el log va a /data/aurora.log; `klog.file=off` (o una
   // ruta no absoluta) lo desactiva.
+  {
+    char pt[8];
+    if (cmdline_get("aur.panic_test", pt, sizeof(pt)) && pt[0] == '1')
+      kthread_run(panic_test_task, NULL, "panic-test");
+  }
   if (!cmdline_get("klog.file", g_klog_file_path, sizeof(g_klog_file_path)))
     strcpy(g_klog_file_path, "/data/aurora.log");
   if (g_klog_file_path[0] != '/')

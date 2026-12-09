@@ -10,6 +10,7 @@
 // resto.
 
 #include "vfs.h"
+#include "sched.h"
 #include "pipe.h"
 #include "usb/usb_hid.h"
 #include "part.h"
@@ -606,6 +607,23 @@ static int umount_busy_cb(process_t *p, void *argp) {
   return 0;
 }
 
+// Operaciones en curso (lookup, statfs) sobre el fs_priv de un mount: se
+// cuentan dentro de g_mounts_lock, al elegir el mount. vfs_umount_fs espera a
+// que lleguen a 0 antes de liberar el FS. Sin esto, el hilo que escribe
+// /data/aurora.log buscaba en el ext2 de /data mientras init lo desmontaba y
+// remontaba al arrancar: ext2_read_inode con el fs ya liberado (division por
+// cero, panico en QEMU arrancando desde USB).
+static int g_fs_ops_inflight;
+
+static void fs_op_done(void) {
+  __atomic_fetch_sub(&g_fs_ops_inflight, 1, __ATOMIC_RELEASE);
+}
+
+static void fs_ops_drain(void) {
+  for (int i = 0; i < 5000 && __atomic_load_n(&g_fs_ops_inflight, __ATOMIC_ACQUIRE) > 0; i++)
+    sched_yield();
+}
+
 int vfs_umount_fs(const char *path) {
   if (!path)
     return -EINVAL;
@@ -646,6 +664,7 @@ int vfs_umount_fs(const char *path) {
     klog_file_resume();
     return rc;
   }
+  fs_ops_drain(); // ya no esta en la tabla: nadie nuevo llega a priv
   if (!is_bind && ops && ops->umount)
     ops->umount(priv);
   klog_file_resume();
@@ -816,6 +835,8 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
   }
   vfs_fs_ops_t *ops = best->ops;
   void *fs_priv = best->fs_priv;
+  if (!is_bind)
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
   char mount_path[VFS_PATH_MAX];
   memcpy(mount_path, best->path, sizeof(mount_path));
   mount_path[sizeof(mount_path) - 1] = '\0';
@@ -831,7 +852,30 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
     memcpy(new_path, bind_source, src_len);
     memcpy(new_path + src_len, norm + best_len, suffix_len);
     new_path[src_len + suffix_len] = '\0';
-    return vfs_lookup_rec(new_path, depth + 1, no_follow);
+    vfs_node_t *bn = vfs_lookup_rec(new_path, depth + 1, no_follow);
+    // El nodo sale con el path del origen ("/oldroot/dev/dri"). devfs,
+    // sysfs y procfs sacan del nombre el directorio que listan ("/dev/dri",
+    // "/sys/dev/char", "/proc/<pid>/fd") y con el del origen readdir salia
+    // vacio tras el pivot_root. Se deja el path visto por el usuario, salvo
+    // si un enlace simbolico llevo fuera del origen del bind.
+    if (bn && strncmp(bn->name, bind_source, src_len) == 0 &&
+        (src_len == 1 || bn->name[src_len] == '\0' ||
+         bn->name[src_len] == '/')) {
+      const char *tail = bn->name + (src_len == 1 ? 0 : src_len);
+      if (src_len == 1 && tail[0] == '/' && tail[1] == '\0')
+        tail++;
+      size_t mp = mount_is_root ? 0 : strlen(mount_path);
+      size_t tl = strlen(tail);
+      if (mp + tl + 1 <= sizeof(bn->name)) {
+        memmove(bn->name + mp, tail, tl + 1);
+        memcpy(bn->name, mount_path, mp);
+        if (bn->name[0] == '\0') {
+          bn->name[0] = '/';
+          bn->name[1] = '\0';
+        }
+      }
+    }
+    return bn;
   }
 
   const char *rel;
@@ -847,6 +891,7 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
   if (ops->lookup) {
     uint64_t t0 = __builtin_ia32_rdtsc();
     node = ops->lookup(fs_priv, rel);
+    fs_op_done();
     int k = 3;
     if (ops->name) {
       if (ops->name[0] == 't' && ops->name[1] == 'a')
@@ -861,6 +906,8 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
     __atomic_fetch_add(&g_prof_lk_cyc[k], __builtin_ia32_rdtsc() - t0,
                        __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_prof_lk_cnt[k], 1, __ATOMIC_RELAXED);
+  } else {
+    fs_op_done();
   }
 
   // [3.3.c] El nodo debe llevar el path COMPLETO...
@@ -1248,11 +1295,13 @@ int vfs_statfs(const char *path, struct vfs_statfs *out) {
     vfs_fs_ops_t *ops = best->ops;
     void *fs_priv = best->fs_priv;
     unsigned long mflags = best->mflags;
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&g_mounts_lock, flags);
 
     memset(out, 0, sizeof(*out));
     if (ops && ops->statfs) {
       rc = ops->statfs(fs_priv, out);
+      fs_op_done();
       if (rc != 0)
         return rc;
     } else {
@@ -4089,4 +4138,16 @@ int64_t vfs_munmap_current(uint64_t addr, uint64_t len) {
 
 file_descriptor_t *vfs_fd_get_current(int fd) {
   return fd_get_for_proc(process_current(), fd);
+}
+
+// Ver vfs.h. ext2_sb_of/fat32_sb_of devuelven NULL si el nodo no es suyo.
+extern const void *ext2_sb_of(const vfs_node_t *n);
+extern const void *fat32_sb_of(const vfs_node_t *n);
+const void *vfs_node_sb(const vfs_node_t *n) {
+  if (!n || !n->fs)
+    return NULL;
+  const void *sb = ext2_sb_of(n);
+  if (!sb)
+    sb = fat32_sb_of(n);
+  return sb ? sb : (const void *)n->fs;
 }

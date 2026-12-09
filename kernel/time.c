@@ -1,4 +1,6 @@
 // kernel/time.c
+#include "hangdump.h"
+#include "nmi_wd.h"
 #include "time.h"
 #include "apic.h"
 #include "cpu.h"
@@ -54,6 +56,8 @@ static volatile uint64_t g_tick_gap_count[MAX_CPUS] = {0};
 
 void time_tick(void) {
   int cpu = smp_processor_id();
+  nmi_wd_tick_init();
+  hangdump_tick();
 
   // [DIAG] Detectar gaps >2 ms entre ticks consecutivos.
   {

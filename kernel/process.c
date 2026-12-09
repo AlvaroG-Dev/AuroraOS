@@ -1,4 +1,5 @@
 // kernel/process.c
+#include "flight.h"
 #include "process.h"
 #include "aur_loader.h"   // [FASE 4.2] struct aur_module_info + parse
 #include "cpu.h"
@@ -1959,6 +1960,7 @@ void *process_sbrk(process_t *proc, int64_t increment) {
 // saltamos ramas ausentes en un solo test.
 // ---------------------------------------------------------------------------
 static int clone_user_space(uint64_t *parent_pml4, uint64_t *child_pml4) {
+  flight_rec("clone_user_space", (uint64_t)parent_pml4, (uint64_t)child_pml4, 0);
   for (int i = 0; i < 256; i++) {
     uint64_t pml4e = parent_pml4[i];
     if (!(pml4e & PTE_PRESENT))

@@ -43,6 +43,7 @@ void serial_hex(uint64_t val);
 // serial_lock_release() es no-op.
 void serial_lock_acquire(unsigned long *flags);
 void serial_lock_release(unsigned long flags);
+void serial_lock_break(void); // panic(): rompe el lock tras parar las demas CPUs
 
 // Versión sin lock. Sólo usar si ya tienes el lock cogido.
 void serial_putc_locked(char c);

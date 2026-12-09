@@ -9,16 +9,37 @@
 # Si el prefijo no se puede escribir (en el live, /data sin montar: HOME es de
 # solo lectura), Wine salía con código 1 sin decir nada. Entonces se usa un
 # prefijo en RAM, que se pierde al apagar.
+# Se prueba a escribir de verdad: como root, [ -w ] dice que si aunque el
+# sistema de archivos sea de solo lectura (live con la raiz en el medio,
+# 2026-12-02: HOME=/root no se podia escribir y wine fallaba con "chdir to
+# /root/.wine"). Si HOME no vale se usa /data/.wine (persistente) y, si
+# tampoco, un prefijo en RAM que se pierde al apagar.
 pfx_ok() {
-    if [ -d "$1" ]; then [ -w "$1" ]; else d=$(dirname "$1"); mkdir -p "$d" 2>/dev/null && [ -w "$d" ]; fi
+    mkdir -p "$1" 2>/dev/null || return 1
+    t="$1/.aurora-w$$"
+    : > "$t" 2>/dev/null || return 1
+    rm -f "$t"
 }
 pfx_aviso=
 if ! pfx_ok "$WINEPREFIX"; then
-    pfx_aviso="$WINEPREFIX no se puede escribir; uso /tmp/aurora-wine/.wine (en RAM)"
-    WINEPREFIX=/tmp/aurora-wine/.wine
-    mkdir -p /tmp/aurora-wine
+    viejo_pfx=$WINEPREFIX
+    if [ -d /data ] && pfx_ok /data/.wine; then
+        WINEPREFIX=/data/.wine
+    else
+        WINEPREFIX=/tmp/aurora-wine/.wine
+        mkdir -p "$WINEPREFIX"
+    fi
+    pfx_aviso="$viejo_pfx no se puede escribir; uso $WINEPREFIX"
 fi
 export WINEPREFIX
+# Lanzado desde una terminal con el entorno minimo (HOME=/root, sin
+# FONTCONFIG_FILE: "Fontconfig error: Cannot load default config file", Portege
+# 2026-12-02): lo que init da a la sesion, si falta.
+: "${FONTCONFIG_FILE:=/usr/share/fontconfig/fonts.conf}"
+: "${LANG:=C.UTF-8}"
+: "${XDG_DATA_DIRS:=/usr/share}"
+: "${TMPDIR:=/tmp}"
+export FONTCONFIG_FILE LANG XDG_DATA_DIRS TMPDIR
 # Sin pantalla Wayland/X propia: la sesión de Aurora (aurora-wayland + Xwayland).
 [ -n "$DISPLAY" ] || export DISPLAY=:0
 [ -n "$XDG_RUNTIME_DIR" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u 2>/dev/null || echo 0)
@@ -44,7 +65,17 @@ esac
 # get DRI3 device") y el explorer.exe se queda sin driver grafico (nodrv:
 # "The explorer process failed to start"), asi que no sale ninguna ventana.
 # Por omision, software con cualquier GPU (lo probado en QEMU).
+# Excepto si el Xwayland de la sesion va con glamor (sin -shm): entonces hay
+# DRI3 y Mesa (i915, amdgpu...) usa la GPU. NVIDIA sigue por software.
 gpu_def=0
+case "$drv" in
+    nvidia*) ;;
+    ?*) for p in /proc/[0-9]*; do
+            [ "$(cat $p/comm 2>/dev/null)" = Xwayland ] || continue
+            tr '\0' ' ' < $p/cmdline 2>/dev/null | grep -q -- ' -shm' || gpu_def=1
+            break
+        done ;;
+esac
 wine_sw() {
     export VK_LOADER_DRIVERS_DISABLE='*nvidia*'
     export __GLX_VENDOR_LIBRARY_NAME=mesa
@@ -83,19 +114,35 @@ log "$* (GPU ${AURORA_WINE_GPU:-$gpu_def}, card0=${drv:-?}, prefijo $WINEPREFIX)
 
 # Dos lanzamientos a la vez (p. ej. dos iconos del Dock seguidos) creaban el
 # prefijo o aplicaban el tema los dos a la vez. Se hace uno detrás de otro.
-lock="$WINEPREFIX.aurora-lock"
+# El cerrojo va en /tmp (en RAM): antes estaba junto al prefijo, en /data, y
+# si se apagaba con Wine trabajando sobrevivia al reinicio; su PID lo tenia
+# luego otro proceso y aurora-wine esperaba para siempre, lanzando mkdir/cat/
+# sleep sin parar (Portege, 2026-12-02: PIDs de 455000 y "Cannot allocate
+# memory"). Ademas se guarda el arranque (boot_id) y el bucle usa solo
+# ordenes internas del shell salvo mkdir y sleep.
+boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+lock="/tmp/aurora-wine-lock$(printf '%s' "$WINEPREFIX" | tr '/' '_')"
+rm -rf "$WINEPREFIX.aurora-lock" 2>/dev/null  # el de versiones anteriores
 mkdir -p "$(dirname "$WINEPREFIX")" 2>/dev/null
+espera=0
 while ! mkdir "$lock" 2>/dev/null; do
-    # El cerrojo de una ejecución que ya no existe (o de antes de apagar) se quita.
-    dueno=$(cat "$lock/pid" 2>/dev/null)
-    if [ -z "$dueno" ] || ! kill -0 "$dueno" 2>/dev/null; then
-        sleep 1
-        [ "$(cat "$lock/pid" 2>/dev/null)" = "$dueno" ] && rm -rf "$lock"
+    dueno=; dboot=
+    { read -r dueno; read -r dboot; } 2>/dev/null < "$lock/pid"
+    if [ -z "$dueno" ] || [ "$dboot" != "$boot" ] || ! kill -0 "$dueno" 2>/dev/null; then
+        # Sin dueno vivo: se quita (tras 1 s, por si lo estaba creando).
+        sleep 1 || exit 1
+        d2=; { read -r d2; } 2>/dev/null < "$lock/pid"
+        [ "$d2" = "$dueno" ] && rm -rf "$lock"
         continue
     fi
-    sleep 1
+    espera=$((espera + 1))
+    if [ $espera -gt 900 ]; then
+        log "llevo 15 min esperando a otro aurora-wine (pid $dueno); lo dejo"
+        exit 1
+    fi
+    sleep 1 || exit 1
 done
-echo $$ > "$lock/pid"
+printf '%s\n%s\n' "$$" "$boot" > "$lock/pid"
 trap 'rm -rf "$lock"' EXIT INT TERM
 # Prefijo completo: las DLL de sistema que casi todo programa importa
 # (comctl32 de winsxs, la de los controles comunes). Un prefijo a medias
@@ -105,15 +152,24 @@ pfx_completo() {
     ls -d "$WINEPREFIX"/drive_c/windows/winsxs/amd64_microsoft.windows.common-controls_*/comctl32.dll >/dev/null 2>&1 &&
     [ -e "$WINEPREFIX/drive_c/windows/system32/comdlg32.dll" ]
 }
-# wineboot sin GPU (siempre por software) y con tope de tiempo, para que un
+# wineboot sin GPU (siempre por software) y con tope de tiempo (30 min: con la
+# raiz en el medio, en QEMU tarda mas de 10), para que un
 # proceso colgado no deje a Wine parado para siempre.
 wineboot_aurora() {  # $1 = -i (crear) o -u (actualizar/reparar)
     wineserver -k 2>/dev/null
-    ( wine_sw; timeout 600 wineboot "$1" ) >>"$AURORA_WINE_LOG" 2>&1
+    ( wine_sw; timeout 1800 wineboot "$1" ) >>"$AURORA_WINE_LOG" 2>&1
     rc=$?
     # Si algo de wineboot se queda colgado (explorer, winedevice...), sigue
     # siendo duenio del escritorio y el explorer de la app sale enseguida sin
     # ventana (EXPLORER-SALIO). Se cierra la sesion de wineboot entera.
+    # wineboot sale tras 5 min aunque rundll32 siga instalando wine.inf (en un
+    # USB lento o sin KVM tarda mas); cortarlo deja system32 a medias. Mientras
+    # quede wineboot/rundll32 vivo se espera (hasta 30 min).
+    t=0
+    while [ $t -lt 1800 ] && cat /proc/[0-9]*/comm 2>/dev/null | grep -qi '^wineboot\|^rundll32'; do
+        sleep 5 || break; t=$((t+5))
+    done
+    log "wineboot $1: rc=$rc, espera extra ${t} s"
     if ! timeout 60 wineserver -w 2>/dev/null; then
         log "wineboot $1: quedaban procesos de Wine ($(cat /proc/[0-9]*/comm 2>/dev/null | grep -i 'exe\|wine' | tr '\n' ' ')); los cierro"
         wineserver -k 2>/dev/null
@@ -138,6 +194,22 @@ if [ ! -f "$ok" ] || ! pfx_completo; then
             log "sigue incompleto: lo aparto en $viejo y creo uno nuevo"
             mv "$WINEPREFIX" "$viejo"
             rm -f "$WINEPREFIX/.aurora-theme"
+        fi
+    fi
+    # Plantilla creada al compilar (scripts/make-wine-prefix.sh, usuario root):
+    # copiarla tarda segundos; wineboot -i, unos 3 minutos desde un pendrive.
+    # Sus DLL de system32 son enlaces a /usr/lib/wine. .update-timestamp lleva
+    # la fecha de wine.inf tal como se ve aqui, para que Wine no lo "actualice".
+    if [ ! -f "$WINEPREFIX/system.reg" ] && [ -f "$SHARE/prefix/system.reg" ] &&
+        [ "${USER:-root}" = root ] && [ ! -e "$WINEPREFIX/drive_c" ]; then
+        t0=$(date +%s)
+        mkdir -p "$WINEPREFIX" && cp -a "$SHARE/prefix/." "$WINEPREFIX/" &&
+            stat -c %Y /usr/share/wine/wine.inf >"$WINEPREFIX/.update-timestamp" 2>/dev/null
+        if pfx_completo; then
+            log "prefijo copiado de la plantilla ($(( $(date +%s) - t0 )) s)"
+        else
+            log "la copia de la plantilla salio incompleta; creo el prefijo con wineboot"
+            rm -rf "$WINEPREFIX/drive_c" "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg"
         fi
     fi
     if [ ! -f "$WINEPREFIX/system.reg" ]; then

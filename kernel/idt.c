@@ -1,6 +1,7 @@
 // kernel/idt.c
 // IDT, ISR handlers y PIC
 
+#include "nmi_wd.h"
 #include "idt.h"
 #include "gdt.h"
 #include "rseq.h"
@@ -377,6 +378,8 @@ void user_diag_stack(registers_t *regs) {
 }
 
 void isr_handler(registers_t *regs) {
+  if (regs->int_num == 2 && nmi_wd_handle(regs))
+    return;
   // [DEBUG] Escribir al puerto 0xE9 sin locks ni buffers.
   {
     uint8_t _c = 'I';

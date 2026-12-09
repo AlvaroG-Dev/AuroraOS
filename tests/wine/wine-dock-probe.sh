@@ -2,7 +2,7 @@
 # Wine lanzado en frio, como desde el Dock: prefijo ya creado, sin wineserver
 # ni explorer.exe en marcha, solo `aurora-wine winemine`. Sin los atajos de
 # wine-gui-probe.sh (que arranca antes el escritorio a mano).
-export HOME=/tmp/winehome WINEPREFIX=/tmp/winehome/.wine
+export HOME=${PROBE_HOME:-/tmp/winehome} WINEPREFIX=${PROBE_HOME:-/tmp/winehome}/.wine
 export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/0
 export AURORA_WINE_LOG=/tmp/aurora-wine.log
 mkdir -p "$HOME"
