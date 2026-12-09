@@ -658,6 +658,13 @@ void sched_tick(void) {
     this_cpu(kernel_stack) = kstack;
   }
 
+  // [RUSAGE] voluntario = la tarea se bloquea/duerme; involuntario = expulsada.
+  if (old->proc && !old->is_idle) {
+    if (old->state == TASK_READY)
+      __atomic_fetch_add(&old->proc->ru_nivcsw, 1, __ATOMIC_RELAXED);
+    else
+      __atomic_fetch_add(&old->proc->ru_nvcsw, 1, __ATOMIC_RELAXED);
+  }
   old->rseq_sw++; // rseq: la tarea sale de la CPU (preemption/migracion)
   gdt_load_tls(next); // TLS de 32 bits (set_thread_area) de next en esta GDT
   task_switch(old, next, &sched_lock);

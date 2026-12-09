@@ -62,16 +62,16 @@ typedef struct {
 // ---------------------------------------------------------------------------
 // [RUSAGE] Contadores de recursos por proceso. Los llena process_waitpid
 // al reapear un zombie; k_wait4 los traduce al struct rusage de Linux.
-// Los que no contabilizamos todavía van a 0.
+// maxrss_kb es el RSS en el momento de reapear (aproxima el pico).
 // ---------------------------------------------------------------------------
 typedef struct {
   uint64_t utime_ticks; // tiempo CPU en userland (ticks de 1 ms)
-  uint64_t stime_ticks; // tiempo CPU en kernel (siempre 0 por ahora)
-  uint64_t minflt;      // page faults resueltos sin I/O (0)
-  uint64_t majflt;      // page faults con I/O (0)
-  uint64_t nvcsw;       // context switches voluntarios (0)
-  uint64_t nivcsw;      // context switches involuntarios (0)
-  int64_t maxrss_kb;    // RSS máximo en KB (0)
+  uint64_t stime_ticks; // tiempo CPU en kernel (ticks dentro de syscalls)
+  uint64_t minflt;      // page faults resueltos sin I/O
+  uint64_t majflt;      // page faults con I/O (swap-in)
+  uint64_t nvcsw;       // context switches voluntarios
+  uint64_t nivcsw;      // context switches involuntarios
+  int64_t maxrss_kb;    // RSS en KB al terminar
 } proc_rusage_t;
 
 // Bitmap de close-on-exec por fd (un bit por entrada de fds[]).
@@ -251,6 +251,11 @@ typedef struct process {
   // sched_tick() cada vez que la tarea de este proceso corre. Al reapear
   // el proceso, process_waitpid lo vuelca a proc_rusage_t.
   uint64_t cpu_ticks_user;
+  // [RUSAGE] Ticks dentro de syscalls (stime) y contadores de fallos de
+  // pagina / cambios de contexto. Varios hilos del proceso los pueden tocar
+  // a la vez: siempre con __atomic_fetch_add.
+  uint64_t cpu_ticks_sys;
+  uint64_t ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw;
 
   // setitimer(ITIMER_VIRTUAL/ITIMER_PROF): ticks hasta vencer (0 = desarmado)
   // y recarga. Los descuenta ptimer_account_tick() en el tick. ITIMER_REAL y

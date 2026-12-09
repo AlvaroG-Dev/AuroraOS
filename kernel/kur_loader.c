@@ -426,8 +426,15 @@ static int kur_load_internal(const void *data, size_t size, int slot,
     LOG_ERR("[KUR] sección del manifest demasiado pequeña");
     return -ENOEXEC;
   }
+  // st_value lo controla el fichero: comprobar dentro de la seccion sin
+  // sumar antes (la suma podia desbordar uint64 y saltarse el limite).
+  if (mfs->st_value > mfsh->sh_size ||
+      mfsh->sh_size - mfs->st_value < sizeof(struct kur_manifest)) {
+    LOG_ERR("[KUR] manifest fuera de su sección");
+    return -ENOEXEC;
+  }
   uint64_t manifest_off = mfsh->sh_offset + mfs->st_value;
-  if (manifest_off + sizeof(struct kur_manifest) > size) {
+  if (manifest_off > size || size - manifest_off < sizeof(struct kur_manifest)) {
     LOG_ERR("[KUR] manifest fuera del fichero");
     return -ENOEXEC;
   }
@@ -489,6 +496,12 @@ static int kur_load_internal(const void *data, size_t size, int slot,
     if (align > KUR_MAX_ALIGN) {
       LOG_ERR("[KUR] sección %u: alineación %lu > 2 MiB", i,
               (unsigned long)align);
+      goto out_free;
+    }
+    // Tope: un modulo de >1 GiB es un fichero corrupto/hostil (.bss enorme
+    // o suma que desborda uint64).
+    if (total > (1ULL << 30) || s->sh_size > (1ULL << 30)) {
+      LOG_ERR("[KUR] sección %u: tamaño total excesivo", i);
       goto out_free;
     }
     sec_off[i] = align_up(total, align);

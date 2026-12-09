@@ -1,0 +1,94 @@
+# Verificación de una revisión externa de AuroraOS
+
+Fecha: 2026-12-09. Contrastada con `main` = `733177aa` (la revisión usaba un commit del 2 de diciembre).
+Rama de los arreglos: `claude/project-thread-gmc8xr`. No fusionada a `main`.
+
+Veredictos: **ARREGLADO** (era cierto y se corrigió aquí), **CIERTO/PENDIENTE** (cierto, no se toca ahora y por qué),
+**FALSO** o **OBSOLETO** (ya no es cierto en `main` actual), **CIERTO** (afirmación correcta, sin nada que arreglar).
+
+## Resumen
+
+| # | Afirmación | Veredicto |
+|---|---|---|
+| 1a | CI fallida por `crt1.o`, `-lgcc`, `-lpthread`, `-lc` (musl) | **OBSOLETO**: musl se eliminó el 2026-12-03. El `build` de `733177aa` es verde |
+| 1b | CI fallida (el `boot` de `733177aa`) | **CIERTO, causa distinta, ARREGLADO** (cabeceras UAPI generadas antes de bajar el árbol de Linux) |
+| 1c | Falla un workflow «xHCI smoke test» | **FALSO hoy**: solo existen `build` y `boot` |
+| 1d | Submódulo `third_party/frotz` sin URL en `.gitmodules` | **CIERTO, ARREGLADO** (y otros dos iguales) |
+| 1e | `setup-env.sh` solo comprueba que exista el compilador | **CIERTO, ARREGLADO** |
+| 2 | Campos de `proc_rusage_t` siempre a 0 | **CIERTO, ARREGLADO** y probado en QEMU |
+| 3a | IOMMU en pass-through por defecto | **CIERTO/PENDIENTE** (y peor: apagado salvo `iommu=on`) |
+| 3b | `.kur` con SHA-256 y sin firma | **CIERTO/PENDIENTE** (y el hash es opcional) |
+| 3c | Validación de offsets/tamaños en `aur_loader.c` | **PARCIALMENTE CIERTO, ARREGLADO** |
+| 4 | README/ROADMAP/TODO desactualizados | **README FALSO hoy; ROADMAP parcialmente cierto, ARREGLADO**; TODO conserva notas históricas |
+| 5a | Tabla de ramas | **CIERTO en su momento, OBSOLETO hoy** (se da la tabla real) |
+| 5b | AHCI, xHCI y PS/2 en Ring 3 por defecto en el `Makefile` | **CIERTO** (con la salvedad que ya hacía la revisión) |
+
+## 1. Compilación y CI
+
+**1a. Errores de musl.** Los logs que cita la revisión (`cannot find crt1.o ... -lc` al compilar «el userland con musl») son de antes del 2026-12-03, cuando musl y BusyBox se eliminaron. Hoy `make user` compila `user/glibc` con `scripts/glibc-cc.sh`, que usa el cross propio o `gcc` del host con `--sysroot=build/aurora-sysroot`. El workflow `build` de `733177aa` terminó en verde, incluido `make iso`. El de `11f8cf97` (7 dic) falló por un 404 al bajar Wine (`initrd.tar`), ya resuelto en `main`.
+
+**1b. Lo que sí falla hoy: el workflow `boot`.** Falla en «Compilar ISO» con
+`kernel/linuxkpi/net/netdev.c:15: fatal error: linux/if_arp.h: No such file or directory`.
+Causa: `kernel/linuxkpi/flags.mk` ejecuta `scripts/lkpi-ext-inc.sh` con `$(shell ...)` al *leer* el Makefile. En una copia limpia el árbol de Linux todavía no existe en ese momento (lo baja `make env` después), así que `build/linuxkpi/ext-inc/` queda vacío y la primera compilación de LinuxKPI no encuentra las cabeceras UAPI. El workflow `build` lo evita por casualidad: llama a `make user` antes y `make kernel` lee el Makefile de nuevo, ya con el árbol bajado. `boot` hace un único `make iso`.
+Arreglo: `scripts/setup-env.sh` regenera `ext-inc` al terminar de preparar el entorno (el script es idempotente). Verificado: `make iso` desde el estado actual compila y genera la ISO. No he podido reproducir el fallo en frío (no hay red hacia las descargas completas en este entorno), así que la confirmación definitiva es que el `boot` de la rama pase en GitHub.
+
+**1c.** No hay ningún workflow «xHCI smoke test» en `.github/workflows/` ni registrado en la API de Actions.
+
+**1d. Submódulos.** `third_party/frotz`, `third_party/gnu-efi` y `third_party/tcc` estaban registrados como gitlinks (modo 160000) sin `.gitmodules` (nunca ha existido en el historial). El `fatal: No url found for submodule path 'third_party/frotz'` sale en el paso «Post Checkout» de cada ejecución. Ninguno se usa: el `Makefile` solo copia `third_party/frotz/frotz` si existe, y no hay referencias a `gnu-efi`/`tcc` en `Makefile`, scripts ni workflows. Arreglo: `git rm --cached` de los tres y entradas en `.gitignore` (si tienes frotz compilado a mano en `third_party/frotz/`, el directorio local no se toca).
+
+**1e. Comprobación del toolchain.** Cierto: `glibc-cc.sh` se limitaba a elegir un compilador. Arreglo: `setup-env.sh` compila y enlaza ahora en estático un programa que usa libc, libm y pthread con el compilador elegido, y aborta con un mensaje claro (`faltan crt1.o/libc.a/libgcc?`) si no puede. `SKIP_TOOLCHAIN_CHECK=1` la omite.
+
+## 2. `proc_rusage_t`
+
+Cierto: `stime`, `minflt`, `majflt`, `nvcsw`, `nivcsw` y `maxrss` iban siempre a 0 en `wait4`, y `getrusage` solo daba `utime`. Ahora:
+
+| Campo | Implementación |
+|---|---|
+| `utime` / `stime` | `process_account_tick` cuenta cada tick como tiempo de sistema si la tarea está dentro de una syscall y como de usuario si no (mismo criterio que `/proc/aurora-prof`). Antes `utime` incluía ambos. `times()`, `CLOCK_PROCESS_CPUTIME_ID`, `/proc/PID/stat` (campos 10, 12, 15) y el monitor usan los nuevos valores |
+| `minflt` / `majflt` | contados en `handle_page_fault` para fallos de usuario resueltos; son mayores los que necesitan leer de swap |
+| `nvcsw` / `nivcsw` | contados en el cambio de contexto: voluntario si la tarea se bloquea, involuntario si el planificador la expulsa |
+| `maxrss` | RSS (páginas presentes en las VMAs) al reapear con `wait4`, y el RSS actual en `getrusage(RUSAGE_SELF)` |
+
+Límites que quedan y conviene saber: `maxrss` es el RSS en ese instante, no el pico histórico; `majflt` solo cuenta swap-in (las lecturas de fichero se cuentan como menores); `RUSAGE_CHILDREN` sigue sin acumular los datos de los hijos. Prueba nueva: `tests/compat/rusage_test.c`. Resultado en QEMU: `self: utime=0.335 stime=0.859 minflt=2061 nvcsw=13 nivcsw=331 maxrss=8924 KB` y el hijo por `wait4` con valores equivalentes; `RUSAGE-TEST: OK`.
+
+## 3. Seguridad
+
+**3a. IOMMU.** Cierto y más matizado: `iommu_init()` no hace nada sin `iommu=on` en la línea del kernel (`kernel/iommu.c`, «desactivado (usa iommu=on para activar VT-d)»). Con `iommu=on`, todos los contextos nacen en pass-through y solo los dispositivos con dominio privado (LinuxKPI/`iommu.igfx`) se traducen. Cambiar a «aislar por defecto» afecta a todo el hardware (RMRR, iGPU, USB, NVMe) y no se puede validar en QEMU sin KVM; es **pendiente**, necesita pruebas en el PC y la Portégé. Recomendación: política por dispositivo (denegar por defecto, lista de excepciones) detrás de `iommu=strict`, probada primero en QEMU con `intel-iommu`. El README ya lo refleja.
+
+**3b. Módulos `.kur`.** Cierto. `verify_manifest_hash` (`kernel/kur_loader.c`) hace SHA-256 solo si el manifiesto trae `KUR_FLAG_HASHED`; un módulo sin el flag se carga sin ninguna comprobación, y el hash sirve contra corrupción, no contra manipulación (quien edita el módulo recalcula el hash). **Pendiente**: firma (p. ej. Ed25519 con clave pública embebida en el kernel, módulos sin firma rechazados si `sec.modsig=1`). Es la parte del plan de seguridad que aún no existe (`docs/Plan_Seguridad.md` en la rama `claude/project-thread-e24qbf`, S1/S2 en `claude/seguridad-s1` y `-s2`, todavía sin fusionar).
+
+**3c. Validación de límites en los parsers.**
+- `aur_parse_blob` (manifiesto): **sin desbordamiento**. Las sumas `off + need` están promocionadas a `uint64_t` porque `need` lo es, y los campos son `uint32_t`.
+- `aur_loader_parse_streaming` (cabeceras de sección del ELF del `.aur`): **cierto**. `e_shoff + sh_bytes > file_size` y `sh_offset + sh_size > file_size` se calculaban con `uint64_t` controlados por el fichero y podían dar la vuelta. Arreglado con comparaciones sin suma (`a > n || b > n - a`).
+- `kur_loader.c`: ya validaba cada sección con el patrón seguro (`check_sections_in_file`), pero `manifest_off = sh_offset + st_value` no limitaba `st_value` y un `.bss` enorme (`NOBITS`) no tenía tope. Arreglado: `st_value` se comprueba contra el tamaño de su sección y el total del módulo se limita a 1 GiB.
+
+## 4. Documentación
+
+- **README**: la tabla de la revisión ya no corresponde a `main`. Hoy declara pila TCP/IP, drivers de red, Wi-Fi, USB, ext2/ext4 y glibc, y dice «No hay musl ni BusyBox». **FALSO hoy.** Se añade una fila de seguridad con el estado real del IOMMU y de la firma de módulos.
+- **ROADMAP**: «141 tests» era cierto en su día y es una cifra vieja. Medida real (arranque en QEMU de esta rama): **218 tests de kernel registrados**; resultado 215 pasan, 3 fallan (`irq: threaded ack`, `devtmpfs: registro, lookup y readdir`, `evdev: teclado...`; el de evdev probablemente cuelga del de devtmpfs, sin confirmar), 14 omitidos, sin `lkpi.auto=off` (con él se ejecutan las pruebas de LinuxKPI; ver el flujo completo en las notas del proyecto). `irq` y `devtmpfs` ya eran fallos conocidos antes de estos cambios; no he hecho la comparación con `main` limpio para `evdev`. Corregida la línea del ROADMAP.
+- **TODO**: las menciones de musl son entradas históricas de bloques ya cerrados, no afirmaciones de estado actual; no se tocan. «Compatibilidad Linux muy avanzada con campos incompletos» queda cubierto por el punto 2.
+
+## 5. Ramas y arquitectura
+
+**5a. Estado real de las ramas (36 `claude/*` + `main`, 2026-12-09, adelante/atrás respecto a `main`).**
+Con trabajo propio aún sin fusionar:
+
+| Rama | Adelante |
+|---|---|
+| `claude/mini-vm-teclado` | 69 |
+| `claude/seguridad-s2` | 5 |
+| `claude/seguridad-s1` | 3 |
+| `claude/project-thread-e24qbf` (Plan_Seguridad) | 1 |
+
+Todas las demás tienen 0 commits por delante (ya integradas en `main`); entre ellas `claude/configuracion-conectada`, `claude/bluetooth-configuracion`, `claude/project-thread-ky8z87`, `-jj8quz` y `claude/nvidia-vblank-arranque`. `claude/fix-cow-panic` está 499 detrás y `claude/fix-pam-lkpi-race` 451, sin nada propio. La revisión acierta en el fondo (ramas con nombre «activo» que ya son historia); las cifras concretas que da (6 detrás, 1 detrás...) eran de su momento y hoy son otras. Las ramas con 0 por delante se pueden borrar.
+
+**5b. Drivers en Ring 3.** Cierto: `Makefile` líneas 45-48 y 257-269, `AHCI_USER`, `XHCI_USER`, `PS2_USER` valen 1 por omisión (`AHCI_USER=0` para el del kernel; en q35 el `-cdrom` cuelga de un AHCI como ATAPI y `ahci.aur` solo sirve discos). La revisión ya precisaba que LinuxKPI y el resto siguen en Ring 0; es correcto.
+
+**Otras cifras de la revisión.** Entradas de árbol en `main`: 31.539 en su commit, 46.741 hoy (`git ls-tree -r`; el crecimiento viene de `libs/glibc` y `precompiled`). Los ficheros nombrados (`pmm.c`, `paging.c`, `process.c`, `sched.c`, `vfs.c`, `kur_loader.c`, `tests/compat/syscalls2_test.c`) existen.
+
+## Pruebas realizadas
+
+- `make iso` completo con los cambios (`WITH_WINE=0 WITH_NVIDIA=0`).
+- Suite de kernel en QEMU: 218 registrados, 215 pasan, 3 fallan (conocidos, no relacionados), 14 omitidos.
+- `rusage_test` en QEMU: OK.
+- No ejecutado: `lkpi_test` completo ni la suite con `lkpi.auto=off`; PC real y Portégé sin probar.

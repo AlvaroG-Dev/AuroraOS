@@ -29,6 +29,7 @@ Leyenda: ✅ hecho y probado en QEMU · 🧪 hecho, pendiente de probar en hardw
 | Usuarios y permisos reales: login, `su`, `sudo`, `passwd`, setuid, `/etc/shadow` | ✅ | [Plan_Usuarios.md](Plan_Usuarios.md) |
 | Drivers de usuario `.aur` (AHCI, xHCI, PS/2…) y de kernel `.kur` | ✅ | |
 | **LinuxKPI**: drivers de Linux 6.18 cargados como `.kur` | ✅ | Capas L0–L7 y L9 (IOMMU, pm_runtime, suspend, ASPM…) en [Plan_LinuxKPI.md](Plan_LinuxKPI.md) |
+| Seguridad: IOMMU/VT-d, verificación de módulos `.kur` | 🟡 | IOMMU solo con `iommu=on`, y los dispositivos sin dominio privado quedan en pass-through; los `.kur` llevan SHA-256 pero **no firma** ([docs/Verificacion_Revision.md](docs/Verificacion_Revision.md), [docs/Plan_Seguridad.md](docs/Plan_Seguridad.md) en la rama `claude/project-thread-e24qbf`) |
 | Gráficos: Intel i915 (Haswell…), virtio-gpu, bochs, simpledrm | ✅ / 🧪 | i915 se prueba en un portátil Haswell |
 | Gráficos: NVIDIA RTX 4060 (módulos abiertos, modeset, Vulkan/GL) | 🧪 | ≈ 52-56 fps en `vkcube`; ver [Plan_NVIDIA.md](Plan_NVIDIA.md) |
 | Red: pila TCP/IP propia (ARP, IP, ICMP, UDP, TCP, DHCP, DNS) | ✅ | |

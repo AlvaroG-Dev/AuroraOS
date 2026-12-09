@@ -106,3 +106,6 @@ build/mbr_sig.*
 !/user/glibc/aurora-note.c
 !/user/glibc/apps
 kernel/ksyms_gen.h
+third_party/frotz/
+third_party/gnu-efi/
+third_party/tcc/

@@ -763,14 +763,18 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, " ");
 
   // ---- 10-13. minflt cminflt majflt cmajflt ----
-  o = kappend(buf, o, cap, "0 0 0 0 ");
+  o += kfmt_u64(buf + o, cap - o, p->ru_minflt);
+  o = kappend(buf, o, cap, " 0 ");
+  o += kfmt_u64(buf + o, cap - o, p->ru_majflt);
+  o = kappend(buf, o, cap, " 0 ");
 
   // ---- 14. utime ----
   o += kfmt_u64(buf + o, cap - o, p->cpu_ticks_user);
   o = kappend(buf, o, cap, " ");
 
   // ---- 15. stime ----
-  o = kappend(buf, o, cap, "0 ");
+  o += kfmt_u64(buf + o, cap - o, p->cpu_ticks_sys);
+  o = kappend(buf, o, cap, " ");
 
   // ---- 16. cutime ----
   o = kappend(buf, o, cap, "0 ");

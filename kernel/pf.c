@@ -660,6 +660,9 @@ void kill_current_process(registers_t *regs, const char *reason) {
 // los primeros 128 PIDs (los relevantes son sh, python3, terminal).
 // ---------------------------------------------------------------------------
 volatile uint64_t g_pf_per_pid[128] = {0};
+// Contador global de swap-in (para distinguir fallos mayores en el envoltorio).
+// Aproximado con varias CPUs; solo alimenta ru_majflt.
+static uint64_t pf_swapin_count;
 
 extern void user_diag_stack(registers_t *regs);
 static int handle_page_fault_inner(registers_t *regs) {
@@ -772,6 +775,7 @@ static int handle_page_fault_inner(registers_t *regs) {
           return 1;
         }
 
+        __atomic_fetch_add(&pf_swapin_count, 1, __ATOMIC_RELAXED);
         if (swap_read_page(sw_type, sw_slot, new_phys) != 0) {
           pmm_free_page(new_phys);
           mm_unlock(proc);
@@ -934,7 +938,20 @@ static int handle_page_fault_inner(registers_t *regs) {
 }
 
 int handle_page_fault(registers_t *regs) {
-  return handle_page_fault_inner(regs);
+  uint64_t err = regs->error_code;
+  uint64_t before = pf_swapin_count;
+  int rc = handle_page_fault_inner(regs);
+  // [RUSAGE] ru_minflt / ru_majflt (getrusage, wait4, /proc/PID/stat).
+  if (rc && (err & 0x04)) {
+    process_t *p = process_current();
+    if (p) {
+      if (pf_swapin_count != before)
+        __atomic_fetch_add(&p->ru_majflt, 1, __ATOMIC_RELAXED);
+      else
+        __atomic_fetch_add(&p->ru_minflt, 1, __ATOMIC_RELAXED);
+    }
+  }
+  return rc;
 }
 
 // ---------------------------------------------------------------------------

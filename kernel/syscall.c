@@ -3696,7 +3696,7 @@ static int64_t k_clock_gettime(uint64_t clockid, uint64_t tp, uint64_t a3,
     ts.nsec = (now_ms % 1000) * 1000000;
   } else if (clockid == 2) { // CLOCK_PROCESS_CPUTIME_ID: CPU del proceso (ticks de 1 ms)
     process_t *cp = process_current();
-    uint64_t t = cp ? cp->cpu_ticks_user : 0;
+    uint64_t t = cp ? cp->cpu_ticks_user + cp->cpu_ticks_sys : 0;
     ts.sec = (int64_t)(t / 1000);
     ts.nsec = (int64_t)((t % 1000) * 1000000);
   } else {
@@ -6503,6 +6503,20 @@ static int64_t k_getrusage(uint64_t who, uint64_t usage_ptr, uint64_t a3,
     uint64_t ticks = proc->cpu_ticks_user;
     ru.ru_utime.tv_sec = (int64_t)(ticks / 1000);
     ru.ru_utime.tv_usec = (int64_t)((ticks % 1000) * 1000);
+    uint64_t st = proc->cpu_ticks_sys;
+    ru.ru_stime.tv_sec = (int64_t)(st / 1000);
+    ru.ru_stime.tv_usec = (int64_t)((st % 1000) * 1000);
+    ru.ru_minflt = (int64_t)proc->ru_minflt;
+    ru.ru_majflt = (int64_t)proc->ru_majflt;
+    ru.ru_nvcsw = (int64_t)proc->ru_nvcsw;
+    ru.ru_nivcsw = (int64_t)proc->ru_nivcsw;
+    if (who == 0 && proc->pml4_phys) { // ru_maxrss (KB): RSS actual
+      uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+      uint64_t pages = 0;
+      for (vma_t *v = proc->vma_list; v; v = v->next)
+        pages += paging_count_present_in(pml4, v->start, v->end);
+      ru.ru_maxrss = (int64_t)(pages * (PAGE_SIZE / 1024));
+    }
   }
   if (copy_to_user((void *)usage_ptr, &ru, sizeof(ru)) < 0)
     return -EFAULT;
@@ -6530,6 +6544,7 @@ static int64_t k_times(uint64_t buf_uptr, uint64_t a2, uint64_t a3, uint64_t a4,
       return -EFAULT;
     struct k_tms t = {0};
     t.tms_utime = (int64_t)proc->cpu_ticks_user;
+    t.tms_stime = (int64_t)proc->cpu_ticks_sys;
     if (copy_to_user((void *)buf_uptr, &t, sizeof(t)) < 0)
       return -EFAULT;
   }
@@ -8789,7 +8804,7 @@ static int proclist_cb(process_t *p, void *arg) {
   else
     e->state = 'R';
   strncpy(e->name, p->name, sizeof(e->name) - 1);
-  e->cpu_ticks = p->cpu_ticks_user;
+  e->cpu_ticks = p->cpu_ticks_user + p->cpu_ticks_sys;
   uint64_t vs = 0;
   for (vma_t *v = p->vma_list; v; v = v->next)
     vs += v->end - v->start;

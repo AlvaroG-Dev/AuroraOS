@@ -119,7 +119,8 @@ int aur_loader_parse_streaming(elf_read_fn read, void *ctx,
   if (ehdr.e_shnum > 256)
     return -ENOEXEC;
   uint64_t sh_bytes = (uint64_t)ehdr.e_shnum * sizeof(Elf64_Shdr);
-  if (ehdr.e_shoff + sh_bytes > file_size)
+  // Sin sumas que puedan desbordar uint64 (e_shoff lo controla el fichero).
+  if (ehdr.e_shoff > file_size || sh_bytes > file_size - ehdr.e_shoff)
     return -ENOEXEC;
 
   Elf64_Shdr *shdrs = (Elf64_Shdr *)kmalloc((size_t)sh_bytes);
@@ -137,7 +138,8 @@ int aur_loader_parse_streaming(elf_read_fn read, void *ctx,
       continue;
     if (shdrs[i].sh_size > AUR_MAX_BLOB_SIZE)
       continue;
-    if (shdrs[i].sh_offset + shdrs[i].sh_size > file_size)
+    if (shdrs[i].sh_offset > file_size ||
+        shdrs[i].sh_size > file_size - shdrs[i].sh_offset)
       continue;
 
     // Peek the magic to filter out non-.aur sections cheaply.

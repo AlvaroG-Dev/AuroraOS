@@ -241,7 +241,12 @@ void process_for_each(process_iter_cb_t cb, void *arg) {
 // ---------------------------------------------------------------------------
 void process_account_tick(task_t *t) {
   if (t && t->proc) {
-    t->proc->cpu_ticks_user++;
+    // Un tick dentro de una syscall es tiempo de sistema (stime); fuera, de
+    // usuario. Mismo criterio que sched_prof_tick().
+    if (t->syscall_regs)
+      __atomic_fetch_add(&t->proc->cpu_ticks_sys, 1, __ATOMIC_RELAXED);
+    else
+      t->proc->cpu_ticks_user++;
     ptimer_account_tick(t); // ITIMER_VIRTUAL / ITIMER_PROF
   }
 }
@@ -1628,12 +1633,22 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
 
       if (rusage_out) {
         rusage_out->utime_ticks = found_zombie->cpu_ticks_user;
-        rusage_out->stime_ticks = 0;
-        rusage_out->minflt = 0;
-        rusage_out->majflt = 0;
-        rusage_out->nvcsw = 0;
-        rusage_out->nivcsw = 0;
-        rusage_out->maxrss_kb = 0;
+        rusage_out->stime_ticks = found_zombie->cpu_ticks_sys;
+        rusage_out->minflt = found_zombie->ru_minflt;
+        rusage_out->majflt = found_zombie->ru_majflt;
+        rusage_out->nvcsw = found_zombie->ru_nvcsw;
+        rusage_out->nivcsw = found_zombie->ru_nivcsw;
+        {
+          // RSS al reapear: el espacio de direcciones sigue entero hasta
+          // free_reaped_zombie().
+          uint64_t pages = 0;
+          if (found_zombie->pml4_phys) {
+            uint64_t *pml4 = (uint64_t *)phys_to_virt(found_zombie->pml4_phys);
+            for (vma_t *v = found_zombie->vma_list; v; v = v->next)
+              pages += paging_count_present_in(pml4, v->start, v->end);
+          }
+          rusage_out->maxrss_kb = (int64_t)(pages * (PAGE_SIZE / 1024));
+        }
       }
 
       free_reaped_zombie(found_zombie, zombie_task);
