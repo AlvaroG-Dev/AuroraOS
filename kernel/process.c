@@ -1566,6 +1566,68 @@ int process_reap_orphan(uint32_t pid, int *exit_code_out) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// zombie_reaper: hilo del kernel que recoge zombis que nadie va a esperar:
+//   - autoreap: el padre ignora SIGCHLD o puso SA_NOCLDWAIT (semantica de Linux);
+//   - huerfanos: el padre ya no existe y el hijo no se reasigno a init.
+// Antes esos procesos se quedaban en Z para siempre reteniendo su mm_struct y
+// su pila de kernel. Revisa cada 300 ms; free_reaped_zombie() espera a que la
+// tarea de salida este realmente muerta.
+// ---------------------------------------------------------------------------
+static bool reaper_never(void *arg) { (void)arg; return false; }
+static process_t *zombie_pick_locked(task_t **task_out) {
+  for (process_t *p = process_list; p; p = p->next) {
+    if (!p->is_zombie || p->pid == 1 || p->ppid == 0)
+      continue;
+    int hit = __atomic_load_n(&p->autoreap, __ATOMIC_ACQUIRE);
+    if (!hit) {
+      int has_parent = 0;
+      for (process_t *q = process_list; q; q = q->next)
+        if (q->pid == p->ppid) { has_parent = 1; break; }
+      hit = !has_parent;
+    }
+    if (!hit)
+      continue;
+    // Solo si la tarea de salida ya esta muerta y fuera de CPU: asi
+    // free_reaped_zombie() no espera nunca (un hilo del kernel que girase
+    // ahi atascaria a todos los demas zombis).
+    task_t *et = p->exit_task ? p->exit_task : p->task;
+    if (et && (et->state != TASK_DEAD ||
+               __atomic_load_n(&et->on_cpu, __ATOMIC_ACQUIRE)))
+      continue;
+    process_t **pp = &process_list;
+    while (*pp && *pp != p)
+      pp = &(*pp)->next;
+    if (*pp != p)
+      continue;
+    *pp = p->next;
+    task_t *zt = p->task;
+    if (zt)
+      task_get(zt);
+    *task_out = zt;
+    return p;
+  }
+  return NULL;
+}
+void zombie_reaper_main(void) {
+  wait_queue_t wq;
+  wait_queue_init(&wq);
+  for (;;) {
+    for (;;) {
+      task_t *zt = NULL;
+      unsigned long fl = spin_lock_irqsave(&process_lock);
+      process_t *z = zombie_pick_locked(&zt);
+      spin_unlock_irqrestore(&process_lock, fl);
+      if (!z)
+        break;
+      LOG_TRACE("[REAPER] pid=%u recogido (autoreap=%d)", z->pid, z->autoreap);
+      free_reaped_zombie(z, zt);
+      
+    }
+    wait_event_interruptible_timeout(&wq, reaper_never, &wq, 300);
+  }
+}
+
 int process_waitpid(process_t *parent, int32_t pid, int *status_out,
                     proc_rusage_t *rusage_out, int options) {
   if (!parent)
@@ -1812,8 +1874,16 @@ void process_exit(process_t *proc, int exit_code) {
   pidfd_notify_exit();
 
   if (parent_proc) {
-    __atomic_fetch_or(&parent_proc->pending_signals, 1ULL << SIGCHLD,
-                      __ATOMIC_RELEASE);
+    // Como Linux: si el padre ignora SIGCHLD o puso SA_NOCLDWAIT, el hijo no
+    // queda zombi (nadie va a llamar a wait). Lo recoge zombie_reaper.
+    if (parent_proc->sigactions[SIGCHLD].handler == SIG_IGN ||
+        (parent_proc->sigactions[SIGCHLD].flags & SA_NOCLDWAIT))
+      __atomic_store_n(&proc->autoreap, 1, __ATOMIC_RELEASE);
+    // Con SIGCHLD ignorado Linux ni siquiera lo encola: dejarlo pendiente
+    // cortaba con EINTR los sleep()/nanosleep() de un padre que lo ignora.
+    if (parent_proc->sigactions[SIGCHLD].handler != SIG_IGN)
+      __atomic_fetch_or(&parent_proc->pending_signals, 1ULL << SIGCHLD,
+                        __ATOMIC_RELEASE);
     // waitpid() puede estar en cualquier hilo del padre: despertar a todos
     // los de su child_wq (antes solo al hilo principal).
     wake_up_all(&parent_proc->child_wq);
@@ -2284,6 +2354,7 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   child->sid = parent->sid;
   child->exit_code = 0;
   child->is_zombie = 0;
+  child->nice_val = parent->nice_val; // el nice se hereda
   child->team_size = 1; // ← AÑADIR
   child->ctty = parent->ctty;
 

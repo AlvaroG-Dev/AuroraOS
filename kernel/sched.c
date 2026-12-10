@@ -30,6 +30,20 @@ _Static_assert(offsetof(cpu_local_t, cpu_id) == CPU_LOCAL_CPU_ID_OFFSET,
 #define TASK_STACK_SIZE (32 * 1024)
 #define SCHED_INTERVAL 10
 
+// Quantum (ticks de 1 ms) de la tarea que corre, segun su nice (setpriority):
+// nice 0 = 10 ms (como siempre); -20 = 30 ms; +19 = 2 ms. Con round-robin el
+// reparto de CPU entre tareas listas es proporcional al quantum.
+static inline uint32_t sched_quantum(const task_t *t) {
+  if (!t || !t->proc)
+    return SCHED_INTERVAL;
+  int n = t->proc->nice_val;
+  if (n == 0)
+    return SCHED_INTERVAL;
+  if (n > 0)
+    return SCHED_INTERVAL - (uint32_t)((n * 8) / 19);
+  return SCHED_INTERVAL + (uint32_t)(-n);
+}
+
 static spinlock_t sched_lock;
 static task_t *task_list_head = NULL;
 static task_t *idle_tasks[MAX_CPUS] = {NULL};
@@ -579,7 +593,7 @@ void sched_tick(void) {
   int force =
       __atomic_exchange_n((int *)&curr->need_resched, 0, __ATOMIC_ACQ_REL);
 
-  if (!force && this_cpu(ticks_since_resched) < SCHED_INTERVAL)
+  if (!force && this_cpu(ticks_since_resched) < sched_quantum(curr))
     return;
   this_cpu(ticks_since_resched) = 0;
 

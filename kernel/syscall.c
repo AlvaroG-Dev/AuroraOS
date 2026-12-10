@@ -8207,8 +8207,7 @@ static int64_t k_getpriority(uint64_t which, uint64_t who, uint64_t a3,
     if (!t)
       return -ESRCH;
   }
-  // El valor se guarda y se devuelve (nice 0 => 20, como Linux); el
-  // planificador todavia no lo usa.
+  // Se devuelve 20 - nice (nice 0 => 20, como Linux).
   return t ? 20 - (int64_t)t->nice_val : 20;
 }
 static int64_t k_setpriority(uint64_t which, uint64_t who, uint64_t prio,
@@ -8225,8 +8224,14 @@ static int64_t k_setpriority(uint64_t which, uint64_t who, uint64_t prio,
   int64_t n = (int64_t)prio;
   if (n < -20) n = -20;
   if (n > 19) n = 19;
-  if (t)
-    t->nice_val = (int8_t)n; // sin efecto en el planificador (aun)
+  if (t) {
+    // Como Linux: subir prioridad (bajar el nice) o tocar un proceso de otro
+    // usuario exige CAP_SYS_NICE.
+    if (me && ((n < t->nice_val) || (t != me && me->euid != t->uid && me->euid != t->euid)) &&
+        !capable(CAP_SYS_NICE))
+      return (n < t->nice_val) ? -EACCES : -EPERM;
+    t->nice_val = (int8_t)n; // el planificador lo usa como quantum (sched_quantum)
+  }
   return 0;
 }
 

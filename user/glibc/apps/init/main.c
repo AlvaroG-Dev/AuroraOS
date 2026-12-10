@@ -521,29 +521,74 @@ static void run_cowspill(void) {
   close(fd);
 }
 
-// Servicio Bluetooth: espera a que aparezca /dev/hci0 y reconecta teclados/ratones emparejados.
-static void run_bluetooth(void) {
-  if (access("/usr/bin/aurora-bt", X_OK) != 0)
+// ---------------------------------------------------------------------------
+// Supervisor de servicios: arranca demonios de fondo y los relanza si mueren
+// (con espera creciente y tope), en vez de lanzarlos una vez y olvidarlos.
+// ---------------------------------------------------------------------------
+struct svc {
+  const char *bin;     // ejecutable que debe existir
+  const char *cmd;     // linea para sh -c
+  pid_t pid;           // 0 = parado
+  int fails;           // salidas seguidas sin aguantar 60 s
+  time_t started;
+  time_t retry_at;     // 0 = sin reintento pendiente
+};
+static struct svc g_svcs[] = {
+    // Servicio Bluetooth: espera a /dev/hci0 y reconecta teclados/ratones emparejados.
+    {"/usr/bin/aurora-bt", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    // Servicio Wi-Fi: reconecta a las redes guardadas (/data/aurora-wifi/known).
+    {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+};
+#define SVC_N ((int)(sizeof(g_svcs) / sizeof(g_svcs[0])))
+
+static void svc_start(struct svc *v) {
+  v->retry_at = 0;
+  if (access(v->bin, X_OK) != 0)
     return;
   pid_t pid = fork();
   if (pid == 0) {
-    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", NULL};
+    char *argv[] = {"sh", "-c", (char *)v->cmd, NULL};
     execve("/bin/bash", argv, default_envp);
     _exit(127);
+  }
+  if (pid > 0) {
+    v->pid = pid;
+    v->started = time(NULL);
   }
 }
 
-// Servicio Wi-Fi: reconecta solo a las redes guardadas (/data/aurora-wifi/known).
-static void run_wifi(void) {
-  if (access("/usr/bin/aurora-wifi", X_OK) != 0)
-    return;
-  pid_t pid = fork();
-  if (pid == 0) {
-    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", NULL};
-    execve("/bin/bash", argv, default_envp);
-    _exit(127);
+// Llamar tras reapear `pid`: si era un servicio, programa su relanzamiento.
+static int svc_reaped(pid_t pid) {
+  for (int i = 0; i < SVC_N; i++) {
+    struct svc *v = &g_svcs[i];
+    if (v->pid != pid || pid <= 0)
+      continue;
+    time_t now = time(NULL);
+    v->pid = 0;
+    v->fails = (now - v->started >= 60) ? 1 : v->fails + 1;
+    if (v->fails > 12) {
+      fprintf(stderr, "init: %s cae una y otra vez; no se relanza mas\n", v->bin);
+      return 1;
+    }
+    int wait_s = v->fails * 2;
+    if (wait_s > 30)
+      wait_s = 30;
+    v->retry_at = now + wait_s;
+    fprintf(stderr, "init: %s termino; se relanza en %d s\n", v->bin, wait_s);
+    return 1;
   }
+  return 0;
 }
+
+static void svc_tick(void) {
+  time_t now = time(NULL);
+  for (int i = 0; i < SVC_N; i++)
+    if (g_svcs[i].pid == 0 && g_svcs[i].retry_at && now >= g_svcs[i].retry_at)
+      svc_start(&g_svcs[i]);
+}
+
+static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
+static void run_wifi(void) { svc_start(&g_svcs[1]); }
 
 // E7.4: repara AURORADATA si el kernel la monto en solo lectura por estar sucia.
 static void run_autofsck(void) {
@@ -732,6 +777,7 @@ int main(void) {
 
   for (;;) {
     int status = 0;
+    svc_tick();
     // Sondeo (no bloqueante): ademas de reapear hijos, vigila la peticion de
     // cambio de sesion que deja aurora-switch en /run (una senal a PID 1 no es
     // fiable aqui: el kernel la trata con la accion por defecto).
@@ -822,6 +868,8 @@ int main(void) {
         term = spawn_terminal();
       }
     }
+    else
+      svc_reaped(pid);
     // huérfanos reapeados por el kernel: nada más que hacer.
   }
 }

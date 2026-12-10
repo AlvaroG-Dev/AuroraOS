@@ -783,10 +783,12 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, "0 ");
 
   // ---- 18. priority ----
-  o = kappend(buf, o, cap, "20 ");
+  o += kfmt_i64(buf + o, cap - o, 20 + (int64_t)p->nice_val);
+  o = kappend(buf, o, cap, " ");
 
   // ---- 19. nice ----
-  o = kappend(buf, o, cap, "0 ");
+  o += kfmt_i64(buf + o, cap - o, (int64_t)p->nice_val);
+  o = kappend(buf, o, cap, " ");
 
   // ---- 20. num_threads ----
   o += kfmt_u64(buf + o, cap - o, (uint64_t)n_threads);

@@ -116,3 +116,13 @@ Prueba: `tests/compat/syscalls3_test.c` (`SYSCALLS3-TEST: OK` en QEMU). Suite de
 | `getpriority/setpriority` | Guardan y devuelven el valor nice (−20..19) por proceso; **el planificador todavía no lo usa** |
 
 Pruebas: `tests/compat/syscalls4_test.c` (`SYSCALLS4-TEST: OK`) y suite del kernel 218/218 con estos cambios (14 omitidos). Siguen sin hacer: `ptrace`, `seccomp`, `bpf`, `mq_*`, `setns`, `chroot`, `kcmp`, `perf_event_open`, `userfaultfd`.
+
+## Anexo 3: red, zombis y prioridades (2026-12-10)
+
+**1. La red «a veces no arranca».** Causa encontrada en `kernel/net/dhcp.c`: el hilo DHCP hacía **una sola ronda** y se rendía si el enlace tardaba más de 5 s en subir o si el servidor no contestaba en 6 intentos; además nunca renovaba el lease. Ahora es un demonio permanente: espera al enlace sin límite, reintenta con espera creciente (5 s hasta 60 s), renueva a la mitad del lease y readquiere si el enlace cae y vuelve (`dhcp_link_changed`). En `init` hay un supervisor de servicios (`svc_*`) que relanza `aurora-bt` y `aurora-wifi` si mueren (espera creciente, tope de 12 fallos seguidos); sirve de base para más servicios. Verificado en QEMU (lease en el primer intento); el caso de enlace lento o servidor ausente no se pudo reproducir allí.
+
+**2. Zombis.** Causas halladas: (a) el kernel no implementaba el autorecogido de Linux: si el padre ignora `SIGCHLD` o pone `SA_NOCLDWAIT`, los hijos deben desaparecer solos; aquí quedaban en Z para siempre reteniendo memoria; (b) además dejaba `SIGCHLD` pendiente aunque se ignorase, cortando con `EINTR` los `sleep` del padre. Arreglo: hilo del kernel `zombie_reaper` (cada 300 ms) que recoge zombis con autorecogido y los huérfanos cuyo padre ya no existe, solo cuando su tarea de salida ya está muerta. Lo que sigue igual: un padre que no ignora `SIGCHLD` y nunca llama a `wait` seguirá teniendo zombis (como en Linux). Prueba: `tests/compat/syscalls5_test.c`.
+
+**3. Prioridades.** `setpriority/nice` ahora afecta al planificador: el quantum pasa de 10 ms (nice 0) a 30 ms (−20) o 2 ms (+19); el nice se hereda en `fork` y se ve en `/proc/PID/stat`. Medido con 1 CPU: nice 0 recibe unas 4,5 veces más CPU que nice 19. Bajar el nice o tocar procesos de otro usuario exige `CAP_SYS_NICE` (`EACCES`/`EPERM`). Siguen pendientes: prioridades de tiempo real (`SCHED_FIFO/RR` se aceptan sin efecto), expulsión inmediata por prioridad al despertar, afinidad por CPU en el reparto (el test solo comprueba el reparto con 1 CPU) y una cola de ejecución por prioridad (hoy es round-robin con quantum variable).
+
+Pruebas: suite de kernel 217/218 con 2 CPUs (el fallo es el conocido `irq: threaded ack`, intermitente), `SYSCALLS5-TEST: OK`.

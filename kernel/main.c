@@ -1190,6 +1190,10 @@ static void system_init_task(void) {
 
   // 5. Servicios permanentes del kernel.
   sched_create_task(ipc_echo_service);
+  {
+    extern void zombie_reaper_main(void);
+    sched_create_task(zombie_reaper_main); // zombis sin padre que espere
+  }
 
   // 6. Spawn workers en paralelo.
   klog_boot_step("[INIT] Arrancando subsistemas en paralelo...");

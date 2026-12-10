@@ -255,6 +255,7 @@ typedef struct process {
   // pagina / cambios de contexto. Varios hilos del proceso los pueden tocar
   // a la vez: siempre con __atomic_fetch_add.
   uint64_t cpu_ticks_sys;
+  uint8_t autoreap; // el padre ignora SIGCHLD / SA_NOCLDWAIT: lo recoge zombie_reaper
   int8_t nice_val; // setpriority/getpriority (-20..19); el planificador no lo usa aun
   uint64_t ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw;
 
