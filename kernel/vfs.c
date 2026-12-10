@@ -3202,6 +3202,23 @@ static void fd_init_wqs(file_descriptor_t *fd) {
   fd->owner = 0;      // [LinuxKPI L4] F_SETOWN
 }
 
+// fd de kernel (fuera de la tabla de ningun proceso) sobre un nodo, con ref
+// propia al nodo. Sirve de respaldo de VMAs; soltar con vfs_fd_put_ref.
+file_descriptor_t *vfs_kernel_fd_new(vfs_node_t *node, int flags) {
+  if (!node)
+    return NULL;
+  file_descriptor_t *fd = (file_descriptor_t *)kmalloc(sizeof(file_descriptor_t));
+  if (!fd)
+    return NULL;
+  vfs_node_ref(node);
+  fd->node = node;
+  fd->offset = 0;
+  fd->flags = flags;
+  fd->ref_count = 1;
+  fd_init_wqs(fd);
+  return fd;
+}
+
 file_descriptor_t *vfs_create_stdio_fd(int stdio_type) {
   file_descriptor_t *fd =
       (file_descriptor_t *)kmalloc(sizeof(file_descriptor_t));

@@ -2620,7 +2620,9 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   int n_exe_segs = 0;
 
   int rc =
-      elf_load_streaming(elf_read_vfs, &ctx, exe_node->size, new_pml4,
+      (exe_node->ops && exe_node->ops->get_page ? elf_load_streaming_lazy
+                                                 : elf_load_streaming)(
+                         elf_read_vfs, &ctx, exe_node->size, new_pml4,
                          load_base, &entry, &vma_start, &vma_end, &phdr_vaddr,
                          &phnum, &phent, interp_path, sizeof(interp_path),
                          &interp_len, exe_segs, &n_exe_segs, ELF_MAX_SEGMENTS);
@@ -2832,6 +2834,23 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   } else {
     for (int i = 0; i < n_exe_segs; i++) {
       uint64_t fl = elf_seg_to_pte_flags(exe_segs[i].flags);
+      if (exe_segs[i].lazy) {
+        // Segmento grande de solo lectura: comparte las paginas del fichero.
+        file_descriptor_t *lf = vfs_kernel_fd_new(exe_node, O_RDONLY);
+        vma_t *lv = lf ? vma_create_file(proc, exe_segs[i].vaddr_start,
+                                         exe_segs[i].vaddr_end, fl, lf,
+                                         exe_segs[i].file_off)
+                       : NULL;
+        if (lv) {
+          lv->type = VMA_SHARED;
+          lv->pad = VMA_F_PRIVRO;
+        } else {
+          LOG_ERR("[EXECVE] vma lazy exe seg %d falló", i);
+        }
+        if (lf)
+          vfs_fd_put_ref(lf);
+        continue;
+      }
       if (!vma_create_elf(proc, exe_segs[i].vaddr_start, exe_segs[i].vaddr_end,
                           fl, exe_node))
         LOG_ERR("[EXECVE] vma_create_elf exe seg %d falló", i);

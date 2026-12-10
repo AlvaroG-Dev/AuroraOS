@@ -119,6 +119,12 @@ typedef struct {
   uint64_t vaddr_start;
   uint64_t vaddr_end;
   uint32_t flags;
+  // Segmento grande de solo lectura que NO se copia al cargar: el llamador
+  // crea un VMA_SHARED|PRIVRO que comparte las paginas del fichero (page
+  // cache) y las trae por demanda. file_off = offset del fichero (alineado a
+  // pagina) que corresponde a vaddr_start.
+  int lazy;
+  uint64_t file_off;
 } elf_segment_t;
 
 #define ELF_MAX_SEGMENTS 8
@@ -135,6 +141,17 @@ int elf_load_streaming(elf_read_fn read, void *ctx, uint64_t file_size,
                        uint16_t *phent_out, char *interp_path,
                        size_t interp_max, size_t *interp_len_out,
                        elf_segment_t *segs_out, int *n_segs_out, int max_segs);
+
+// Igual, pero con allow_lazy los PT_LOAD grandes de solo lectura quedan sin
+// copiar (ver elf_segment_t.lazy). Solo para un binario cuyo nodo tenga get_page.
+int elf_load_streaming_lazy(elf_read_fn read, void *ctx, uint64_t file_size,
+                            uint64_t *pml4, uint64_t load_base,
+                            uint64_t *entry_out, uint64_t *vma_start_out,
+                            uint64_t *vma_end_out, uint64_t *phdr_vaddr_out,
+                            uint16_t *phnum_out, uint16_t *phent_out,
+                            char *interp_path, size_t interp_max,
+                            size_t *interp_len_out, elf_segment_t *segs_out,
+                            int *n_segs_out, int max_segs);
 
 int elf_load(const void *data, size_t size, uint64_t *pml4, uint64_t load_base,
              uint64_t *entry_out);
