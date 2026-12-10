@@ -106,3 +106,13 @@ Se cruzó la tabla de `kernel/syscall.c` con la lista de syscalls x86-64 de Linu
 Prueba: `tests/compat/syscalls3_test.c` (`SYSCALLS3-TEST: OK` en QEMU). Suite del kernel tras los cambios: 218 registrados, 217 pasan, 1 falla, 14 omitidos (mejor que la pasada anterior, que tuvo 3 fallos; los fallos de `irq`/`devtmpfs`/`evdev` parecen intermitentes, no se han tocado).
 
 **Memoria:** se revisaron `mmap`/`mremap`/`madvise`/`msync`/`mincore`/`mlock`. El estado es coherente (mincore ya devuelve `ENOMEM` en rangos sin mapear, madvise acepta los consejos usados por V8, mlock es no-op porque no hay swap de anónimas). No se cambió nada: sin un fallo reproducible, modificar el gestor de memoria arriesga más de lo que aporta. Ideas para después, con prueba previa: `RUSAGE_CHILDREN` acumulado, `majflt` también para lecturas de fichero, `getpriority/setpriority` reales (hoy devuelven constantes), `chroot` por proceso.
+
+## Anexo 2: más syscalls (2026-12-10)
+
+| Syscall | Detalle y límites |
+|---|---|
+| `io_setup`, `io_destroy`, `io_submit`, `io_getevents`, `io_cancel` (206-210) | AIO de Linux **síncrono**: `io_submit` ejecuta pread/pwrite/preadv/pwritev/fsync/fdsync/noop al momento y deja el evento listo; `io_getevents` nunca bloquea. Suficiente para libaio. Máximo 32 contextos globales; los de procesos muertos se recogen al crear uno nuevo. Sin `eventfd` de completado (`aio_resfd`) ni cancelación real |
+| `process_vm_readv/writev` (310/311) | Solo páginas presentes; al escribir, solo en páginas privadas y escribibles (nunca en un frame compartido por COW). Permiso: mismo uid o `CAP_SYS_PTRACE`. No retiene el proceso destino: queda una carrera residual si muere justo durante la llamada |
+| `getpriority/setpriority` | Guardan y devuelven el valor nice (−20..19) por proceso; **el planificador todavía no lo usa** |
+
+Pruebas: `tests/compat/syscalls4_test.c` (`SYSCALLS4-TEST: OK`) y suite del kernel 218/218 con estos cambios (14 omitidos). Siguen sin hacer: `ptrace`, `seccomp`, `bpf`, `mq_*`, `setns`, `chroot`, `kcmp`, `perf_event_open`, `userfaultfd`.
