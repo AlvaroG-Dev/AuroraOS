@@ -297,6 +297,21 @@ static void die_msg(const char *path, const char *why) {
   fprintf(stderr, "aurora-run: %s: %s\n", path, why);
 }
 
+// Electron/Chromium: junto al binario hay resources.pak / icudtl.dat.
+static int is_electron(const char *path) {
+  char dir[1024], f[1100];
+  snprintf(dir, sizeof(dir), "%s", path);
+  char *sl = strrchr(dir, '/');
+  if (!sl)
+    return 0;
+  *sl = 0;
+  snprintf(f, sizeof(f), "%s/icudtl.dat", dir);
+  if (is_file(f))
+    return 1;
+  snprintf(f, sizeof(f), "%s/resources.pak", dir);
+  return is_file(f);
+}
+
 int main(int argc, char **argv) {
   int que = 0, terminal = 0, binfmt = 0;
   enum kind force = K_NONE;
@@ -423,6 +438,28 @@ int main(int argc, char **argv) {
   default:
     die_msg(path, "no es un programa que Aurora sepa abrir");
     return 126;
+  }
+  // Apps Electron/Chromium (VS Code...): como root sin --no-sandbox abortan con
+  // int3 ("Running as root without --no-sandbox is not supported"), que es lo
+  // que pasaba al reabrir VS Code desde el lanzador. Aurora corre todo como
+  // root y no tiene sandbox de usuario: se anaden los flags que necesita.
+  if (k == K_LINUX && getuid() == 0 && is_electron(path)) {
+    int has_sb = 0, has_ud = 0, has_gpu = 0;
+    for (int j = i + 1; j < argc; j++) {
+      if (!strcmp(argv[j], "--no-sandbox"))
+        has_sb = 1;
+      else if (!strncmp(argv[j], "--user-data-dir", 15))
+        has_ud = 1;
+      else if (!strncmp(argv[j], "--disable-gpu", 13))
+        has_gpu = 1;
+    }
+    if (!has_sb && nc < MAX_ARGS + 4)
+      nargv[nc++] = "--no-sandbox";
+    if (!has_gpu && nc < MAX_ARGS + 4)
+      nargv[nc++] = "--disable-gpu";
+    if (!has_ud && nc < MAX_ARGS + 4 && access("/data", W_OK) == 0 &&
+        strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
+      nargv[nc++] = "--user-data-dir=/data/vsc";
   }
   for (int j = i + 1; j < argc && nc < MAX_ARGS + 6; j++)
     nargv[nc++] = argv[j];
