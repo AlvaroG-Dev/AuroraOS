@@ -339,6 +339,38 @@ static char *gen_aurora_prof(size_t *out_len) {
       o = kappend(buf, o, cap, "\n");
     }
   }
+  {
+    extern uint64_t g_prof_wr_cyc[16], g_prof_wr_cnt[16], g_prof_wr_bytes[16];
+    o = kappend(buf, o, cap, "wr_tipo llamadas us bytes\n");
+    for (int i = 0; i < 16; i++) {
+      if (!g_prof_wr_cnt[i])
+        continue;
+      o = kappend(buf, o, cap, "wr");
+      o += kfmt_u64(buf + o, cap - o, (uint64_t)i);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wr_cnt[i]);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wr_cyc[i] / (f / 1000000 ? f / 1000000 : 1));
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wr_bytes[i]);
+      o = kappend(buf, o, cap, "\n");
+    }
+  }
+  {
+    extern struct prof_wc { char comm[16]; uint64_t cnt, cyc; } g_prof_wc[32];
+    o = kappend(buf, o, cap, "write_por_proceso llamadas us\n");
+    for (int i = 0; i < 32 && o < cap - 120; i++) {
+      if (!g_prof_wc[i].comm[0])
+        continue;
+      o = kappend(buf, o, cap, "wc ");
+      o = kappend(buf, o, cap, g_prof_wc[i].comm);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wc[i].cnt);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wc[i].cyc / (f / 1000000 ? f / 1000000 : 1));
+      o = kappend(buf, o, cap, "\n");
+    }
+  }
   o = kappend(buf, o, cap, "pf_tipo fallos us\n");
   for (int i = 0; i < 8 && o < cap - 80; i++) {
     if (!g_prof_pf_cnt[i])

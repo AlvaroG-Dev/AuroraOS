@@ -2265,6 +2265,31 @@ static int64_t dev_kmsg_write(vfs_node_t *node, uint64_t offset, size_t size,
   if (size >= 5 && memcmp(buf, "tasks", 5) == 0) {
     extern void sched_dump_tasks(void);
     sched_dump_tasks();
+    {
+      extern uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle,
+          g_prof_ticks_kthread, g_prof_sys_ticks[512], g_prof_sys_cnt[512],
+          g_prof_sys_cyc[512], g_prof_wr_cyc[16], g_prof_wr_cnt[16],
+          g_prof_wr_bytes[16];
+      LOG_INFO("[PROF] ticks user=%lu sys=%lu kthread=%lu idle=%lu | en syscall: write=%lu ioctl=%lu execve=%lu openat=%lu | write n=%lu ioctl n=%lu",
+               (unsigned long)g_prof_ticks_user, (unsigned long)g_prof_ticks_sys,
+               (unsigned long)g_prof_ticks_kthread,
+               (unsigned long)g_prof_ticks_idle,
+               (unsigned long)g_prof_sys_ticks[1],
+               (unsigned long)g_prof_sys_ticks[16],
+               (unsigned long)g_prof_sys_ticks[59],
+               (unsigned long)g_prof_sys_ticks[257],
+               (unsigned long)g_prof_sys_cnt[1],
+               (unsigned long)g_prof_sys_cnt[16]);
+      uint64_t f = klog_get_tsc_freq();
+      if (!f)
+        f = 1;
+      for (int i = 0; i < 16; i++)
+        if (g_prof_wr_cnt[i])
+          LOG_INFO("[PROF] write tipo=%d n=%lu us=%lu bytes=%lu", i,
+                   (unsigned long)g_prof_wr_cnt[i],
+                   (unsigned long)(g_prof_wr_cyc[i] / (f / 1000000 ? f / 1000000 : 1)),
+                   (unsigned long)g_prof_wr_bytes[i]);
+    }
     return (int64_t)size;
   }
   klog_write_raw((const char *)buf, size);
@@ -3538,8 +3563,73 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   return (int64_t)total;
 }
 
+static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
+                                       size_t count);
+// Perfil (/proc/aurora-prof): write() por tipo de destino y tamaño.
+// 0 otro, 1 pipe, 2 dispositivo de caracteres, 3 ext2, 4 tmpfs, 5 fat32,
+// 6 con write_fd (sockets, evdev...); +8 si count >= 64 KiB.
+uint64_t g_prof_wr_cyc[16], g_prof_wr_cnt[16], g_prof_wr_bytes[16];
+struct prof_wc { char comm[16]; uint64_t cnt, cyc; } g_prof_wc[32];
 int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
                            size_t count) {
+  int k = 0;
+  file_descriptor_t *pf = fd_get_for_proc((process_t *)proc_ptr, fd);
+  if (pf) {
+    vfs_node_t *n = pf->node;
+    if (n && n->ops && n->ops->write_fd)
+      k = 6;
+    else if (n && n->fs && n->fs->name && n->fs->name[0] == 'e')
+      k = 3;
+    else if (n && n->fs && n->fs->name && n->fs->name[0] == 't' &&
+             n->fs->name[1] == 'm')
+      k = 4;
+    else if (n && n->fs && n->fs->name && n->fs->name[0] == 'f')
+      k = 5;
+    else if (n && vfs_node_is_pipe(n))
+      k = 1;
+    else if (n && (n->flags & VFS_CHARDEVICE))
+      k = 2;
+    fd_put(pf);
+  }
+  if (count >= 65536)
+    k += 8;
+  uint64_t t0 = __builtin_ia32_rdtsc();
+  int64_t r = vfs_write_for_proc_impl(proc_ptr, fd, buf, count);
+  __atomic_fetch_add(&g_prof_wr_cyc[k], __builtin_ia32_rdtsc() - t0,
+                     __ATOMIC_RELAXED);
+  {
+    // Por proceso (comm): quien escribe tanto.
+    process_t *pp = (process_t *)proc_ptr;
+    const char *cm = pp ? pp->comm : "";
+    for (int i = 0; i < 32; i++) {
+      char first = __atomic_load_n(&g_prof_wc[i].comm[0], __ATOMIC_ACQUIRE);
+      if (!first) {
+        char exp = 0;
+        if (__atomic_compare_exchange_n(&g_prof_wc[i].comm[0], &exp, cm[0] ? cm[0] : '?', 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          for (int j = 1; j < 15 && cm[j]; j++)
+            g_prof_wc[i].comm[j] = cm[j];
+          first = g_prof_wc[i].comm[0];
+        } else {
+          first = __atomic_load_n(&g_prof_wc[i].comm[0], __ATOMIC_ACQUIRE);
+        }
+      }
+      if (first == (cm[0] ? cm[0] : '?') && strncmp(g_prof_wc[i].comm + 1, cm + 1, 14) == 0) {
+        __atomic_fetch_add(&g_prof_wc[i].cnt, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_prof_wc[i].cyc, __builtin_ia32_rdtsc() - t0,
+                           __ATOMIC_RELAXED);
+        break;
+      }
+    }
+  }
+  __atomic_fetch_add(&g_prof_wr_cnt[k], 1, __ATOMIC_RELAXED);
+  if (r > 0)
+    __atomic_fetch_add(&g_prof_wr_bytes[k], (uint64_t)r, __ATOMIC_RELAXED);
+  return r;
+}
+
+static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
+                                       size_t count) {
   process_t *proc = (process_t *)proc_ptr;
   if (!proc || !buf)
     return -1;
