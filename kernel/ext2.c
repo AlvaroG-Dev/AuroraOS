@@ -4140,6 +4140,7 @@ static int ext2_sync_op(void *fs_priv) {
   ext2_fs_t *fs = fs_priv;
   if (!fs)
     return -EINVAL;
+  bc_sync_data_dev(fs->bdev); // grueso de datos sin fs->lock: no congela /data
   mutex_lock(&fs->lock);
   int rc = ext2_flush_clean_locked(fs);
   mutex_unlock(&fs->lock);

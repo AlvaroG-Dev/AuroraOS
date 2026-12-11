@@ -509,7 +509,11 @@ static void bc_sort_dirty(bc_buf_t **a, uint32_t n) {
     }
 }
 
+static int bc_sync_locked_ex(block_device_t *bdev, int data_only);
 static int bc_sync_locked(block_device_t *bdev) {
+  return bc_sync_locked_ex(bdev, 0);
+}
+static int bc_sync_locked_ex(block_device_t *bdev, int data_only) {
   int rc = 0;
   if (!g_stats.dirty)
     return 0;
@@ -525,7 +529,7 @@ static int bc_sync_locked(block_device_t *bdev) {
           rc = -EIO;
     return rc;
   }
-  for (int phase = 0; phase < 2; phase++) {
+  for (int phase = 0; phase < (data_only ? 1 : 2); phase++) {
    int wrote_data = 0;
    if (phase == 1)
      for (int ji = 0; ji < BC_MAX_JNL; ji++) {
@@ -645,6 +649,17 @@ static int bc_sync_locked(block_device_t *bdev) {
   }
   kfree(arr);
   kfree(tmp);
+  return rc;
+}
+
+// Solo bloques de datos de ficheros (E/S sin g_bc_lock). Lo usa sync(2) antes
+// de tomar fs->lock para que el volcado grande no bloquee el sistema de ficheros.
+int bc_sync_data_dev(block_device_t *bdev) {
+  if (!g_bc_inited || !bdev)
+    return -EINVAL;
+  mutex_lock(&g_bc_lock);
+  int rc = bc_sync_locked_ex(bdev, 1);
+  mutex_unlock(&g_bc_lock);
   return rc;
 }
 

@@ -50,6 +50,7 @@ void bc_put(bc_buf_t *b);
 
 // Escribe todos los búfers sucios de `bdev` y hace bdev_flush. 0 o -EIO.
 int bc_sync_dev(block_device_t *bdev);
+int bc_sync_data_dev(block_device_t *bdev);
 int bc_sync_all(void);
 // Descarta todos los búfers de `bdev` (tras sync). -EBUSY si alguno tiene
 // referencias. Se usa en umount para que el siguiente montaje relea el disco.
