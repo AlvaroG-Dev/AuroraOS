@@ -20,7 +20,8 @@
 #include "klog.h"
 #include "net/netif.h"
 #include "net/tcp.h"
-#include "pf.h" // vma_t, VMA_ELF, VMA_STACK, VMA_FILE, VMA_ANON
+#include "pf.h"
+#include "ksyms.h" // vma_t, VMA_ELF, VMA_STACK, VMA_FILE, VMA_ANON
 #include "pmm.h"
 #include "process.h"
 #include "pty.h"
@@ -273,6 +274,7 @@ static char *gen_uptime(size_t *out_len) {
 // leyendo antes y despues.
 extern uint64_t g_prof_sys_cyc[512], g_prof_sys_cnt[512];
 extern uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
+uint64_t g_prof_rip_stash[30];
 static char *gen_aurora_prof(size_t *out_len) {
   size_t cap = 32768, o = 0;
   char *buf = (char *)kmalloc(cap);
@@ -369,6 +371,46 @@ static char *gen_aurora_prof(size_t *out_len) {
       o = kappend(buf, o, cap, " ");
       o += kfmt_u64(buf + o, cap - o, g_prof_wc[i].cyc / (f / 1000000 ? f / 1000000 : 1));
       o = kappend(buf, o, cap, "\n");
+    }
+  }
+  {
+    extern struct prof_rip { uint64_t key; uint64_t cnt; } g_prof_rip[1024];
+    o = kappend(buf, o, cap, "kr_ticks funcion (RIP del kernel en cada tick)\n");
+    for (int top = 0; top < 30 && o < cap - 160; top++) {
+      int best = -1;
+      uint64_t bc = 0;
+      for (int i = 0; i < 1024; i++)
+        if (g_prof_rip[i].key && g_prof_rip[i].cnt > bc) {
+          bc = g_prof_rip[i].cnt;
+          best = i;
+        }
+      if (best < 0)
+        break;
+      char sym[96];
+      int sl = kernel_symbolize(g_prof_rip[best].key << 6, sym, sizeof(sym));
+      if (sl <= 0)
+        sym[0] = '?', sym[1] = 0;
+      o = kappend(buf, o, cap, "kr ");
+      o += kfmt_u64(buf + o, cap - o, bc);
+      o = kappend(buf, o, cap, " ");
+      o = kappend(buf, o, cap, sym);
+      o = kappend(buf, o, cap, "\n");
+      // se marca como ya impreso sin perder el dato original
+      g_prof_rip[best].cnt = 0;
+      // restaurar tras la pasada: ver abajo
+      if (top < 30) {
+        extern uint64_t g_prof_rip_stash[30];
+        g_prof_rip_stash[top] = bc | ((uint64_t)best << 48);
+      }
+    }
+    {
+      extern uint64_t g_prof_rip_stash[30];
+      for (int top = 0; top < 30; top++)
+        if (g_prof_rip_stash[top]) {
+          g_prof_rip[g_prof_rip_stash[top] >> 48].cnt =
+              g_prof_rip_stash[top] & 0xFFFFFFFFFFFFULL;
+          g_prof_rip_stash[top] = 0;
+        }
     }
   }
   o = kappend(buf, o, cap, "pf_tipo fallos us\n");

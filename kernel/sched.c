@@ -510,6 +510,35 @@ void sched_spin_check(registers_t *regs) {
 }
 
 uint64_t g_prof_sys_ticks[512];
+
+// Histograma de RIP del kernel en cada tick (solo CPUs que no estan en idle):
+// /proc/aurora-prof lo muestra como "kr <ticks> <funcion+off>".
+struct prof_rip { uint64_t key; uint64_t cnt; };
+struct prof_rip g_prof_rip[1024];
+void sched_prof_rip(const registers_t *regs) {
+  if (!regs || (regs->cs & 3) != 0)
+    return; // modo usuario
+  task_t *curr = (task_t *)this_cpu_current_task();
+  if (!curr || curr->is_idle)
+    return;
+  uint64_t key = regs->rip >> 6;
+  uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> 54) & 1023;
+  for (int n = 0; n < 1024; n++, h = (h + 1) & 1023) {
+    uint64_t k = __atomic_load_n(&g_prof_rip[h].key, __ATOMIC_ACQUIRE);
+    if (k == 0) {
+      uint64_t exp = 0;
+      if (!__atomic_compare_exchange_n(&g_prof_rip[h].key, &exp, key, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        k = exp;
+      else
+        k = key;
+    }
+    if (k == key) {
+      __atomic_fetch_add(&g_prof_rip[h].cnt, 1, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+}
 uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle, g_prof_ticks_kthread;
 
 // Perfil (/proc/aurora-prof): solo desde el tick del temporizador (no desde
