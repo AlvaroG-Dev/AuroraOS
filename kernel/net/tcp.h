@@ -43,7 +43,7 @@
 
 // RTO bounds (RFC 6298). Floor bajo para que TAP reaccione rápido.
 #define TCP_RTO_MIN_MS                                                         \
-  500ULL // 500 ms: redes físicas (Bridge) tienen latencia > 200 ms
+  200ULL // 200 ms como Linux; el backoff y el RTT medido cubren redes lentas
 #define TCP_RTO_MAX_MS 60000ULL
 #define TCP_RTO_INITIAL_MS 1000ULL
 

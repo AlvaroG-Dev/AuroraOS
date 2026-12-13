@@ -1222,11 +1222,20 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         c->rtx_consec_retries = 0;
         c->dup_ack_count = 0;
         acked_new = 1;
+        // El ACK nuevo deshace el backoff exponencial del RTO (antes quedaba
+        // en hasta 60 s para siempre tras la primera retransmision).
+        if (c->rtt_measured) {
+          uint64_t r0 = c->srtt_ms + 4 * (uint64_t)c->rttvar_ms;
+          if (r0 < TCP_RTO_MIN_MS) r0 = TCP_RTO_MIN_MS;
+          if (r0 > TCP_RTO_MAX_MS) r0 = TCP_RTO_MAX_MS;
+          c->rto_ms = (uint32_t)r0;
+        } else {
+          c->rto_ms = TCP_RTO_INITIAL_MS;
+        }
 
         // [RTT] Karn's algorithm: solo muestrear si no hubo retransmisión.
         if (c->rtt_probe_outstanding &&
-            (int32_t)(hdr.ack - c->rtt_probe_seq) >= 0 &&
-            c->rtx_total_retries == 0) {
+            (int32_t)(hdr.ack - c->rtt_probe_seq) >= 0) {
           uint64_t rtt = sched_get_ticks() - c->rtt_probe_tick;
           c->rtt_probe_outstanding = 0;
           spin_unlock_irqrestore(&c->rx_lock, rx_flags);
@@ -1313,6 +1322,24 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         }
         spin_unlock_irqrestore(&c->rx_lock, rxf);
         wake_up_all(&c->rx_wq);
+      }
+
+      // ACK parcial en recuperacion (NewReno): el siguiente hueco se
+      // retransmite ya, sin esperar otro RTO (con backoff).
+      if (acked_new && c->in_fast_recovery && c->rtx_head &&
+          (int32_t)(c->snd_una - c->recover_seq) < 0) {
+        skb_t *v = c->rtx_head;
+        uint8_t *raw = skb_data(v);
+        size_t raw_len = skb_len(v);
+        size_t h2 = (size_t)((raw[12] >> 4) & 0x0F) * 4;
+        if (raw_len > h2) {
+          unsigned long pf = spin_lock_irqsave(&c->rx_lock);
+          c->last_ack_tick = sched_get_ticks();
+          spin_unlock_irqrestore(&c->rx_lock, pf);
+          (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, v->tcp_seq,
+                                    c->rcv_nxt, raw + h2, raw_len - h2,
+                                    /*do_enqueue=*/0);
+        }
       }
     }
 
@@ -1873,6 +1900,15 @@ void tcp_timer_tick(void) {
           if (v) {
             cons = ++c->rtx_consec_retries;
             c->rtx_total_retries++;
+            c->rtt_probe_outstanding = 0; // Karn
+            if (!c->in_fast_recovery) {
+              uint16_t m = c->peer_mss ? c->peer_mss : 1460;
+              uint32_t fl = c->snd_nxt - c->snd_una;
+              c->ssthresh = fl / 2 < 2u * m ? 2u * m : fl / 2;
+              c->cwnd = m;
+              c->in_fast_recovery = 1;
+              c->recover_seq = c->snd_nxt;
+            }
           }
           spin_unlock_irqrestore(&c->rx_lock, rf);
 

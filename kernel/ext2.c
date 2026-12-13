@@ -3346,6 +3346,21 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
   ext2_ino_t *ip = en->ip;
   if (EXT2_PG % fs->bs)
     return -ENODEV;
+  // Pagina aun no cacheada: traer su ventana (256 KiB) al bcache SIN el cerrojo
+  // del sistema de ficheros, para que otros procesos no esperen al disco.
+  {
+    struct ext2_run runs[8];
+    int nr = 0;
+    mutex_lock(&fs->lock);
+    if ((ip->di.i_mode & S_IFMT) == S_IFREG && pgoff * EXT2_PG < ip->size &&
+        !ext2_pg_find(ip, pgoff))
+      nr = ext2_prefetch_collect(fs, &ip->di, ip->size,
+                                 pgoff * EXT2_PG / fs->bs, 64 * 1024 / fs->bs * 4,
+                                 runs, 8);
+    mutex_unlock(&fs->lock);
+    for (int i = 0; i < nr; i++)
+      bc_readahead(fs->bdev, runs[i].pblk, runs[i].run, fs->bs);
+  }
   mutex_lock(&fs->lock);
   int rc = 0;
   if ((ip->di.i_mode & S_IFMT) != S_IFREG) {
@@ -3385,6 +3400,30 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
       *phys_out = pg->phys;
   }
   mutex_unlock(&fs->lock);
+  return rc;
+}
+
+// Como get_page pero sin E/S ni asignacion: solo devuelve una pagina ya
+// cacheada (fault-around del fallo de pagina).
+static vfs_ops_t ext2_node_ops;
+int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out) {
+  ext2_node_t *en = node ? node->priv : NULL;
+  if (!en || !phys_out || node->ops != &ext2_node_ops)
+    return -ENOENT;
+  {
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&en->fs->lock.locked, &expected, 1, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+      return -EAGAIN;
+    en->fs->lock.owner_id = sched_current_id();
+  }
+  ext2_pg_t *pg = ext2_pg_find(en->ip, pgoff);
+  int rc = -ENOENT;
+  if (pg && pgoff * EXT2_PG < en->ip->size) {
+    *phys_out = pg->phys;
+    rc = 0;
+  }
+  mutex_unlock(&en->fs->lock);
   return rc;
 }
 

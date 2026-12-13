@@ -323,6 +323,7 @@ uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
 static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_addr,
                                uint64_t err_code);
 #define PF_AROUND_PAGES 16
+extern int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out);
 static int pte_already_present(struct process *proc, uint64_t addr);
 static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
                           uint64_t err_code) {
@@ -387,6 +388,29 @@ static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_
                              (vma->flags & ~(uint64_t)PTE_WRITABLE) |
                                  PTE_PRESENT | PTE_SPECIAL | PTE_SHARED_OBJ) != 0)
         return 0;
+      // Fault-around (como Linux): en lecturas se mapean tambien las paginas
+      // vecinas (ventana de 16 alineada) que ya estan en la cache del fichero,
+      // sin E/S ni asignacion: un fallo de ~50 us pasa a cubrir 64 KiB.
+      {
+        uint64_t *pml = (uint64_t *)phys_to_virt(proc->pml4_phys);
+        uint64_t wstart = spage & ~(uint64_t)(PF_AROUND_PAGES * PAGE_SIZE - 1);
+        if (wstart < vma->start)
+          wstart = vma->start;
+        for (uint64_t va = wstart;
+             va < wstart + PF_AROUND_PAGES * PAGE_SIZE && va < vma->end;
+             va += PAGE_SIZE) {
+          if (va == spage || paging_get_phys_in(pml, va))
+            continue;
+          uint64_t po = (vma->file_offset + (va - vma->start)) / PAGE_SIZE;
+          uint64_t ph = 0;
+          if (ext2_peek_page(sf->node, po, &ph) != 0 || !ph)
+            continue;
+          (void)paging_map_page_in(
+              pml, va, ph,
+              (vma->flags & ~(uint64_t)PTE_WRITABLE) | PTE_PRESENT |
+                  PTE_SPECIAL | PTE_SHARED_OBJ);
+        }
+      }
       return 1;
     }
     if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), spage,
