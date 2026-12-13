@@ -233,8 +233,30 @@ void vma_destroy_all(struct process *proc) {
 // y puede dormir) hace todo el reclaim en background. Si aún así no
 // hay páginas, el proceso muere por OOM — es lo correcto cuando la
 // demanda excede la memoria disponible.
+// Pagina para un proceso. Si no hay libres, reclamo DIRECTO antes de rendirse
+// (matar al proceso): se devuelve cache de bloques (la mas barata de reponer) y,
+// si hay swap, se expulsan paginas anonimas. Antes solo kswapd actuaba, cada
+// 500 ms, y una rafaga de fallos (arranque de VS Code: ~1 GB) agotaba la RAM
+// antes de que despertase. Solo se usa en el camino de fallo de pagina de
+// usuario: ahi no se tiene ningun cerrojo de bloques.
+extern size_t bc_reclaim(size_t bytes);
+static uint64_t user_alloc_page(void) {
+  uint64_t p = pmm_alloc_page();
+  if (p)
+    return p;
+  bc_reclaim(16u << 20);
+  p = pmm_alloc_page();
+  if (p)
+    return p;
+  if (swap_device_count() > 0)
+    for (int i = 0; i < 256; i++)
+      if (!swap_reclaim_one())
+        break;
+  return pmm_alloc_page();
+}
+
 static uint64_t alloc_user_page_zeroed(void) {
-  uint64_t phys = pmm_alloc_page();
+  uint64_t phys = user_alloc_page();
   if (!phys)
     return 0;
   memset(phys_to_virt(phys), 0, PAGE_SIZE);
@@ -349,7 +371,7 @@ static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_
       // MAP_PRIVATE de fichero: leer comparte la pagina del fichero (sin
       // escritura); escribir la copia (COW, como la page cache de Linux).
       if (is_write) {
-        uint64_t np = pmm_alloc_page();
+        uint64_t np = user_alloc_page();
         if (!np)
           return 0;
         memcpy(phys_to_virt(np), phys_to_virt(sphys), PAGE_SIZE);
@@ -386,7 +408,7 @@ private_copy:;
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
   uint64_t t0 = ((uint64_t)hi << 32) | lo;
 
-  uint64_t phys = pmm_alloc_page();
+  uint64_t phys = user_alloc_page();
   if (!phys)
     return 0;
 
@@ -465,7 +487,7 @@ private_copy:;
       uint64_t va = page + k * PAGE_SIZE;
       if (pte_already_present(proc, va))
         continue;
-      uint64_t np = pmm_alloc_page();
+      uint64_t np = user_alloc_page();
       if (!np)
         break;
       uint64_t left = (uint64_t)around_len - k * PAGE_SIZE;
@@ -570,7 +592,7 @@ static int pf_privfile_cow(struct process *proc, uint64_t cr2) {
     mm_unlock(proc);
     return 0;
   }
-  uint64_t np = pmm_alloc_page();
+  uint64_t np = user_alloc_page();
   if (!np) {
     mm_unlock(proc);
     return -1;
@@ -624,7 +646,7 @@ static int pf_handle_cow(struct process *proc, uint64_t cr2) {
     return 1;
   }
 
-  uint64_t new_phys = pmm_alloc_page();
+  uint64_t new_phys = user_alloc_page();
   if (!new_phys) {
     mm_unlock(proc);
     return -1;
@@ -772,7 +794,7 @@ static int handle_page_fault_inner(registers_t *regs) {
         uint32_t sw_type = pte_swap_type(raw_pte);
         uint32_t sw_slot = pte_swap_offset(raw_pte);
 
-        uint64_t new_phys = pmm_alloc_page();
+        uint64_t new_phys = user_alloc_page();
         if (!new_phys) {
           mm_unlock(proc);
           kill_current_process(regs, "swap-in: sin memoria física");

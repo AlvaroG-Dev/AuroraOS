@@ -2011,7 +2011,12 @@ static void ext2_pg_pull(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t off,
   }
 }
 
+// Paginas de fichero mapeadas que retiene ext2 (para /proc/meminfo: Cached).
+static uint64_t g_ext2_pg_count;
+uint64_t ext2_cached_pages(void) { return __atomic_load_n(&g_ext2_pg_count, __ATOMIC_RELAXED); }
+
 static void ext2_pg_free_all(ext2_ino_t *ip) {
+  __atomic_fetch_sub(&g_ext2_pg_count, ip->npages, __ATOMIC_RELAXED);
   while (ip->pages) {
     ext2_pg_t *p = ip->pages;
     ip->pages = p->next;
@@ -2474,6 +2479,46 @@ static void ext2_prefetch(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t fsize,
   }
 }
 
+// Como ext2_prefetch pero SIN lanzar la E/S: anota los tramos fisicos
+// contiguos que faltan en la cache (hasta `max`). Con fs->lock tomado. La E/S
+// la hace despues ext2_warm_run() ya sin el cerrojo.
+struct ext2_run {
+  uint32_t pblk, run;
+};
+static int ext2_prefetch_collect(ext2_fs_t *fs, const ext2_inode_t *di,
+                                 uint64_t fsize, uint64_t lb, uint64_t n,
+                                 struct ext2_run *out, int max) {
+  int cnt = 0;
+  uint64_t flast = (fsize + fs->bs - 1) / fs->bs;
+  if (lb >= flast)
+    return 0;
+  if (n > flast - lb)
+    n = flast - lb;
+  uint64_t end = lb + n;
+  while (lb < end && cnt < max) {
+    uint32_t pblk;
+    if (ext2_bmap(fs, di, lb, &pblk) != 0)
+      break;
+    if (pblk == 0 || bc_present(fs->bdev, pblk)) {
+      lb++;
+      continue;
+    }
+    uint32_t run = 1;
+    while (run < 64 && lb + run < end) {
+      uint32_t nb;
+      if (ext2_bmap(fs, di, lb + run, &nb) != 0 || nb != pblk + run ||
+          bc_present(fs->bdev, nb))
+        break;
+      run++;
+    }
+    out[cnt].pblk = pblk;
+    out[cnt].run = run;
+    cnt++;
+    lb += run;
+  }
+  return cnt;
+}
+
 #define EXT2_FAULT_WIN (1024u * 1024u)     // ventana alrededor de un fallo
 #define EXT2_FAULT_WHOLE (2u * 1024u * 1024u) // ficheros menores: enteros
 
@@ -2483,6 +2528,37 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
   if (!en || !buf)
     return -EINVAL;
   ext2_fs_t *fs = en->fs;
+  // Fase 1: con el cerrojo solo se calcula QUE bloques faltan en la cache
+  // (mapeo de bloques, normalmente ya en cache). La E/S del disco va fuera:
+  // antes se esperaba al disco con fs->lock tomado y cualquier otra operacion
+  // del FS (un simple readdir) esperaba 100-500 ms detras de una lectura fria.
+  {
+    struct ext2_run runs[16];
+    int nr = 0;
+    mutex_lock(&fs->lock);
+    if ((en->ip->di.i_mode & S_IFMT) != S_IFDIR && offset < en->ip->size) {
+      uint64_t fsz = en->ip->size;
+      uint64_t lb = offset / fs->bs;
+      uint64_t nb = ((offset % fs->bs) + size + fs->bs - 1) / fs->bs;
+      uint32_t extra = (offset == en->ip->ra_next || offset == 0) ? 31 : 0;
+      if (size == 4096 && extra < 63)
+        extra = 63;
+      nb += extra;
+      if (size == 4096 && offset != en->ip->ra_next && fs->bs <= 4096) {
+        uint64_t w0 = 0, wl = fsz;
+        if (fsz > EXT2_FAULT_WHOLE) {
+          w0 = offset & ~(uint64_t)(EXT2_FAULT_WIN - 1);
+          wl = EXT2_FAULT_WIN;
+        }
+        lb = w0 / fs->bs;
+        nb = (wl + fs->bs - 1) / fs->bs;
+      }
+      nr = ext2_prefetch_collect(fs, &en->ip->di, fsz, lb, nb, runs, 16);
+    }
+    mutex_unlock(&fs->lock);
+    for (int i = 0; i < nr; i++)
+      bc_readahead(fs->bdev, runs[i].pblk, runs[i].run, fs->bs);
+  }
   mutex_lock(&fs->lock);
   int64_t rc;
   if ((en->ip->di.i_mode & S_IFMT) == S_IFDIR)
@@ -3302,6 +3378,7 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
         pg->hnext = ip->pg_hash[pgoff % EXT2_PG_HASH];
         ip->pg_hash[pgoff % EXT2_PG_HASH] = pg;
         ip->npages++;
+        __atomic_fetch_add(&g_ext2_pg_count, 1, __ATOMIC_RELAXED);
       }
     }
     if (rc == 0)
@@ -3961,6 +4038,9 @@ static int ext2_flushd(void *arg) {
       ext2_fs_t *fs = g_rw_fs[i];
       if (!fs)
         continue;
+      // El grueso de los datos sucios se escribe antes y SIN fs->lock: lo que
+      // queda bajo el cerrojo (metadatos, barrera) es corto.
+      bc_sync_data_dev(fs->bdev);
       mutex_lock(&fs->lock);
       if (fs->rw) {
         ext2_pg_sync_all(fs);

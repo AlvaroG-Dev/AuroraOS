@@ -751,8 +751,27 @@ size_t bc_reclaim(size_t bytes) {
     b = prev;
   }
   mutex_unlock(&g_bc_lock);
+  // Con la cache llena de buferes sucios no se libera nada: se escriben (sin
+  // g_bc_lock durante la E/S) y se reintenta una vez.
+  if (freed < bytes / 2) {
+    bc_sync_all();
+    mutex_lock(&g_bc_lock);
+    b = g_lru_tail;
+    while (b && freed < bytes) {
+      bc_buf_t *prev = b->prev;
+      if (b->refs == 0 && !b->dirty) {
+        freed += b->bs;
+        bc_free_locked(b);
+        g_stats.evictions++;
+      }
+      b = prev;
+    }
+    mutex_unlock(&g_bc_lock);
+  }
   return freed;
 }
+
+size_t bc_cache_bytes(void) { return g_bytes; }
 
 void bc_get_stats(struct bc_stats *out) {
   if (!out)

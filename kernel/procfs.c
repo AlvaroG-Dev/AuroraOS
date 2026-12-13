@@ -587,10 +587,18 @@ static char *gen_meminfo(size_t *out_len) {
   // ---- Cabecera ----
   APPEND_KV("MemTotal:       ", total_kb);
   APPEND_KV("MemFree:        ", free_kb);
-  APPEND_KV("MemAvailable:   ", free_kb);
+  // Reclamable sin matar a nadie: la cache de bloques (se devuelve bajo presion
+  // en kswapd y en el fallo de pagina). Las paginas mapeadas de ext2 no se
+  // cuentan como disponibles: solo se sueltan al cerrar el ultimo mapeo.
+  extern size_t bc_cache_bytes(void);
+  extern uint64_t ext2_cached_pages(void);
+  uint64_t bc_kb = bc_cache_bytes() / 1024;
+  uint64_t map_kb = ext2_cached_pages() * page_kb;
+  APPEND_KV("MemAvailable:   ", free_kb + bc_kb);
   APPEND_KV("MemUsed:        ", used_kb);
   APPEND_KV("Buffers:        ", 0);
-  APPEND_KV("Cached:         ", 0);
+  APPEND_KV("Cached:         ", bc_kb + map_kb);
+  APPEND_KV("MappedFileCache:", map_kb);
 
   // ---- Swap ----
   APPEND_KV("SwapCached:     ", 0);
