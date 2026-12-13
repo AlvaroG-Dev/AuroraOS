@@ -412,7 +412,11 @@ private_copy:;
     // siguientes: Electron (224 MB de binario) pasaba de un fallo de 5-90 ms
     // por cada 4 KiB a uno por cada 64 KiB.
     uint64_t npg = 1;
-    if (vma->type == VMA_FILE && !(vma->flags & PTE_WRITABLE) && !is_write) {
+    // Cada proceso tiene copias PROPIAS de estas paginas (no hay page cache
+    // compartida): con poca memoria libre no se especula, o los hijos de
+    // Chromium agotaban la RAM antes de lanzar el proceso de GPU.
+    if (vma->type == VMA_FILE && !(vma->flags & PTE_WRITABLE) && !is_write &&
+        pmm_free_pages_count() > pmm_total_usable_pages() / 4) {
       uint64_t room = (vma->end - page) / PAGE_SIZE;
       npg = room < PF_AROUND_PAGES ? room : PF_AROUND_PAGES;
       if (npg > 1)

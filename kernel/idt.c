@@ -525,6 +525,8 @@ void irq_handler(registers_t *regs) {
     extern void lapic_eoi(void);
     lapic_eoi();
     {
+      extern void sched_prof_rip(const registers_t *);
+      sched_prof_rip(regs);
       extern void sched_spin_check(registers_t *);
       sched_spin_check(regs);
     }

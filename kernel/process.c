@@ -30,6 +30,28 @@
 #include "wait.h"
 #include <stddef.h>
 
+// Diagnostico de memoria agotada: quien tiene las paginas (RSS por proceso).
+static int mem_hog_cb(process_t *p, void *arg) {
+  (void)arg;
+  if (!p->pml4_phys)
+    return 0;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
+  uint64_t rss = 0;
+  for (vma_t *v = p->vma_list; v; v = v->next)
+    rss += paging_count_present_in(pml4, v->start, v->end);
+  if (rss >= 5000) // >= 20 MiB
+    LOG_WARN("[MEMHOG] pid=%u '%s' rss=%lu MiB", p->pid, p->comm,
+             (unsigned long)(rss / 256));
+  return 0;
+}
+void mem_hog_report(void) {
+  LOG_WARN("[MEMHOG] libres=%lu MiB de %lu MiB", 
+           (unsigned long)(pmm_free_pages_count() / 256),
+           (unsigned long)(pmm_total_usable_pages() / 256));
+  process_for_each(mem_hog_cb, NULL);
+}
+
+
 #define USER_STACK_BASE 0x00007FFFF0000000ULL
 #define USER_STACK_PAGES 4
 #define USER_STACK_SIZE (USER_STACK_PAGES * PAGE_SIZE)
@@ -2684,12 +2706,16 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   int n_exe_segs = 0;
 
   int rc =
-      elf_load_streaming(elf_read_vfs, &ctx, exe_node->size, new_pml4,
+      (exe_node->ops && exe_node->ops->get_page ? elf_load_streaming_lazy
+                                                 : elf_load_streaming)(
+                         elf_read_vfs, &ctx, exe_node->size, new_pml4,
                          load_base, &entry, &vma_start, &vma_end, &phdr_vaddr,
                          &phnum, &phent, interp_path, sizeof(interp_path),
                          &interp_len, exe_segs, &n_exe_segs, ELF_MAX_SEGMENTS);
   if (rc != 0) {
     LOG_WARN("[EXECVE-TRACE] pid=%u elf_load_streaming failed rc=%d", tpid, rc);
+    if (rc == -ENOMEM || pmm_free_pages_count() < 2048)
+      mem_hog_report();
     vfs_node_free(exe_node);
     paging_free_user_space(new_pml4_phys);
     return rc == -ENOMEM ? -ENOMEM : -ENOEXEC;
@@ -2894,6 +2920,23 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   } else {
     for (int i = 0; i < n_exe_segs; i++) {
       uint64_t fl = elf_seg_to_pte_flags(exe_segs[i].flags);
+      if (exe_segs[i].lazy) {
+        // Segmento grande de solo lectura: comparte las paginas del fichero.
+        file_descriptor_t *lf = vfs_kernel_fd_new(exe_node, O_RDONLY);
+        vma_t *lv = lf ? vma_create_file(proc, exe_segs[i].vaddr_start,
+                                         exe_segs[i].vaddr_end, fl, lf,
+                                         exe_segs[i].file_off)
+                       : NULL;
+        if (lv) {
+          lv->type = VMA_SHARED;
+          lv->pad = VMA_F_PRIVRO;
+        } else {
+          LOG_ERR("[EXECVE] vma lazy exe seg %d falló", i);
+        }
+        if (lf)
+          vfs_fd_put_ref(lf);
+        continue;
+      }
       if (!vma_create_elf(proc, exe_segs[i].vaddr_start, exe_segs[i].vaddr_end,
                           fl, exe_node))
         LOG_ERR("[EXECVE] vma_create_elf exe seg %d falló", i);

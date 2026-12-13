@@ -21,9 +21,11 @@ code --no-sandbox --disable-gpu --user-data-dir /tmp/vsc ${CODE_EXTRA} > /tmp/co
 sleep ${VSC_WAIT:-500}
 echo tasks > /dev/kmsg
 echo "VSC: SHOT1"
+echo "VSC-PROF1"; cat /proc/aurora-prof | grep -E "^(0|1|16|ticks_|t1 |t16 |lk|pf|wr)"
 sleep ${VSC_WAIT:-500}
 echo tasks > /dev/kmsg
 echo "VSC: SHOT2"
+echo "VSC-PROF"; cat /proc/aurora-prof | grep -E "^(0|1|16|202|232|257|ticks_|t1 |t16 |t232|t257|lk|pf|epoll|wr)"
 sleep 30
 tail -40 /tmp/code.out
 ps | grep -c code
