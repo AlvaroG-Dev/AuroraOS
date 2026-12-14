@@ -26,7 +26,10 @@
 
 #define AVM_SET_FLAGS (AVM_IOC_BASE + 9)   // AVM_VMF_* (por valor)
 #define AVM_VMF_APIC (1u << 0)             // CPUID anuncia el APIC local y IA32_APIC_BASE = 0xFEE00900 (el VMM emula el LAPIC por MMIO)
-#define AVM_VMF_ALL (AVM_VMF_APIC)
+// Sin VPID (para descartar que la TLB etiquetada del huesped cause problemas):
+// cada entrada y salida vuelve a vaciar la TLB del huesped, como antes.
+#define AVM_VMF_NO_VPID (1u << 1)
+#define AVM_VMF_ALL (AVM_VMF_APIC | AVM_VMF_NO_VPID)
 
 // TPR del LAPIC (registro 0x80; CR8 = TPR >> 4). El kernel lo mantiene porque
 // MOV CR8 (Windows de 64 bits, en cada cambio de IRQL) se resuelve sin salir al VMM.

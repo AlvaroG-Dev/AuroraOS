@@ -73,6 +73,7 @@
 #define PROC2_EPT (1u << 1)
 #define PROC2_RDTSCP (1u << 3)
 #define PROC2_UNRESTRICTED (1u << 7)
+#define PROC2_VPID (1u << 5)
 #define PROC2_INVPCID (1u << 12)
 #define EXIT_HOST_64 (1u << 9)
 #define EXIT_SAVE_EFER (1u << 20)
@@ -100,7 +101,7 @@ enum {
   F_ENTRY_CTLS = 0x4012, F_ENTRY_MSR_LOAD_CNT = 0x4014,
   F_ENTRY_INTR_INFO = 0x4016, F_ENTRY_ERRCODE = 0x4018,
   F_ENTRY_INSTR_LEN = 0x401A, F_PROC2 = 0x401E, F_TPR_THRESHOLD = 0x401C,
-  F_VAPIC_ADDR = 0x2012,
+  F_VAPIC_ADDR = 0x2012, F_VPID = 0x0000,
   F_VM_INSTR_ERROR = 0x4400, F_EXIT_REASON = 0x4402, F_EXIT_INTR_INFO = 0x4404,
   F_IDTV_INFO = 0x4408, F_IDTV_ERR = 0x440A, F_EXIT_INSTR_LEN = 0x440C, F_EXIT_INSTR_INFO = 0x440E, F_GUEST_LINEAR = 0x640A,
   F_GUEST_ES_LIM = 0x4800, F_GUEST_CS_LIM = 0x4802, F_GUEST_SS_LIM = 0x4804,
@@ -212,6 +213,7 @@ struct avm_vm {
   uint64_t dr[8];
   uint32_t debug, exc_logged;
   uint32_t vmflags; // AVM_VMF_*
+  uint16_t vpid;    // etiqueta de la TLB del huesped (0 = sin VPID)
   uint64_t last_exc_rip, last_exc_qual;
   uint32_t last_exc_vec, exc_repeat;
   struct avm_fast fast; // atajos de dispositivos (ver aurora_vm.h)
@@ -731,9 +733,21 @@ static void vmcs_setup_static(struct avm_vm *vm) {
     vm->procbased = adjust_ctl(base | PROC_CR8_LOAD | PROC_CR8_STORE, procmsr);
   }
   vm->procbased &= ~PROC_INTR_WINDOW;
+  // VPID: la TLB del huesped se etiqueta y sobrevive a cada salida y entrada.
+  // Sin el, cada vuelta al VMM (miles por segundo, ~1 por cada E/S) vaciaba
+  // la TLB del huesped y este volvia a recorrer sus tablas y el EPT para cada
+  // pagina que tocaba despues (con KVM anidado, aun mas caro).
   vm->procbased2 = adjust_ctl(PROC2_EPT | PROC2_UNRESTRICTED | PROC2_RDTSCP |
-                                  PROC2_INVPCID,
+                                  PROC2_INVPCID | PROC2_VPID,
                               MSR_VMX_PROCBASED2);
+  // Sin INVEPT no habria forma de invalidar la TLB etiquetada: sin VPID.
+  uint64_t evc = g_vmx.caps.ept_vpid_cap;
+  if (!(evc & (1ULL << 20)) || !(evc & ((1ULL << 25) | (1ULL << 26))))
+    vm->procbased2 &= ~PROC2_VPID;
+  if (vm->procbased2 & PROC2_VPID) {
+    static uint32_t next_vpid;
+    vm->vpid = (uint16_t)(__atomic_fetch_add(&next_vpid, 1, __ATOMIC_RELAXED) % 0xFFFF + 1);
+  }
   vm->exitctl = adjust_ctl(EXIT_HOST_64 | EXIT_SAVE_EFER | EXIT_LOAD_EFER,
                            g_vmx.true_ctls ? MSR_VMX_TRUE_EXIT : MSR_VMX_EXIT);
   vm->entryctl = adjust_ctl(ENTRY_LOAD_EFER, g_vmx.true_ctls
@@ -744,7 +758,12 @@ static void vmcs_setup_static(struct avm_vm *vm) {
 static void vmcs_write_controls_and_host(struct avm_vm *vm) {
   vmwrite(F_PIN, vm->pinbased);
   vmwrite(F_PROC, vm->procbased);
-  vmwrite(F_PROC2, vm->procbased2);
+  uint32_t p2 = vm->procbased2;
+  if (vm->vmflags & AVM_VMF_NO_VPID)
+    p2 &= ~PROC2_VPID;
+  vmwrite(F_PROC2, p2);
+  if (p2 & PROC2_VPID)
+    vmwrite(F_VPID, vm->vpid);
   vmwrite(F_EXIT_CTLS, vm->exitctl);
   if (vm->procbased & PROC_TPR_SHADOW) {
     vmwrite(F_VAPIC_ADDR, vm->vapic_phys);
@@ -1542,6 +1561,11 @@ static int emu_cr_access(struct avm_vm *vm, struct gregs *g) {
   default:
     return -1;
   }
+  // Una MOV a CR0/CR3/CR4 de verdad vacia la TLB; emulada aqui (escritura en
+  // el VMCS) no lo hace, y con VPID la entrada siguiente tampoco: invalidar ya
+  // (INVEPT de un contexto cubre todas las traducciones de este EPT).
+  if (vm->procbased2 & PROC2_VPID)
+    invept_ctx(vm_eptp(vm));
   skip_insn(vm);
   return 0;
 }
@@ -1889,7 +1913,13 @@ static int run_window(struct avm_vm *vm, struct avm_exit *x, uint64_t deadline_t
     case XR_VMFUNC:
       inject_ud();
       continue;
-    case XR_INVLPG: // sin VPID cada entrada/salida vacia la TLB del huesped
+    case XR_INVLPG: // solo si la CPU obliga a interceptarla (sin controles "true")
+      // Sin VPID cada entrada vacia la TLB del huesped; con VPID hay que
+      // hacerlo aqui (la pagina concreta o, mas simple, todo el contexto).
+      if (vm->procbased2 & PROC2_VPID)
+        invept_ctx(vm_eptp(vm));
+      skip_insn(vm);
+      continue;
     case XR_WBINVD:
       skip_insn(vm);
       continue;
@@ -2410,6 +2440,7 @@ static int64_t avm_ioctl(vfs_node_t *node, unsigned long req, uint64_t arg) {
     vm->cr0_shadow = r.cr0;
     vm->cr4_shadow = r.cr4;
     vm->regs_stale = false;
+    vm->ept_dirty = true; // CR0/CR3/CR4 nuevos: con VPID la entrada no vacia la TLB
     return 0;
   }
   case AVM_GET_REGS_LITE: { // ver struct avm_vm.regs_lite_ok
@@ -2465,6 +2496,7 @@ static int64_t avm_ioctl(vfs_node_t *node, unsigned long req, uint64_t arg) {
   case AVM_RESET_CPU: {
     if (vm->busy)
       return -EBUSY;
+    vm->ept_dirty = true;
     vm->reinj = false;
     vm->pending_in = false;
     vm->pending_irq = -1;
@@ -2503,6 +2535,8 @@ static int64_t avm_ioctl(vfs_node_t *node, unsigned long req, uint64_t arg) {
     return 0;
   case AVM_SET_FLAGS:
     vm->vmflags = (uint32_t)arg & AVM_VMF_ALL;
+    vm->ctl_cpu = -1; // reescribir los controles (VPID) en la siguiente ventana
+    vm->ept_dirty = true;
     return 0;
   case AVM_EPT_CHECK: {
     if (vm->busy)

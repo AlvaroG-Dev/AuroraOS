@@ -2196,7 +2196,11 @@ static int run_bios(const struct bios_opts *o) {
     perror("AVM_SET_REGS");
     return 1;
   }
-  if (o->acpi && ioctl(g_vm, AVM_SET_FLAGS, (unsigned long)AVM_VMF_APIC) < 0)
+  // AURORA_VM_SIN_VPID=1: la TLB del huesped se vacia en cada salida, como
+  // antes (por si el VPID diera problemas con algun hipervisor anfitrion).
+  const char *nv = getenv("AURORA_VM_SIN_VPID");
+  unsigned long vmf = (o->acpi ? AVM_VMF_APIC : 0) | (nv && *nv == '1' ? AVM_VMF_NO_VPID : 0);
+  if (vmf && ioctl(g_vm, AVM_SET_FLAGS, vmf) < 0)
     perror("AVM_SET_FLAGS (kernel antiguo sin soporte de APIC?)");
   uint64_t deadline = o->timeout_s ? now_ns() + (uint64_t)o->timeout_s * 1000000000ULL : 0;
   return run_loop(deadline);
