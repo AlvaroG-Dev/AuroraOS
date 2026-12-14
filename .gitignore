@@ -106,3 +106,7 @@ build/mbr_sig.*
 !/user/glibc/aurora-note.c
 !/user/glibc/apps
 kernel/ksyms_gen.h
+# Generados por make iso (prefijo de Wine y cache de la compilacion)
+build/.cache/
+build/wine-prefix/
+build/wine-prefix.log
