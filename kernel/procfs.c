@@ -343,6 +343,10 @@ static char *gen_aurora_prof(size_t *out_len) {
   }
   {
     extern uint64_t g_prof_wr_cyc[16], g_prof_wr_cnt[16], g_prof_wr_bytes[16];
+    extern uint64_t g_klog_dropped_total;
+    o = kappend(buf, o, cap, "klog_descartadas ");
+    o += kfmt_u64(buf + o, cap - o, g_klog_dropped_total);
+    o = kappend(buf, o, cap, "\n");
     o = kappend(buf, o, cap, "wr_tipo llamadas us bytes\n");
     for (int i = 0; i < 16; i++) {
       if (!g_prof_wr_cnt[i])

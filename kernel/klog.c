@@ -416,17 +416,34 @@ klog_level_t klog_get_level(void) { return min_level; }
 // Presupuesto: 300 lineas/s con rafaga de 600; ERR y PANIC nunca se descartan.
 static volatile int g_klog_throttle_on;
 static uint64_t g_klog_tokens = 600, g_klog_tok_tsc, g_klog_dropped;
+uint64_t g_klog_dropped_total; // /proc/aurora-prof
+static uint64_t g_klog_err_tokens = 200, g_klog_err_tsc;
 
 void klog_throttle_enable(void) {
-  g_klog_tok_tsc = rdtsc();
+  g_klog_tok_tsc = g_klog_err_tsc = rdtsc();
   g_klog_throttle_on = 1;
 }
 
 // Llamar con el cerrojo de serial tomado. 0 = descartar la linea.
 static int klog_budget_ok(klog_level_t level) {
-  if (!g_klog_throttle_on || level <= KLOG_ERR)
+  if (!g_klog_throttle_on || level <= KLOG_PANIC)
     return 1;
   uint64_t now = rdtsc();
+  if (level == KLOG_ERR) { // ERR: 100/s, rafaga de 200 (un bucle de errores no ahoga el serie)
+    uint64_t a = (now - g_klog_err_tsc) / (tsc_freq_hz / 100 + 1);
+    if (a) {
+      g_klog_err_tsc = now;
+      g_klog_err_tokens += a;
+      if (g_klog_err_tokens > 200)
+        g_klog_err_tokens = 200;
+    }
+    if (!g_klog_err_tokens) {
+      g_klog_dropped_total++;
+      return 0;
+    }
+    g_klog_err_tokens--;
+    return 1;
+  }
   uint64_t add = (now - g_klog_tok_tsc) / (tsc_freq_hz / 300 + 1);
   if (add) {
     g_klog_tokens += add;
@@ -436,6 +453,7 @@ static int klog_budget_ok(klog_level_t level) {
   }
   if (g_klog_tokens == 0) {
     g_klog_dropped++;
+    g_klog_dropped_total++;
     return 0;
   }
   g_klog_tokens--;

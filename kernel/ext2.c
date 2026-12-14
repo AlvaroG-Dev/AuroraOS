@@ -581,6 +581,8 @@ static int ext2_dir_lookup(ext2_fs_t *fs, uint32_t dino, const ext2_inode_t *di,
   if (fs->dcache) {
     struct ext2_dc *e = &fs->dcache[ext2_dc_slot(dino, name, nlen)];
     if (e->dir == dino && e->nl == nlen && memcmp(e->name, name, nlen) == 0) {
+      if (!e->ino)
+        return -ENOENT; // entrada negativa
       *ino_out = e->ino;
       return 0;
     }
@@ -588,6 +590,8 @@ static int ext2_dir_lookup(ext2_fs_t *fs, uint32_t dino, const ext2_inode_t *di,
   int rc = ext2_dir_find(fs, di, dsize, name, nlen, ino_out);
   if (rc == 0)
     ext2_dc_put(fs, dino, name, nlen, *ino_out);
+  else if (rc == -ENOENT)
+    ext2_dc_put(fs, dino, name, nlen, 0); // Node/Electron sondean muchas rutas que no existen
   return rc;
 }
 
@@ -2147,6 +2151,7 @@ static int ext2_dir_add(ext2_fs_t *fs, ext2_ino_t *dp, const char *name,
   uint32_t need = ext2_dirent_need(nlen);
   uint64_t nblocks = (dp->size + fs->bs - 1) / fs->bs;
   uint8_t ft = fs->filetype ? ftype : 0;
+  ext2_dc_inval(fs, dp->ino, name, nlen); // puede haber un 'no existe' cacheado
   int urc = ext2_dir_unindex(fs, dp);
   if (urc != 0)
     return urc;

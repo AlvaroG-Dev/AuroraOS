@@ -80,7 +80,7 @@ void time_tick(void) {
   if (cpu == 0) {
     tick_count++;
     vdso_update_clock();
-    if (tick_count == 60ULL * KERNEL_HZ)
+    if (tick_count == 30ULL * KERNEL_HZ)
       klog_throttle_enable(); // pasado el arranque y las pruebas: presupuesto de logs
     compositor_frame_tick(); // ~62 fps mientras haya animaciones
     if (tick_count % KERNEL_HZ == 0) {
