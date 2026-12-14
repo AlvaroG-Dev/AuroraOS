@@ -187,6 +187,10 @@ struct tcp_conn {
 
   // ACK retrasado (RFC 1122 4.2.3.2) y SACK (RFC 2018, lado receptor).
   uint8_t sack_ok;       // el peer ofreció SACK-permitted en el SYN
+  // SACK lado emisor: bloques del último ACK y siguiente seq a retransmitir.
+  uint8_t snd_nsack;
+  uint32_t snd_sack_l[4], snd_sack_r[4];
+  uint32_t rexmit_next;
   uint8_t ack_pending;   // segmentos en orden recibidos sin ACK enviado
   uint64_t ack_tick;     // tick del primer segmento sin ACK
 

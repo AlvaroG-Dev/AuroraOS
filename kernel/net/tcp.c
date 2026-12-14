@@ -1117,6 +1117,80 @@ static void tcp_handle_syn_received(tcp_conn_t *c, skb_t *skb,
 // ---------------------------------------------------------------------------
 // Fast retransmit + fast recovery (NewReno)
 // ---------------------------------------------------------------------------
+// Opciones SACK (kind 5) de un ACK entrante -> bloques del emisor.
+static void tcp_parse_sack_blocks(tcp_conn_t *c, const uint8_t *seg,
+                                  const tcp_hdr_t *h) {
+  uint8_t n = 0;
+  size_t i = TCP_HDR_MIN_LEN;
+  while (i < h->hdr_len) {
+    uint8_t kind = seg[i];
+    if (kind == 0)
+      break;
+    if (kind == 1) {
+      i++;
+      continue;
+    }
+    if (i + 1 >= h->hdr_len)
+      break;
+    uint8_t olen = seg[i + 1];
+    if (olen < 2 || i + olen > h->hdr_len)
+      break;
+    if (kind == 5) {
+      for (size_t o = i + 2; o + 8 <= i + olen && n < 4; o += 8) {
+        c->snd_sack_l[n] = rd32be(seg + o);
+        c->snd_sack_r[n] = rd32be(seg + o + 4);
+        n++;
+      }
+    }
+    i += olen;
+  }
+  c->snd_nsack = n;
+}
+
+static int tcp_range_sacked(const tcp_conn_t *c, uint32_t s, uint32_t e) {
+  for (int i = 0; i < c->snd_nsack; i++)
+    if ((int32_t)(s - c->snd_sack_l[i]) >= 0 &&
+        (int32_t)(e - c->snd_sack_r[i]) <= 0)
+      return 1;
+  return 0;
+}
+
+// Con SACK: en cada dup ACK de la recuperacion se retransmite el primer hueco
+// aun no reenviado (por debajo del mayor byte con SACK), no solo la cabeza.
+static void tcp_sack_retransmit(tcp_conn_t *c) {
+  unsigned long rf = spin_lock_irqsave(&c->rx_lock);
+  if (!c->snd_nsack) {
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+    return;
+  }
+  uint32_t hi = c->snd_sack_r[0];
+  for (int i = 1; i < c->snd_nsack; i++)
+    if ((int32_t)(c->snd_sack_r[i] - hi) > 0)
+      hi = c->snd_sack_r[i];
+  uint32_t from = c->snd_una;
+  if ((int32_t)(c->rexmit_next - from) > 0)
+    from = c->rexmit_next;
+  for (skb_t *v = c->rtx_head; v; v = v->next) {
+    uint8_t *raw = skb_data(v);
+    size_t raw_len = skb_len(v);
+    size_t h2 = (size_t)((raw[12] >> 4) & 0x0F) * 4;
+    if (raw_len <= h2)
+      continue;
+    uint32_t sq = v->tcp_seq, eq = sq + (uint32_t)(raw_len - h2);
+    if ((int32_t)(sq - hi) >= 0)
+      break;
+    if ((int32_t)(sq - from) < 0 || tcp_range_sacked(c, sq, eq))
+      continue;
+    c->rexmit_next = eq;
+    c->last_ack_tick = sched_get_ticks();
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+    (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, sq, c->rcv_nxt, raw + h2,
+                              raw_len - h2, /*do_enqueue=*/0);
+    return;
+  }
+  spin_unlock_irqrestore(&c->rx_lock, rf);
+}
+
 static void tcp_fast_retransmit(tcp_conn_t *c) {
   unsigned long rf = spin_lock_irqsave(&c->rx_lock);
   skb_t *v = c->rtx_head;
@@ -1144,6 +1218,7 @@ static void tcp_fast_retransmit(tcp_conn_t *c) {
   c->cwnd = new_ssthresh + 3u * mss;
   c->in_fast_recovery = 1;
   c->recover_seq = c->snd_nxt;
+  c->rexmit_next = seq + (uint32_t)plen;
   c->last_ack_tick = sched_get_ticks();
   c->rtx_consec_retries++;
   spin_unlock_irqrestore(&c->rx_lock, rf);
@@ -1263,6 +1338,11 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         c->dup_ack_count++;
       }
 
+      if (hdr.hdr_len > TCP_HDR_MIN_LEN)
+        tcp_parse_sack_blocks(c, skb_data(skb), &hdr);
+      else
+        c->snd_nsack = 0;
+
       // Actualizar ventana del peer.
       uint32_t w = hdr.window;
       if (c->wscale_negotiated && !(hdr.flags & TCP_SYN))
@@ -1279,6 +1359,7 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         tcp_fast_retransmit(c);
       } else if (is_dup_ack && c->in_fast_recovery) {
         // Fast recovery: cada dup ACK extra infla cwnd en 1 MSS.
+        tcp_sack_retransmit(c);
         uint16_t mss = c->peer_mss ? c->peer_mss : 1460;
         unsigned long f = spin_lock_irqsave(&c->rx_lock);
         c->cwnd += mss;
@@ -1908,6 +1989,7 @@ void tcp_timer_tick(void) {
               c->cwnd = m;
               c->in_fast_recovery = 1;
               c->recover_seq = c->snd_nxt;
+              c->rexmit_next = 0;
             }
           }
           spin_unlock_irqrestore(&c->rx_lock, rf);
