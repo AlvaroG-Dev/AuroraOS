@@ -408,6 +408,57 @@ klog_level_t klog_get_level(void) { return min_level; }
 // un log a colgar el kernel en un deadlock irrecuperable.
 // ---------------------------------------------------------------------------
 
+
+// Limitador de logs: en regimen (tras el arranque) cada linea de serial es un
+// outb que en QEMU/KVM es una salida a la VM (~10-50 us). Un proceso que
+// genere miles de lineas [OPEN-FAIL]/[SYSCALL-ERR]/[PF] consumia mas CPU en
+// outb que Electron entero (/proc/aurora-prof: outb+0x16 era el 1.o del kernel).
+// Presupuesto: 300 lineas/s con rafaga de 600; ERR y PANIC nunca se descartan.
+static volatile int g_klog_throttle_on;
+static uint64_t g_klog_tokens = 600, g_klog_tok_tsc, g_klog_dropped;
+
+void klog_throttle_enable(void) {
+  g_klog_tok_tsc = rdtsc();
+  g_klog_throttle_on = 1;
+}
+
+// Llamar con el cerrojo de serial tomado. 0 = descartar la linea.
+static int klog_budget_ok(klog_level_t level) {
+  if (!g_klog_throttle_on || level <= KLOG_ERR)
+    return 1;
+  uint64_t now = rdtsc();
+  uint64_t add = (now - g_klog_tok_tsc) / (tsc_freq_hz / 300 + 1);
+  if (add) {
+    g_klog_tokens += add;
+    if (g_klog_tokens > 600)
+      g_klog_tokens = 600;
+    g_klog_tok_tsc = now;
+  }
+  if (g_klog_tokens == 0) {
+    g_klog_dropped++;
+    return 0;
+  }
+  g_klog_tokens--;
+  if (g_klog_dropped) {
+    uint64_t d = g_klog_dropped;
+    g_klog_dropped = 0;
+    char b[48];
+    int n = 0;
+    const char *p = "[klog] lineas descartadas por exceso: ";
+    while (*p)
+      out_char(*p++);
+    char t[20];
+    while (d) {
+      t[n++] = '0' + d % 10;
+      d /= 10;
+    }
+    while (n)
+      b[0] = t[--n], out_char(b[0]);
+    out_char('\n');
+  }
+  return 1;
+}
+
 void klog_vprintf(klog_level_t level, const char *fmt, va_list ap) {
   if (!klog_ready || level > min_level)
     return;
@@ -417,6 +468,10 @@ void klog_vprintf(klog_level_t level, const char *fmt, va_list ap) {
   if (flags == SERIAL_LOCK_REENTERED)
     return;
 
+  if (!klog_budget_ok(level)) {
+    serial_lock_release(flags);
+    return;
+  }
   flush_step_locked();
 
   klog_vprintf_locked(level, fmt, ap);
@@ -439,6 +494,11 @@ void klog_printf(klog_level_t level, const char *fmt, ...) {
 
   // Un log cualquiera cierra el boot step que estuviera abierto: así los
   // mensajes internos de un init no se pegan al "[INIT] XXX..." de arriba.
+  if (!klog_budget_ok(level)) {
+    serial_lock_release(flags);
+    va_end(ap);
+    return;
+  }
   flush_step_locked();
 
   klog_vprintf_locked(level, fmt, ap);
