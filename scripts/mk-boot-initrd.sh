@@ -7,7 +7,7 @@
 # Uso: scripts/mk-boot-initrd.sh <sysroot> <salida.tar>
 set -e
 SYS=${1:?sysroot}; OUT=${2:?salida}
-BOOT=$(dirname "$0")/../user/musl/aurora-boot
+BOOT=$(dirname "$0")/../user/glibc/aurora-boot
 [ -x "$BOOT" ] || { echo "falta $BOOT"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/usr/bin" "$T/usr/lib" "$T/lib" "$T/system"
@@ -30,6 +30,6 @@ for d in modules firmware; do [ -d "$SYS/lib/$d" ] && cp -a "$SYS/lib/$d" "$T/li
 # /system sin el catalogo completo de fondos (solo el de por defecto).
 (cd "$SYS" && tar --exclude='system/wallpapers/*' -cf - system) | tar -xf - -C "$T"
 mkdir -p "$T/system/wallpapers"
-cp -a "$SYS"/system/wallpapers/aurora-noche.bmp "$SYS"/system/wallpapers/*claro* "$T/system/wallpapers/" 2>/dev/null || true
+cp -a "$SYS"/system/wallpapers/aurora-sereno.bmp "$SYS"/system/wallpapers/aurora-claro.bmp "$T/system/wallpapers/" 2>/dev/null || true
 tar --format=ustar --owner=0 --group=0 -cf "$OUT" -C "$T" .
 ls -lh "$OUT"

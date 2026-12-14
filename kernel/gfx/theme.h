@@ -19,6 +19,8 @@ typedef struct {
   uint32_t menubar_scrim, menubar_text_shadow, menubar_pill;
   uint32_t icon_tile;   /* baldosa que se pone detrás de iconos sin fondo */
   uint32_t accent_text; /* texto sobre el acento */
+  uint32_t bar_tint;    /* tinte de la barra de menús sobre el Mica */
+  uint32_t glass_rim;   /* RGB del filo especular del cristal y las ventanas */
   int light;
 } aurora_theme_t;
 
@@ -108,6 +110,8 @@ uint32_t theme_generation(void); /* sube con cada cambio de modo */
 /* Modo quiosco (cmdline aur.kiosk=1): instalador a pantalla completa, sin Dock
  * ni barra de menus y con las ventanas sin decoracion y centradas. */
 int aurora_kiosk(void);
+int aurora_lock_or_curtain(void); /* bloqueo o cortina de arranque */
+int aurora_locked(void); /* hay una pantalla de bloqueo (WIN_FLAGS_LOCK) */
 #define AURORA_MENUBAR_SCRIM (g_theme->menubar_scrim)
 #define AURORA_MENUBAR_TEXT_SHADOW (g_theme->menubar_text_shadow)
 #define AURORA_MENUBAR_PILL (g_theme->menubar_pill)
@@ -129,7 +133,7 @@ int aurora_kiosk(void);
 #define AURORA_TASKBAR_INDICATOR AURORA_ACCENT
 
 // --- Geometría ---
-#define AURORA_CORNER_RADIUS 20
+#define AURORA_CORNER_RADIUS 16
 #define AURORA_CORNER_RADIUS_SM 8
 #define AURORA_CORNER_RADIUS_LG 26
 #define AURORA_TITLEBAR_HEIGHT 38
@@ -137,12 +141,12 @@ int aurora_kiosk(void);
 // Sombra en dos capas, como macOS: una de contacto, corta y algo más oscura,
 // y otra ambiental, ancha y desplazada hacia abajo. La superficie de la
 // ventana reserva BLUR + OFFSET_Y px por lado.
-#define AURORA_SHADOW_BLUR 30          /* alcance de la capa ambiental */
-#define AURORA_SHADOW_OFFSET_Y 10      /* desplazamiento de la ambiental */
+#define AURORA_SHADOW_BLUR 28          /* alcance de la capa ambiental */
+#define AURORA_SHADOW_OFFSET_Y 8      /* desplazamiento de la ambiental */
 #define AURORA_SHADOW_KEY_BLUR 9       /* alcance de la capa de contacto */
 #define AURORA_SHADOW_KEY_OFFSET_Y 2
-#define AURORA_SHADOW_AMB_ALPHA 66
-#define AURORA_SHADOW_KEY_ALPHA 72
+#define AURORA_SHADOW_AMB_ALPHA 50
+#define AURORA_SHADOW_KEY_ALPHA 36
 #define AURORA_SHADOW_INACTIVE 150     /* intensidad 0..256 sin foco */
 #define AURORA_SHADOW_SIZE (AURORA_SHADOW_BLUR + AURORA_SHADOW_OFFSET_Y)
 

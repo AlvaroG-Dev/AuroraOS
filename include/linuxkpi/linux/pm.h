@@ -17,9 +17,12 @@ typedef struct pm_message {
 #define PM_EVENT_ON 0x0000
 #define PM_EVENT_FREEZE 0x0001
 #define PM_EVENT_SUSPEND 0x0002
+#define PM_EVENT_AUTO 0x0400
+#define PM_EVENT_AUTO_SUSPEND (PM_EVENT_AUTO | PM_EVENT_SUSPEND)
 #define PM_EVENT_HIBERNATE 0x0004
 #define PM_EVENT_QUIESCE 0x0008
 #define PM_EVENT_RESUME 0x0010
+#define PMSG_IS_AUTO(msg) (((msg).event & 0x0400) != 0)
 #define PMSG_ON ((struct pm_message){ .event = PM_EVENT_ON })
 #define PMSG_FREEZE ((struct pm_message){ .event = PM_EVENT_FREEZE })
 #define PMSG_SUSPEND ((struct pm_message){ .event = PM_EVENT_SUSPEND })
@@ -63,9 +66,20 @@ struct dev_pm_info {
 	spinlock_t lock;
 	bool runtime_auto;
 	int runtime_status;
+	/* L9.2: pm_runtime real (kernel/linuxkpi/base/pm.c) */
+	bool use_autosuspend;
+	bool no_callbacks;
+	bool irq_safe;
+	int runtime_error;
+	unsigned int autosuspend_delay;	/* ms */
+	unsigned long last_busy;		/* jiffies */
+	unsigned int rpm_suspends, rpm_resumes;
+	void *rpm;				/* struct lkpi_rpm (perezoso) */
 };
 #define RPM_ACTIVE 0
+#define RPM_RESUMING 1
 #define RPM_SUSPENDED 2
+#define RPM_SUSPENDING 3
 
 struct dev_pm_domain {
 	struct dev_pm_ops ops;

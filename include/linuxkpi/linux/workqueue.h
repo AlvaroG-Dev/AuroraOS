@@ -85,6 +85,7 @@ static inline void __lkpi_init_work(struct work_struct *w, work_func_t f)
 	w->__lkpi_flags = 0;
 	atomic_set(&w->__lkpi_disable, 0);
 }
+#define from_work(var, callback_work, work_name) container_of(callback_work, typeof(*var), work_name)
 #define INIT_WORK(w, f) __lkpi_init_work((w), (f))
 #define INIT_WORK_ONSTACK(w, f) __lkpi_init_work((w), (f))
 #define PREPARE_WORK(w, f) do { (w)->func = (f); } while (0)
@@ -112,6 +113,9 @@ static inline void __lkpi_init_work(struct work_struct *w, work_func_t f)
 	struct delayed_work n = __DELAYED_WORK_INITIALIZER(n, f, TIMER_DEFERRABLE)
 
 #define work_data_bits(w) ((unsigned long *)(&(w)->data))
+#define WORK_BUSY_PENDING 1
+#define WORK_BUSY_RUNNING 2
+#define work_busy(w) (test_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(w)) ? WORK_BUSY_PENDING : 0)
 #define work_pending(w) test_bit(WORK_STRUCT_PENDING_BIT, work_data_bits(w))
 #define delayed_work_pending(dw) work_pending(&(dw)->work)
 static inline struct delayed_work *to_delayed_work(struct work_struct *work)

@@ -22,4 +22,5 @@ static inline int irq_alloc_desc(int node) { return -ENOSYS; }
 static inline void irq_free_desc(unsigned int irq) {}
 static inline int generic_handle_irq(unsigned int irq) { return -EINVAL; }
 static inline int generic_handle_irq_safe(unsigned int irq) { return -EINVAL; }
+static const struct irq_chip dummy_irq_chip = { .name = "dummy" };
 #endif

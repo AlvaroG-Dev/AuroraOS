@@ -11,6 +11,7 @@
 //
 // No es Weston ni un escritorio aparte: no hay scanout propio (no toca DRM).
 #define _GNU_SOURCE
+#include <poll.h>
 #include <dirent.h>
 #include <pwd.h>
 #include <errno.h>
@@ -142,6 +143,11 @@ static int win_create_ex(int x, int y, int w, int h, const char *title,
 #define ASYS_WIN_RESIZE (ASYS_BASE + 0x1E)
 #define ASYS_WIN_SET_CURSOR (ASYS_BASE + 0x1F)
 #define ASYS_WIN_SET_ICON (ASYS_BASE + 0x15)
+#define ASYS_WIN_SET_MENU (ASYS_BASE + 0x77)
+#define ASYS_CLIP_SET (ASYS_BASE + 0x78)
+#define ASYS_CLIP_GET (ASYS_BASE + 0x79)
+#define WINSRV_EV_MENU 13 /* x = orden de Edición (MENU_CMD_* del kernel) */
+enum { MCMD_UNDO = 1, MCMD_CUT, MCMD_COPY, MCMD_PASTE, MCMD_SELALL, MCMD_SAVE };
 #define WINSRV_EV_STATE 12 /* x = 1: la ventana quedo maximizada */
 // Bordes para ASYS_WIN_BEGIN_GRAB (RESIZE_EDGE_* del compositor); 0 = mover.
 // Tamano exterior pedido por el cliente (con la barra de titulo de Aurora).
@@ -301,6 +307,10 @@ static int g_keymap_fd = -1;
 static size_t g_keymap_size;
 
 static struct data_source *g_selection;
+struct data_source;
+static void native_clip_pull(struct data_source *s);
+static void selection_send_to_focus(void);
+static void menu_cmd_to_keys(int cmd);
 enum { XSEL_CLIPBOARD, XSEL_PRIMARY, XSEL_NCHAN };
 static void xsel_wayland_changed(int chan); /* puente del portapapeles X11 */
 static void xsel_request(int chan, const char *mime, int fd);
@@ -330,6 +340,7 @@ struct surface {
   struct wl_list pfb;     /* wp_presentation_feedback pendientes (del siguiente commit) */
   struct wl_list flink;   /* en g_frame_q mientras espera su "vsync" */
   int fq;                 /* 1 = en g_frame_q */
+  uint64_t gpu_hash;      /* huella de la ultima lectura de un dmabuf de GPU (diagnostico) */
   struct wl_resource *sync_res;           /* wp_linux_drm_syncobj_surface_v1 (explicit sync) */
   struct sync_tl *sync_acq, *sync_rel;    /* puntos pendientes del siguiente commit */
   uint64_t sync_acq_pt, sync_rel_pt;
@@ -417,6 +428,7 @@ struct toplevel {
 
 struct data_source {
   int x_origin; /* seleccion de un cliente X11 (puente en el xwm): res == NULL */
+  int native;   /* portapapeles de las apps nativas de Aurora: res == NULL */
   struct wl_resource *res;
   struct wl_array mimes; /* cadenas contiguas separadas por NUL */
 };
@@ -574,10 +586,16 @@ static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
 // ---------------------------------------------------------------------------
 // Portapapeles (wl_data_device_manager)
 // ---------------------------------------------------------------------------
+static void native_clip_write(int fd);
 static void offer_receive(struct wl_client *c, struct wl_resource *r,
                           const char *mime, int32_t fd) {
   (void)c;
   struct data_source *src = wl_resource_get_user_data(r);
+  if (src && src == g_selection && src->native) {
+    (void)mime;
+    native_clip_write(fd); /* cierra fd al terminar */
+    return;
+  }
   if (src && src == g_selection && src->x_origin) {
     xsel_request(XSEL_CLIPBOARD, mime, fd); /* pide el dato al cliente X11; se encarga de cerrar fd */
     return;
@@ -608,6 +626,159 @@ static const struct wl_data_offer_interface offer_impl = {
     .finish = offer_finish,
     .set_actions = offer_set_actions,
 };
+
+// ---------------------------------------------------------------------------
+// Puente con el portapapeles de las apps nativas (ASYS_CLIP_*): lo que copia un
+// cliente Wayland o X11 se lee por un pipe y se guarda en el kernel; lo que
+// copia una app nativa se ofrece a los clientes como fuente "native".
+// ---------------------------------------------------------------------------
+#define NCLIP_MAX (256 * 1024)
+static uint32_t g_nclip_gen; /* última generación vista o escrita por nosotros */
+static struct data_source g_native_src = {.native = 1};
+struct nclip_io {
+  int fd;
+  char *buf;
+  size_t len, off;
+  struct wl_event_source *src;
+};
+
+static void nclip_io_end(struct nclip_io *io) {
+  if (io->src)
+    wl_event_source_remove(io->src);
+  close(io->fd);
+  free(io->buf);
+  free(io);
+}
+
+static int nclip_read_cb(int fd, uint32_t mask, void *data) {
+  struct nclip_io *io = data;
+  for (;;) {
+    if (io->len == NCLIP_MAX)
+      break;
+    ssize_t n = read(fd, io->buf + io->len, NCLIP_MAX - io->len);
+    if (n > 0) {
+      io->len += (size_t)n;
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR) && !(mask & WL_EVENT_HANGUP))
+      return 0;
+    break;
+  }
+  if (io->len > 0) {
+    long g = syscall(ASYS_CLIP_SET, io->buf, (long)io->len);
+    if (g > 0)
+      g_nclip_gen = (uint32_t)g;
+  }
+  nclip_io_end(io);
+  return 0;
+}
+
+static const char *text_mime(struct data_source *s) {
+  static const char *pref[] = {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain",
+                               "STRING", "TEXT"};
+  for (size_t i = 0; i < sizeof(pref) / sizeof(pref[0]); i++) {
+    const char *p = s->mimes.data;
+    size_t left = s->mimes.size;
+    while (left > 0) {
+      size_t n = strnlen(p, left);
+      if (!strcmp(p, pref[i]))
+        return pref[i];
+      p += n + 1;
+      left -= (n + 1 > left) ? left : n + 1;
+    }
+  }
+  return NULL;
+}
+
+// Copia al portapapeles nativo el texto de la fuente `s` (Wayland o X11).
+static void native_clip_pull(struct data_source *s) {
+  if (!s || s->native || g_mock)
+    return;
+  const char *mime = text_mime(s);
+  int pfd[2];
+  if (!mime || pipe2(pfd, O_CLOEXEC) < 0)
+    return;
+  struct nclip_io *io = calloc(1, sizeof(*io));
+  char *buf = io ? malloc(NCLIP_MAX) : NULL;
+  if (!buf) {
+    free(io);
+    close(pfd[0]);
+    close(pfd[1]);
+    return;
+  }
+  io->fd = pfd[0];
+  io->buf = buf;
+  fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
+  if (s->x_origin) {
+    xsel_request(XSEL_CLIPBOARD, mime, pfd[1]); /* cierra pfd[1] */
+  } else {
+    wl_data_source_send_send(s->res, mime, pfd[1]);
+    wl_client_flush(wl_resource_get_client(s->res));
+    close(pfd[1]);
+  }
+  io->src = wl_event_loop_add_fd(g_loop, io->fd, WL_EVENT_READABLE, nclip_read_cb, io);
+  if (!io->src)
+    nclip_io_end(io);
+}
+
+static int nclip_write_cb(int fd, uint32_t mask, void *data) {
+  struct nclip_io *io = data;
+  while (io->off < io->len && !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
+    ssize_t n = write(fd, io->buf + io->off, io->len - io->off);
+    if (n > 0) {
+      io->off += (size_t)n;
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR))
+      return 0;
+    break;
+  }
+  nclip_io_end(io);
+  return 0;
+}
+
+// Vuelca el portapapeles nativo a `fd` sin bloquear el bucle (lo cierra).
+static void native_clip_write(int fd) {
+  long total = syscall(ASYS_CLIP_GET, NULL, 0L, NULL);
+  struct nclip_io *io = total > 0 ? calloc(1, sizeof(*io)) : NULL;
+  if (io)
+    io->buf = malloc((size_t)total);
+  if (!io || !io->buf) {
+    if (io)
+      free(io);
+    close(fd);
+    return;
+  }
+  long got = syscall(ASYS_CLIP_GET, io->buf, total, NULL);
+  io->len = got < total ? (size_t)(got > 0 ? got : 0) : (size_t)total;
+  io->fd = fd;
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  io->src = wl_event_loop_add_fd(g_loop, fd, WL_EVENT_WRITABLE, nclip_write_cb, io);
+  if (!io->src)
+    nclip_io_end(io);
+}
+
+// ¿Copió algo una app nativa? Entonces pasa a ser la selección de Wayland/X11.
+static void native_clip_poll(void) {
+  uint32_t gen = 0;
+  long total = syscall(ASYS_CLIP_GET, NULL, 0L, &gen);
+  if (total < 0 || gen == g_nclip_gen)
+    return;
+  g_nclip_gen = gen;
+  if (!g_native_src.mimes.size) {
+    wl_array_init(&g_native_src.mimes);
+    static const char *ms[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"};
+    for (size_t i = 0; i < 3; i++) {
+      size_t n = strlen(ms[i]) + 1;
+      char *p = wl_array_add(&g_native_src.mimes, n);
+      if (p)
+        memcpy(p, ms[i], n);
+    }
+  }
+  g_selection = total > 0 ? &g_native_src : NULL;
+  selection_send_to_focus();
+  xsel_wayland_changed(XSEL_CLIPBOARD);
+}
 
 // Envia la seleccion actual a los data_device del cliente `client`.
 static void selection_send_to(struct wl_client *client) {
@@ -704,6 +875,7 @@ static void dd_set_selection(struct wl_client *c, struct wl_resource *r,
             (void *)c, (void *)s, g_kbd_focus ? (void *)g_kbd_focus->client : NULL);
   selection_send_to_focus();
   xsel_wayland_changed(XSEL_CLIPBOARD);
+  native_clip_pull(s);
 }
 static const struct wl_data_device_interface dd_impl = {
     .start_drag = dd_start_drag,
@@ -968,6 +1140,10 @@ static void xs_map(struct xsurf *xs, int w, int h) {
   xs->win_id = id;
   if (xs->tl && xs->tl->app_id[0])
     win_set_app_id(id, xs->tl->app_id); /* agrupa la ventana en el Dock */
+  if (xs->tl && !g_mock) /* Edición de la barra: se traduce a Ctrl+tecla */
+    syscall(ASYS_WIN_SET_MENU, (long)id,
+            (long)((1u << MCMD_UNDO) | (1u << MCMD_CUT) | (1u << MCMD_COPY) |
+                   (1u << MCMD_PASTE) | (1u << MCMD_SELALL) | (1u << MCMD_SAVE)));
   if (xs->tl && !g_mock && !has_launcher(xs->tl->app_id)) {
     // Icono propio de la app: el que trae la ventana (_NET_WM_ICON) o el que
     // dice su app_id en los temas instalados; si no hay, el generico de Aurora.
@@ -1926,13 +2102,40 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
         wl_shm_buffer_end_access(shm);
         ingested = 1;
       } else if (db && db->gpu && tree_member) {
+        /* Fence implicito: solo se cuenta si la GPU del cliente aun escribia el
+         * buffer (POLLIN del dmabuf). No se espera aqui: el import por EGL en la
+         * misma GPU ya ordena la lectura tras la escritura, y esperar en el hilo
+         * del compositor (hasta 50 ms por commit) hacia ir a tirones el mover y
+         * escribir en las ventanas de Wine (Portege, 2026-12-04). */
+        static int n_wait, n_same, n_rd;
+        struct pollfd pf = {.fd = db->fd, .events = POLLIN};
+        if (poll(&pf, 1, 0) == 0)
+          n_wait++;
+        int dmg_cli = s->dmg_x1 > s->dmg_x0 && s->dmg_y1 > s->dmg_y0;
         const uint8_t *px = gpuimp_read(&db->gh, db->fd, db->w, db->h, (uint32_t)db->stride,
                                         (uint32_t)db->offset, db->format, db->modifier);
         if (px) {
+          /* Diagnostico: el cliente dice que cambio algo y leemos lo mismo que
+           * la vez anterior = lectura desfasada (cache del import o sin sync). */
+          uint64_t hsh = 1469598103934665603ull;
+          const uint64_t *q = (const uint64_t *)px;
+          size_t nq = (size_t)db->w * db->h / 2;
+          for (size_t i = 0; i < nq; i++)
+            hsh = (hsh ^ q[i]) * 1099511628211ull;
+          n_rd++;
+          if (dmg_cli && s->has_content && hsh == s->gpu_hash && db->w == s->buf_w &&
+              db->h == s->buf_h && n_same++ < 1)
+            fprintf(stderr, "[aurora-wayland] gpuimp: lectura igual a la anterior con dano del cliente "
+                            "(%dx%d, dano %d,%d-%d,%d)\n", db->w, db->h, s->dmg_x0, s->dmg_y0, s->dmg_x1,
+                    s->dmg_y1);
+          s->gpu_hash = hsh;
           ingest_dmg = surface_ingest(s, px, db->w, db->h, db->w * 4,
                                       db->format == DRM_FMT_ARGB8888);
           ingested = 1;
         }
+        if (n_rd && n_rd % 300 == 0)
+          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas, %d con la GPU aun escribiendo, "
+                          "%d iguales a la anterior\n", n_rd, n_wait, n_same);
       } else if (db && tree_member && dmabuf_buf_map(db)) {
         ingest_dmg = surface_ingest(s, db->map + db->offset, db->w, db->h,
                                     db->stride, db->format == DRM_FMT_ARGB8888);
@@ -3605,6 +3808,7 @@ struct xwin {
   int or_;       /* override-redirect */
   int mapped;
   int delete_proto;
+  int take_focus; /* WM_TAKE_FOCUS en WM_PROTOCOLS (Wine, Java...) */
   uint32_t surf_id;
   struct xsurf *xs;
 };
@@ -3615,7 +3819,50 @@ static pid_t g_xpid;
 static struct wl_event_source *g_xwm_src;
 static const char *g_xdisplay_num = "0";
 static xcb_atom_t A_SURF_ID, A_WM_PROTOCOLS, A_DELETE, A_NET_WM_NAME, A_UTF8,
-    A_WM_CLASS, A_ALLOW_COMMITS, A_NET_WM_ICON;
+    A_WM_CLASS, A_ALLOW_COMMITS, A_NET_WM_ICON, A_WM_STATE, A_TAKE_FOCUS,
+    A_NET_WM_STATE, A_NET_ACTIVE_WINDOW;
+
+// ICCCM 4.1.3.1: el WM pone WM_STATE en cada ventana gestionada al mapearla
+// (NormalState = 1) y al retirarla (WithdrawnState = 0). Wine 10+ espera ese
+// cambio tras XMapWindow; sin el, la ventana queda "en cambio de WM_STATE"
+// para siempre: ignora el foco (FocusIn) y aplaza sus cambios de estado.
+static void xwm_set_wm_state(xcb_window_t w, uint32_t state) {
+  uint32_t v[2] = {state, XCB_WINDOW_NONE};
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, w, A_WM_STATE, A_WM_STATE, 32, 2, v);
+}
+
+// _NET_WM_STATE pedido por el cliente (mensaje a la raiz): el WM confirma
+// actualizando la propiedad, que es lo que el cliente espera ver.
+static void xwm_net_wm_state(xcb_client_message_event_t *e) {
+  uint32_t action = e->data.data32[0];
+  xcb_atom_t req[2] = {e->data.data32[1], e->data.data32[2]};
+  xcb_atom_t cur[16];
+  int n = 0;
+  xcb_get_property_reply_t *r = xcb_get_property_reply(
+      g_xc, xcb_get_property(g_xc, 0, e->window, A_NET_WM_STATE, XCB_ATOM_ATOM, 0, 16), NULL);
+  if (r) {
+    int len = xcb_get_property_value_length(r) / 4;
+    xcb_atom_t *a = xcb_get_property_value(r);
+    for (int i = 0; i < len && n < 16; i++)
+      cur[n++] = a[i];
+    free(r);
+  }
+  for (int k = 0; k < 2; k++) {
+    if (!req[k])
+      continue;
+    int at = -1;
+    for (int i = 0; i < n; i++)
+      if (cur[i] == req[k])
+        at = i;
+    int want = action == 1 || (action == 2 && at < 0);
+    if (want && at < 0 && n < 16)
+      cur[n++] = req[k];
+    else if (!want && at >= 0)
+      cur[at] = cur[--n];
+  }
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->window, A_NET_WM_STATE,
+                      XCB_ATOM_ATOM, 32, (uint32_t)n, cur);
+}
 
 static xcb_atom_t xatom(const char *name) {
   xcb_intern_atom_cookie_t c = xcb_intern_atom(g_xc, 0, (uint16_t)strlen(name), name);
@@ -3732,12 +3979,16 @@ static void xwin_read_props(struct xwin *xw) {
       xcb_get_property(g_xc, 0, xw->id, A_WM_PROTOCOLS, XCB_ATOM_ATOM, 0, 32);
   xcb_get_property_reply_t *pr = xcb_get_property_reply(g_xc, pc, NULL);
   xw->delete_proto = 0;
+  xw->take_focus = 0;
   if (pr) {
     xcb_atom_t *at = xcb_get_property_value(pr);
     int na = xcb_get_property_value_length(pr) / (int)sizeof(xcb_atom_t);
-    for (int i = 0; i < na; i++)
+    for (int i = 0; i < na; i++) {
       if (at[i] == A_DELETE)
         xw->delete_proto = 1;
+      if (at[i] == A_TAKE_FOCUS)
+        xw->take_focus = 1;
+    }
     free(pr);
   }
 }
@@ -3862,8 +4113,23 @@ static void xwm_toplevel_configure(struct toplevel *tl, int w, int h) {
     xw->w = w;
     xw->h = h;
   }
-  if (tl->activated)
+  if (tl->activated) {
+    // Clientes con WM_TAKE_FOCUS (Wine pone input=False en WM_HINTS) solo se
+    // activan cuando el WM se lo ofrece con ese mensaje.
+    if (xw->take_focus) {
+      xcb_client_message_event_t ev = {0};
+      ev.response_type = XCB_CLIENT_MESSAGE;
+      ev.format = 32;
+      ev.window = xw->id;
+      ev.type = A_WM_PROTOCOLS;
+      ev.data.data32[0] = A_TAKE_FOCUS;
+      ev.data.data32[1] = XCB_CURRENT_TIME;
+      xcb_send_event(g_xc, 0, xw->id, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+    }
     xcb_set_input_focus(g_xc, XCB_INPUT_FOCUS_POINTER_ROOT, xw->id, XCB_CURRENT_TIME);
+    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, g_xroot, A_NET_ACTIVE_WINDOW,
+                        XCB_ATOM_WINDOW, 32, 1, &xw->id);
+  }
   xcb_flush(g_xc);
 }
 
@@ -4037,6 +4303,8 @@ static void xsel_notify_x11(xcb_selection_notify_event_t *ev) {
       fprintf(stderr, "[aurora-wayland] seleccion X11 %s -> Wayland (%d mimes)\n",
               ch == &g_xch[XSEL_PRIMARY] ? "PRIMARY" : "CLIPBOARD", nl);
     ch->to_focus();
+    if (ch == &g_xch[XSEL_CLIPBOARD])
+      native_clip_pull(ch->xsrc); /* también para las apps nativas */
     return;
   }
   if (!ch->xfer.active || ev->target != ch->xfer.target)
@@ -4156,7 +4424,26 @@ static void xsel_selection_request(xcb_selection_request_event_t *e) {
                       .property = e->property ? e->property : e->target, .time = e->time, .fd = -1};
   struct xchan *ch = xch_by_atom(e->selection);
   struct data_source *s = ch ? *ch->sel : NULL;
-  if (!ch || !s || s->x_origin || !s->res) {
+  if (ch && s && s->native && e->target != A_TARGETS) {
+    /* Texto de una app nativa: se entrega de una vez como propiedad. */
+    long total = syscall(ASYS_CLIP_GET, NULL, 0L, NULL);
+    char *buf = total > 0 && total <= (long)XSEL_MAX ? malloc((size_t)total) : NULL;
+    long got = buf ? syscall(ASYS_CLIP_GET, buf, total, NULL) : -1;
+    if (!buf || got <= 0 || (e->target != A_UTF8 && e->target != XCB_ATOM_STRING &&
+                             e->target != A_TEXT_ATOM)) {
+      free(buf);
+      xsel_send_notify(&base, XCB_ATOM_NONE);
+      return;
+    }
+    if (got > total)
+      got = total;
+    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->requestor, base.property,
+                        e->target == A_TEXT_ATOM ? A_UTF8 : e->target, 8, (uint32_t)got, buf);
+    free(buf);
+    xsel_send_notify(&base, base.property);
+    return;
+  }
+  if (!ch || !s || s->x_origin || (!s->res && !s->native)) {
     xsel_send_notify(&base, XCB_ATOM_NONE);
     return;
   }
@@ -4347,9 +4634,36 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
       }
       break;
     }
+    case XCB_CONFIGURE_NOTIFY: {
+      // Las override-redirect (menus, tooltips, listas desplegables) no piden
+      // permiso al WM: se colocan solas con XMoveWindow y solo nos llega este
+      // aviso. Sin seguirlo, un menu de Wine se quedaba donde se creo (0,0,
+      // arriba a la izquierda) en vez de bajo su barra de menus.
+      xcb_configure_notify_event_t *e = (void *)ev;
+      struct xwin *xw = xwin_find(e->window);
+      if (!xw || !xw->or_)
+        break;
+      int moved = xw->x != e->x || xw->y != e->y;
+      xw->x = e->x;
+      xw->y = e->y;
+      xw->w = e->width;
+      xw->h = e->height;
+      struct xsurf *xs = xw->xs;
+      if (xs && moved) {
+        xs->wx = xw->x;
+        xs->wy = xw->y;
+        // Ya en pantalla: se vuelve a crear en la posicion nueva.
+        if (xs->win_id >= 0 && xs->surface && xs->surface->has_content) {
+          xs_unmap(xs);
+          root_update(xs->surface, (rc_t){0, 0, xs->surface->dw, xs->surface->dh});
+        }
+      }
+      break;
+    }
     case XCB_MAP_REQUEST: {
       xcb_map_request_event_t *e = (void *)ev;
       xcb_map_window(g_xc, e->window);
+      xwm_set_wm_state(e->window, 1 /* NormalState */);
       /* Xwayland retiene los commits de la ventana hasta que el WM lo permite. */
       uint32_t one = 1;
       xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->window, A_ALLOW_COMMITS,
@@ -4373,8 +4687,11 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
     case XCB_UNMAP_NOTIFY: {
       xcb_unmap_notify_event_t *e = (void *)ev;
       struct xwin *xw = xwin_find(e->window);
-      if (xw)
+      if (xw) {
+        if (!xw->or_)
+          xwm_set_wm_state(xw->id, 0 /* WithdrawnState */);
         xwin_unmap(xw);
+      }
       break;
     }
     case XCB_DESTROY_NOTIFY: {
@@ -4386,7 +4703,9 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
     }
     case XCB_CLIENT_MESSAGE: {
       xcb_client_message_event_t *e = (void *)ev;
-      if (e->type == A_SURF_ID) {
+      if (e->type == A_NET_WM_STATE && e->format == 32) {
+        xwm_net_wm_state(e);
+      } else if (e->type == A_SURF_ID) {
         struct xwin *xw = xwin_find(e->window);
         if (xw) {
           xw->surf_id = e->data.data32[0];
@@ -4495,6 +4814,10 @@ static void xwm_ready(void) {
   A_UTF8 = xatom("UTF8_STRING");
   A_WM_CLASS = xatom("WM_CLASS");
   A_ALLOW_COMMITS = xatom("_XWAYLAND_ALLOW_COMMITS");
+  A_WM_STATE = xatom("WM_STATE");
+  A_TAKE_FOCUS = xatom("WM_TAKE_FOCUS");
+  A_NET_WM_STATE = xatom("_NET_WM_STATE");
+  A_NET_ACTIVE_WINDOW = xatom("_NET_ACTIVE_WINDOW");
   xsel_init();
   xcb_flush(g_xc);
   g_xwm_src = wl_event_loop_add_fd(g_loop, g_xwm_fd, WL_EVENT_READABLE, xwm_event, NULL);
@@ -4504,10 +4827,66 @@ static void xwm_ready(void) {
 
 
 
+/* Antes de arrancar Xwayland con glamor: prueba en un proceso hijo si el EGL de
+ * la GPU funciona y da modificadores (el compositor aun no ha iniciado su EGL:
+ * la tabla dmabuf se construye al llegar el primer cliente, asi que antes
+ * g_gpu_mods_n siempre era 0 aqui). En un hijo para que un fallo de Mesa no
+ * tumbe el compositor. Devuelve el numero de modificadores (0 = sin EGL). */
+static int xglamor_probe(void) {
+  static int res = -1;
+  if (res >= 0)
+    return res;
+  if (g_dmabuf_tab_built)
+    return res = g_gpu_mods_n;
+  /* Solo GPUs con driver 3D (en QEMU/bochs no hay nada que probar, y cargar
+   * Mesa alli tarda mas que el plazo). */
+  static const char *const gpus[] = {"i915", "xe", "amdgpu", "radeon", "nouveau", "nvidia"};
+  const char *drv = gpuimp_driver();
+  int known = 0;
+  for (unsigned i = 0; i < sizeof(gpus) / sizeof(gpus[0]); i++)
+    if (!strncmp(drv, gpus[i], strlen(gpus[i])))
+      known = 1;
+  if (!known)
+    return res = 0;
+  pid_t p = fork();
+  if (p == 0) {
+    uint64_t m[64];
+    int n = gpuimp_query_modifiers(DRM_FMT_XRGB8888, m, 64);
+    _exit(n > 0 ? (n > 100 ? 100 : n) : 0);
+  }
+  res = 0;
+  if (p > 0) {
+    int st = 0;
+    for (int i = 0; i < 600; i++) { /* 30 s como mucho (Mesa en frio desde USB) */
+      pid_t r = waitpid(p, &st, WNOHANG);
+      if (r == p) {
+        if (WIFEXITED(st))
+          res = WEXITSTATUS(st);
+        else
+          fprintf(stderr, "[aurora-wayland] glamor: la prueba de EGL murio (senal %d)\n",
+                  WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+        return res;
+      }
+      usleep(50000);
+    }
+    kill(p, SIGKILL);
+    waitpid(p, &st, 0);
+    fprintf(stderr, "[aurora-wayland] glamor: la prueba de EGL no acabo en 30 s\n");
+  }
+  return res;
+}
+
 static void xwm_spawn(void) {
   int sv[2];
-  int want_glamor = !g_x_glamor_failed && (getenv("AW_XGLAMOR") || access("/usr/share/aurora/xglamor", F_OK) == 0);
+  /* Sin GPU con EGL (QEMU/bochs: 0 modificadores) glamor no puede arrancar: Xwayland moria
+   con SIGSEGV antes del reintento con -shm. AW_XGLAMOR=1 lo fuerza. */
+  int sw = access("/usr/share/aurora/xglamor", F_OK) == 0;
+  int mods = (!g_x_glamor_failed && sw && !getenv("AW_XGLAMOR")) ? xglamor_probe() : 0;
+  int want_glamor = !g_x_glamor_failed && (getenv("AW_XGLAMOR") || mods > 0);
   g_x_glamor_cur = want_glamor;
+  fprintf(stderr, "[aurora-wayland] Xwayland: %s (GPU %s, EGL %s, interruptor %s, %d modificadores%s)\n",
+          want_glamor ? "glamor (DRI3)" : "-shm (sin glamor)", *gpuimp_driver() ? gpuimp_driver() : "?",
+          gpuimp_egl_vendor(), sw ? "si" : "no", mods, g_x_glamor_failed ? ", glamor fallo antes" : "");
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
     perror("[aurora-wayland] xwm socketpair");
     return;
@@ -4549,10 +4928,11 @@ static void xwm_spawn(void) {
       execl("/usr/bin/Xwayland", "Xwayland", disp, "-rootless", "-shm", "-noreset",
             "-nolock", "-verbose", "10", "-wm", wmfd,
             (char *)NULL);
-    if (want_glamor) { /* experimental: GLX acelerado (glamor+DRI3) con la GPU NVIDIA */
-      setenv("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/10_nvidia.json", 0);
+    if (want_glamor) { /* GLX acelerado (glamor+DRI3): NVIDIA o Mesa segun la GPU */
+      setenv("__EGL_VENDOR_LIBRARY_FILENAMES", gpuimp_egl_vendor(), 0);
       setenv("GBM_BACKENDS_PATH", "/usr/lib/x86_64-linux-gnu/gbm", 0);
-      setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 0);
+      setenv("__GLX_VENDOR_LIBRARY_NAME",
+             strncmp(gpuimp_driver(), "nvidia", 6) == 0 ? "nvidia" : "mesa", 0);
       /* Xwayland 23: glamor es el modo por defecto; solo -shm lo desactiva. */
       execl("/usr/bin/Xwayland", "Xwayland", disp, "-rootless", "-noreset",
             "-nolock", "-wm", wmfd, (char *)NULL);
@@ -4639,6 +5019,11 @@ static void handle_win_event(struct xsurf *xs, const winsrv_event_t *ev) {
   case WINSRV_EV_PTR_LEAVE:
     pointer_leave(xs);
     break;
+  case WINSRV_EV_MENU:
+    if (tl && g_kbd_focus != tl)
+      kbd_focus_set(tl);
+    menu_cmd_to_keys(ev->x);
+    break;
   default:
     break;
   }
@@ -4666,6 +5051,44 @@ static int pump_events(void *data) {
 // ---------------------------------------------------------------------------
 // Teclado: /dev/input/event0 -> wl_keyboard
 // ---------------------------------------------------------------------------
+// Una tecla (código evdev) hacia el cliente con el foco de teclado.
+static void kbd_feed(uint32_t code, int down) {
+  uint32_t before = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE);
+  uint32_t lbefore = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED);
+  xkb_state_update_key(g_xkb_state, code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
+  if (g_debug)
+    fprintf(stderr, "[aurora-wayland] key %u %s focus=%s\n", code,
+            down ? "down" : "up", g_kbd_focus ? g_kbd_focus->title : "-");
+  if (!g_kbd_focus)
+    return;
+  struct wl_client *c = g_kbd_focus->client;
+  uint32_t serial = wl_display_next_serial(g_display);
+  uint32_t t = now_ms();
+  struct seat_res *k;
+  wl_list_for_each(k, &g_keyboards, link)
+    if (wl_resource_get_client(k->res) == c)
+      wl_keyboard_send_key(k->res, serial, t, code,
+                           down ? WL_KEYBOARD_KEY_STATE_PRESSED
+                                : WL_KEYBOARD_KEY_STATE_RELEASED);
+  if (before != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE) ||
+      lbefore != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED))
+    send_modifiers_to(c);
+}
+
+// Edición de la barra de menús de Aurora -> Ctrl+tecla, como si se pulsara.
+static void menu_cmd_to_keys(int cmd) {
+  static const uint32_t keys[] = {[MCMD_UNDO] = 44 /* Z */, [MCMD_CUT] = 45 /* X */,
+                                  [MCMD_COPY] = 46 /* C */, [MCMD_PASTE] = 47 /* V */,
+                                  [MCMD_SELALL] = 30 /* A */, [MCMD_SAVE] = 31 /* S */};
+  if (cmd < MCMD_UNDO || cmd > MCMD_SAVE || !g_kbd_focus)
+    return;
+  kbd_feed(29 /* Ctrl izq. */, 1);
+  kbd_feed(keys[cmd], 1);
+  kbd_feed(keys[cmd], 0);
+  kbd_feed(29, 0);
+  wl_display_flush_clients(g_display);
+}
+
 static int kbd_input(int fd, uint32_t mask, void *data) {
   (void)mask; (void)data;
   struct input_event ev[32];
@@ -4674,28 +5097,7 @@ static int kbd_input(int fd, uint32_t mask, void *data) {
     for (size_t i = 0; i < (size_t)n / sizeof(ev[0]); i++) {
       if (ev[i].type != EV_KEY || ev[i].value == 2)
         continue;
-      int down = ev[i].value == 1;
-      uint32_t code = ev[i].code;
-      uint32_t before = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE);
-      uint32_t lbefore = xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED);
-      xkb_state_update_key(g_xkb_state, code + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
-      if (g_debug)
-        fprintf(stderr, "[aurora-wayland] key %u %s focus=%s\n", code,
-                down ? "down" : "up", g_kbd_focus ? g_kbd_focus->title : "-");
-      if (!g_kbd_focus)
-        continue;
-      struct wl_client *c = g_kbd_focus->client;
-      uint32_t serial = wl_display_next_serial(g_display);
-      uint32_t t = now_ms();
-      struct seat_res *k;
-      wl_list_for_each(k, &g_keyboards, link)
-        if (wl_resource_get_client(k->res) == c)
-          wl_keyboard_send_key(k->res, serial, t, code,
-                               down ? WL_KEYBOARD_KEY_STATE_PRESSED
-                                    : WL_KEYBOARD_KEY_STATE_RELEASED);
-      if (before != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_EFFECTIVE) ||
-          lbefore != xkb_state_serialize_mods(g_xkb_state, XKB_STATE_MODS_LOCKED))
-        send_modifiers_to(c);
+      kbd_feed(ev[i].code, ev[i].value == 1);
     }
   }
   wl_display_flush_clients(g_display);
@@ -4783,10 +5185,11 @@ static int keymap_init(void) {
 // WAYLAND_DISPLAY/XDG_RUNTIME_DIR ya preparados) y se recoge al terminar.
 // ---------------------------------------------------------------------------
 #define DOCK_CONF_PATH "/usr/share/aurora/dock.conf"
-#define MAX_LAUNCHERS 16
+#define MAX_LAUNCHERS 64
 static struct {
   char name[32], app_id[48], symbol[8], icon[64], cmd[192];
   uint32_t color;
+  int pinned; /* 1 = dock.conf (fijado en el Dock); 0 = solo instalada */
 } g_launchers[MAX_LAUNCHERS];
 static int g_nlaunchers;
 static struct wl_event_source *g_launch_timer;
@@ -4828,6 +5231,7 @@ static void launchers_load(void) {
     g_launchers[i].color = (uint32_t)strtoul(trim(fld[3]), NULL, 16) | 0xFF000000u;
     snprintf(g_launchers[i].icon, sizeof(g_launchers[i].icon), "%s", trim(fld[4]));
     snprintf(g_launchers[i].cmd, sizeof(g_launchers[i].cmd), "%s", trim(fld[5]));
+    g_launchers[i].pinned = 1;
     if (g_launchers[i].app_id[0] && g_launchers[i].cmd[0])
       g_nlaunchers++;
   }
@@ -4836,7 +5240,7 @@ static void launchers_load(void) {
 
 static int has_launcher(const char *app_id) {
   for (int i = 0; i < g_nlaunchers; i++)
-    if (app_id[0] && !strcmp(g_launchers[i].app_id, app_id))
+    if (app_id[0] && g_launchers[i].pinned && !strcmp(g_launchers[i].app_id, app_id))
       return 1;
   return 0;
 }
@@ -4964,19 +5368,27 @@ static void desktop_launchers_load(void) {
         snprintf(g_launchers[i].icon, sizeof(g_launchers[i].icon), "%s", ip);
     }
     snprintf(g_launchers[i].cmd, sizeof(g_launchers[i].cmd), "%s", exec);
+    /* Las apps instaladas se abren desde Aplicaciones; el Dock solo lleva las
+     * nativas y lo fijado en dock.conf. */
+    g_launchers[i].pinned = 0;
     g_nlaunchers++;
   }
   closedir(d);
 }
 
 static void launchers_pin(void) {
+  int npinned = 0;
   for (int i = 0; i < g_nlaunchers; i++) {
+    npinned += g_launchers[i].pinned;
     struct {
       uint32_t launch_id, color;
       char name[32], symbol[8], app_id[48], icon[64];
     } r;
     memset(&r, 0, sizeof(r));
     r.launch_id = (uint32_t)i + 1;
+    /* Bit alto: no fijarla, solo darla a conocer (relanzar desde Recientes). */
+    if (!g_launchers[i].pinned)
+      r.launch_id |= 0x80000000u;
     r.color = g_launchers[i].color;
     snprintf(r.name, sizeof(r.name), "%s", g_launchers[i].name);
     snprintf(r.symbol, sizeof(r.symbol), "%s", g_launchers[i].symbol);
@@ -4984,7 +5396,7 @@ static void launchers_pin(void) {
     snprintf(r.icon, sizeof(r.icon), "%s", g_launchers[i].icon);
     syscall(ASYS_DOCK_PIN, &r);
   }
-  fprintf(stderr, "[aurora-wayland] %d lanzador(es) fijados en el Dock\n", g_nlaunchers);
+  fprintf(stderr, "[aurora-wayland] %d lanzador(es) fijados en el Dock\n", npinned);
 }
 
 static void launch_app(int idx) {
@@ -5054,6 +5466,7 @@ static int launch_poll(void *data) {
   while ((id = syscall(ASYS_DOCK_POLL_LAUNCH)) > 0)
     if (id <= g_nlaunchers)
       launch_app((int)id - 1);
+  native_clip_poll();
   wl_event_source_timer_update(g_launch_timer, 100);
   return 0;
 }

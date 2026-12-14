@@ -1,9 +1,12 @@
 // kernel/pf.c
+#include "flight.h"
 #include "pf.h"
 #include "cpu.h"
+#include "ext2.h"
 #include "gdt.h"
 #include "heap.h"
 #include "klog.h"
+#include "blkcow.h"
 #include "mutex.h"
 #include "paging.h"
 #include "pmm.h"
@@ -17,6 +20,7 @@
 #include "uaccess.h"
 #include "vfs.h"
 #include <stddef.h>
+void sysring_dump_current(void);
 
 // ---------------------------------------------------------------------------
 // Estadísticas
@@ -103,10 +107,18 @@ static void vma_release_backing(vma_t *v) {
 vma_t *vma_find(struct process *proc, uint64_t addr) {
   if (!proc)
     return NULL;
+  // Wine tiene miles de VMAs y la lista no esta ordenada por uso: casi todos
+  // los fallos seguidos caen en el mismo VMA (cargar una DLL, recorrer un
+  // buffer). Se prueba primero el ultimo encontrado.
+  vma_t *c = proc->vma_cache;
+  if (c && addr >= c->start && addr < c->end)
+    return c;
   vma_t *v = proc->vma_list;
   while (v) {
-    if (addr >= v->start && addr < v->end)
+    if (addr >= v->start && addr < v->end) {
+      proc->vma_cache = v;
       return v;
+    }
     v = v->next;
   }
   return NULL;
@@ -204,6 +216,7 @@ void vma_destroy_all(struct process *proc) {
     v = next;
   }
   proc->vma_list = NULL;
+  proc->vma_cache = NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -258,10 +271,51 @@ static int try_stack_growth(struct process *proc, uint64_t fault_addr,
 }
 
 // ---------------------------------------------------------------------------
+// Heap de brk bajo demanda: process_sbrk ya no reserva ni pone a cero las
+// paginas al crecer (glibc pide de 132 KiB en 132 KiB y Wine mucho mas, y
+// cada brk costaba decenas de ms); se asignan al primer acceso.
+// ---------------------------------------------------------------------------
+static int try_heap_demand(struct process *proc, uint64_t fault_addr) {
+  if (!proc || fault_addr < proc->heap_start || fault_addr >= proc->heap_end)
+    return 0;
+  uint64_t page = fault_addr & ~0xFFFULL;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+  if (paging_get_phys_in(pml4, page))
+    return 0; // presente: no es un fallo de demanda (permisos)
+  uint64_t phys = alloc_user_page_zeroed();
+  if (!phys)
+    return 0;
+  if (paging_map_page_in(pml4, page, phys,
+                         PTE_USER | PTE_WRITABLE | PTE_PRESENT | PTE_NX) != 0) {
+    pmm_free_page(phys);
+    return 0;
+  }
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
 // Demanda paging sobre una VMA existente
 // ---------------------------------------------------------------------------
+// Perfil de fallos de pagina por tipo de VMA (/proc/aurora-prof).
+uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
+static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_addr,
+                               uint64_t err_code);
+#define PF_AROUND_PAGES 16
+static int pte_already_present(struct process *proc, uint64_t addr);
 static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
                           uint64_t err_code) {
+  uint32_t lo, hi;
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  uint64_t t0 = ((uint64_t)hi << 32) | lo;
+  int r = try_vma_demand_impl(proc, vma, fault_addr, err_code);
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  unsigned t = (unsigned)vma->type & 7;
+  __atomic_fetch_add(&g_prof_pf_cyc[t], (((uint64_t)hi << 32) | lo) - t0, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&g_prof_pf_cnt[t], 1, __ATOMIC_RELAXED);
+  return r;
+}
+static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_addr,
+                               uint64_t err_code) {
   // [FASE 4.3] VMA_MMIO: las páginas ya están mapeadas por ops->mmap.
   // Un #PF aquí significa acceso fuera del rango o munmap del usuario.
   if (vma->type == VMA_MMIO)
@@ -284,8 +338,13 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
     uint64_t spage = fault_addr & ~0xFFFULL;
     uint64_t pgoff = (vma->file_offset + (spage - vma->start)) / PAGE_SIZE;
     uint64_t sphys = 0;
-    if (sf->node->ops->get_page(sf->node, pgoff, &sphys) != 0 || !sphys)
-      return 0;
+    if (sf->node->ops->get_page(sf->node, pgoff, &sphys) != 0 || !sphys) {
+      // MAP_PRIVATE: sin pagina compartible (tras el final del fichero, o la
+      // cache de tarfs sin memoria) se hace una copia propia como antes.
+      if (!(vma->pad & VMA_F_PRIVRO) || !sf->node->ops->read)
+        return 0;
+      goto private_copy;
+    }
     if (vma->pad & VMA_F_PRIVRO) {
       // MAP_PRIVATE de fichero: leer comparte la pagina del fichero (sin
       // escritura); escribir la copia (COW, como la page cache de Linux).
@@ -316,7 +375,11 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
     return 1;
   }
 
+private_copy:;
   uint64_t page = fault_addr & ~0xFFFULL;
+  uint8_t *around_buf = NULL;
+  uint64_t around_n = 0;
+  int64_t around_len = 0;
   uint32_t lo, hi;
   uint64_t freq = klog_get_tsc_freq();
 
@@ -335,16 +398,47 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
   uint64_t t2 = ((uint64_t)hi << 32) | lo;
 
-  if (vma->type == VMA_FILE && vma->file_fd) {
+  if ((vma->type == VMA_FILE ||
+       (vma->type == VMA_SHARED && (vma->pad & VMA_F_PRIVRO))) &&
+      vma->file_fd) {
     file_descriptor_t *f = vma->file_fd;
     if (!f->node || !f->node->ops || !f->node->ops->read) {
       pmm_free_page(phys);
       return 0;
     }
     uint64_t file_off = vma->file_offset + (page - vma->start);
-    int64_t r =
-        f->node->ops->read(f->node, file_off, PAGE_SIZE, phys_to_virt(phys));
+    // Fault-around: en mapeos de solo lectura (codigo, bibliotecas) se lee un
+    // bloque de hasta 64 KiB con UNA lectura y se mapean las paginas
+    // siguientes: Electron (224 MB de binario) pasaba de un fallo de 5-90 ms
+    // por cada 4 KiB a uno por cada 64 KiB.
+    uint64_t npg = 1;
+    if (vma->type == VMA_FILE && !(vma->flags & PTE_WRITABLE) && !is_write) {
+      uint64_t room = (vma->end - page) / PAGE_SIZE;
+      npg = room < PF_AROUND_PAGES ? room : PF_AROUND_PAGES;
+      if (npg > 1)
+        around_buf = kmalloc(npg * PAGE_SIZE);
+      if (!around_buf)
+        npg = 1;
+    }
+    int64_t r;
+    if (around_buf) {
+      around_n = npg;
+      around_len = f->node->ops->read(f->node, file_off, npg * PAGE_SIZE, around_buf);
+      if (around_len < 0) {
+        kfree(around_buf);
+        around_buf = NULL;
+        around_len = 0;
+      } else {
+        size_t c = (uint64_t)around_len < PAGE_SIZE ? (size_t)around_len : PAGE_SIZE;
+        memcpy(phys_to_virt(phys), around_buf, c);
+      }
+      r = around_buf ? 0 : f->node->ops->read(f->node, file_off, PAGE_SIZE,
+                                              phys_to_virt(phys));
+    } else {
+      r = f->node->ops->read(f->node, file_off, PAGE_SIZE, phys_to_virt(phys));
+    }
     if (r < 0) {
+      kfree(around_buf);
       pmm_free_page(phys);
       return 0;
     }
@@ -356,8 +450,31 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
   uint64_t map_flags = vma->flags | PTE_PRESENT;
   if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), page, phys,
                          map_flags) != 0) {
+    kfree(around_buf);
     pmm_free_page(phys);
     return 0;
+  }
+  if (around_buf) {
+    for (uint64_t k = 1; k < around_n; k++) {
+      if ((uint64_t)around_len <= k * PAGE_SIZE)
+        break; // el resto es pasado el final del fichero: fallo normal
+      uint64_t va = page + k * PAGE_SIZE;
+      if (pte_already_present(proc, va))
+        continue;
+      uint64_t np = pmm_alloc_page();
+      if (!np)
+        break;
+      uint64_t left = (uint64_t)around_len - k * PAGE_SIZE;
+      memset(phys_to_virt(np), 0, PAGE_SIZE);
+      memcpy(phys_to_virt(np), around_buf + k * PAGE_SIZE,
+             left < PAGE_SIZE ? left : PAGE_SIZE);
+      if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), va, np,
+                             map_flags) != 0) {
+        pmm_free_page(np);
+        break;
+      }
+    }
+    kfree(around_buf);
   }
 
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -381,6 +498,15 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
   return 1;
 }
 
+// Con varios hilos, dos fallos de la misma pagina no presente se serializan en
+// mm_lock: el segundo no debe volver a crear la pagina (pisaria el PTE del
+// primero y los datos que el hilo ya escribio se perderian como un cero).
+static int pte_already_present(struct process *proc, uint64_t addr) {
+  uint64_t raw = 0;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+  return paging_get_pte_in(pml4, addr & ~0xFFFULL, &raw) && (raw & PTE_PRESENT);
+}
+
 // ---------------------------------------------------------------------------
 // Resolver un fallo como demand paging (para el path de kernel).
 // Devuelve 1 si resolvió, 0 si no.
@@ -391,7 +517,11 @@ static int pf_try_demand_paging(struct process *proc, uint64_t cr2,
     return 0;
 
   mm_lock(proc);
-  int ok = try_stack_growth(proc, cr2, err);
+  if (pte_already_present(proc, cr2)) {
+    mm_unlock(proc);
+    return 1;
+  }
+  int ok = try_stack_growth(proc, cr2, err) || try_heap_demand(proc, cr2);
   if (!ok) {
     vma_t *vma = vma_find(proc, cr2);
     ok = vma && try_vma_demand(proc, vma, cr2, err);
@@ -531,6 +661,7 @@ void kill_current_process(registers_t *regs, const char *reason) {
 // ---------------------------------------------------------------------------
 volatile uint64_t g_pf_per_pid[128] = {0};
 
+extern void user_diag_stack(registers_t *regs);
 static int handle_page_fault_inner(registers_t *regs) {
   uint64_t cr2 = read_cr2();
   uint64_t err = regs->error_code;
@@ -675,7 +806,13 @@ static int handle_page_fault_inner(registers_t *regs) {
     // Bajo mm_lock: otro hilo puede estar haciendo munmap/mmap del mismo
     // rango a la vez y el VMA dejaria de existir mientras lo usamos.
     mm_lock(proc);
-    if (try_stack_growth(proc, cr2, err)) {
+    if (pte_already_present(proc, cr2)) {
+      // Otro hilo ya la mapeo mientras esperabamos el cerrojo: reintentar.
+      mm_unlock(proc);
+      pf_resolved++;
+      return 1;
+    }
+    if (try_stack_growth(proc, cr2, err) || try_heap_demand(proc, cr2)) {
       mm_unlock(proc);
       pf_resolved++;
       return 1;
@@ -692,6 +829,11 @@ static int handle_page_fault_inner(registers_t *regs) {
       mm_unlock(proc);
       vma = &vcopy;
       if (pmm_free_pages_count() < 64) {
+        // Antes de matar: devolver RAM de la capa COW de la raiz (disco de paso).
+        if (blkcow_reclaim(65536) > 0) {
+          pf_resolved++;
+          return 1;
+        }
         LOG_ERR("[PF] PID=%u addr=%p: OOM (sin páginas libres ni swap)",
                 proc->pid, (void *)cr2);
         kill_current_process(regs, "out of memory");
@@ -734,6 +876,8 @@ static int handle_page_fault_inner(registers_t *regs) {
                   (unsigned long)(where[i] - cv->start + cv->file_offset));
       }
     }
+    user_diag_stack(regs);
+    sysring_dump_current();
     signal_force_fault(SIGSEGV, 1 /* SEGV_MAPERR */, cr2, regs);
     return 1;
   }
@@ -825,38 +969,34 @@ void pf_init(void) {
 //         es error: MAP_FIXED sobre hueco es lo normal).
 //   < 0   -ENOMEM si falla el split de un VMA (nada se modifica).
 // ---------------------------------------------------------------------------
-// Frees diferidos de paginas de usuario ya desmapeadas. Con varios hilos, otro
-// hilo en otra CPU puede conservar en su TLB la traduccion vieja (escribible):
-// si la fisica se liberara antes de invalidarla alli, ese hilo seguiria
-// escribiendo en una pagina que el asignador ya entrego a otro (la RAM de la
-// mini-VM se llenaba de pixeles y datos ajenos). Se juntan, se invalida el TLB
-// de todas las CPUs y despues se liberan. Con un solo hilo basta el invlpg
-// local de paging_unmap_page_in (sin PCID, cambiar de CR3 vacia el TLB).
-#define DEFER_FREE_N 64
-struct defer_free {
-  int multi, n;
-  int unmapped; // PTE quitadas desde la ultima invalidacion global
-  uint64_t phys[DEFER_FREE_N];
-};
+// Marcos a liberar tras invalidar el TLB de TODAS las CPUs: otro hilo del
+// proceso puede conservar la traduccion y escribir en un marco ya liberado y
+// reasignado (V8/Electron descartan y desmapean memoria con otros hilos vivos;
+// la RAM de la mini-VM se llenaba de pixeles y datos ajenos).
+// `unmapped` cuenta las PTE quitadas aunque su marco no se libere aqui (memfd,
+// fichero): si despues se suelta la ultima referencia del objeto
+// (vma_release_backing), esas paginas vuelven al asignador y tambien hace
+// falta la invalidacion global antes.
+typedef struct {
+  uint64_t p[64];
+  int n;
+  int unmapped;
+} free_batch_t;
 
-static void defer_free_flush(struct defer_free *d) {
-  if (!d->multi || (!d->n && !d->unmapped))
+static void fb_flush(struct process *proc, free_batch_t *fb) {
+  if (!fb->n && !fb->unmapped)
     return;
-  paging_invalidate_tlb_global(0);
-  for (int i = 0; i < d->n; i++)
-    pmm_free_page(d->phys[i]);
-  d->n = 0;
-  d->unmapped = 0;
+  if (proc->team_size > 1 || proc != process_current())
+    paging_invalidate_tlb_global(0);
+  fb->unmapped = 0;
+  while (fb->n)
+    pmm_free_page(fb->p[--fb->n]);
 }
 
-static void defer_free_page(struct defer_free *d, uint64_t phys) {
-  if (!d->multi) {
-    pmm_free_page(phys);
-    return;
-  }
-  if (d->n == DEFER_FREE_N)
-    defer_free_flush(d);
-  d->phys[d->n++] = phys;
+static void fb_add(struct process *proc, free_batch_t *fb, uint64_t phys) {
+  fb->p[fb->n++] = phys;
+  if (fb->n == 64)
+    fb_flush(proc, fb);
 }
 
 int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
@@ -894,10 +1034,6 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
   }
 
   int touched = 0;
-  struct defer_free df;
-  df.multi = proc->team_size > 1;
-  df.n = 0;
-  df.unmapped = 0;
   vma_t **pp = &proc->vma_list;
   while (*pp) {
     vma_t *v = *pp;
@@ -909,6 +1045,7 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
     uint64_t unmap_start = start > v->start ? start : v->start;
     uint64_t unmap_end = end < v->end ? end : v->end;
 
+    free_batch_t fb = {.n = 0};
     for (uint64_t p = unmap_start; p < unmap_end; p += PAGE_SIZE) {
       uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
 
@@ -924,22 +1061,22 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
         uint64_t praw = 0;
         paging_get_pte_in(pml4, p, &praw);
         paging_unmap_page_in(pml4, p);
-        df.unmapped++;
+        fb.unmapped++;
         // [FASE 4.3] No liberar física de VMA_MMIO (BAR PCI)
         if (v->type != VMA_MMIO && v->type != VMA_SHARED && v->type != VMA_DEV)
-          defer_free_page(&df, phys);
+          fb_add(proc, &fb, phys);
         // MAP_PRIVATE de fichero: las copias propias (COW) si son del proceso.
         else if (v->type == VMA_SHARED && (v->pad & VMA_F_PRIVRO) &&
                  !(praw & (PTE_SPECIAL | PTE_SHARED_OBJ)))
-          defer_free_page(&df, phys);
+          fb_add(proc, &fb, phys);
       }
     }
+    fb_flush(proc, &fb);
 
     if (start <= v->start && end >= v->end) {
       *pp = v->next;
-      // Un memfd/fichero puede soltar aqui sus paginas (ultima referencia):
-      // antes, ningun otro hilo debe poder seguir escribiendo en ellas.
-      defer_free_flush(&df);
+      if (proc->vma_cache == v)
+        proc->vma_cache = NULL;
       vma_release_backing(v);
       kfree(v);
       touched++;
@@ -970,7 +1107,6 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
     pp = &right->next;
   }
 
-  defer_free_flush(&df);
   while (new_vmas) {
     vma_t *next = new_vmas->next;
     vma_release_backing(new_vmas);
@@ -1330,12 +1466,42 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
         candidate = (hit->end + 0xFFFULL) & ~0xFFFULL;
       }
       uint64_t end = candidate + len;
+      int bumped = 1;
       if (end < candidate || end > 0x00007F0000000000ULL ||
-          (low32 && end > 0x0000000080000000ULL))
-        return -ENOMEM;
+          (low32 && end > 0x0000000080000000ULL)) {
+        if (low32)
+          return -ENOMEM;
+        // Ventana agotada (el bump nunca reutiliza huecos liberados, y V8/
+        // Electron reserva y recorta bloques de GiB): primer hueco libre en
+        // la ventana y, si no, en la zona baja 0x1000_0000_0000..0x5000_0000_0000
+        // (libre: el PIE esta en 0x5555... y la pila en 0x7fff...).
+        static const uint64_t rng[2][2] = {
+            {0x00007e0000000000ULL, 0x00007F0000000000ULL},
+            {0x0000100000000000ULL, 0x0000500000000000ULL}};
+        uint64_t found = 0;
+        for (int r = 0; r < 2 && !found; r++) {
+          uint64_t c = rng[r][0];
+          for (vma_t *v = proc->vma_list; v && !found; v = v->next) {
+            if (v->end <= c)
+              continue;
+            if (v->start >= rng[r][1])
+              break;
+            if (v->start >= c && v->start - c >= len)
+              found = c;
+            else
+              c = (v->end + 0xFFFULL) & ~0xFFFULL;
+          }
+          if (!found && rng[r][1] > c && rng[r][1] - c >= len)
+            found = c;
+        }
+        if (!found)
+          return -ENOMEM;
+        candidate = found;
+        bumped = 0;
+      }
       base = candidate;
-      if (!low32)
-        proc->next_mmap_addr = end;
+      if (!low32 && bumped)
+        proc->next_mmap_addr = candidate + len;
     }
   }
 
@@ -1410,6 +1576,14 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
         return -EINVAL;
       // ext2: MAP_SHARED + PROT_WRITE exige el fichero abierto en O_RDWR y un
       // montaje escribible (como Linux); si no, EACCES.
+      // tarfs (el initrd) es de solo lectura y sus paginas son el propio
+      // initrd: nunca escribibles; se mapea como MAP_PRIVATE (identico al
+      // leer, y un mprotect posterior a escritura copia en vez de escribir
+      // en el initrd).
+      int tarfs = f->node->fs && f->node->fs->name &&
+                  strcmp(f->node->fs->name, "tarfs") == 0;
+      if (tarfs && (prot & MMAP_PROT_WRITE))
+        return -EACCES;
       if ((prot & MMAP_PROT_WRITE) && f->node->fs && f->node->fs->name &&
           strcmp(f->node->fs->name, "ext2") == 0 &&
           ((f->flags & 3) != O_RDWR ||
@@ -1419,17 +1593,23 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
       if (!v)
         return -ENOMEM;
       v->type = VMA_SHARED;
+      if (tarfs)
+        v->pad = VMA_F_PRIVRO;
+      else if (f->node->fs && f->node->fs->name &&
+               strcmp(f->node->fs->name, "ext2") == 0)
+        ext2_mmap_shared_note(f->node);
       return (int64_t)base;
     }
-    // MAP_PRIVATE de solo lectura sobre tmpfs/memfd: comparte las paginas del
-    // fichero (como la page cache de Linux), asi ve lo que otro proceso
-    // escribe despues. Wine mapea asi la memoria de sesion de wineserver
-    // (vistas PAGE_READONLY): con una copia al primer fallo los clientes
-    // leian objetos viejos ("Session object id doesn't match").
+    // MAP_PRIVATE de fichero con get_page (tmpfs/memfd/ext2): comparte las
+    // paginas del fichero (como la page cache de Linux) y copia al escribir.
+    // Asi ve lo que otro proceso escribe despues: Wine mapea asi la memoria
+    // de sesion de wineserver (vistas PAGE_READONLY; con una copia al primer
+    // fallo los clientes leian objetos viejos, "Session object id doesn't
+    // match"). Con la raiz en ext2, ademas, cada biblioteca (libc, Mesa, las
+    // DLL de Wine...) esta una sola vez en memoria para todos los procesos y
+    // solo el primero la lee del disco.
     if (!(flags & MMAP_MAP_SHARED) &&
         (f->node->flags & VFS_FILE) && f->node->ops && f->node->ops->get_page &&
-        !(f->node->fs && f->node->fs->name &&
-          strcmp(f->node->fs->name, "ext2") == 0) &&
         !(offset & 0xFFFULL)) {
       vma_t *v = vma_create_file(proc, base, base + len, pte_flags, f, offset);
       if (!v)
@@ -1631,16 +1811,31 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
   case MADV_WILLNEED:
   case MADV_DONTDUMP:
   case MADV_DODUMP:
+  // Pistas sin efecto aqui (no hay KSM, THP ni volcados). Con EINVAL, V8/Chromium
+  // reintentaba reservas de 4 GiB una tras otra hasta agotar la ventana de mmap
+  // ("Fatal process out of memory: SegmentedTable::InitializeTable").
+  case 10: // MADV_DONTFORK
+  case 11: // MADV_DOFORK
+  case 12: // MADV_MERGEABLE
+  case 13: // MADV_UNMERGEABLE
+  case 14: // MADV_HUGEPAGE
+  case 15: // MADV_NOHUGEPAGE
+  case 18: // MADV_WIPEONFORK
+  case 19: // MADV_KEEPONFORK
+  case 20: // MADV_COLD
+  case 21: // MADV_PAGEOUT
+  case 22: // MADV_POPULATE_READ
+  case 23: // MADV_POPULATE_WRITE
     return 0;
 
   case MADV_DONTNEED:
   case MADV_FREE: {
     uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
     uint64_t freed = 0, skipped = 0;
-    struct defer_free df;
-    df.multi = proc->team_size > 1;
-    df.n = 0;
-    df.unmapped = 0;
+    // Los marcos se liberan en lotes DESPUES de invalidar el TLB de todas las
+    // CPUs: otro hilo del proceso podia seguir escribiendo en un marco ya
+    // liberado y reasignado -> corrupcion del heap.
+    free_batch_t fb = {.n = 0, .unmapped = 0};
     for (uint64_t p = start; p < end; p += PAGE_SIZE) {
       // Páginas fuera de VMA (brk, principalmente): intocables.
       if (!vma_find(proc, p)) {
@@ -1669,16 +1864,16 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
         uint64_t praw = 0;
         paging_get_pte_in(pml4, p, &praw);
         paging_unmap_page_in(pml4, p);
-        df.unmapped++;
+        fb.unmapped++;
         bool own = !(praw & (PTE_SPECIAL | PTE_SHARED_OBJ)) &&
                    (mv->type != VMA_SHARED || (mv->pad & VMA_F_PRIVRO)) &&
                    mv->type != VMA_DEV;
         if (own)
-          defer_free_page(&df, phys);
+          fb_add(proc, &fb, phys);
         freed++;
       }
     }
-    defer_free_flush(&df);
+    fb_flush(proc, &fb);
     LOG_TRACE("[MADV] pid=%u [%p,%p) advice=%lu free=%lu skip=%lu", proc->pid,
               (void *)start, (void *)end, (unsigned long)advice,
               (unsigned long)freed, (unsigned long)skipped);
@@ -1692,15 +1887,33 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
 // ---------------------------------------------------------------------------
 // [LinuxKPI L4] VMA_DEV: mapear y quitar paginas del driver.
 // ---------------------------------------------------------------------------
+// Un dev_proc con la raiz de tablas fuera de la RAM o desalineada es un proceso
+// ya liberado (o corrupto): escribir en esas "tablas" corrompe memoria ajena.
+// Mejor negarse y dejar constancia (flight + log) que seguir.
+static int vma_dev_proc_ok(vma_t *vma, const char *what, uint64_t addr) {
+  uint64_t pml4_phys = vma->dev_proc->pml4_phys;
+  if (pml4_phys && !(pml4_phys & 0xFFF) &&
+      pml4_phys < pmm_total_pages() * PAGE_SIZE)
+    return 1;
+  flight_rec("devproc-BAD", (uint64_t)vma->dev_proc, pml4_phys, addr);
+  LOG_ERR("[VMA-DEV] %s: dev_proc=%p con pml4_phys=0x%lx invalido (addr=0x%lx)",
+          what, (void *)vma->dev_proc, (unsigned long)pml4_phys,
+          (unsigned long)addr);
+  return 0;
+}
+
 int vma_dev_map_page(vma_t *vma, uint64_t addr, uint64_t phys) {
   if (!vma || vma->type != VMA_DEV || !vma->dev_proc || (addr & 0xFFF) ||
       addr < vma->start || addr >= vma->end)
     return -EINVAL;
+  if (!vma_dev_proc_ok(vma, "map", addr))
+    return -EFAULT;
   uint64_t *pml4 = (uint64_t *)phys_to_virt(vma->dev_proc->pml4_phys);
   uint64_t flags = vma->flags | PTE_PRESENT | PTE_SPECIAL | PTE_SHARED_OBJ |
                    (vma->dev_cache & (PTE_NOCACHE | PTE_WRITETHRU));
   uint64_t old = 0;
   int had = paging_get_pte_in(pml4, addr, &old) && (old & PTE_PRESENT);
+  flight_rec("devmap", addr, phys, vma->dev_proc->pid);
   if (paging_map_page_in(pml4, addr, phys & PTE_FRAME, flags) != 0)
     return -ENOMEM;
   if (had) {
@@ -1719,7 +1932,10 @@ void vma_dev_zap(vma_t *vma, uint64_t start, uint64_t end) {
     start = vma->start;
   if (end > vma->end)
     end = vma->end;
+  if (!vma_dev_proc_ok(vma, "zap", start))
+    return;
   uint64_t *pml4 = (uint64_t *)phys_to_virt(vma->dev_proc->pml4_phys);
+  flight_rec("devzap", start, end, vma->dev_proc->pid);
   int any = 0;
   for (uint64_t p = start & ~0xFFFULL; p < end; p += PAGE_SIZE)
     if (paging_unmap_page_in(pml4, p) == 0)

@@ -1,0 +1,1910 @@
+Archive member included to satisfy reference by file (symbol)
+
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__libc_check_standard_fds)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (rtld_errno)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__closedir)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__rewinddir)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__readdir64)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__fdopendir)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os) (__getdents64)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (_dl_addr_inside_object)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__profil)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__profile_frequency)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__access)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___fstat64)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___fstatat64)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__lseek)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___lstat64)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__openat64)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___stat64)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___close_nocancel)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___fcntl64_nocancel)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___open64_nocancel)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___pread64_nocancel)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___read_nocancel)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI___write_nocancel)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__libc_scratch_buffer_set_array_size)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__mmap)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__mprotect)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__munmap)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__set_vma_name)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__lll_lock_wait_private)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__GI__exit)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__getpid)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__uname)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__environ)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__sigsetjmp)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__longjmp)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os) (__sigaction)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os) (__libc_sigaction)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (memchr)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (memcmp)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__mempcpy)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (memset)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__stpcpy)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (strchr)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (strcmp)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (strcspn)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (__strdup)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (strerrorname_np)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (strlen)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (strncmp)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os (strnlen)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os) (__strchrnul)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os) (__setitimer)
+/home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+                              /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os) (__get_errname)
+
+Merging program properties
+
+
+Discarded input sections
+
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+Memory Configuration
+
+Name             Origin             Length             Attributes
+*default*        0x0000000000000000 0xffffffffffffffff
+
+Linker script and memory map
+
+START GROUP
+LOAD /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+LOAD /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a
+LOAD /home/user/AuroraOS/build/aurora-toolchain/lib/gcc/x86_64-pc-aurora-gnu/13.3.0/libgcc.a
+END GROUP
+
+.interp
+ *(.interp)
+
+.note.gnu.property
+                0x0000000000000000       0x20
+ .note.gnu.property
+                0x0000000000000000       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+
+.note.gnu.build-id
+ *(.note.gnu.build-id)
+
+.hash
+ *(.hash)
+
+.gnu.hash
+ *(.gnu.hash)
+
+.dynsym
+ *(.dynsym)
+
+.dynstr
+ *(.dynstr)
+
+.gnu.version
+ *(.gnu.version)
+
+.gnu.version_d
+ *(.gnu.version_d)
+
+.gnu.version_r
+ *(.gnu.version_r)
+
+.rela.init
+ *(.rela.init)
+
+.rela.text
+ *(.rela.text)
+
+.rela.fini
+ *(.rela.fini)
+
+.rela.rodata
+ *(.rela.rodata)
+
+.rela.data.rel.ro
+ *(.rela.data.rel.ro)
+
+.rela.data
+ *(.rela.data)
+
+.rela.tdata
+ *(.rela.tdata)
+
+.rela.tbss
+ *(.rela.tbss)
+
+.rela.ctors
+ *(.rela.ctors)
+
+.rela.dtors
+ *(.rela.dtors)
+
+.rela.got
+ *(.rela.got)
+
+.rela.bss
+ *(.rela.bss)
+
+.rela.ldata
+ *(.rela.ldata)
+
+.rela.lbss
+ *(.rela.lbss)
+
+.rela.lrodata
+ *(.rela.lrodata)
+
+.rela.ifunc
+ *(.rela.ifunc)
+
+.rela.plt
+ *(.rela.plt)
+
+.relr.dyn
+ *(.relr.dyn)
+
+.init
+ *(SORT_NONE(.init))
+
+.plt
+ *(.plt)
+
+.plt.got
+ *(.plt.got)
+
+.plt.sec
+ *(.plt.sec)
+
+.text           0x0000000000000000    0x254f3
+ *(.text .stub)
+ .text          0x0000000000000000    0x1fff4 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000000                _dl_call_libc_early_init
+                0x0000000000000090                _dl_call_fini
+                0x00000000000001e0                _dl_signal_exception
+                0x00000000000001e0                __GI__dl_signal_exception
+                0x0000000000000240                __GI__dl_signal_error
+                0x0000000000000240                _dl_signal_error
+                0x00000000000002b0                _dl_signal_cexception
+                0x0000000000000340                _dl_signal_cerror
+                0x00000000000003c0                _dl_receive_error
+                0x0000000000000460                _dl_catch_exception
+                0x0000000000000460                __GI__dl_catch_exception
+                0x00000000000005e0                _dl_catch_error
+                0x0000000000000740                _dl_close_worker
+                0x0000000000001580                _dl_close
+                0x00000000000015f0                _dl_debug_state
+                0x00000000000015f0                __GI__dl_debug_state
+                0x0000000000001600                _dl_debug_update
+                0x0000000000001650                _dl_debug_initialize
+                0x0000000000001800                _dl_map_object_deps
+                0x0000000000002730                _dl_error_free
+                0x0000000000002760                _dl_exception_create
+                0x0000000000002760                __GI__dl_exception_create
+                0x0000000000002830                __GI__dl_exception_create_format
+                0x0000000000002830                _dl_exception_create_format
+                0x0000000000002ca0                _dl_exception_free
+                0x0000000000002ca0                __GI__dl_exception_free
+                0x0000000000002cd0                _dl_make_stacks_executable
+                0x0000000000002e40                __GI___nptl_change_stack_perm
+                0x0000000000002e40                __nptl_change_stack_perm
+                0x0000000000003080                __GI__dl_find_object
+                0x0000000000003080                _dl_find_object
+                0x00000000000033c0                _dlfo_sort_mappings
+                0x0000000000003470                _dl_find_object_init
+                0x0000000000003620                _dl_find_object_update
+                0x0000000000003b20                _dl_find_object_dlclose
+                0x0000000000003bf0                _dl_find_object_freeres
+                0x0000000000003c60                _dl_fini
+                0x0000000000004030                _dl_init
+                0x0000000000004f60                _dl_dst_count
+                0x0000000000005010                _dl_dst_substitute
+                0x0000000000005790                _dl_init_paths
+                0x0000000000005b60                _dl_process_pt_gnu_property
+                0x0000000000007620                _dl_map_object
+                0x0000000000008150                _dl_rtld_di_serinfo
+                0x0000000000009140                _dl_lookup_symbol_x
+                0x0000000000009ce0                _dl_lookup_direct
+                0x0000000000009e80                __minimal_malloc
+                0x0000000000009fb0                __minimal_calloc
+                0x0000000000009ff0                __minimal_free
+                0x000000000000a030                __minimal_realloc
+                0x000000000000a0c0                _dl_sysdep_read_whole_file
+                0x000000000000a150                _dl_name_match_p
+                0x000000000000a1c0                _dl_higher_prime_number
+                0x000000000000a210                _dl_strtoul
+                0x000000000000a3c0                _dl_add_to_namespace_list
+                0x000000000000a460                _dl_new_object
+                0x000000000000ac80                __GI__dl_find_dso_for_object
+                0x000000000000ac80                _dl_find_dso_for_object
+                0x000000000000ad50                _dl_open
+                0x000000000000b050                _dl_show_scope
+                0x000000000000bc50                _dl_get_origin
+                0x000000000000c470                _dl_debug_printf
+                0x000000000000c520                _dl_debug_printf_c
+                0x000000000000c5d0                _dl_dprintf
+                0x000000000000c670                _dl_printf
+                0x000000000000c720                _dl_error_printf
+                0x000000000000c7d0                _dl_fatal_printf
+                0x000000000000c7d0                __GI__dl_fatal_printf
+                0x000000000000c880                _dl_try_allocate_static_tls
+                0x000000000000c9a0                _dl_allocate_static_tls
+                0x000000000000c9e0                _dl_protect_relro
+                0x000000000000ca50                _dl_reloc_bad_type
+                0x000000000000cb30                _dl_relocate_object
+                0x000000000000f450                _dl_fixup
+                0x000000000000f710                _dl_profile_fixup
+                0x000000000000fa60                _dl_scope_free
+                0x000000000000fb30                _dl_setup_hash
+                0x000000000000fcd0                _dl_sort_maps_init
+                0x000000000000fd00                _dl_sort_maps
+                0x0000000000010160                __thread_gscope_wait
+                0x00000000000105f0                _dl_tls_static_surplus_init
+                0x0000000000010690                _dl_assign_tls_modid
+                0x00000000000107b0                _dl_count_modids
+                0x0000000000010820                _dl_determine_tlsoffset
+                0x00000000000109e0                _dl_get_tls_static_info
+                0x0000000000010a00                _dl_allocate_tls_storage
+                0x0000000000010ad0                __GI__dl_allocate_tls_init
+                0x0000000000010ad0                _dl_allocate_tls_init
+                0x0000000000010d70                __GI__dl_allocate_tls
+                0x0000000000010d70                _dl_allocate_tls
+                0x0000000000010db0                _dl_deallocate_tls
+                0x0000000000010db0                __GI__dl_deallocate_tls
+                0x0000000000010e40                _dl_update_slotinfo
+                0x0000000000011060                __GI___tls_get_addr
+                0x0000000000011060                ___tls_get_addr
+                0x00000000000110b0                _dl_tls_get_addr_soft
+                0x0000000000011130                _dl_add_to_slotinfo
+                0x0000000000011240                _dl_init_static_tls
+                0x0000000000011370                __tls_get_addr_slow
+                0x00000000000113b0                __tls_pre_init_tp
+                0x0000000000011410                __tls_init_tp
+                0x0000000000011550                _dl_runtime_profile_sse
+                0x00000000000116e0                _dl_runtime_resolve_fxsave
+                0x0000000000011760                _dl_runtime_resolve_xsave
+                0x0000000000011830                _dl_runtime_resolve_xsavec
+                0x0000000000011cb0                __tunable_is_initialized
+                0x0000000000011cb0                __GI___tunable_is_initialized
+                0x0000000000011cd0                __GI___tunable_set_val
+                0x0000000000011cf0                __GI___tunables_init
+                0x0000000000011e70                __GI___tunables_print
+                0x0000000000011f90                __tunable_get_default
+                0x0000000000011f90                __GI___tunable_get_default
+                0x0000000000011fe0                __tunable_get_val
+                0x0000000000011fe0                __GI___tunable_get_val
+                0x0000000000012060                _dl_check_map_versions
+                0x0000000000012920                _dl_check_all_versions
+                0x0000000000012990                _dl_write
+                0x00000000000129a0                _dl_cache_libcmp
+                0x0000000000013190                _dl_load_cache_lookup
+                0x00000000000134d0                _dl_unload_cache
+                0x0000000000013520                _dl_make_tlsdesc_dynamic
+                0x00000000000137c0                _dl_unmap
+                0x0000000000013840                _dl_tlsdesc_return
+                0x0000000000013850                _dl_tlsdesc_undefweak
+                0x0000000000013870                _dl_tlsdesc_dynamic
+                0x0000000000013910                __tls_get_addr
+                0x0000000000013b90                _dl_cet_open_check
+                0x0000000000013c30                _dl_cet_setup_features
+                0x0000000000013ca0                _dl_cet_check
+                0x0000000000016400                __x86_cpu_features
+                0x0000000000016430                _dl_x86_init_cpu_features
+                0x0000000000016450                _dl_x86_get_cpu_features
+                0x0000000000016460                _dl_audit_activity_map
+                0x00000000000164f0                _dl_audit_activity_nsid
+                0x0000000000016530                _dl_audit_objsearch
+                0x00000000000165e0                _dl_audit_objopen
+                0x00000000000166a0                _dl_audit_objclose
+                0x0000000000016740                _dl_audit_preinit
+                0x00000000000167c0                _dl_audit_symbind_alt
+                0x00000000000167c0                __GI__dl_audit_symbind_alt
+                0x0000000000016970                _dl_audit_symbind
+                0x0000000000016c20                _dl_audit_pltenter
+                0x0000000000016e30                _dl_audit_pltexit
+                0x0000000000017010                _dl_diagnostics_print_string
+                0x0000000000017090                _dl_diagnostics_print_labeled_string
+                0x00000000000170e0                _dl_diagnostics_print_labeled_value
+                0x0000000000017100                _dl_print_diagnostics
+                0x0000000000017540                _dl_diagnostics_cpu
+                0x0000000000017c80                _dl_diagnostics_kernel
+                0x0000000000017d40                _dl_next_ld_env_entry
+                0x0000000000017d90                unsetenv
+                0x0000000000017ec0                _dl_important_hwcaps
+                0x0000000000018250                _dl_hwcaps_subdirs_active
+                0x0000000000018310                _dl_hwcaps_split
+                0x00000000000183b0                _dl_hwcaps_contains
+                0x0000000000018470                _dl_hwcaps_split_masked
+                0x00000000000184b0                __rtld_libc_freeres
+                0x00000000000184c0                __rtld_malloc_init_stubs
+                0x0000000000018500                __sigjmp_save
+                0x0000000000018510                __strerror_r
+                0x0000000000018600                __GI___libc_fatal
+                0x0000000000018600                __libc_fatal
+                0x0000000000018620                __GI___chk_fail
+                0x0000000000018620                __chk_fail
+                0x0000000000018640                __GI___assert_fail
+                0x0000000000018640                __assert_fail
+                0x0000000000018680                __rtld_malloc_is_complete
+                0x0000000000018790                __rtld_malloc_init_real
+                0x0000000000018880                __GI___assert_perror_fail
+                0x0000000000018880                __assert_perror_fail
+                0x00000000000188e0                _itoa
+                0x0000000000018940                __strsep
+                0x0000000000018940                strsep
+                0x0000000000018940                __strsep_g
+                0x00000000000189c0                __rtld_mutex_init
+                0x0000000000018ac0                _dl_start_profile
+                0x0000000000019220                __GI__dl_mcount
+                0x0000000000019220                _dl_mcount
+                0x00000000000195b0                _dl_tunable_set_hwcaps
+                0x0000000000019fb0                _dl_tunable_set_x86_ibt
+                0x000000000001a040                _dl_tunable_set_x86_shstk
+                0x000000000001a0d0                _dl_sysdep_start
+                0x000000000001a190                _dl_sysdep_start_cleanup
+                0x000000000001a1a0                _dl_show_auxv
+                0x000000000001a3f0                _dl_usage
+                0x000000000001a440                _dl_version
+                0x000000000001a460                _dl_help
+                0x000000000001a730                _start
+                0x000000000001a738                _dl_start_user
+                0x000000000001bab0                handle_preload_list
+                0x000000000001f780                __brk
+                0x000000000001f780                brk
+                0x000000000001f7b0                __getcwd
+                0x000000000001f7b0                getcwd
+                0x000000000001fdb0                openat64
+                0x000000000001fe10                __alloc_dir
+                0x000000000001fee0                __opendir
+                0x000000000001fee0                opendir
+                0x000000000001ff70                sbrk
+                0x000000000001ff70                __sbrk
+ *fill*         0x000000000001fff4        0xc 
+ .text          0x0000000000020000       0xd6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+                0x00000000000200a0                __libc_check_standard_fds
+ .text          0x00000000000200d6        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ *fill*         0x00000000000200d6        0xa 
+ .text          0x00000000000200e0       0x2a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+                0x00000000000200e0                __closedir
+                0x00000000000200e0                closedir
+ *fill*         0x000000000002010a        0x6 
+ .text          0x0000000000020110       0x2c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+                0x0000000000020110                rewinddir
+                0x0000000000020110                __rewinddir
+ *fill*         0x000000000002013c        0x4 
+ .text          0x0000000000020140       0x7b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+                0x0000000000020140                readdir
+                0x0000000000020140                __readdir64
+                0x0000000000020140                __readdir
+                0x0000000000020140                readdir64
+ *fill*         0x00000000000201bb        0x5 
+ .text          0x00000000000201c0       0x9e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+                0x00000000000201c0                fdopendir
+                0x00000000000201c0                __fdopendir
+ *fill*         0x000000000002025e        0x2 
+ .text          0x0000000000020260       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+                0x0000000000020260                __getdents
+                0x0000000000020260                getdents64
+                0x0000000000020260                __getdents64
+ .text          0x0000000000020290       0x7b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+                0x0000000000020290                _dl_addr_inside_object
+ *fill*         0x000000000002030b        0x5 
+ .text          0x0000000000020310       0xf7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+                0x0000000000020360                __profil
+                0x0000000000020360                profil
+ *fill*         0x0000000000020407        0x9 
+ .text          0x0000000000020410        0xb /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+                0x0000000000020410                __profile_frequency
+ *fill*         0x000000000002041b        0x5 
+ .text          0x0000000000020420       0x26 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+                0x0000000000020420                access
+                0x0000000000020420                __access
+ *fill*         0x0000000000020446        0xa 
+ .text          0x0000000000020450       0x26 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+                0x0000000000020450                __GI___fstat64
+                0x0000000000020450                fstat64
+                0x0000000000020450                fstat
+                0x0000000000020450                __fstat64
+                0x0000000000020450                __fstat
+ *fill*         0x0000000000020476        0xa 
+ .text          0x0000000000020480       0x2e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+                0x0000000000020480                fstatat
+                0x0000000000020480                __fstatat
+                0x0000000000020480                fstatat64
+                0x0000000000020480                __fstatat64
+                0x0000000000020480                __GI___fstatat
+                0x0000000000020480                __GI___fstatat64
+ *fill*         0x00000000000204ae        0x2 
+ .text          0x00000000000204b0       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+                0x00000000000204b0                __lseek64
+                0x00000000000204b0                lseek
+                0x00000000000204b0                __libc_lseek64
+                0x00000000000204b0                __lseek
+                0x00000000000204b0                __libc_lseek
+                0x00000000000204b0                lseek64
+ *fill*         0x00000000000204d8        0x8 
+ .text          0x00000000000204e0       0x19 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+                0x00000000000204e0                __lstat64
+                0x00000000000204e0                lstat
+                0x00000000000204e0                lstat64
+                0x00000000000204e0                __GI___lstat64
+                0x00000000000204e0                __lstat
+ *fill*         0x00000000000204f9        0x7 
+ .text          0x0000000000020500       0x66 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+                0x0000000000020500                __openat64
+                0x0000000000020500                __libc_openat64
+                0x0000000000020500                __openat
+                0x0000000000020500                openat
+ *fill*         0x0000000000020566        0xa 
+ .text          0x0000000000020570       0x16 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+                0x0000000000020570                stat64
+                0x0000000000020570                __stat
+                0x0000000000020570                __stat64
+                0x0000000000020570                stat
+                0x0000000000020570                __GI___stat64
+ *fill*         0x0000000000020586        0xa 
+ .text          0x0000000000020590       0x26 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+                0x0000000000020590                __GI___close_nocancel
+ *fill*         0x00000000000205b6        0xa 
+ .text          0x00000000000205c0       0xde /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+                0x00000000000205c0                __fcntl64_nocancel
+                0x00000000000205c0                __GI___fcntl64_nocancel
+                0x0000000000020640                __fcntl64_nocancel_adjusted
+ *fill*         0x000000000002069e        0x2 
+ .text          0x00000000000206a0       0x76 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+                0x00000000000206a0                __GI___open_nocancel
+                0x00000000000206a0                __open_nocancel
+                0x00000000000206a0                __GI___open64_nocancel
+                0x00000000000206a0                __open64_nocancel
+ *fill*         0x0000000000020716        0xa 
+ .text          0x0000000000020720       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+                0x0000000000020720                __GI___pread64_nocancel
+                0x0000000000020720                __pread64_nocancel
+ .text          0x0000000000020750       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+                0x0000000000020750                __read_nocancel
+                0x0000000000020750                __GI___read_nocancel
+ *fill*         0x0000000000020778        0x8 
+ .text          0x0000000000020780       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+                0x0000000000020780                __GI___write_nocancel
+                0x0000000000020780                __write_nocancel
+ *fill*         0x00000000000207a8        0x8 
+ .text          0x00000000000207b0       0xaf /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+                0x00000000000207b0                __libc_scratch_buffer_set_array_size
+ *fill*         0x000000000002085f        0x1 
+ .text          0x0000000000020860       0xa1 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+                0x0000000000020860                __mmap
+                0x0000000000020860                mmap
+                0x0000000000020860                __mmap64
+                0x0000000000020860                mmap64
+ *fill*         0x0000000000020901        0xf 
+ .text          0x0000000000020910       0x24 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+                0x0000000000020910                __mprotect
+                0x0000000000020910                __GI___mprotect
+                0x0000000000020910                __GI_mprotect
+                0x0000000000020910                mprotect
+ *fill*         0x0000000000020934        0xc 
+ .text          0x0000000000020940       0x24 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+                0x0000000000020940                munmap
+                0x0000000000020940                __GI___munmap
+                0x0000000000020940                __GI_munmap
+                0x0000000000020940                __munmap
+ *fill*         0x0000000000020964        0xc 
+ .text          0x0000000000020970       0x73 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+                0x0000000000020970                __set_vma_name
+ *fill*         0x00000000000209e3        0xd 
+ .text          0x00000000000209f0       0xf8 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+                0x00000000000209f0                __lll_lock_wait_private
+                0x0000000000020a50                __lll_lock_wait
+                0x0000000000020ab0                __lll_lock_wake_private
+                0x0000000000020ad0                __lll_lock_wake
+ *fill*         0x0000000000020ae8        0x8 
+ .text          0x0000000000020af0       0x27 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+                0x0000000000020af0                _Exit
+                0x0000000000020af0                __GI__exit
+                0x0000000000020af0                _exit
+ *fill*         0x0000000000020b17        0x9 
+ .text          0x0000000000020b20        0xc /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+                0x0000000000020b20                __getpid
+                0x0000000000020b20                getpid
+                0x0000000000020b20                __GI_getpid
+                0x0000000000020b20                __GI___getpid
+ *fill*         0x0000000000020b2c        0x4 
+ .text          0x0000000000020b30       0x24 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+                0x0000000000020b30                uname
+                0x0000000000020b30                __GI_uname
+                0x0000000000020b30                __uname
+                0x0000000000020b30                __GI___uname
+ .text          0x0000000000020b54        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ *fill*         0x0000000000020b54        0xc 
+ .text          0x0000000000020b60       0x5e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+                0x0000000000020b60                __sigsetjmp
+                0x0000000000020b60                __GI___sigsetjmp
+ *fill*         0x0000000000020bbe        0x2 
+ .text          0x0000000000020bc0       0xae /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+                0x0000000000020bc0                __longjmp
+ *fill*         0x0000000000020c6e        0x2 
+ .text          0x0000000000020c70       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+                0x0000000000020c70                sigaction
+                0x0000000000020c70                __sigaction
+ .text          0x0000000000020ca0      0x1b7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+                0x0000000000020cc0                __libc_sigaction
+ *fill*         0x0000000000020e57        0x9 
+ .text          0x0000000000020e60      0x323 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+                0x0000000000020e60                memchr
+                0x0000000000020e60                __memchr
+ *fill*         0x0000000000021183       0x1d 
+ .text          0x00000000000211a0      0x2d0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+                0x00000000000211a0                bcmp
+                0x00000000000211a0                memcmp
+ .text          0x0000000000021470      0x1f1 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+                0x0000000000021470                mempcpy
+                0x0000000000021470                __mempcpy
+                0x0000000000021480                memmove
+                0x0000000000021480                memcpy
+ *fill*         0x0000000000021661        0xf 
+ .text          0x0000000000021670       0xd9 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+                0x0000000000021670                memset
+ *fill*         0x0000000000021749        0x7 
+ .text          0x0000000000021750      0x6c0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+                0x0000000000021750                stpcpy
+                0x0000000000021750                __stpcpy
+ .text          0x0000000000021e10      0x22a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+                0x0000000000021e10                index
+                0x0000000000021e10                strchr
+ *fill*         0x000000000002203a        0x6 
+ .text          0x0000000000022040     0x1449 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+                0x0000000000022040                strcmp
+ *fill*         0x0000000000023489        0x7 
+ .text          0x0000000000023490      0x167 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+                0x0000000000023490                strcspn
+ *fill*         0x00000000000235f7        0x9 
+ .text          0x0000000000023600       0x49 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+                0x0000000000023600                __strdup
+                0x0000000000023600                strdup
+ *fill*         0x0000000000023649        0x7 
+ .text          0x0000000000023650        0x9 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+                0x0000000000023650                strerrorname_np
+ *fill*         0x0000000000023659        0x7 
+ .text          0x0000000000023660      0x19c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+                0x0000000000023660                strlen
+ *fill*         0x00000000000237fc        0x4 
+ .text          0x0000000000023800     0x1859 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+                0x0000000000023800                strncmp
+ *fill*         0x0000000000025059        0x7 
+ .text          0x0000000000025060      0x218 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+                0x0000000000025060                __strnlen
+                0x0000000000025060                strnlen
+ *fill*         0x0000000000025278        0x8 
+ .text          0x0000000000025280      0x20a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+                0x0000000000025280                __strchrnul
+                0x0000000000025280                strchrnul
+ *fill*         0x000000000002548a        0x6 
+ .text          0x0000000000025490       0x26 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+                0x0000000000025490                setitimer
+                0x0000000000025490                __setitimer
+ *fill*         0x00000000000254b6        0xa 
+ .text          0x00000000000254c0       0x33 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+                0x00000000000254c0                __get_errname
+ *(.gnu.warning)
+
+.text.evex512   0x0000000000000000      0x3fd
+ .text.evex512  0x0000000000000000      0x3fd /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000000                _dl_runtime_profile_avx512
+
+.text.avx       0x0000000000000000      0x3ef
+ .text.avx      0x0000000000000000      0x3ef /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000000                _dl_runtime_profile_avx
+
+.text.compat    0x0000000000000000        0x5
+ .text.compat   0x0000000000000000        0x5 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000000                __rtld_version_placeholder_1
+                0x0000000000000000                __rtld_version_placeholder@GLIBC_2.34
+
+.fini
+ *(SORT_NONE(.fini))
+
+.rodata         0x0000000000000000     0x19b5
+ *(.rodata)
+ .rodata        0x0000000000000000     0x1332 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .rodata        0x0000000000001332       0x80 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ *fill*         0x00000000000013b2        0x6 
+ .rodata        0x00000000000013b8       0x40 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .rodata        0x00000000000013f8       0x40 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ *fill*         0x0000000000001438        0x8 
+ .rodata        0x0000000000001440      0x575 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.rodata.str1.1  0x0000000000000000     0x1865
+ .rodata.str1.1
+                0x0000000000000000     0x1851 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .rodata.str1.1
+                0x0000000000001851       0x14 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+
+.rodata.str1.16
+                0x0000000000000000      0x545
+ .rodata.str1.16
+                0x0000000000000000      0x545 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000390                _dl_hwcaps_subdirs
+                0x00000000000003f0                __GI__itoa_lower_digits
+                0x00000000000003f0                _itoa_lower_digits
+
+.rodata.str1.8  0x0000000000000000     0x2fb7
+ .rodata.str1.8
+                0x0000000000000000     0x2f79 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ *fill*         0x0000000000002f79        0x7 
+ .rodata.str1.8
+                0x0000000000002f80       0x37 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+
+.rodata.str1.32
+                0x0000000000000000       0x5b
+ .rodata.str1.32
+                0x0000000000000000       0x5b /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+
+.rodata.cst4    0x0000000000000000        0x8
+ .rodata.cst4   0x0000000000000000        0x8 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000004                __rseq_flags
+
+.rodata.cst2    0x0000000000000000        0x4
+ .rodata.cst2   0x0000000000000000        0x4 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+
+.rodata.cst16   0x0000000000000000       0x30
+ .rodata.cst16  0x0000000000000000       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+
+.rodata.cst8    0x0000000000000000        0x8
+ .rodata.cst8   0x0000000000000000        0x8 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+
+.rodata1
+ *(.rodata1)
+
+.eh_frame_hdr
+ *(.eh_frame_hdr)
+
+.eh_frame       0x0000000000000000     0x408c
+ *(.eh_frame)
+ .eh_frame      0x0000000000000000     0x34b8 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                                       0x3538 (size before relaxing)
+ .eh_frame      0x00000000000034b8       0x68 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .eh_frame      0x0000000000003520       0x38 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .eh_frame      0x0000000000003558       0x38 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .eh_frame      0x0000000000003590       0x48 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .eh_frame      0x00000000000035d8       0x48 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .eh_frame      0x0000000000003620       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .eh_frame      0x0000000000003650       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .eh_frame      0x0000000000003680       0x48 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .eh_frame      0x00000000000036c8       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .eh_frame      0x00000000000036f8       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .eh_frame      0x0000000000003728       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .eh_frame      0x0000000000003758       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .eh_frame      0x0000000000003788       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .eh_frame      0x00000000000037b8       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .eh_frame      0x00000000000037e8       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .eh_frame      0x0000000000003818       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .eh_frame      0x0000000000003848       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .eh_frame      0x0000000000003878       0x40 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .eh_frame      0x00000000000038b8       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .eh_frame      0x00000000000038e8       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .eh_frame      0x0000000000003918       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .eh_frame      0x0000000000003948       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .eh_frame      0x0000000000003978       0x58 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .eh_frame      0x00000000000039d0       0x48 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .eh_frame      0x0000000000003a18       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .eh_frame      0x0000000000003a48       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .eh_frame      0x0000000000003a78       0x58 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .eh_frame      0x0000000000003ad0       0x70 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .eh_frame      0x0000000000003b40       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .eh_frame      0x0000000000003b70       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .eh_frame      0x0000000000003ba0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .eh_frame      0x0000000000003bd0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .eh_frame      0x0000000000003c00       0x48 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .eh_frame      0x0000000000003c48       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .eh_frame      0x0000000000003c78       0xc8 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+                                         0xd0 (size before relaxing)
+ .eh_frame      0x0000000000003d40       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .eh_frame      0x0000000000003d70       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .eh_frame      0x0000000000003da0       0x40 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .eh_frame      0x0000000000003de0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .eh_frame      0x0000000000003e10       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .eh_frame      0x0000000000003e40       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .eh_frame      0x0000000000003e70       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .eh_frame      0x0000000000003ea0       0x50 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .eh_frame      0x0000000000003ef0       0x50 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .eh_frame      0x0000000000003f40       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .eh_frame      0x0000000000003f70       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .eh_frame      0x0000000000003fa0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .eh_frame      0x0000000000003fd0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .eh_frame      0x0000000000004000       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .eh_frame      0x0000000000004030       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .eh_frame      0x0000000000004060       0x2c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+                                         0x30 (size before relaxing)
+
+.sframe
+ *(.sframe)
+
+.gcc_except_table
+ *(.gcc_except_table)
+
+.gnu_extab
+ *(.gnu_extab*)
+
+.exception_ranges
+ *(.exception_ranges)
+
+.eh_frame
+ *(.eh_frame)
+
+.sframe
+ *(.sframe)
+
+.gnu_extab
+ *(.gnu_extab)
+
+.gcc_except_table
+ *(.gcc_except_table)
+
+.exception_ranges
+ *(.exception_ranges)
+
+.tdata
+ *(.tdata)
+
+.tbss
+ *(.tbss)
+
+.jcr
+ *(.jcr)
+
+.dynamic
+ *(.dynamic)
+
+.got
+ *(.got)
+
+.got.plt
+ *(.got.plt)
+
+.data           0x0000000000000000     0x1104
+ *(.data)
+ .data          0x0000000000000000     0x1100 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000000                _rtld_global
+                0x0000000000000000                _rtld_local
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .data          0x0000000000001100        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .data          0x0000000000001100        0x4 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .data          0x0000000000001104        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.data.rel.ro    0x0000000000000000     0x1aa8
+ .data.rel.ro   0x0000000000000000     0x1aa8 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000040                __rtld_search_dirs
+                0x0000000000000070                __rtld_env_path_list
+                0x0000000000000080                __stack_prot
+                0x0000000000000088                __rseq_offset
+                0x0000000000000090                __rseq_size
+                0x0000000000001668                __rtld_realloc
+                0x0000000000001670                __rtld_malloc
+                0x0000000000001678                __rtld_free
+                0x0000000000001680                __rtld_calloc
+                0x0000000000001688                ___rtld_mutex_unlock
+                0x0000000000001690                ___rtld_mutex_lock
+                0x0000000000001698                _dl_random
+                0x00000000000016a0                __libc_stack_end
+                0x00000000000016a0                __GI___libc_stack_end
+                0x00000000000016a8                __GI___libc_enable_secure
+                0x00000000000016a8                __libc_enable_secure
+                0x00000000000016d0                __pointer_chk_guard_local
+                0x00000000000016d8                __GI__dl_argv
+                0x00000000000016d8                _dl_argv
+                0x00000000000016e0                _dl_argc
+                0x0000000000001700                _rtld_global_ro
+                0x0000000000001700                _rtld_local_ro
+
+.data.rel.ro.local
+                0x0000000000000000       0x28
+ .data.rel.ro.local
+                0x0000000000000000       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000000                __x86_cpu_features_p
+
+.data1
+ *(.data1)
+
+.bss            0x0000000000000000      0x1c8
+ *(.bss)
+ .bss           0x0000000000000000      0x190 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+                0x0000000000000018                _r_debug_extended
+                0x0000000000000018                _r_debug
+                0x0000000000000090                __nptl_initial_report_events
+                0x0000000000000090                __GI___nptl_initial_report_events
+                0x00000000000000c8                _dl_hwcaps_priorities_length
+                0x00000000000000d0                _dl_hwcaps_priorities
+                0x0000000000000120                __rtld_tls_init_tp_called
+                0x0000000000000188                __curbrk
+ .bss           0x0000000000000190        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .bss           0x0000000000000190        0x4 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+                0x0000000000000190                rtld_errno
+ .bss           0x0000000000000194        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .bss           0x0000000000000194        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .bss           0x0000000000000194        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .bss           0x0000000000000194        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .bss           0x0000000000000194        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .bss           0x0000000000000194        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ *fill*         0x0000000000000194        0x4 
+ .bss           0x0000000000000198       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .bss           0x00000000000001b8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .bss           0x00000000000001b8        0x4 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+                0x00000000000001b8                __pthread_force_elision
+ .bss           0x00000000000001bc        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .bss           0x00000000000001bc        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .bss           0x00000000000001bc        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ *fill*         0x00000000000001bc        0x4 
+ .bss           0x00000000000001c0        0x8 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+                0x00000000000001c0                _environ
+                0x00000000000001c0                __environ
+                0x00000000000001c0                environ
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .bss           0x00000000000001c8        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.lbss
+ *(.lbss)
+
+.lrodata
+ *(.lrodata)
+
+.ldata
+ *(.ldata)
+
+.stab
+ *(.stab)
+
+.stabstr
+ *(.stabstr)
+
+.stab.excl
+ *(.stab.excl)
+
+.stab.exclstr
+ *(.stab.exclstr)
+
+.stab.index
+ *(.stab.index)
+
+.stab.indexstr
+ *(.stab.indexstr)
+
+.comment        0x0000000000000000      0x6d4
+ *(.comment)
+ .comment       0x0000000000000000      0x428 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .comment       0x0000000000000428       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .comment       0x000000000000043b       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .comment       0x000000000000044e       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .comment       0x0000000000000461       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .comment       0x0000000000000474       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .comment       0x0000000000000487       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .comment       0x000000000000049a       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .comment       0x00000000000004ad       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .comment       0x00000000000004c0       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .comment       0x00000000000004d3       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .comment       0x00000000000004e6       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .comment       0x00000000000004f9       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .comment       0x000000000000050c       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .comment       0x000000000000051f       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .comment       0x0000000000000532       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .comment       0x0000000000000545       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .comment       0x0000000000000558       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .comment       0x000000000000056b       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .comment       0x000000000000057e       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .comment       0x0000000000000591       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .comment       0x00000000000005a4       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .comment       0x00000000000005b7       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .comment       0x00000000000005ca       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .comment       0x00000000000005dd       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .comment       0x00000000000005f0       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .comment       0x0000000000000603       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .comment       0x0000000000000616       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .comment       0x0000000000000629       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .comment       0x000000000000063c       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .comment       0x000000000000064f       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .comment       0x0000000000000662       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .comment       0x0000000000000675       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .comment       0x0000000000000688       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .comment       0x000000000000069b       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .comment       0x00000000000006ae       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .comment       0x00000000000006c1       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.note.GNU-stack
+                0x0000000000000000        0x0
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.gnu.build.attributes
+ *(.gnu.build.attributes)
+
+.debug
+ *(.debug)
+
+.line
+ *(.line)
+
+.debug_srcinfo
+ *(.debug_srcinfo)
+
+.debug_sfnames
+ *(.debug_sfnames)
+
+.debug_aranges  0x0000000000000000     0x1500
+ *(.debug_aranges)
+ .debug_aranges
+                0x0000000000000000      0xb30 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_aranges
+                0x0000000000000b30       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .debug_aranges
+                0x0000000000000b60       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .debug_aranges
+                0x0000000000000b80       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .debug_aranges
+                0x0000000000000bb0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .debug_aranges
+                0x0000000000000be0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .debug_aranges
+                0x0000000000000c10       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .debug_aranges
+                0x0000000000000c40       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_aranges
+                0x0000000000000c70       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .debug_aranges
+                0x0000000000000ca0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .debug_aranges
+                0x0000000000000cd0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .debug_aranges
+                0x0000000000000d00       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_aranges
+                0x0000000000000d30       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_aranges
+                0x0000000000000d60       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .debug_aranges
+                0x0000000000000d90       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_aranges
+                0x0000000000000dc0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .debug_aranges
+                0x0000000000000df0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_aranges
+                0x0000000000000e20       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .debug_aranges
+                0x0000000000000e50       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_aranges
+                0x0000000000000e80       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_aranges
+                0x0000000000000eb0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_aranges
+                0x0000000000000ee0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_aranges
+                0x0000000000000f10       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_aranges
+                0x0000000000000f40       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_aranges
+                0x0000000000000f70       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_aranges
+                0x0000000000000fa0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_aranges
+                0x0000000000000fd0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .debug_aranges
+                0x0000000000001000       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .debug_aranges
+                0x0000000000001030       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_aranges
+                0x0000000000001060       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_aranges
+                0x0000000000001090       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_aranges
+                0x00000000000010c0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .debug_aranges
+                0x00000000000010f0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .debug_aranges
+                0x0000000000001120       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .debug_aranges
+                0x0000000000001140       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .debug_aranges
+                0x0000000000001170       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .debug_aranges
+                0x00000000000011a0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .debug_aranges
+                0x00000000000011d0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_aranges
+                0x0000000000001200       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .debug_aranges
+                0x0000000000001230       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .debug_aranges
+                0x0000000000001260       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .debug_aranges
+                0x0000000000001290       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .debug_aranges
+                0x00000000000012c0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .debug_aranges
+                0x00000000000012f0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .debug_aranges
+                0x0000000000001320       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .debug_aranges
+                0x0000000000001350       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .debug_aranges
+                0x0000000000001380       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .debug_aranges
+                0x00000000000013b0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .debug_aranges
+                0x00000000000013e0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .debug_aranges
+                0x0000000000001410       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .debug_aranges
+                0x0000000000001440       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .debug_aranges
+                0x0000000000001470       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .debug_aranges
+                0x00000000000014a0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_aranges
+                0x00000000000014d0       0x30 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_pubnames
+ *(.debug_pubnames)
+
+.debug_info     0x0000000000000000    0x98d73
+ *(.debug_info)
+ .debug_info    0x0000000000000000    0x8d4bd /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_info    0x000000000008d4bd      0x4c7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .debug_info    0x000000000008d984       0x98 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .debug_info    0x000000000008da1c      0x242 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .debug_info    0x000000000008dc5e      0x1b5 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .debug_info    0x000000000008de13      0x2bf /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .debug_info    0x000000000008e0d2      0x3ff /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .debug_info    0x000000000008e4d1      0x188 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_info    0x000000000008e659      0xaf2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .debug_info    0x000000000008f14b      0xb68 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .debug_info    0x000000000008fcb3     0x1dfe /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .debug_info    0x0000000000091ab1      0x14a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_info    0x0000000000091bfb      0x2cc /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_info    0x0000000000091ec7      0x407 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .debug_info    0x00000000000922ce      0x180 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_info    0x000000000009244e      0x29a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .debug_info    0x00000000000926e8      0x2d1 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_info    0x00000000000929b9      0x298 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .debug_info    0x0000000000092c51      0x11f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_info    0x0000000000092d70      0x589 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_info    0x00000000000932f9      0x245 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_info    0x000000000009353e      0x1ce /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_info    0x000000000009370c      0x192 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_info    0x000000000009389e      0x197 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_info    0x0000000000093a35      0x3ba /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_info    0x0000000000093def     0x22be /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_info    0x00000000000960ad       0x6a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .debug_info    0x0000000000096117       0x6a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .debug_info    0x0000000000096181      0x426 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_info    0x00000000000965a7      0x5f7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_info    0x0000000000096b9e      0x110 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_info    0x0000000000096cae       0x6a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .debug_info    0x0000000000096d18       0x6a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .debug_info    0x0000000000096d82       0xb2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .debug_info    0x0000000000096e34       0x48 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .debug_info    0x0000000000096e7c       0x3b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .debug_info    0x0000000000096eb7      0x623 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .debug_info    0x00000000000974da      0x604 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_info    0x0000000000097ade       0x4d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .debug_info    0x0000000000097b2b       0x4d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .debug_info    0x0000000000097b78       0x6d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .debug_info    0x0000000000097be5       0x3b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .debug_info    0x0000000000097c20       0x4d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .debug_info    0x0000000000097c6d       0x4d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .debug_info    0x0000000000097cba       0x3b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .debug_info    0x0000000000097cf5      0x1f3 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .debug_info    0x0000000000097ee8      0x1ec /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .debug_info    0x00000000000980d4       0xd7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .debug_info    0x00000000000981ab       0x3b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .debug_info    0x00000000000981e6       0x3b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .debug_info    0x0000000000098221       0x4d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .debug_info    0x000000000009826e       0x4d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .debug_info    0x00000000000982bb      0x21e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_info    0x00000000000984d9      0x89a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_abbrev   0x0000000000000000    0x14404
+ *(.debug_abbrev)
+ .debug_abbrev  0x0000000000000000    0x10f98 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_abbrev  0x0000000000010f98      0x1bb /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .debug_abbrev  0x0000000000011153       0x48 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .debug_abbrev  0x000000000001119b      0x19c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .debug_abbrev  0x0000000000011337      0x10e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .debug_abbrev  0x0000000000011445      0x178 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .debug_abbrev  0x00000000000115bd      0x194 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .debug_abbrev  0x0000000000011751       0xc7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_abbrev  0x0000000000011818      0x215 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .debug_abbrev  0x0000000000011a2d      0x2df /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .debug_abbrev  0x0000000000011d0c      0x312 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .debug_abbrev  0x000000000001201e       0xb6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_abbrev  0x00000000000120d4       0xf8 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_abbrev  0x00000000000121cc      0x19b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .debug_abbrev  0x0000000000012367       0xc6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_abbrev  0x000000000001242d       0xfa /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .debug_abbrev  0x0000000000012527      0x157 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_abbrev  0x000000000001267e       0xfa /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .debug_abbrev  0x0000000000012778       0xa3 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_abbrev  0x000000000001281b      0x202 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_abbrev  0x0000000000012a1d      0x119 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_abbrev  0x0000000000012b36       0xda /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_abbrev  0x0000000000012c10       0xcf /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_abbrev  0x0000000000012cdf       0xd6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_abbrev  0x0000000000012db5      0x24c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_abbrev  0x0000000000013001      0x3fe /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_abbrev  0x00000000000133ff       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .debug_abbrev  0x0000000000013427       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .debug_abbrev  0x000000000001344f      0x19c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_abbrev  0x00000000000135eb      0x1e0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_abbrev  0x00000000000137cb       0x9b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_abbrev  0x0000000000013866       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .debug_abbrev  0x000000000001388e       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .debug_abbrev  0x00000000000138b6       0x72 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .debug_abbrev  0x0000000000013928       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .debug_abbrev  0x0000000000013950       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .debug_abbrev  0x0000000000013978      0x1c7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .debug_abbrev  0x0000000000013b3f      0x1d6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_abbrev  0x0000000000013d15       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .debug_abbrev  0x0000000000013d3d       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .debug_abbrev  0x0000000000013d65       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .debug_abbrev  0x0000000000013d8d       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .debug_abbrev  0x0000000000013db5       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .debug_abbrev  0x0000000000013ddd       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .debug_abbrev  0x0000000000013e05       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .debug_abbrev  0x0000000000013e2d      0x113 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .debug_abbrev  0x0000000000013f40      0x15c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .debug_abbrev  0x000000000001409c       0x9c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .debug_abbrev  0x0000000000014138       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .debug_abbrev  0x0000000000014160       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .debug_abbrev  0x0000000000014188       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .debug_abbrev  0x00000000000141b0       0x28 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .debug_abbrev  0x00000000000141d8      0x10f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_abbrev  0x00000000000142e7      0x11d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_line     0x0000000000000000    0x242fd
+ *(.debug_line)
+ .debug_line    0x0000000000000000    0x20d06 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_line    0x0000000000020d06      0x130 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .debug_line    0x0000000000020e36       0x3f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .debug_line    0x0000000000020e75       0xdb /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .debug_line    0x0000000000020f50       0xb9 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .debug_line    0x0000000000021009      0x126 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .debug_line    0x000000000002112f      0x134 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .debug_line    0x0000000000021263       0xb2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_line    0x0000000000021315       0xfe /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .debug_line    0x0000000000021413      0x222 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .debug_line    0x0000000000021635      0x114 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .debug_line    0x0000000000021749       0x8d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_line    0x00000000000217d6       0xb0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_line    0x0000000000021886       0xc5 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .debug_line    0x000000000002194b       0xa3 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_line    0x00000000000219ee       0x81 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .debug_line    0x0000000000021a6f      0x120 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_line    0x0000000000021b8f       0x81 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .debug_line    0x0000000000021c10       0x8b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_line    0x0000000000021c9b      0x182 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_line    0x0000000000021e1d       0xcd /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_line    0x0000000000021eea       0xb3 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_line    0x0000000000021f9d       0xaa /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_line    0x0000000000022047       0xaa /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_line    0x00000000000220f1      0x18c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_line    0x000000000002227d      0x23c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_line    0x00000000000224b9       0x51 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .debug_line    0x000000000002250a       0x51 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .debug_line    0x000000000002255b      0x109 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_line    0x0000000000022664      0x1ba /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_line    0x000000000002281e       0x8b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_line    0x00000000000228a9       0x4f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .debug_line    0x00000000000228f8       0x51 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .debug_line    0x0000000000022949       0x3f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .debug_line    0x0000000000022988       0x62 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .debug_line    0x00000000000229ea       0x7c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .debug_line    0x0000000000022a66       0xd6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .debug_line    0x0000000000022b3c      0x1db /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_line    0x0000000000022d17      0x119 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .debug_line    0x0000000000022e30      0x139 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .debug_line    0x0000000000022f69       0xdc /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .debug_line    0x0000000000023045       0x97 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .debug_line    0x00000000000230dc      0x1c9 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .debug_line    0x00000000000232a5       0xd2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .debug_line    0x0000000000023377      0x491 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .debug_line    0x0000000000023808      0x191 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .debug_line    0x0000000000023999       0xb2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .debug_line    0x0000000000023a4b       0x5d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .debug_line    0x0000000000023aa8       0x98 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .debug_line    0x0000000000023b40      0x527 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .debug_line    0x0000000000024067       0x9c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .debug_line    0x0000000000024103       0xcc /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .debug_line    0x00000000000241cf       0xb0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_line    0x000000000002427f       0x7e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_frame
+ *(.debug_frame)
+
+.debug_str      0x0000000000000000    0x5bd6f
+ *(.debug_str)
+ .debug_str     0x0000000000000000    0x52522 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_str     0x0000000000052522      0x375 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .debug_str     0x0000000000052897      0x194 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .debug_str     0x0000000000052a2b      0x23c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .debug_str     0x0000000000052c67      0x202 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .debug_str     0x0000000000052e69      0x27e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .debug_str     0x00000000000530e7      0x368 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .debug_str     0x000000000005344f      0x1e7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_str     0x0000000000053636      0x8fb /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .debug_str     0x0000000000053f31      0x6c2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .debug_str     0x00000000000545f3     0x13f2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .debug_str     0x00000000000559e5      0x1c6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_str     0x0000000000055bab      0x2de /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_str     0x0000000000055e89      0x309 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .debug_str     0x0000000000056192      0x1e4 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_str     0x0000000000056376      0x29f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .debug_str     0x0000000000056615      0x26e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_str     0x0000000000056883      0x29d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .debug_str     0x0000000000056b20      0x1d3 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_str     0x0000000000056cf3      0x2c0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_str     0x0000000000056fb3      0x265 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_str     0x0000000000057218      0x224 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_str     0x000000000005743c      0x1ff /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_str     0x000000000005763b      0x201 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_str     0x000000000005783c      0x288 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_str     0x0000000000057ac4     0x17f1 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_str     0x00000000000592b5       0x9c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .debug_str     0x0000000000059351       0x94 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .debug_str     0x00000000000593e5      0x6d7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_str     0x0000000000059abc      0x27b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_str     0x0000000000059d37      0x1c4 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_str     0x0000000000059efb       0x95 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .debug_str     0x0000000000059f90       0x91 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .debug_str     0x000000000005a021      0x187 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .debug_str     0x000000000005a1a8       0x81 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .debug_str     0x000000000005a229       0x71 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .debug_str     0x000000000005a29a      0x3cd /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .debug_str     0x000000000005a667      0x407 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_str     0x000000000005aa6e       0x90 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .debug_str     0x000000000005aafe       0x8c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .debug_str     0x000000000005ab8a       0xa3 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .debug_str     0x000000000005ac2d       0x95 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .debug_str     0x000000000005acc2       0x9a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .debug_str     0x000000000005ad5c       0x8d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .debug_str     0x000000000005ade9       0x87 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .debug_str     0x000000000005ae70      0x1b6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .debug_str     0x000000000005b026      0x1cc /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .debug_str     0x000000000005b1f2      0x177 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .debug_str     0x000000000005b369       0x87 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .debug_str     0x000000000005b3f0       0x88 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .debug_str     0x000000000005b478       0x92 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .debug_str     0x000000000005b50a       0x96 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .debug_str     0x000000000005b5a0      0x274 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_str     0x000000000005b814      0x55b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_loc
+ *(.debug_loc)
+
+.debug_macinfo
+ *(.debug_macinfo)
+
+.debug_weaknames
+ *(.debug_weaknames)
+
+.debug_funcnames
+ *(.debug_funcnames)
+
+.debug_typenames
+ *(.debug_typenames)
+
+.debug_varnames
+ *(.debug_varnames)
+
+.debug_pubtypes
+ *(.debug_pubtypes)
+
+.debug_ranges
+ *(.debug_ranges)
+
+.debug_addr
+ *(.debug_addr)
+
+.debug_line_str
+                0x0000000000000000     0xfd98
+ *(.debug_line_str)
+ .debug_line_str
+                0x0000000000000000     0xc036 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_line_str
+                0x000000000000c036      0x173 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .debug_line_str
+                0x000000000000c1a9       0x9f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errno.os)
+ .debug_line_str
+                0x000000000000c248      0x1c6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .debug_line_str
+                0x000000000000c40e      0x1ba /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .debug_line_str
+                0x000000000000c5c8      0x1e0 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .debug_line_str
+                0x000000000000c7a8      0x231 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .debug_line_str
+                0x000000000000c9d9      0x175 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_line_str
+                0x000000000000cb4e      0x205 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .debug_line_str
+                0x000000000000cd53      0x31a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .debug_line_str
+                0x000000000000d06d      0x315 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-prof-freq.os)
+ .debug_line_str
+                0x000000000000d382       0xd6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_line_str
+                0x000000000000d458      0x146 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_line_str
+                0x000000000000d59e      0x14c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .debug_line_str
+                0x000000000000d6ea      0x101 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_line_str
+                0x000000000000d7eb      0x149 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .debug_line_str
+                0x000000000000d934      0x16b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_line_str
+                0x000000000000da9f      0x146 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .debug_line_str
+                0x000000000000dbe5       0xee /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_line_str
+                0x000000000000dcd3      0x19d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_line_str
+                0x000000000000de70      0x15c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_line_str
+                0x000000000000dfcc      0x17c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_line_str
+                0x000000000000e148      0x173 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_line_str
+                0x000000000000e2bb      0x176 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_line_str
+                0x000000000000e431      0x16c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_line_str
+                0x000000000000e59d      0x326 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_line_str
+                0x000000000000e8c3       0x5e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mprotect.os)
+ .debug_line_str
+                0x000000000000e921       0x5e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-munmap.os)
+ .debug_line_str
+                0x000000000000e97f      0x1c6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_line_str
+                0x000000000000eb45       0xe6 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_line_str
+                0x000000000000ec2b       0xd9 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_line_str
+                0x000000000000ed04       0x5f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getpid.os)
+ .debug_line_str
+                0x000000000000ed63       0x5f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-uname.os)
+ .debug_line_str
+                0x000000000000edc2       0xa8 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-environ.os)
+ .debug_line_str
+                0x000000000000ee6a       0x58 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setjmp.os)
+ .debug_line_str
+                0x000000000000eec2       0x5b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-__longjmp.os)
+ .debug_line_str
+                0x000000000000ef1d      0x1bb /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .debug_line_str
+                0x000000000000f0d8      0x26d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_line_str
+                0x000000000000f345       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memchr.os)
+ .debug_line_str
+                0x000000000000f3b9       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memcmp.os)
+ .debug_line_str
+                0x000000000000f42d       0x76 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memmove.os)
+ .debug_line_str
+                0x000000000000f4a3       0x82 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-memset.os)
+ .debug_line_str
+                0x000000000000f525       0x7e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stpcpy.os)
+ .debug_line_str
+                0x000000000000f5a3       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchr.os)
+ .debug_line_str
+                0x000000000000f617       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcmp.os)
+ .debug_line_str
+                0x000000000000f68b      0x16b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .debug_line_str
+                0x000000000000f7f6      0x122 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .debug_line_str
+                0x000000000000f918       0xc3 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .debug_line_str
+                0x000000000000f9db       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strlen.os)
+ .debug_line_str
+                0x000000000000fa4f       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strncmp.os)
+ .debug_line_str
+                0x000000000000fac3       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strnlen.os)
+ .debug_line_str
+                0x000000000000fb37       0x74 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strchrnul.os)
+ .debug_line_str
+                0x000000000000fbab      0x130 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_line_str
+                0x000000000000fcdb       0xbd /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_loclists
+                0x0000000000000000    0x22a1f
+ *(.debug_loclists)
+ .debug_loclists
+                0x0000000000000000    0x21644 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_loclists
+                0x0000000000021644       0xa2 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-check_fds.os)
+ .debug_loclists
+                0x00000000000216e6       0x46 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-closedir.os)
+ .debug_loclists
+                0x000000000002172c       0x25 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-rewinddir.os)
+ .debug_loclists
+                0x0000000000021751       0x6b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-readdir64.os)
+ .debug_loclists
+                0x00000000000217bc       0x4d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fdopendir.os)
+ .debug_loclists
+                0x0000000000021809       0xeb /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_loclists
+                0x00000000000218f4      0x16b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-dl-addr-obj.os)
+ .debug_loclists
+                0x0000000000021a5f      0x110 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-profil.os)
+ .debug_loclists
+                0x0000000000021b6f       0x2c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_loclists
+                0x0000000000021b9b       0x2c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_loclists
+                0x0000000000021bc7       0x92 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstatat64.os)
+ .debug_loclists
+                0x0000000000021c59       0x34 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_loclists
+                0x0000000000021c8d       0x3e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lstat64.os)
+ .debug_loclists
+                0x0000000000021ccb       0x85 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_loclists
+                0x0000000000021d50       0x3e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-stat64.os)
+ .debug_loclists
+                0x0000000000021d8e       0x24 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_loclists
+                0x0000000000021db2      0x248 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_loclists
+                0x0000000000021ffa       0xd1 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_loclists
+                0x00000000000220cb       0x52 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_loclists
+                0x000000000002211d       0x34 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_loclists
+                0x0000000000022151       0x34 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_loclists
+                0x0000000000022185      0x115 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_loclists
+                0x000000000002229a      0x1a8 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_loclists
+                0x0000000000022442       0xd4 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_loclists
+                0x0000000000022516      0x18c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_loclists
+                0x00000000000226a2       0x2b /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_loclists
+                0x00000000000226cd       0x5f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-sigaction.os)
+ .debug_loclists
+                0x000000000002272c       0xd7 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_loclists
+                0x0000000000022803      0x14c /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strcspn.os)
+ .debug_loclists
+                0x000000000002294f       0x6a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strdup.os)
+ .debug_loclists
+                0x00000000000229b9       0x1e /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-strerrorname_np.os)
+ .debug_loclists
+                0x00000000000229d7       0x34 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_loclists
+                0x0000000000022a0b       0x14 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_macro
+ *(.debug_macro)
+
+.debug_names
+ *(.debug_names)
+
+.debug_rnglists
+                0x0000000000000000     0x4246
+ *(.debug_rnglists)
+ .debug_rnglists
+                0x0000000000000000     0x4030 /home/user/AuroraOS/build/aurora-glibc/build/elf/dl-allobjs.os
+ .debug_rnglists
+                0x0000000000004030       0x1d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-getdents64.os)
+ .debug_rnglists
+                0x000000000000404d       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-access.os)
+ .debug_rnglists
+                0x0000000000004060       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fstat64.os)
+ .debug_rnglists
+                0x0000000000004073       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lseek64.os)
+ .debug_rnglists
+                0x0000000000004086       0x1a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-openat64.os)
+ .debug_rnglists
+                0x00000000000040a0       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-close_nocancel.os)
+ .debug_rnglists
+                0x00000000000040b3       0x3a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-fcntl_nocancel.os)
+ .debug_rnglists
+                0x00000000000040ed       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-open64_nocancel.os)
+ .debug_rnglists
+                0x0000000000004100       0x1d /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-pread64_nocancel.os)
+ .debug_rnglists
+                0x000000000000411d       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-read_nocancel.os)
+ .debug_rnglists
+                0x0000000000004130       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-write_nocancel.os)
+ .debug_rnglists
+                0x0000000000004143       0x1f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-scratch_buffer_set_array_size.os)
+ .debug_rnglists
+                0x0000000000004162       0x20 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-mmap64.os)
+ .debug_rnglists
+                0x0000000000004182       0x16 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setvmaname.os)
+ .debug_rnglists
+                0x0000000000004198       0x2f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-lowlevellock.os)
+ .debug_rnglists
+                0x00000000000041c7       0x1a /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-_exit.os)
+ .debug_rnglists
+                0x00000000000041e1       0x3f /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-libc_sigaction.os)
+ .debug_rnglists
+                0x0000000000004220       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-setitimer.os)
+ .debug_rnglists
+                0x0000000000004233       0x13 /home/user/AuroraOS/build/aurora-glibc/build/elf/rtld-libc.a(rtld-errname.os)
+
+.debug_str_offsets
+ *(.debug_str_offsets)
+
+.debug_sup
+ *(.debug_sup)
+
+.gnu.attributes
+ *(.gnu.attributes)
+OUTPUT(/home/user/AuroraOS/build/aurora-glibc/build/elf/librtld.os elf64-x86-64)

@@ -786,8 +786,63 @@ static struct miscdevice aw_misc = {
 	.fops = &aw_fops,
 };
 
+/* Barra de menús de Aurora (kernel/gfx/sysstatus.c): estado publicado y
+ * órdenes desde el panel de red, ejecutadas aquí en una work (toman rtnl). */
+extern void sysstatus_wifi_publish(const char *snap, size_t len);
+extern void (*sysstatus_wifi_cmd_hook)(const char *cmd);
+
+static struct work_struct aw_cmd_work;
+static DEFINE_SPINLOCK(aw_cmd_lock);
+static char aw_cmd_buf[160];
+
+static void aw_cmd_work_fn(struct work_struct *w)
+{
+	char c[160];
+	char *ssid, *pass;
+
+	spin_lock(&aw_cmd_lock);
+	memcpy(c, aw_cmd_buf, sizeof(c));
+	aw_cmd_buf[0] = 0;
+	spin_unlock(&aw_cmd_lock);
+	c[sizeof(c) - 1] = 0;
+	if (!strcmp(c, "scan")) {
+		aw_scan();
+	} else if (!strcmp(c, "disconnect")) {
+		aw_disconnect();
+	} else if (!strncmp(c, "connect\t", 8)) {
+		ssid = c + 8;
+		pass = strchr(ssid, '\t');
+		if (pass)
+			*pass++ = 0;
+		else
+			pass = "";
+		aw_connect(ssid, strlen(ssid), pass);
+	}
+	mutex_lock(&aw.snap_lock);
+	aw_snapshot();
+	sysstatus_wifi_publish(aw.snap, aw.snap_len);
+	mutex_unlock(&aw.snap_lock);
+}
+
+static void aw_cmd_hook(const char *cmd)
+{
+	size_t i;
+
+	spin_lock(&aw_cmd_lock);
+	/* "refresh" no pisa una orden pendiente */
+	if (strcmp(cmd, "refresh") || !aw_cmd_buf[0]) {
+		for (i = 0; i < sizeof(aw_cmd_buf) - 1 && cmd[i]; i++)
+			aw_cmd_buf[i] = cmd[i];
+		aw_cmd_buf[i] = 0;
+	}
+	spin_unlock(&aw_cmd_lock);
+	schedule_work(&aw_cmd_work);
+}
+
 int aurora_wifi_init(void)
 {
+	INIT_WORK(&aw_cmd_work, aw_cmd_work_fn);
+	sysstatus_wifi_cmd_hook = aw_cmd_hook;
 	mutex_init(&aw.lock);
 	mutex_init(&aw.snap_lock);
 	skb_queue_head_init(&aw.eapol_q);
@@ -801,6 +856,8 @@ int aurora_wifi_init(void)
 
 void aurora_wifi_exit(void)
 {
+	sysstatus_wifi_cmd_hook = NULL;
+	cancel_work_sync(&aw_cmd_work);
 	lkpi_eapol_rx_hook = NULL;
 	misc_deregister(&aw_misc);
 	cancel_work_sync(&aw.eapol_work);

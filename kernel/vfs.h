@@ -89,6 +89,8 @@ struct vfs_statfs {
   uint64_t f_ffree;   // inodos libres
   uint64_t f_namelen; // longitud máx de nombre
   uint64_t f_frsize;  // fragment size
+  uint64_t f_flags;   // ST_RDONLY/ST_NOSUID/... (los rellena vfs_statfs)
+  uint64_t f_fsid;    // id del FS (los rellena vfs_statfs)
 };
 
 // ---------------------------------------------------------------------------
@@ -321,6 +323,13 @@ struct vfs_fs_ops {
   int (*sync)(void *fs_priv);
 };
 
+// Clave unica por FS montado (para st_dev, locks, etc.). ext2 y fat32
+// comparten una tabla de ops entre todas sus instancias: sin esto / (ext2
+// AURORALIVE) y /data (ext2 AURORADATA) dan el mismo st_dev y el mismo st_ino
+// 2 en su raiz, y Wine confunde /data/x con Z:\x (no carga kernel32.dll).
+// No se anade un campo a vfs_fs_ops_t para no cambiar el ABI de los .kur.
+const void *vfs_node_sb(const vfs_node_t *n);
+
 typedef struct file_descriptor {
   mutex_t lock;
   vfs_node_t *node;
@@ -360,6 +369,7 @@ int vfs_mount(const char *path, vfs_fs_ops_t *ops, void *fs_priv);
 // Desmonta el FS en `path`. Devuelve 0 si OK, -ENOENT si no existe,
 // -EBUSY si hay otro mount anidado bajo ese path.
 int vfs_umount(const char *path);
+int vfs_drop_mounts_in_range(uint64_t base, uint64_t size); // al descargar un .kur
 
 // [ext2 E0.1] Banderas de montaje (valores MS_* de Linux).
 #define VFS_MS_RDONLY 1

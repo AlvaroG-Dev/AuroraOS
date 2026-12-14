@@ -10,7 +10,9 @@
 // resto.
 
 #include "vfs.h"
+#include "sched.h"
 #include "pipe.h"
+#include "usb/usb_hid.h"
 #include "part.h"
 #include "block.h" // [FIX] devfs: blk_lookup, blk_count, blk_get_by_index
 #include "cpu.h"
@@ -271,6 +273,50 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
 
   LOG_INFO("[VFS] bind mount '%s' -> '%s'", norm_mount, norm_source);
   return 0;
+}
+
+// Un modulo .kur que se descarga no puede dejar mounts cuyas ops viven en sus
+// paginas (p. ej. debugfs de LinuxKPI): tras el pivot_root el mount real puede
+// haber quedado en /oldroot/... y el umount del test solo quita el bind, asi
+// que /proc/mounts leia ops liberadas y el kernel entraba en panico. Se
+// retiran esos mounts y los binds cuyo origen cuelga de ellos.
+int vfs_drop_mounts_in_range(uint64_t base, uint64_t size) {
+  int dropped = 0;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  for (int again = 1; again;) {
+    again = 0;
+    struct vfs_mount **pp = &g_mounts;
+    while (*pp) {
+      struct vfs_mount *m = *pp;
+      int kill = 0;
+      if (!m->is_bind && m->ops && (uint64_t)(uintptr_t)m->ops >= base &&
+          (uint64_t)(uintptr_t)m->ops < base + size)
+        kill = 1;
+      else if (m->is_bind) {
+        for (struct vfs_mount *o = g_mounts; o && !kill; o = o->next) {
+          if (o == m || o->is_bind || !o->ops)
+            continue;
+          if ((uint64_t)(uintptr_t)o->ops < base || (uint64_t)(uintptr_t)o->ops >= base + size)
+            continue;
+          size_t ol = strlen(o->path);
+          if (strncmp(m->bind_source, o->path, ol) == 0 &&
+              (m->bind_source[ol] == '\0' || m->bind_source[ol] == '/'))
+            kill = 1;
+        }
+      }
+      if (kill) {
+        LOG_WARN("[VFS] mount '%s' retirado: su sistema de ficheros se descargo", m->path);
+        *pp = m->next;
+        kfree(m);
+        dropped++;
+        again = 1;
+        break;
+      }
+      pp = &m->next;
+    }
+  }
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  return dropped;
 }
 
 int vfs_umount(const char *path) {
@@ -561,6 +607,23 @@ static int umount_busy_cb(process_t *p, void *argp) {
   return 0;
 }
 
+// Operaciones en curso (lookup, statfs) sobre el fs_priv de un mount: se
+// cuentan dentro de g_mounts_lock, al elegir el mount. vfs_umount_fs espera a
+// que lleguen a 0 antes de liberar el FS. Sin esto, el hilo que escribe
+// /data/aurora.log buscaba en el ext2 de /data mientras init lo desmontaba y
+// remontaba al arrancar: ext2_read_inode con el fs ya liberado (division por
+// cero, panico en QEMU arrancando desde USB).
+static int g_fs_ops_inflight;
+
+static void fs_op_done(void) {
+  __atomic_fetch_sub(&g_fs_ops_inflight, 1, __ATOMIC_RELEASE);
+}
+
+static void fs_ops_drain(void) {
+  for (int i = 0; i < 5000 && __atomic_load_n(&g_fs_ops_inflight, __ATOMIC_ACQUIRE) > 0; i++)
+    sched_yield();
+}
+
 int vfs_umount_fs(const char *path) {
   if (!path)
     return -EINVAL;
@@ -593,13 +656,18 @@ int vfs_umount_fs(const char *path) {
   if (ba.busy)
     return -EBUSY;
 
+  klog_file_quiesce(norm); // el hilo del log en vivo suelta su inodo antes de liberar el FS
   if (!is_bind && ops && ops->sync)
     ops->sync(priv);
   rc = vfs_umount(norm); // -EBUSY si hay mounts anidados
-  if (rc != 0)
+  if (rc != 0) {
+    klog_file_resume();
     return rc;
+  }
+  fs_ops_drain(); // ya no esta en la tabla: nadie nuevo llega a priv
   if (!is_bind && ops && ops->umount)
     ops->umount(priv);
+  klog_file_resume();
   return 0;
 }
 
@@ -650,6 +718,11 @@ static int resolve_symlink_target(const char *symlink_path, const char *target,
 // Recorre la mount table buscando el mount más específico, delega el
 // path relativo al FS, y sigue symlinks si no estamos en no_follow.
 static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow);
+// Perfil (/proc/aurora-prof): lookups por FS (0 tarfs, 1 tmpfs, 2 ext2,
+// 3 otros; +4 los que no encuentran nada) y 8 = vfs_lookup completo.
+uint64_t g_prof_lk_cyc[9], g_prof_lk_cnt[9];
+static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
+                                int expand);
 
 // Symlinks en componentes INTERMEDIOS (sysfs: /sys/class/input/event0/dev, con
 // event0 -> ../../devices/...). Solo se intenta cuando el lookup directo falla,
@@ -658,12 +731,32 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow);
 static int expand_mid_symlink(const char *norm, char *out, size_t outlen) {
   size_t len = strlen(norm);
   char prefix[VFS_PATH_MAX];
+  // Atajo: si el directorio padre se resuelve directamente y no es un
+  // symlink, ningun componente intermedio lo es: el ultimo simplemente no
+  // existe (lo normal en las sondas ENOENT de Wine/glibc). Antes se
+  // buscaba cada prefijo, y cada prefijo que fallaba repetia lo mismo.
+  size_t last = len;
+  while (last > 0 && norm[last] != '/')
+    last--;
+  if (last > 0 && last < sizeof(prefix)) {
+    memcpy(prefix, norm, last);
+    prefix[last] = 0;
+    vfs_node_t *pn = vfs_lookup_x(prefix, 1, 1, 0);
+    if (pn) {
+      int sym = pn->is_symlink;
+      vfs_node_free(pn);
+      if (!sym)
+        return 0;
+    }
+  }
   for (size_t i = 1; i < len; i++) {
     if (norm[i] != '/')
       continue;
     memcpy(prefix, norm, i);
     prefix[i] = 0;
-    vfs_node_t *n = vfs_lookup_rec(prefix, 1, 1);
+    // Sin expandir: los prefijos anteriores ya se comprobaron en orden, asi
+    // que si este falla es que de verdad no existe.
+    vfs_node_t *n = vfs_lookup_x(prefix, 1, 1, 0);
     if (!n)
       return 0;
     if (n->is_symlink) {
@@ -686,6 +779,18 @@ static int expand_mid_symlink(const char *norm, char *out, size_t outlen) {
 }
 
 static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
+  uint64_t t0 = __builtin_ia32_rdtsc();
+  vfs_node_t *n = vfs_lookup_x(path, depth, no_follow, 1);
+  if (depth == 0) {
+    __atomic_fetch_add(&g_prof_lk_cyc[8], __builtin_ia32_rdtsc() - t0,
+                       __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_prof_lk_cnt[8], 1, __ATOMIC_RELAXED);
+  }
+  return n;
+}
+
+static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
+                                int expand) {
   if (depth > 8)
     return NULL;
   if (!path)
@@ -730,6 +835,8 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
   }
   vfs_fs_ops_t *ops = best->ops;
   void *fs_priv = best->fs_priv;
+  if (!is_bind)
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
   char mount_path[VFS_PATH_MAX];
   memcpy(mount_path, best->path, sizeof(mount_path));
   mount_path[sizeof(mount_path) - 1] = '\0';
@@ -745,7 +852,30 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
     memcpy(new_path, bind_source, src_len);
     memcpy(new_path + src_len, norm + best_len, suffix_len);
     new_path[src_len + suffix_len] = '\0';
-    return vfs_lookup_rec(new_path, depth + 1, no_follow);
+    vfs_node_t *bn = vfs_lookup_rec(new_path, depth + 1, no_follow);
+    // El nodo sale con el path del origen ("/oldroot/dev/dri"). devfs,
+    // sysfs y procfs sacan del nombre el directorio que listan ("/dev/dri",
+    // "/sys/dev/char", "/proc/<pid>/fd") y con el del origen readdir salia
+    // vacio tras el pivot_root. Se deja el path visto por el usuario, salvo
+    // si un enlace simbolico llevo fuera del origen del bind.
+    if (bn && strncmp(bn->name, bind_source, src_len) == 0 &&
+        (src_len == 1 || bn->name[src_len] == '\0' ||
+         bn->name[src_len] == '/')) {
+      const char *tail = bn->name + (src_len == 1 ? 0 : src_len);
+      if (src_len == 1 && tail[0] == '/' && tail[1] == '\0')
+        tail++;
+      size_t mp = mount_is_root ? 0 : strlen(mount_path);
+      size_t tl = strlen(tail);
+      if (mp + tl + 1 <= sizeof(bn->name)) {
+        memmove(bn->name + mp, tail, tl + 1);
+        memcpy(bn->name, mount_path, mp);
+        if (bn->name[0] == '\0') {
+          bn->name[0] = '/';
+          bn->name[1] = '\0';
+        }
+      }
+    }
+    return bn;
   }
 
   const char *rel;
@@ -758,8 +888,27 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
   }
 
   vfs_node_t *node = NULL;
-  if (ops->lookup)
+  if (ops->lookup) {
+    uint64_t t0 = __builtin_ia32_rdtsc();
     node = ops->lookup(fs_priv, rel);
+    fs_op_done();
+    int k = 3;
+    if (ops->name) {
+      if (ops->name[0] == 't' && ops->name[1] == 'a')
+        k = 0; // tarfs
+      else if (ops->name[0] == 't' && ops->name[1] == 'm')
+        k = 1; // tmpfs
+      else if (ops->name[0] == 'e')
+        k = 2; // ext2
+    }
+    if (!node)
+      k += 4; // fallidos aparte
+    __atomic_fetch_add(&g_prof_lk_cyc[k], __builtin_ia32_rdtsc() - t0,
+                       __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_prof_lk_cnt[k], 1, __ATOMIC_RELAXED);
+  } else {
+    fs_op_done();
+  }
 
   // [3.3.c] El nodo debe llevar el path COMPLETO...
   if (node) {
@@ -778,7 +927,7 @@ static vfs_node_t *vfs_lookup_rec(const char *path, int depth, int no_follow) {
 
   // Symlinks en medio de la ruta en cualquier FS (antes solo sysfs y ext2:
   // en tmpfs fallaba p. ej. el z: -> / de los prefijos de Wine).
-  if (!node && strcmp(norm, "/") != 0) {
+  if (!node && expand && strcmp(norm, "/") != 0) {
     char expanded[VFS_PATH_MAX];
     if (expand_mid_symlink(norm, expanded, sizeof(expanded)))
       return vfs_lookup_rec(expanded, depth + 1, no_follow);
@@ -1075,11 +1224,13 @@ static size_t collect_child_mounts(const char *norm,
     if (has_slash)
       continue;
 
-    size_t bl = strlen(base);
-    if (bl >= VFS_PATH_MAX)
-      bl = VFS_PATH_MAX - 1;
-    memcpy(out_names[count], base, bl);
-    out_names[count][bl] = '\0';
+    if (out_names) { // NULL: solo contar
+      size_t bl = strlen(base);
+      if (bl >= VFS_PATH_MAX)
+        bl = VFS_PATH_MAX - 1;
+      memcpy(out_names[count], base, bl);
+      out_names[count][bl] = '\0';
+    }
     count++;
   }
   spin_unlock_irqrestore(&g_mounts_lock, flags);
@@ -1089,6 +1240,8 @@ static size_t collect_child_mounts(const char *norm,
 // ---------------------------------------------------------------------------
 // [4.1] vfs_statfs: busca el mount más específico y delega en fs->statfs.
 // ---------------------------------------------------------------------------
+extern uint64_t fs_dev_id(const void *fs); // syscall.c
+
 int vfs_statfs(const char *path, struct vfs_statfs *out) {
   if (!path || !out)
     return -EINVAL;
@@ -1097,37 +1250,76 @@ int vfs_statfs(const char *path, struct vfs_statfs *out) {
   if (rc != 0)
     return rc;
 
-  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  struct vfs_mount *best = NULL;
-  size_t best_len = 0;
-  size_t norm_len = strlen(norm);
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
-    size_t ml = strlen(m->path);
-    if (ml > best_len) {
-      int match = 0;
-      if (ml == 1 && m->path[0] == '/')
-        match = 1;
-      else if (ml <= norm_len && strncmp(norm, m->path, ml) == 0) {
-        if (norm[ml] == '\0' || norm[ml] == '/')
+  // Un bind mount no tiene ops propias: se reescribe el path hacia su origen
+  // y se vuelve a buscar (antes devolvia -ENOSYS y statvfs() de apt/df fallaba).
+  for (int depth = 0; depth < 8; depth++) {
+    unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+    struct vfs_mount *best = NULL;
+    size_t best_len = 0;
+    size_t norm_len = strlen(norm);
+    for (struct vfs_mount *m = g_mounts; m; m = m->next) {
+      size_t ml = strlen(m->path);
+      if (ml > best_len) {
+        int match = 0;
+        if (ml == 1 && m->path[0] == '/')
           match = 1;
-      }
-      if (match) {
-        best = m;
-        best_len = ml;
+        else if (ml <= norm_len && strncmp(norm, m->path, ml) == 0) {
+          if (norm[ml] == '\0' || norm[ml] == '/')
+            match = 1;
+        }
+        if (match) {
+          best = m;
+          best_len = ml;
+        }
       }
     }
-  }
-  if (!best) {
+    if (!best) {
+      spin_unlock_irqrestore(&g_mounts_lock, flags);
+      return -ENOENT;
+    }
+    if (best->is_bind) {
+      char next[VFS_PATH_MAX];
+      size_t sl = strlen(best->bind_source);
+      const char *rest = (best_len == 1) ? norm : norm + best_len;
+      if (sl + strlen(rest) + 1 > sizeof(next)) {
+        spin_unlock_irqrestore(&g_mounts_lock, flags);
+        return -ENAMETOOLONG;
+      }
+      memcpy(next, best->bind_source, sl);
+      strcpy(next + sl, rest);
+      spin_unlock_irqrestore(&g_mounts_lock, flags);
+      if (normalize_path(next, norm, sizeof(norm)) != 0)
+        return -EINVAL;
+      continue;
+    }
+    vfs_fs_ops_t *ops = best->ops;
+    void *fs_priv = best->fs_priv;
+    unsigned long mflags = best->mflags;
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&g_mounts_lock, flags);
-    return -ENOENT;
-  }
-  vfs_fs_ops_t *ops = best->ops;
-  void *fs_priv = best->fs_priv;
-  spin_unlock_irqrestore(&g_mounts_lock, flags);
 
-  if (!ops || !ops->statfs)
-    return -ENOSYS;
-  return ops->statfs(fs_priv, out);
+    memset(out, 0, sizeof(*out));
+    if (ops && ops->statfs) {
+      rc = ops->statfs(fs_priv, out);
+      fs_op_done();
+      if (rc != 0)
+        return rc;
+    } else {
+      // FS sin statfs propio (p. ej. debugfs de un .kur): valores neutros.
+      out->f_type = 0x64626720; // DEBUGFS_MAGIC
+      out->f_bsize = 4096;
+      out->f_frsize = 4096;
+      out->f_namelen = 255;
+    }
+    if (out->f_frsize == 0)
+      out->f_frsize = out->f_bsize;
+    out->f_flags = mflags & (VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV |
+                             VFS_MS_NOEXEC | VFS_MS_SYNCHRONOUS | VFS_MS_NOATIME);
+    // Identificador de FS estable (el mismo que usa st_dev).
+    out->f_fsid = fs_dev_id(ops);
+    return 0;
+  }
+  return -ELOOP;
 }
 
 int vfs_readdir_node_c(vfs_node_t *node, uint64_t index, vfs_rd_cursor_t *cur,
@@ -1136,6 +1328,18 @@ int vfs_readdir_node_c(vfs_node_t *node, uint64_t index, vfs_rd_cursor_t *cur,
     return -EINVAL;
   if (!(node->flags & VFS_DIRECTORY))
     return -ENOTDIR;
+
+  // Lo normal (sin mounts hijas): delegar sin reservar 8 KiB del heap por
+  // cada entrada, que era lo que hacia lento getdents64.
+  if (collect_child_mounts(node->name, NULL, MAX_SYNTH_MOUNTS) == 0) {
+    if (!node->ops || !node->ops->readdir) {
+      out->name[0] = '\0';
+      out->type = 0;
+      out->size = 0;
+      return 0;
+    }
+    return node->ops->readdir(node, index, out);
+  }
 
   char (*mount_names)[VFS_PATH_MAX] =
       (char (*)[VFS_PATH_MAX])kmalloc(MAX_SYNTH_MOUNTS * VFS_PATH_MAX);
@@ -2058,6 +2262,11 @@ static int64_t dev_kmsg_write(vfs_node_t *node, uint64_t offset, size_t size,
     g_strace_comm[n] = 0;
     return (int64_t)size;
   }
+  if (size >= 5 && memcmp(buf, "tasks", 5) == 0) {
+    extern void sched_dump_tasks(void);
+    sched_dump_tasks();
+    return (int64_t)size;
+  }
   klog_write_raw((const char *)buf, size);
   return (int64_t)size;
 }
@@ -2300,7 +2509,26 @@ static vfs_ops_t dev_tty_ops = {
     .ioctl = dev_tty_ioctl,
 };
 
+// /dev/hidinject: informes HID de boot de dispositivos que no son USB (Bluetooth).
+// Cada write() = 'K' + 8 bytes (teclado) o 'M' + 3-4 bytes (raton).
+static int64_t dev_hidinject_write(vfs_node_t *node, uint64_t offset,
+                                   size_t size, const void *buf) {
+  (void)node;
+  (void)offset;
+  const uint8_t *b = buf;
+  if (size < 4 || size > 16 || (b[0] != 'K' && b[0] != 'M'))
+    return -EINVAL;
+  usb_hid_inject(b[0] == 'M', b + 1, (int)size - 1);
+  return (int64_t)size;
+}
+
+static vfs_ops_t dev_hidinject_ops = {
+    .read = dev_null_read,
+    .write = dev_hidinject_write,
+};
+
 static const devfs_entry_t devfs_entries[] = {
+    {"hidinject", &dev_hidinject_ops, VFS_CHARDEVICE, (10u << 8) | 206},
     {"null", &dev_null_ops, VFS_CHARDEVICE, (1u << 8) | 3},
     {"zero", &dev_zero_ops, VFS_CHARDEVICE, (1u << 8) | 5},
     {"kmsg", &dev_kmsg_ops, VFS_CHARDEVICE, (1u << 8) | 11},
@@ -2999,21 +3227,17 @@ file_descriptor_t *vfs_create_stdio_fd(int stdio_type) {
 // ===========================================================================
 // FDs por proceso
 // ===========================================================================
+static void fd_put(file_descriptor_t *f);
 static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
                          int nofollow) {
   process_t *proc = (process_t *)proc_ptr;
   if (!proc || !path)
     return -EINVAL;
 
-  int free_fd = -1;
-  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
-    if (!proc->fds[i]) {
-      free_fd = i;
-      break;
-    }
-  }
-  if (free_fd == -1)
-    return -EMFILE;
+  // El fd definitivo se elige al final, bajo fd_lock (vfs_fd_install_ref):
+  // elegirlo aqui sin cerrojo hacia que dos hilos abriendo a la vez
+  // recibieran el mismo numero y uno pisara al otro (Chromium: "FD
+  // ownership violation").
 
   // Escritura/creación/truncado en un mount de solo lectura.
   if ((flags & (O_WRONLY | O_RDWR | O_CREAT | 0x200 /*O_TRUNC*/)) &&
@@ -3023,6 +3247,17 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   // /dev/ptmx y /dev/pts/N crean recursos frescos en cada open. La
   // firma de ops->open no permite pasar contexto por-open, así que
   // interceptamos aquí.
+  int free_fd = -1;
+  if (strcmp(path, "/dev/ptmx") == 0 || strncmp(path, "/dev/pts/", 9) == 0) {
+    for (int i = 0; i < MAX_PROCESS_FDS; i++) {
+      if (!proc->fds[i]) {
+        free_fd = i;
+        break;
+      }
+    }
+    if (free_fd == -1)
+      return -EMFILE;
+  }
   if (strcmp(path, "/dev/ptmx") == 0) {
     int rc = pty_open_master_fd(proc, free_fd);
     return rc == 0 ? free_fd : rc;
@@ -3091,7 +3326,11 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   fd_entry->ref_count = 1;
   fd_init_wqs(fd_entry);
 
-  proc->fds[free_fd] = fd_entry;
+  free_fd = vfs_fd_install_ref(proc, fd_entry, 0);
+  if (free_fd < 0) {
+    fd_put(fd_entry);
+    return free_fd;
+  }
   return free_fd;
 }
 
@@ -3131,16 +3370,22 @@ static void fd_put(file_descriptor_t *f) {
 
 int vfs_close_for_proc(void *proc_ptr, int fd) {
   process_t *proc = (process_t *)proc_ptr;
+  // close() de un fd invalido es EBADF (antes -1 = EPERM, que no es lo que
+  // Linux devuelve y que glibc/Wine no esperan).
   if (!proc || fd < 0 || fd >= MAX_PROCESS_FDS)
-    return -1;
+    return -EBADF;
 
   mutex_lock(&proc->fd_lock);
   file_descriptor_t *f = proc->fds[fd];
   if (!f) {
     mutex_unlock(&proc->fd_lock);
-    return -1;
+    return -EBADF;
   }
   proc->fds[fd] = NULL;
+  // Un fd cerrado no conserva FD_CLOEXEC: el numero lo reutiliza el siguiente
+  // open/pipe/socket y heredaba el bit (apt marca fds 3..40 como cloexec y
+  // luego crea el pipe de --status-fd en uno de ellos: dpkg no lo recibia).
+  fd_cloexec_clr(proc, fd);
   mutex_unlock(&proc->fd_lock);
 
   // [fcntl POSIX locks] cerrar cualquier fd suelta los locks del proceso.
@@ -3547,6 +3792,14 @@ int64_t vfs_seek_for_proc(void *proc_ptr, int fd, int64_t offset, int whence) {
   file_descriptor_t *f = fd_get_for_proc(proc, fd);
   if (!f)
     return -1;
+  // Tuberias y sockets no se pueden posicionar: ESPIPE. dpkg/tar/cat lo usan para
+  // saltar relleno con lseek(SEEK_CUR) y, si "funciona", se saltan sin leer y el
+  // flujo se desincroniza (dpkg se caia al desempaquetar).
+  if (f->node && ((f->node->mode & 0170000) == 0010000 ||
+                  (f->node->mode & 0170000) == 0140000)) {
+    fd_put(f);
+    return -ESPIPE;
+  }
   if (f->node && f->node->ops && f->node->ops->llseek) { // [LinuxKPI L4]
     mutex_lock(&f->lock);
     int64_t r = f->node->ops->llseek(f, offset, whence, f->offset);
@@ -3885,4 +4138,16 @@ int64_t vfs_munmap_current(uint64_t addr, uint64_t len) {
 
 file_descriptor_t *vfs_fd_get_current(int fd) {
   return fd_get_for_proc(process_current(), fd);
+}
+
+// Ver vfs.h. ext2_sb_of/fat32_sb_of devuelven NULL si el nodo no es suyo.
+extern const void *ext2_sb_of(const vfs_node_t *n);
+extern const void *fat32_sb_of(const vfs_node_t *n);
+const void *vfs_node_sb(const vfs_node_t *n) {
+  if (!n || !n->fs)
+    return NULL;
+  const void *sb = ext2_sb_of(n);
+  if (!sb)
+    sb = fat32_sb_of(n);
+  return sb ? sb : (const void *)n->fs;
 }

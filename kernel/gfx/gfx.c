@@ -983,6 +983,13 @@ rect_t gfx_glass_source_rect(rect_t clip, rect_t r, int blur) {
   return rect_clip(rect_grow(o, blur), r);
 }
 
+void gfx_backdrop_blur_sat(uint32_t *dst, int dst_stride, rect_t clip,
+                           rect_t r, int corner_radius, int blur_radius,
+                           int sat256, uint32_t *tmp, size_t tmp_px) {
+  blur_core(dst, dst_stride, clip, r, corner_radius, blur_radius, sat256, tmp,
+            tmp_px);
+}
+
 void gfx_backdrop_blur_rounded(uint32_t *dst, int dst_stride, rect_t clip,
                                rect_t r, int corner_radius, int blur_radius,
                                uint32_t *tmp, size_t tmp_px) {
@@ -1035,7 +1042,7 @@ void gfx_glass_panel(uint32_t *dst, int dst_stride, rect_t clip, rect_t r,
     }
     gfx_blend_rect(dst, dst_stride, clip,
                    (rect_t){r.x + inset, r.y + dy, r.w - 2 * inset, 1},
-                   ((uint32_t)a << 24) | 0x00FFFFFF);
+                   ((uint32_t)a << 24) | (g_theme->glass_rim & 0x00FFFFFF));
   }
 
   /* Borde especular por bandas verticales (el gradiente va en el clip). */
@@ -1049,13 +1056,15 @@ void gfx_glass_panel(uint32_t *dst, int dst_stride, rect_t clip, rect_t r,
     rect_t bc = rect_clip(clip, (rect_t){r.x - 1, y0, r.w + 2, y1 - y0});
     if (bc.w > 0 && bc.h > 0)
       gfx_draw_rounded_border(dst, dst_stride, bc, r, cr,
-                              ((uint32_t)a << 24) | 0x00FFFFFF);
+                              ((uint32_t)a << 24) |
+                                  (g_theme->glass_rim & 0x00FFFFFF));
   }
   /* Filete interior, apenas visible, que da grosor al cristal. */
   if (r.w > 8 && r.h > 8)
     gfx_draw_rounded_border(dst, dst_stride, clip,
                             (rect_t){r.x + 1, r.y + 1, r.w - 2, r.h - 2},
-                            cr > 1 ? cr - 1 : 0, 0x12FFFFFF);
+                            cr > 1 ? cr - 1 : 0,
+                            0x14000000 | (g_theme->glass_rim & 0x00FFFFFF));
 }
 
 // ============================================================================

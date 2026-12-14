@@ -19,10 +19,10 @@ Las apps gráficas de Linux (Wayland y X11) se ejecutan **como ventanas normales
 
 Todo se probó en **QEMU sin KVM (TCG)**: es lento (un arranque + autotests ≈ 1–3 min de reloj; una prueba con varias apps, 5–15 min). El entorno de pruebas **no tiene GPU ni PC real**.
 
-Paquetes del host (Ubuntu 24.04): `qemu-system-x86 ovmf xorriso mtools dosfstools xxd rsync musl-tools clang lld libxcb1-dev libxcb-composite0-dev libxcb-xfixes0-dev libpng-dev xclip xsel imagemagick python3-pil`.
+Paquetes del host (Ubuntu 24.04): `qemu-system-x86 ovmf xorriso mtools dosfstools xxd rsync clang lld libxcb1-dev libxcb-composite0-dev libxcb-xfixes0-dev libpng-dev xclip xsel imagemagick python3-pil`.
 
 ```
-make iso MUSL_CC=/usr/bin/musl-gcc KUR_CC=gcc        # ISO (sin x86_64-elf-gcc)
+make iso KUR_CC=gcc        # ISO (sin x86_64-elf-gcc)
 bash tests/wayland/build.sh                            # tests, guiones guest y aurora-wayland
 scripts/qemu-drive.py -t 590 -m 6G \
     --boot-test "/usr/bin/<test o guion>" \

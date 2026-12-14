@@ -86,6 +86,10 @@ void lkpi_devm_free_irq(struct device *dev, unsigned int irq, void *dev_id);
 #define disable_irq_nosync(i) lkpi_disable_irq_nosync(i)
 #define disable_hardirq(i) lkpi_disable_hardirq(i)
 #define enable_irq(i) lkpi_enable_irq(i)
+static inline unsigned long probe_irq_on(void) { return 0; }
+static inline int probe_irq_off(unsigned long mask) { return 0; }
+#define disable_irq_nosync_lockdep_irqsave(i, f) do { local_irq_save(*(f)); lkpi_disable_irq_nosync(i); } while (0)
+#define enable_irq_lockdep_irqrestore(i, f) do { lkpi_enable_irq(i); local_irq_restore(*(f)); } while (0)
 #define synchronize_irq(i) lkpi_synchronize_irq(i)
 #define synchronize_hardirq(i) lkpi_synchronize_hardirq(i)
 #define irq_set_affinity(i, m) lkpi_irq_set_affinity(i, m)

@@ -26,14 +26,14 @@ Dos niveles, porque no cuestan lo mismo:
 ### 1.1 Cómo se construye hoy todo
 
 - **Host:** Ubuntu 24.04 con `gcc 13.3.0` (`/usr/bin/gcc`, `x86_64-linux-gnu-gcc`) y glibc 2.39.
-- **`make iso`** (`Makefile`, 1231 líneas) encadena: `env` (`scripts/setup-env.sh`: apt de `build-essential binutils nasm clang lld git curl file xxd qemu-system-x86 ovmf mtools dosfstools xorriso gdisk python3 python3-pil librsvg2-bin …`) → `sysroot` (copia `assets/` y `etc/`) → `user` (nativo + `user/musl`) → `drivers` (`.kur`/`.aur` con `tools/kurbuild`/`aurbuild`, LinuxKPI, NVIDIA) → `initrd.tar` → `kernel` → `build/efi.img` (FAT16 con `mkfs.fat` + `mmd`/`mcopy`) → `xorriso -as mkisofs` + varios `dd` para el MBR híbrido y la partición `AURORADATA` de `/data` (FAT32, `USB_DATA_MB=64`).
+- **`make iso`** (`Makefile`, 1231 líneas) encadena: `env` (`scripts/setup-env.sh`: apt de `build-essential binutils nasm clang lld git curl file xxd qemu-system-x86 ovmf mtools dosfstools xorriso gdisk python3 python3-pil librsvg2-bin …`) → `sysroot` (copia `assets/` y `etc/`) → `user` (nativo + `user/glibc`) → `drivers` (`.kur`/`.aur` con `tools/kurbuild`/`aurbuild`, LinuxKPI, NVIDIA) → `initrd.tar` → `kernel` → `build/efi.img` (FAT16 con `mkfs.fat` + `mmd`/`mcopy`) → `xorriso -as mkisofs` + varios `dd` para el MBR híbrido y la partición `AURORADATA` de `/data` (FAT32, `USB_DATA_MB=64`).
 - **Compiladores que usa el build:**
 
 | Pieza | Compilador | Observaciones |
 |---|---|---|
 | `kernel/` | `x86_64-elf-gcc` si existe, si no `gcc` del host, con `-ffreestanding -mcmodel=kernel -mno-red-zone -mno-avx*…` (`kernel/Makefile`) y `nasm` para los `.asm` | GCC normal basta; **no** hace falta un cross `x86_64-elf` (el Makefile ya tiene la rama `CROSS=` vacía). |
 | `user/` (nativo) | igual que el kernel (`-nostdlib`, `-T link.ld`) | |
-| `user/musl/` y `tcc` | `toolchain/x86_64-linux-musl-cross` (287 MB, GCC cross de musl; **solo** para binarios musl existentes, p. ej. `tcc`) | La libc "principal" del sistema es glibc; esto es un resto histórico. |
+| `user/glibc/` y `tcc` | `toolchain/x86_64-linux-musl-cross` (287 MB, GCC cross de musl; **solo** para binarios musl existentes, p. ej. `tcc`) | La libc "principal" del sistema es glibc; esto es un resto histórico. |
 | `drivers/` `.kur/.aur` | `gcc` host vía `tools/kurbuild`, `tools/aurbuild` (C) | |
 | `bootloader/efi` | **`clang` + `lld-link`** (`-target x86_64-windows`/PE) con `gnu-efi` | **Bloqueo para el self-hosting:** GCC no genera PE/COFF para Linux host sin un cross-mingw. Ver §6.4. |
 | `bootloader/bios` | `nasm` + `gcc -m32` | Necesita `gcc -m32 -ffreestanding` (sin multilib de libc: solo freestanding). |
@@ -312,7 +312,7 @@ COW en `fork`; `readahead`/`writeback` de ext2; `tmpfs` dinámico; `sched_getaff
 | Componente | En el self-hosting |
 |---|---|
 | kernel base (`kernel/*.c`, `.asm`) | **se compila** |
-| userland propio (`user/`, `user/musl` si sigue) | **se compila** (musl con la toolchain `x86_64-linux-musl-cross` que habría que llevar, o se migra a glibc: D6) |
+| userland propio (`user/`, `user/glibc` si sigue) | **se compila** (musl con la toolchain `x86_64-linux-musl-cross` que habría que llevar, o se migra a glibc: D6) |
 | drivers `.kur/.aur` (no LinuxKPI) | **se compila** (`tools/kurbuild`, `aurbuild`) |
 | LinuxKPI (`linuxkpi.kur`), `nvidia*.kur` | precompilado (necesitan árbol de Linux y open-gpu-kernel-modules) |
 | bootloader BIOS | **se compila** (nasm + gcc -m32 freestanding) |
@@ -398,7 +398,7 @@ Estimación gruesa (una persona + asistente, sin contar `Plan_Ext2`): G0–G2 �
 | **D3** | Macros predefinidas y `uname` | **Decidido por Alvaro (2026-11-01):** el compilador define `__aurora__` **y** `__linux__`/`__gnu_linux__`; no se modifican paquetes de terceros. `uname -s` sigue siendo "Aurora". | Cerrada. |
 | **D4** | Dónde vive el toolchain | (a) en el initrd (+300 MB de RAM); (b) disco/partición aparte `aurora-devtools.img`; (c) tarball extraído en `/work` | **(b)**. El initrd ya es de 500 MB en RAM. |
 | **D5** | Sistema de ficheros del disco de trabajo | (a) FAT32 (solo H1); (b) ext2 (`Plan_Ext2` E3); (c) esperar a ext4 | **(b)**; FAT32 sirve únicamente para H1. Hacer E0–E3 del plan ext2 **antes** de G3, y K1 (`VFS_PATH_MAX`) dentro de E0. |
-| **D6** | Qué hacer con `user/musl` y `tcc` | (a) mantenerlos con el toolchain musl (llevarlo a la ISO de desarrollo); (b) migrarlos a glibc y retirar musl-cross | **(b)** a largo plazo (G9); (a) mientras tanto. El plan no necesita musl. |
+| **D6** | Qué hacer con `user/glibc` y `tcc` | (a) mantenerlos con el toolchain musl (llevarlo a la ISO de desarrollo); (b) migrarlos a glibc y retirar musl-cross | **(b)** a largo plazo (G9); (a) mientras tanto. El plan no necesita musl. |
 | **D7** | Alcance del self-hosting | (a) mínima: kernel + user + drivers `.kur/.aur` + ISO con terceros precompilados; (b) además compilar Wayland/Weston/GTK; (c) todo (incl. Mesa/LLVM/Qt) | **(a)** para H8. (b)/(c) no son un proyecto de OS, son de packaging; se decidiría con un gestor de paquetes. |
 | **D8** | Bootloader UEFI | 6.4 (a), (b) o (c) | **(a) ahora, (b) después (H9).** |
 | **D9** | RAM de referencia del test de self-hosting | 4 GB / 8 GB / 16 GB | **8 GB** en QEMU; documentar el mínimo real tras G6. |
@@ -439,7 +439,7 @@ main fusionado (fork COW, ext2 E0-E4, usuarios). Imagen ext2 de 768 MB con el to
 - **Bug de kernel 4 (corregido, grave):** `k_execve` tomaba un *spinlock con IRQs desactivadas* (`g_execve_lock`) y dentro leía el ELF del disco (ext2 → driver AHCI de usuario), es decir, dormía. Con dos CPUs ejecutando `execve` a la vez, una giraba sin interrupciones y el dueño del cerrojo no podía despertar: **cuelgue total** (ambas CPUs en `spin_lock_irqsave`, visto con el monitor de QEMU a los ~3 min de `./configure`). Ahora es un mutex que duerme.
 - **Bug de kernel 5 (corregido):** `fchmodat`, `fchownat` y `utimensat` devolvían EINVAL con dirfd real + ruta relativa (GNU tar/gnulib), y faltaba la syscall `fchmodat2` (452) que glibc 2.39 usa con `AT_SYMLINK_NOFOLLOW`. Ahora `tar xzf` de make-4.4.1 en ext2 termina con rc=0 y sin errores.
 - **Rendimiento:** con TCG (sin KVM) `./configure` de make avanza ~90 comprobaciones por hora de reloj del guest (cada `gcc` de prueba tarda ~20 s del guest): inviable aquí; con KVM debería ser decenas de veces más rápido. Sospecha: la caché de bloques no retiene `cc1`/`as`/`ld` (~50 MB) entre ejecuciones y se vuelven a leer cada vez; a medir en el hilo de ext2.
-- **Infraestructura de pruebas (no corregido):** el ejecutor `/system/boot-tests` de `init` usa `waitpid` sin reintentar en `EINTR`, por lo que órdenes largas se solapan con la siguiente; el test lo evita lanzando la compilación en segundo plano y esperando con un bucle. Además `toolchain/x86_64-linux-musl-cross` de este entorno no trae `crt1.o`, así que `user/musl` no se puede recompilar aquí (el binario `user/musl/init` está versionado).
+- **Infraestructura de pruebas (no corregido):** el ejecutor `/system/boot-tests` de `init` usa `waitpid` sin reintentar en `EINTR`, por lo que órdenes largas se solapan con la siguiente; el test lo evita lanzando la compilación en segundo plano y esperando con un bucle. Además `toolchain/x86_64-linux-musl-cross` de este entorno no trae `crt1.o`, así que `user/glibc` no se puede recompilar aquí (el binario `user/glibc/init` está versionado).
 
 ## 12. Primeros pasos concretos (si Alvaro dice "adelante")
 
@@ -455,7 +455,7 @@ main fusionado (fork COW, ext2 E0-E4, usuarios). Imagen ext2 de 768 MB con el to
 
 - `scripts/fetch-devtools.sh` ahora baja también mtools, dosfstools, xorriso, fdisk, gdisk, xxd, gawk, bison, flex, bc (nasm y m4 ya estaban), aplana /sbin y /bin dentro de /usr y copia los módulos gconv del host (mtools convierte a codepage 850 con iconv; sin ellos `mmd/mcopy` fallan con "Error setting code page").
 - `tests/gcc/run_tools_test.sh` (QEMU): nasm, mkfs.fat, mmd, mcopy, mdir, xorriso, xxd, gawk, sfdisk, sgdisk, m4, bison y flex funcionan dentro de AuroraOS. Para mtools hace falta `GCONV_PATH=/usr/lib/x86_64-linux-gnu/gconv` (o los gconv en la ISO).
-- `make SELFHOST=1 ...`: SKIP_ENV, WITH_NVIDIA=0, WITH_MESA=0 y no recompila user/musl (se usan los binarios versionados).
+- `make SELFHOST=1 ...`: SKIP_ENV, WITH_NVIDIA=0, WITH_MESA=0 y no recompila user/glibc (se usan los binarios versionados).
 - Limitación conocida del kernel: un fichero de /tmp (tmpfs) no puede crecer por encima de ~32 MB (krealloc duplica la capacidad y falla a 64 MB: `dd` da ENOMEM). Imágenes grandes (ISO, initrd.tar) deben escribirse en /data (ext2) hasta que tmpfs use páginas en lugar de un bloque contiguo.
 
 ## Avance 6 (2026-11-04): herramientas en la ISO y /tmp grande

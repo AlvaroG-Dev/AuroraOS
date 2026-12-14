@@ -2,7 +2,7 @@
 /*
  * Driver de prueba del hito de L4: /dev/lkpi_test (miscdevice), escrito
  * contra la API de Linux de la capa como un driver normal. Lo carga y lo
- * ejercita user/musl/apps/lkpi_test (interfaz en lkpi_test_uapi.h):
+ * ejercita user/glibc/apps/lkpi_test (interfaz en lkpi_test_uapi.h):
  *
  *  - read/write/llseek sobre 4 KiB de memoria (fixed_size_llseek);
  *  - ioctl: identidad de current, firmware, eventos con temporizador, espera

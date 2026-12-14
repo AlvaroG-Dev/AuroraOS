@@ -1,0 +1,12 @@
+# mt76.kur: nucleo comun de MediaTek mt76 + connac + mt792x (compartido por mt7921e y mt7925e).
+# Sin debugfs, testmode ni WoW.
+LKPI_DRV_SRCDIR := $(LKPI_LINUX)/drivers/net/wireless/mediatek/mt76
+LKPI_DRV_SRCS   := mmio.c util.c trace.c dma.c mac80211.c eeprom.c tx.c agg-rx.c mcu.c scan.c channel.c pci.c \
+  mt76_connac_mcu.c mt76_connac_mac.c mt76_connac3_mac.c \
+  mt792x_core.c mt792x_mac.c mt792x_trace.c mt792x_dma.c
+LKPI_DRV_LOCAL_SRCS := kernel/linuxkpi/drivers/lkpi_mt7921e/stubs.c kernel/linuxkpi/drivers/lkpi_empty_init.c
+LKPI_DRV_CFLAGS := -I$(LKPI_LINUX)/drivers/net/wireless/mediatek/mt76 -I$(LKPI_LINUX)/drivers/net/wireless/mediatek/mt76/mt7921 \
+  -include linux/hrtimer.h -include linux/netdevice.h -include linux/leds.h -include linux/pci.h -include linux/in.h -include linux/kthread.h -include linux/idr.h -include linux/of.h -include linux/usb.h -include kernel/linuxkpi/drivers/lkpi_mt7921e/lkpi_mt76_wrap.h \
+  -DCONFIG_CFG80211=1 -DCONFIG_MAC80211=1 -Wno-override-init
+LKPI_DRV_INSTALL := linuxkpi
+LKPI_DRV_SEDEXPR := s/cb->jiffies/cb->mt76_cb_jiffies/g

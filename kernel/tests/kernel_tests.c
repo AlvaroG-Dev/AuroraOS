@@ -216,6 +216,42 @@ static void test_kmalloc_8k(void) {
 }
 REGISTER_TEST("heap: kmalloc(8192)", test_kmalloc_8k);
 
+// Asignaciones grandes: paginas directas, devueltas al PMM al liberar.
+static void test_kmalloc_large_pages(void) {
+  uint64_t before = pmm_free_pages_count();
+  size_t sizes[] = {4096, 5000, 65536, 3 * 1024 * 1024 + 123};
+  for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+    uint8_t *p = (uint8_t *)kmalloc(sizes[i]);
+    TEST_ASSERT(p != NULL, "kmalloc grande devolvio NULL");
+    if (!p)
+      continue;
+    TEST_ASSERT(virt_to_phys(p) < (1ULL << 46), "kmalloc grande fuera de la ventana de RAM");
+    memset(p, 0xA5, sizes[i]);
+    TEST_ASSERT(p[0] == 0xA5 && p[sizes[i] - 1] == 0xA5, "escritura en bloque grande");
+    kfree(p);
+  }
+  TEST_ASSERT(pmm_free_pages_count() + 256 >= before, "kfree grande no devolvio las paginas al PMM");
+}
+REGISTER_TEST("heap: kmalloc grande por paginas", test_kmalloc_large_pages);
+
+static void test_kzalloc_large_zero_realloc(void) {
+  uint8_t *p = (uint8_t *)kzalloc(10000);
+  TEST_ASSERT(p != NULL, "kzalloc(10000) devolvio NULL");
+  if (!p)
+    return;
+  int ok = 1;
+  for (int i = 0; i < 10000; i++)
+    if (p[i])
+      ok = 0;
+  TEST_ASSERT(ok, "kzalloc grande no esta a cero");
+  p[0] = 7;
+  p[9999] = 9;
+  uint8_t *q = (uint8_t *)krealloc(p, 200000);
+  TEST_ASSERT(q != NULL && q[0] == 7 && q[9999] == 9, "krealloc grande perdio datos");
+  kfree(q);
+}
+REGISTER_TEST("heap: kzalloc/krealloc grande", test_kzalloc_large_zero_realloc);
+
 // ---------------------------------------------------------------------------
 // Heap: kzalloc
 // ---------------------------------------------------------------------------
@@ -2857,19 +2893,27 @@ static void test_part_read_routed(void) {
     if (!b || !b->is_partition)
       continue;
 
-    uint8_t p[512] = {0}, d[512] = {0};
+    uint32_t ss = b->sector_size ? b->sector_size : 512; // CD: 2048
+    if (ss < 512)
+      ss = 512;
+    uint8_t *p = kzalloc(ss), *d = kzalloc(ss);
+    if (!p || !d) {
+      kfree(p);
+      kfree(d);
+      continue;
+    }
     int rc1 = bdev_read(b, 0, 1, p);
     int rc2 = bdev_read(b->parent, b->start_lba, 1, d);
 
     TEST_ASSERT(rc1 == 0, "%s: read falló rc=%d", b->name, rc1);
-    if (rc1 != 0)
-      continue;
-    TEST_ASSERT(rc2 == 0, "%s: read del padre falló rc=%d", b->name, rc2);
-    if (rc2 != 0)
-      continue;
-    TEST_ASSERT(memcmp(p, d, 512) == 0,
-                "%s: contenido distinto del padre[LBA %llu]", b->name,
-                (unsigned long long)b->start_lba);
+    TEST_ASSERT(rc1 != 0 || rc2 == 0, "%s: read del padre falló rc=%d", b->name,
+                rc2);
+    if (rc1 == 0 && rc2 == 0)
+      TEST_ASSERT(memcmp(p, d, ss) == 0,
+                  "%s: contenido distinto del padre[LBA %llu]", b->name,
+                  (unsigned long long)b->start_lba);
+    kfree(p);
+    kfree(d);
   }
 }
 REGISTER_TEST("part: lectura enrutada al padre", test_part_read_routed);
@@ -6513,7 +6557,7 @@ REGISTER_TEST_FLAGS("linuxkpi: K5 SMP (MSI-X repartida, afinidad, estrés de MSI
 
 // L4: DMA (bounce, también con edu), scatterlist, dma_pool, vmap, dma_buf,
 // firmware real, i2c-algo-bit, backlight, debugfs y task_struct. Lo que
-// necesita un proceso lo prueba user/musl/apps/lkpi_test.
+// necesita un proceso lo prueba user/glibc/apps/lkpi_test.
 static void test_lkpi_k6(void) { if (lkpi_boot_owned()) return; lkpi_unload_test(lkpi_load_test("lkpi_test_k6")); }
 REGISTER_TEST_FLAGS("linuxkpi: L4 DMA, dma_buf, firmware, i2c, backlight, debugfs",
                     test_lkpi_k6, TEST_FLAG_BLOCKING);
@@ -6563,6 +6607,18 @@ REGISTER_TEST_FLAGS("linuxkpi: L5 DRM/KMS (núcleo de Linux, modeset atómico)",
 // mmu_notifier (stub) y hmm desactivado, sobre la capa sola.
 static void test_lkpi_k9(void) { if (lkpi_boot_owned()) return; lkpi_unload_test(lkpi_load_test("lkpi_test_k9")); }
 REGISTER_TEST_FLAGS("linuxkpi: L6 shrinker, split_page, swap en RAM, mmu_notifier", test_lkpi_k9,
+                    TEST_FLAG_BLOCKING);
+
+// L9.1: IOMMU / VT-d con edu (dominio privado, IOVA, permisos, fallos). Se
+// omite si Aurora no arranco con iommu=on y un intel-iommu en QEMU.
+static void test_lkpi_iommu(void) { if (lkpi_boot_owned()) return; lkpi_unload_test(lkpi_load_test("lkpi_test_iommu")); }
+REGISTER_TEST_FLAGS("linuxkpi: L9 IOMMU/VT-d con edu (dominios, IOVA, permisos, fallos)", test_lkpi_iommu,
+                    TEST_FLAG_BLOCKING);
+
+// L9.2/L9.3: runtime PM (get/put, autosuspend, forbid/allow, D3hot de PCI) y
+// suspend/resume de dispositivos. El motor real exige lkpi.runtime_pm=on.
+static void test_lkpi_pm(void) { if (lkpi_boot_owned()) return; lkpi_unload_test(lkpi_load_test("lkpi_test_pm")); }
+REGISTER_TEST_FLAGS("linuxkpi: L9 runtime PM y suspend/resume de dispositivos", test_lkpi_pm,
                     TEST_FLAG_BLOCKING);
 
 // L6: ttm, drm_buddy y gpu-sched (lkpi_ttm.kur sobre lkpi_drm.kur) con un driver
@@ -6726,6 +6782,7 @@ static void test_bcache_basic(void) {
   bc_put(b);
 
   // Expulsión: con tope de 8 KiB y 32 bloques sucios, no se pierde ninguno.
+  size_t old_limit = bc_get_limit();
   bc_set_limit(8 * 1024);
   for (uint32_t i = 0; i < 32; i++) {
     b = bc_get(&dev, 20 + i, 1024);
@@ -6748,7 +6805,10 @@ static void test_bcache_basic(void) {
   TEST_ASSERT(ok, "ningún bloque sucio perdido por la expulsión");
 
   TEST_ASSERT(bc_invalidate_dev(&dev) == 0, "invalidate final");
-  bc_set_limit(16 * 1024 * 1024);
+  // Se restaura la cota real (bc_autosize: hasta 512 MiB). Antes se dejaba
+  // en 16 MiB tras las pruebas de arranque y cada ejecucion de Wine releia
+  // del USB lo mismo una y otra vez (minutos en el Portege).
+  bc_set_limit(old_limit);
   kfree(g_bc_ram);
   g_bc_ram = NULL;
 }

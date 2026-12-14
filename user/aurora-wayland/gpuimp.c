@@ -63,8 +63,36 @@ static struct {
 
 #define SYM(h, name) do { *(void **)&G.name = dlsym(h, #name); if (!G.name) { fprintf(stderr, "[aurora-wayland] gpuimp: falta %s\n", #name); return 0; } } while (0)
 
+/* Driver DRM de la GPU (DRIVER= de card0): "nvidia-drm", "i915", "amdgpu"... */
+const char *gpuimp_driver(void) {
+  static char drv[32];
+  static int done;
+  if (done)
+    return drv;
+  done = 1;
+  FILE *f = fopen("/sys/class/drm/card0/device/uevent", "r");
+  char l[128];
+  while (f && fgets(l, sizeof(l), f))
+    if (!strncmp(l, "DRIVER=", 7)) {
+      snprintf(drv, sizeof(drv), "%s", l + 7);
+      drv[strcspn(drv, "\n")] = 0;
+    }
+  if (f)
+    fclose(f);
+  return drv;
+}
+
+/* Biblioteca EGL de glvnd para la GPU: NVIDIA la suya, el resto (i915, xe,
+ * amdgpu, radeon, nouveau) Mesa. Antes siempre NVIDIA: con la i915 del Portege
+ * no habia EGL y Xwayland iba sin glamor (sin DRI3 para las apps X11). */
+const char *gpuimp_egl_vendor(void) {
+  return strncmp(gpuimp_driver(), "nvidia", 6) == 0
+             ? "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+             : "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
+}
+
 static int gpuimp_init(void) {
-  setenv("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/10_nvidia.json", 0);
+  setenv("__EGL_VENDOR_LIBRARY_FILENAMES", gpuimp_egl_vendor(), 0);
   setenv("GBM_BACKENDS_PATH", "/usr/lib/x86_64-linux-gnu/gbm", 0);
   G.egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
   G.gles = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_GLOBAL);
@@ -160,8 +188,12 @@ const uint8_t *gpuimp_read(void **hp, int fd, int w, int h, uint32_t stride, uin
   if (!G.ok)
     return NULL;
   if (nocache < 0) {
+    /* Sin cache por omision: con crocus (i915) un import reutilizado devolvia el
+     * contenido de antes (Portege 2026-12-04: Wine solo se redibujaba al ocultar
+     * o redimensionar, que crea buffers nuevos). GPUIMP_CACHE=1 la vuelve a usar. */
     const char *e = getenv("GPUIMP_NOCACHE");
-    nocache = e && *e == '1';
+    const char *c = getenv("GPUIMP_CACHE");
+    nocache = e ? *e == '1' : !(c && *c == '1');
     fprintf(stderr, "[aurora-wayland] gpuimp: cache de imports %s\n", nocache ? "desactivada" : "activa");
   }
   struct gpuimp_h *H = hp && !nocache ? *hp : NULL;

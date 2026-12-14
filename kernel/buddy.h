@@ -43,3 +43,7 @@ void buddy_free_order(uint64_t phys_addr, uint32_t order);
 // Convierte un número de páginas a orden si es potencia de 2.
 // Devuelve -1 si no lo es, 0 para 1 página, 1 para 2, etc.
 int32_t pages_to_order(uint64_t pages);
+
+// Avisa de que [start, start+count) (en paginas) ha quedado libre por una via
+// que no pasa por buddy_free_order (pmm_free_page...). REQUIERE pmm_lock.
+void buddy_note_free(uint64_t start, uint64_t count);

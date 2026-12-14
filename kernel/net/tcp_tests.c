@@ -787,8 +787,24 @@ static void test_tcp_auto_ack(void) {
   s->netif = &g_nif;
   netif_rx(s);
 
-  TEST_ASSERT(g_tx_count == tx_before + 1, "no se emitió ACK");
+  // ACK retrasado: el primer segmento en orden no se acusa todavía.
+  TEST_ASSERT(g_tx_count == tx_before, "ACK no retrasado");
   TEST_ASSERT_EQ(c->rcv_nxt, 0x2001 + 4);
+
+  // El segundo segmento en orden dispara el ACK.
+  s = build_eth_ip_tcp(IP_B, IP_A, P_B, P_A, c->rcv_nxt, c->snd_nxt, TCP_ACK,
+                       0x1000, payload, 4, 0);
+  s->netif = &g_nif;
+  netif_rx(s);
+  TEST_ASSERT(g_tx_count == tx_before + 1, "no se emitió ACK al 2.º segmento");
+  TEST_ASSERT_EQ(c->rcv_nxt, 0x2001 + 8);
+
+  // Un segmento duplicado se acusa al instante (dupack).
+  s = build_eth_ip_tcp(IP_B, IP_A, P_B, P_A, 0x2001, c->snd_nxt, TCP_ACK,
+                       0x1000, payload, 4, 0);
+  s->netif = &g_nif;
+  netif_rx(s);
+  TEST_ASSERT(g_tx_count == tx_before + 2, "dupack no inmediato");
 
   tcp_conn_remove(c);
   tcp_conn_free(c);

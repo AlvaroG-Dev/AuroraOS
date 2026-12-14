@@ -14,6 +14,7 @@ static inline bool is_broadcast_ether_addr(const u8 *addr) { return (addr[0] & a
 static inline bool is_unicast_ether_addr(const u8 *addr) { return !is_multicast_ether_addr(addr); }
 static inline bool is_valid_ether_addr(const u8 *addr)
 { return !is_multicast_ether_addr(addr) && !is_zero_ether_addr(addr); }
+static inline bool ether_addr_equal_64bits(const u8 *a, const u8 *b) { return !memcmp(a, b, ETH_ALEN); }
 static inline bool ether_addr_equal(const u8 *a, const u8 *b) { return !memcmp(a, b, ETH_ALEN); }
 static inline void ether_addr_copy(u8 *dst, const u8 *src) { memcpy(dst, src, ETH_ALEN); }
 static inline void eth_zero_addr(u8 *addr) { memset(addr, 0x00, ETH_ALEN); }
@@ -25,6 +26,9 @@ static inline void eth_random_addr(u8 *addr)
 }
 static inline void eth_hw_addr_random(struct net_device *dev)
 { u8 a[ETH_ALEN]; eth_random_addr(a); memcpy(dev->dev_addr, a, ETH_ALEN); dev->addr_assign_type = 1; }
+struct platform_device;
+static inline int platform_get_ethdev_address(struct device *dev, struct net_device *netdev) { return -ENODEV; }
+static inline void dev_addr_set(struct net_device *dev, const u8 *addr) { memcpy(dev->dev_addr, addr, ETH_ALEN); }
 static inline void eth_hw_addr_set(struct net_device *dev, const u8 *addr) { memcpy(dev->dev_addr, addr, ETH_ALEN); }
 static inline u32 ether_crc(int length, const unsigned char *p)
 {
@@ -61,5 +65,6 @@ static inline void u64_to_ether_addr(u64 u, u8 *addr)
 	for (i = ETH_ALEN - 1; i >= 0; i--) { addr[i] = u & 0xff; u = u >> 8; }
 }
 static inline bool ether_addr_equal_unaligned(const u8 *a, const u8 *b) { return !memcmp(a, b, ETH_ALEN); }
+static inline bool is_local_ether_addr(const u8 *addr) { return 0x02 & addr[0]; }
 static inline bool is_link_local_ether_addr(const u8 *addr) { static const u8 m[] = {0x01,0x80,0xc2,0,0,0}; return addr[0]==m[0] && addr[1]==m[1] && addr[2]==m[2] && addr[3]==m[3] && addr[4]==m[4] && (addr[5] & 0xf0) == 0; }
 #endif

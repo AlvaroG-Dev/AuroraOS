@@ -81,6 +81,13 @@ struct lkpi_irq_desc {
 struct lkpi_irq_desc *lkpi_irq_desc_alloc(unsigned int irq, const struct lkpi_irq_chip *chip,
 					  void *chip_data, int cpu, bool level);
 struct lkpi_irq_desc *lkpi_irq_desc_get_shared(unsigned int irq);
+int lkpi_pci_legacy_irq_for(unsigned int irq);
+struct device;
+void lkpi_netdev_probe_begin(struct device *parent);
+void lkpi_netdev_probe_end(struct device *parent);
+struct pci_dev;
+bool lkpi_pci_legacy_irqs(struct pci_dev *dev);
+int lkpi_pci_setup_legacy_irq(struct pci_dev *dev);
 void lkpi_irq_desc_free(struct lkpi_irq_desc *d);
 u64 lkpi_irq_count(unsigned int irq);
 
@@ -102,6 +109,19 @@ struct page *lkpi_page_alloc_desc(unsigned long pfn);
 bool lkpi_is_direct_map(const void *addr);
 
 /* L4 (dma/): dma_buf. */
+struct lkpi_pm_stats {
+	unsigned int suspends, resumes, errors;
+};
+extern struct lkpi_pm_stats lkpi_pm_stats;
+int lkpi_pm_init(void);
+void lkpi_pm_exit(void);
+int lkpi_pm_suspend_devices(void);
+void lkpi_pm_resume_devices(void);
+int lkpi_pm_cycle_devices(void);
+void lkpi_pm_device_added(struct device *dev);
+void lkpi_pm_device_removed(struct device *dev);
+int lkpi_dma_dev_attach(struct device *dev);
+void lkpi_dma_dev_detach(struct device *dev);
 int lkpi_dmabuf_init(void);
 void lkpi_dmabuf_exit(void);
 /* L4 (misc/): i2c y backlight. */

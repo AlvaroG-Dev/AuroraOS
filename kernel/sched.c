@@ -510,6 +510,33 @@ void sched_spin_check(registers_t *regs) {
            ra[0], ra[1], ra[2], ra[3], ra[4], ra[5], ra[6], ra[7], ra[8], ra[9]);
 }
 
+uint64_t g_prof_sys_ticks[512];
+uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle, g_prof_ticks_kthread;
+
+// Perfil (/proc/aurora-prof): solo desde el tick del temporizador (no desde
+// sched_yield, que tambien llama a sched_tick al bloquearse).
+void sched_prof_tick(void) {
+  task_t *curr = sched_current();
+  if (!curr)
+    return;
+  // Ticks de procesos en modo usuario frente a
+  // dentro de una syscall. Los fallos de pagina cuentan como usuario.
+  if (curr->proc && !curr->is_idle) {
+    if (curr->syscall_regs) {
+      __atomic_fetch_add(&g_prof_ticks_sys, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&g_prof_sys_ticks[curr->syscall_regs->rax & 511], 1,
+                         __ATOMIC_RELAXED);
+    }
+    else
+      __atomic_fetch_add(&g_prof_ticks_user, 1, __ATOMIC_RELAXED);
+  } else if (curr->is_idle) {
+    __atomic_fetch_add(&g_prof_ticks_idle, 1, __ATOMIC_RELAXED);
+  } else {
+    __atomic_fetch_add(&g_prof_ticks_kthread, 1, __ATOMIC_RELAXED);
+  }
+
+}
+
 void sched_tick(void) {
   // Lectura atomica: sched_yield() llega aqui con las IRQ activas.
   task_t *curr = (task_t *)this_cpu_current_task();
@@ -531,7 +558,6 @@ void sched_tick(void) {
   }
 
   process_account_tick(curr);
-
   this_cpu(ticks_since_resched)++;
 
   // [BLOCK-ASYNC POLL] Cada ~10 ms (100 Hz) en el BSP, revisar si algún
@@ -1007,14 +1033,19 @@ task_t *sched_create_forked_user_task_ex(registers_t *regs, uint64_t cr3,
 
   task_init_common(task, sp, cr3);
   task->stack = (uint64_t *)kstack;
-  // El hijo hereda XMM/MXCSR/x87 del padre (los carga task_switch/jump_to
-  // desde fpu_state al primer cambio de contexto).
-  {
-    void *parent = fpu_regs_area(regs);
-    if (parent)
-      memcpy((void *)task->fpu_state, parent, 512);
-  }
+  // La herencia de XMM/MXCSR/x87 la hace sched_inherit_fpu() con el registers_t
+  // ORIGINAL de la entrada al kernel: `regs` puede ser una copia local (fork),
+  // y el area FPU se localiza por el slot justo debajo del frame real.
   return task;
+}
+
+// El hijo hereda XMM/MXCSR/x87 del padre (los carga task_switch/jump_to desde
+// fpu_state al primer cambio de contexto). `entry_regs` debe ser el frame que
+// dejo la entrada al kernel (syscall/ISR), no una copia.
+void sched_inherit_fpu(task_t *child, const registers_t *entry_regs) {
+  void *parent = fpu_regs_area(entry_regs);
+  if (child && parent)
+    memcpy((void *)child->fpu_state, parent, 512);
 }
 
 task_t *sched_create_forked_user_task(registers_t *regs, uint64_t cr3) {
@@ -1353,6 +1384,129 @@ void __sched_canary_check(void) {
     if (base[i] != 0xAA) {
       LOG_PANIC("[CANARY] stack task %u roto en byte %d (0x%02x)", me->id, i,
                 base[i]);
+    }
+  }
+}
+
+// Diagnostico: `tasks` en /dev/kmsg vuelca las tareas no ejecutandose con una
+// cadena de direcciones de codigo del kernel hallada en su pila (donde duermen).
+void sched_dump_tasks(void) {
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  task_t *t = task_list_head;
+  int n = 0;
+  if (t) {
+    do {
+      if (t->state != TASK_DEAD) { /* incluye RUNNING: el que tiene un cerrojo suele estar ahi */
+        uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
+        int k = 0;
+        uint64_t sp = t->rsp;
+        if (sp >= 0xffff800000000000ULL && !(sp & 7)) {
+          for (int i = 0; i < 160 && k < 6; i++) {
+            uint64_t w = ((uint64_t *)sp)[i];
+            if (w >= 0xffffffff81000000ULL && w < 0xffffffff81250000ULL)
+              ra[k++] = w;
+          }
+        }
+        LOG_INFO("[TASKS] id=%u tid=%u pid=%u '%s' st=%d wq=%lx : %lx %lx %lx %lx %lx %lx",
+                 t->id, t->tid, t->proc ? t->proc->pid : 0u,
+                 t->proc ? t->proc->name : "(kthread)", (int)t->state,
+                 (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3],
+                 ra[4], ra[5]);
+        n++;
+      }
+      t = t->next;
+    } while (t && t != task_list_head);
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  LOG_INFO("[TASKS] fin (%d tareas)", n);
+}
+
+
+// --- Diagnostico de cerrojos colgados (mutex_lock espera > 10 s) ---
+uint32_t sched_current_id(void) {
+  task_t *t = sched_current();
+  return t ? t->id : 0;
+}
+
+static void dump_task_chain(task_t *t, const char *tag) {
+  uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
+  int k = 0;
+  uint64_t sp = t->rsp;
+  if (t->state != TASK_RUNNING && sp >= 0xffff800000000000ULL && !(sp & 7)) {
+    for (int i = 0; i < 160 && k < 6; i++) {
+      uint64_t w = ((uint64_t *)sp)[i];
+      if (w >= 0xffffffff81000000ULL && w < 0xffffffff81250000ULL)
+        ra[k++] = w;
+    }
+  }
+  LOG_WARN("[MUTEX-STALL] %s id=%u pid=%u '%s' st=%d wq=%lx : %lx %lx %lx %lx %lx %lx",
+           tag, t->id, t->proc ? t->proc->pid : 0u,
+           t->proc ? t->proc->name : "(kthread)", (int)t->state,
+           (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3], ra[4], ra[5]);
+}
+
+void mutex_stall_report(mutex_t *m) {
+  static volatile int reports;
+  if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) >= 6)
+    return;
+  uint32_t oid = m->owner_id;
+  task_t *me = sched_current();
+  LOG_WARN("[MUTEX-STALL] m=%lx espera id=%u > 10 s; dueno id=%u tomado desde %lx",
+           (unsigned long)m, me ? me->id : 0u, oid, (unsigned long)m->owner_ra);
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  int found = 0;
+  task_t *t = task_list_head;
+  if (t) {
+    do {
+      if (oid && t->id == oid && t->state != TASK_DEAD) {
+        dump_task_chain(t, "DUENO");
+        found = 1;
+      }
+      t = t->next;
+    } while (t && t != task_list_head);
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  if (!found)
+    LOG_WARN("[MUTEX-STALL] el dueno id=%u ya no existe (cerrojo perdido) o es 0", oid);
+}
+
+/* Volcado de todas las tareas para hangdump.c (aur.hangdump=1): estado, cola de
+ * espera, plazo y las direcciones de codigo del kernel halladas al principio de
+ * su pila (no hay lock: es un diagnostico de un sistema que ya no avanza). */
+void sched_hang_dump(void) {
+  extern int kernel_symbolize(uint64_t, char *, size_t);
+  static const char *st[] = {"READY", "RUN", "BLOCK", "STOP", "DEAD"};
+  int n = 0;
+  for (task_t *t = task_list_head; t && n < 400; t = t->next, n++) {
+    if (n && t == task_list_head)
+      break;
+    if (t->is_idle)
+      continue;
+    int s = (int)t->state;
+    if (s == TASK_DEAD)
+      continue;
+    const char *nm = t->proc ? t->proc->name : "(kthread)";
+    LOG_PANIC("[HANG] t%u pid%d %s %s wq=%lx dl=%lu pre=%d cpu%d on=%d", t->id,
+              t->proc ? (int)t->proc->pid : 0, nm,
+              (s >= 0 && s <= 4) ? st[s] : "?", (unsigned long)t->waiting_on,
+              (unsigned long)t->wake_deadline, (int)t->preempt_count,
+              (int)t->cpu_affinity, (int)t->on_cpu);
+    if (s == TASK_RUNNING && t->on_cpu)
+      continue; /* su pila esta en uso: la ve el vigilante NMI */
+    uint64_t *sp = (uint64_t *)t->rsp;
+    uint64_t lo = (uint64_t)t->stack;
+    if (!sp || (uint64_t)sp < lo || (uint64_t)sp >= lo + TASK_STACK_SIZE ||
+        ((uint64_t)sp & 7))
+      continue;
+    int shown = 0;
+    char sym[96];
+    for (int i = 0; i < 160 && (uint64_t)(sp + i) < lo + TASK_STACK_SIZE &&
+                    shown < 6;
+         i++) {
+      if (sp[i] >= 0xffffffff80000000ULL && kernel_symbolize(sp[i], sym, sizeof(sym))) {
+        LOG_PANIC("[HANG]    %s", sym);
+        shown++;
+      }
     }
   }
 }

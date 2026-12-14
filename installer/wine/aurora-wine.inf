@@ -34,8 +34,11 @@ HKCU,"Control Panel\Colors","WindowFrame",,"58 58 58"
 HKCU,"Control Panel\Colors","WindowText",,"255 255 255"
 HKCU,"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",0x10001,0
 HKCU,"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","SystemUsesLightTheme",0x10001,0
-; Sin estilo visual msstyles: los controles clásicos usan la paleta de arriba (sólida, sin degradados)
-HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","ThemeActive",,"0"
+; Estilo visual de Aurora (aurora-wine lo cambia a claro u oscuro)
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","ThemeActive",,"1"
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","DllName",,"Z:\usr\share\aurora\wine\aurora-dark.msstyles"
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","ColorName",,"Aurora"
+HKCU,"Software\Microsoft\Windows\CurrentVersion\ThemeManager","SizeName",,"NormalSize"
 ; Tipografía de Aurora (Inter) en los diálogos
 HKCU,"Software\Wine\Fonts\Replacements","Tahoma",,"Inter"
 HKCU,"Software\Wine\Fonts\Replacements","MS Shell Dlg",,"Inter"
@@ -48,3 +51,16 @@ HKCU,"Software\Wine\X11 Driver","Managed",,"Y"
 HKCU,"Software\Wine\X11 Driver","Decorated",,"Y"
 ; Sin degradados en los títulos que dibuja Wine (MDI, ventanas sin gestor)
 HKCU,"Control Panel\Desktop","UserPreferencesMask",0x1,8e,1e,07,80,12,00,00,00
+; Inter suavizada a 120 ppp (como la interfaz de Aurora)
+HKCU,"Control Panel\Desktop","FontSmoothing",,"2"
+HKCU,"Control Panel\Desktop","FontSmoothingType",0x10001,1
+HKCU,"Control Panel\Desktop","FontSmoothingGamma",0x10001,1400
+HKCU,"Control Panel\Desktop","FontSmoothingOrientation",0x10001,1
+HKCU,"Control Panel\Desktop","LogPixels",0x10001,120
+HKLM,"System\CurrentControlSet\Hardware Profiles\Current\Software\Fonts","LogPixels",0x10001,120
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","MS Shell Dlg",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","MS Shell Dlg 2",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Tahoma",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Segoe UI",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","Microsoft Sans Serif",,"Inter"
+HKLM,"Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes","MS Sans Serif",,"Inter"

@@ -3,7 +3,7 @@
 
 
 .PHONY: all bootloader bootloader-efi bootloader-bios \
-        kernel user user-native user-musl image iso installer-iso iso_root \
+        kernel user user-native user-glibc image iso installer-iso iso_root \
         normal run run-debug run-smp run-smp-debug \
         run-smp-kvm run-smp-kvm-debug run-smp-kvm-ahci run-smp-kvm-ahci-debug \
         run-kvm-ahci run-smp-kvm-ahci-3disk run-smp-kvm-ahci-tap run-smp-kvm-xhci run-smp-kvm-xhci-debug \
@@ -13,7 +13,7 @@
         python-stdlib env clean sysroot drivers nvidia assets-check
 
 # ---------------------------------------------------------------------------
-# Preparacion del entorno (paquetes del host, toolchain musl, pila Wayland,
+# Preparacion del entorno (paquetes del host, sysroot glibc, pila Wayland,
 # iconos, discos de prueba...). scripts/setup-env.sh solo actua si falta algo,
 # asi que en un build normal cuesta una comprobacion rapida.
 #   make env              preparar a mano
@@ -26,7 +26,7 @@ env:
 # ---------------------------------------------------------------------------
 # SELFHOST=1: modo minimo para compilar AuroraOS DENTRO de AuroraOS
 # (Plan_GCC_Autocompilacion.md, punto 3). Sin preparacion de entorno del host
-# (apt, musl, Wayland...), sin NVIDIA/Mesa; se usan los binarios ya
+# (apt, Wayland...), sin NVIDIA/Mesa; se usan los binarios ya
 # versionados/precompilados. Herramientas: scripts/fetch-devtools.sh.
 # ---------------------------------------------------------------------------
 # Dentro de AuroraOS (uname -s = Aurora) el modo SELFHOST es el de por defecto.
@@ -81,6 +81,12 @@ normal: iso
 #   LinuxKPI (i915, drm, ttm, virtio-gpu...) va siempre; WITH_LKPI=0 en setup-env lo omite.
 WITH_NVIDIA ?= 1
 WITH_MESA ?= 1
+# Compilador C del userland glibc y de las pruebas estaticas (ver scripts/glibc-cc.sh).
+GLIBC_CC ?= $(shell scripts/glibc-cc.sh)
+# OWN_LIBC=1: la ISO lleva la glibc 2.39 construida por el toolchain propio (make toolchain-glibc)
+# en lugar de la de libs/glibc (Ubuntu).
+OWN_LIBC ?= 1
+
 # Herramientas de desarrollo (gcc, make, nasm, mtools, xorriso...) dentro de la ISO.
 WITH_DEVTOOLS ?= 1
 # APT/dpkg de Ubuntu 24.04 (misma glibc) para instalar paquetes con red: aurora-pkg.
@@ -111,16 +117,20 @@ sysroot:
 
 # Comprueba que lo imprescindible esta en sysroot/ antes de empaquetar el
 # initrd: avisa (o falla con STRICT=1) si algo no llego a la ISO.
-assets-check: sysroot
+# Va DESPUES de `env` (scripts/setup-env.sh descarga/compila weston, foot,
+# aurora-wayland, modulos GTK/Qt... en precompiled/ si faltan) y acepta que el
+# fichero este ya en sysroot/ o aun en precompiled/ (que se copia a sysroot/
+# dentro de la receta de initrd.tar, despues de esta comprobacion).
+assets-check: sysroot | env
 	@missing=0; \
 	for f in system/icons/app-terminal.bmp system/icons/app-monitor.bmp \
-	         system/icons/folder-icon.bmp system/wallpapers/aurora-noche.bmp \
+	         system/icons/folder-icon.bmp system/wallpapers/aurora-sereno.bmp \
 	         lib/modules/linuxkpi/linuxkpi.kur usr/lib/aur \
 	         usr/bin/aurora-wayland usr/bin/weston usr/bin/foot \
 	         usr/lib/aurora-gtk/modules/libaurora-theme.so \
 	         usr/lib/x86_64-linux-gnu/qt5/plugins/platformthemes/libaurora.so \
 	         usr/share/applications; do \
-		if [ ! -e "sysroot/$$f" ]; then echo "[assets-check] FALTA sysroot/$$f"; missing=1; fi; \
+		if [ ! -e "sysroot/$$f" ] && [ ! -e "precompiled/$$f" ]; then echo "[assets-check] FALTA sysroot/$$f"; missing=1; fi; \
 	done; \
 	if [ "$(WITH_NVIDIA)" = "1" ]; then \
 		for f in nvidia nvidia-modeset nvidia-drm; do \
@@ -161,22 +171,27 @@ vm-disk:
 	@bash scripts/mk_vm_disk.sh "$(ISO)" $(VM_DISK_SIZE) $(VM_GUEST_DISK)
 
 # ---------------------------------------------------------------------------
-# Userland: nativo (user/) + musl (user/musl/).
+# Userland: nativo (user/, ABI Aurora) + apps y herramientas estaticas contra
+# glibc (user/glibc/). El compilador lo elige scripts/glibc-cc.sh (GLIBC_CC=...).
+# Los binarios ya no se versionan: tambien se compilan dentro de AuroraOS (SELFHOST)
+# con su gcc nativo.
 # ---------------------------------------------------------------------------
-user: user-native user-musl
+user: user-native user-glibc
+
+# Toolchain propio (docs/Plan_Toolchain_glibc.md): cross x86_64-pc-aurora-gnu y glibc 2.39
+# construida con el. glibc-cc.sh usa el cross en cuanto existe.
+.PHONY: toolchain toolchain-glibc
+toolchain:
+	bash scripts/build-aurora-toolchain.sh
+toolchain-glibc: toolchain
+	bash scripts/build-aurora-glibc.sh
 
 user-native: | env
 	$(MAKE) -C user all
 
-user-musl: | env
-	@if [ "$(SELFHOST)" = "1" ]; then \
-		echo "[Makefile] SELFHOST: user/musl no se recompila (binarios versionados)"; \
-	elif [ -f user/musl/Makefile ]; then \
-		echo "[Makefile] Build musl userland..."; \
-		$(MAKE) -C user/musl all; \
-	else \
-		echo "[Makefile] user/musl/Makefile no existe, saltando"; \
-	fi
+user-glibc: | env
+	@echo "[Makefile] Build userland glibc ($$(scripts/glibc-cc.sh --info 2>&1 | tail -1))..."
+	@$(MAKE) -C user/glibc all
 
 # ---------------------------------------------------------------------------
 # ELF malformado para probar p_offset + p_filesz fuera del archivo.
@@ -207,12 +222,26 @@ python-stdlib:
 # INSTALLER=1: initrd de la ISO instaladora en vivo (sin Qt/GTK/Python/Perl...;
 # ver installer/initrd-exclude.txt y docs del instalador). Usar `make installer-iso`.
 INSTALLER ?= 0
+
+# ROOT_ON_MEDIA=1 (por omision): el initrd que carga el cargador en RAM es solo el
+# MINIMO (aurora-boot + drivers + firmware, ~50 MB; scripts/mk-boot-initrd.sh) y
+# la raiz completa va como ext2 de solo lectura (etiqueta AURORALIVE) en el propio
+# medio: una particion MBR de la ISO/USB (build/root.img). aurora-boot la monta y
+# hace pivot_root; el resto se lee bajo demanda. Asi arrancar ya no exige RAM para
+# un initrd de ~2 GB (ni un hueco contiguo de ese tamano por debajo de 4 GiB).
+# ROOT_ON_MEDIA=0 vuelve al initrd monolitico (todo el sysroot en RAM).
+ROOT_ON_MEDIA ?= 1
+ROOT_IMG      ?= build/root.img
+ROOT_LABEL    ?= AURORALIVE
+BOOT_INITRD   ?= build/boot-initrd.tar
+ROOT_ISO_PATH := /aurora-root.img
 INITRD_TAR_OPTS := $(if $(filter 1,$(INSTALLER)),--exclude-from=installer/initrd-exclude.txt)
 
 NVIDIA_DEP := $(if $(filter 1,$(WITH_NVIDIA)),nvidia)
 
 initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) assets-check | env
 	@echo "[Makefile] Preparando estructura de sysroot/..."
+	@mkdir -p sysroot/usr/local/bin sysroot/usr/local/sbin sysroot/usr/local/lib sysroot/usr/local/share sysroot/usr/local/etc sysroot/usr/local/include sysroot/usr/local/src
 	@mkdir -p sysroot/bin sysroot/sbin \
 	          sysroot/usr/bin sysroot/usr/sbin \
 	          sysroot/lib sysroot/lib64 \
@@ -301,31 +330,14 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	fi
 
 # ---------------------------------------------------------------------------
-# tcc + musl + ncurses + terminfo.
+# tcc + terminfo. tcc enlaza contra las cabeceras y libc.a de glibc que trae
+# WITH_DEVTOOLS (mas abajo); aqui solo va el propio tcc y sus cabeceras internas.
 # ---------------------------------------------------------------------------
-	@echo "[Makefile] Copiando build/tcc_stage/ (tcc + musl + ncurses)..."
+	@echo "[Makefile] Copiando build/tcc_stage/ (tcc + terminfo)..."
 	@if [ -d build/tcc_stage ]; then \
 		[ -f build/tcc_stage/usr/bin/tcc ] && cp -f build/tcc_stage/usr/bin/tcc sysroot/usr/bin/ || true; \
-		[ -f build/tcc_stage/usr/lib/libtcc.so ] && cp -f build/tcc_stage/usr/lib/libtcc.so sysroot/usr/lib/ || true; \
 		[ -d build/tcc_stage/usr/lib/tcc ] && cp -r build/tcc_stage/usr/lib/tcc/. sysroot/usr/lib/tcc/ || true; \
-		[ -d build/tcc_stage/usr/include ] && cp -r build/tcc_stage/usr/include/. sysroot/usr/include/ || true; \
 		[ -d build/tcc_stage/usr/share/terminfo ] && cp -r build/tcc_stage/usr/share/terminfo sysroot/usr/share/ || true; \
-		for lib in libncursesw.a libtinfow.a libformw.a libmenuw.a libpanelw.a; do \
-			[ -f build/tcc_stage/usr/lib/$$lib ] && cp -f build/tcc_stage/usr/lib/$$lib sysroot/usr/lib/ || true; \
-		done; \
-	fi
-	@echo "[Makefile] Copiando libc.a + ld-musl para tcc..."
-	@if [ -f build/tcc_stage/usr/lib/libc.a ]; then \
-		cp -f build/tcc_stage/usr/lib/libc.a sysroot/usr/lib/; \
-		cp -f build/tcc_stage/usr/lib/libc.a sysroot/lib/; \
-		for stub in libm.a libpthread.a libdl.a librt.a libcrypt.a \
-		            libresolv.a libutil.a libxnet.a libssp_nonshared.a; do \
-			[ -f build/tcc_stage/usr/lib/$$stub ] && cp -f build/tcc_stage/usr/lib/$$stub sysroot/usr/lib/ || true; \
-		done; \
-	fi
-	@if [ -f build/tcc_stage/lib/ld-musl-x86_64.so.1 ]; then \
-		cp -f build/tcc_stage/lib/ld-musl-x86_64.so.1 sysroot/lib/; \
-		[ -f build/tcc_stage/lib/libc.so ] && cp -f build/tcc_stage/lib/libc.so sysroot/lib/ || true; \
 	fi
 
 # ---------------------------------------------------------------------------
@@ -349,6 +361,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 				cp -a libs/glibc/$$d/. sysroot/usr/$$d/; \
 			done; \
 			echo "[Makefile]   libs glibc -> sysroot/{lib,lib64} y sysroot/usr/{lib,lib64}"; \
+			if [ "$(OWN_LIBC)" = "1" ]; then bash scripts/overlay-aurora-glibc.sh sysroot || exit 1; fi; \
 		fi; \
 	else \
 		echo "[Makefile]   (libs/ no existe)"; \
@@ -489,7 +502,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # binutils, make, nasm, mtools, dosfstools, xorriso, fdisk/gdisk, xxd, gawk,
 # bison, flex, m4, bc, patch + gconv. Salen de scripts/fetch-devtools.sh (.deb de
 # Ubuntu 24.04, misma glibc que la ISO). WITH_DEVTOOLS=0 las omite (ISO ~260 MB
-# mas pequena). Las cabeceras/libc.a de glibc sustituyen a las de musl del tcc.
+# mas pequena). Las cabeceras y libc.a de glibc son las que usan gcc y tcc.
 # ---------------------------------------------------------------------------
 	@if [ "$(WITH_DEVTOOLS)" = "1" ]; then \
 		if [ ! -x build/devtools/root/usr/bin/x86_64-linux-gnu-gcc-13 ]; then \
@@ -517,13 +530,13 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # ---------------------------------------------------------------------------
 # Codigo fuente de AuroraOS dentro de la ISO (para compilar desde AuroraOS):
 # /usr/src/auroraos.tar.gz (ficheros versionados en git, sin toolchain cruzado
-# del host, sin build/, sin busybox/ncurses). Se extrae con `aurora-src [dir]`
+# del host, sin build/). Se extrae con `aurora-src [dir]`
 # (por defecto /root/AuroraOS). WITH_SOURCE=0 lo omite.
 # ---------------------------------------------------------------------------
 	@if [ "$(WITH_SOURCE)" = "1" ] && git rev-parse --git-dir >/dev/null 2>&1; then \
 		echo "[Makefile] Empaquetando codigo fuente en /usr/src/auroraos.tar.gz..."; \
 		mkdir -p sysroot/usr/src sysroot/usr/bin; \
-		git ls-files -z | grep -zvE '^(build/capturas/|build/[a-z_]*shot\.png|sysroot/|toolchain/|third_party/(busybox|ncurses)|kernel/initrd\.tar|.*\.iso$$)' \
+		git ls-files -z | grep -zvE '^(build/capturas/|build/[a-z_]*shot\.png|sysroot/|toolchain/|kernel/initrd\.tar|.*\.iso$$)' \
 		  | tar --null -T - --transform 's,^,AuroraOS/,S' -czf sysroot/usr/src/auroraos.tar.gz; \
 		install -m 755 scripts/aurora-src sysroot/usr/bin/aurora-src; \
 		ls -lh sysroot/usr/src/auroraos.tar.gz; \
@@ -547,11 +560,35 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 644 installer/apt/apt.conf $$A/apt.conf; \
 		install -m 644 installer/apt/sources.list $$A/etc/sources.list; \
 		mkdir -p $$A/etc/trusted.gpg.d $$A/etc/sources.list.d $$A/etc/apt.conf.d $$A/etc/preferences.d; touch $$A/etc/apt.conf.d/.keep $$A/etc/sources.list.d/.keep $$A/etc/preferences.d/.keep; cp -f build/apt/root/etc/apt/trusted.gpg.d/*.gpg $$A/etc/trusted.gpg.d/ 2>/dev/null || true; \
-		install -m 644 installer/apt/status $$A/dpkg/status; : > $$A/dpkg/available; mkdir -p $$A/dpkg/info $$A/dpkg/updates $$A/dpkg/alternatives; \
+		if grep -q '^Package: [^a-z0-9]' installer/apt/status; then echo 'installer/apt/status: nombre de paquete invalido (dpkg no lo abriria)'; exit 1; fi; \
+		mkdir -p build/apt; python3 -I scripts/gen-apt-status.py sysroot installer/apt/status build/apt/status.gen build/apt/contents || cp -f installer/apt/status build/apt/status.gen; \
+		install -m 644 build/apt/status.gen $$A/dpkg/status; : > $$A/dpkg/available; mkdir -p $$A/dpkg/info $$A/dpkg/updates $$A/dpkg/alternatives; \
+		for p in $$(sed -n 's/^Package: //p' build/apt/status.gen); do : > $$A/dpkg/info/$$p.list; done; \
+		sed -n 's/^Package: //p' build/apt/status.gen > $$A/fake-packages; \
 		install -m 755 installer/apt/aurora-pkg sysroot/usr/bin/aurora-pkg; \
+		install -m 755 installer/apt/aurora-diag-code sysroot/usr/bin/aurora-diag-code; \
+		mkdir -p sysroot/usr/share/debconf; install -m 644 installer/apt/stubs/confmodule sysroot/usr/share/debconf/confmodule; \
+		install -m 755 installer/apt/stubs/deb-systemd-helper sysroot/usr/bin/deb-systemd-helper; \
+		for n in deb-systemd-invoke invoke-rc.d update-rc.d; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
+		for n in logger chage; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
+		for n in update-shells initctl ucfr udevadm update-initramfs dpkg-reconfigure debconf-set-selections locale-gen update-locale service systemd-machine-id-setup start-stop-daemon depmod setcap; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
+		for n in systemctl systemd-tmpfiles systemd-sysusers which run-parts ucf chgrp ischroot; do install -m 755 installer/apt/stubs/$$n sysroot/usr/bin/$$n; done; \
+		for n in lsb_release pidof runlevel arch sha512sum sha384sum sha224sum; do install -m 755 installer/apt/stubs/$$n sysroot/usr/bin/$$n; done; \
+		mkdir -p sysroot/usr/sbin; install -m 755 installer/apt/stubs/nologin sysroot/usr/sbin/nologin; \
+		mkdir -p sysroot/usr/sbin sysroot/sbin; \
+		for n in groupadd useradd usermod userdel groupdel; do install -m 755 installer/apt/stubs/$$n sysroot/usr/sbin/$$n; done; \
+		install -m 644 installer/apt/stubs/aurora-useradd-lib.sh $$A/aurora-useradd-lib.sh; \
+		install -m 755 installer/apt/stubs/pam-auth-update sysroot/sbin/pam-auth-update; \
+		mkdir -p sysroot/usr/share/perl5/Debconf/Client; install -m 644 installer/apt/stubs/debconf-perl/Debconf/Client/ConfModule.pm sysroot/usr/share/perl5/Debconf/Client/ConfModule.pm; \
+		for d in bin sbin; do \
+			[ -d sysroot/usr/$$d ] || continue; mkdir -p sysroot/$$d; \
+			for f in sysroot/usr/$$d/*; do b=$$(basename $$f); \
+				[ -e sysroot/$$d/$$b ] || [ -L sysroot/$$d/$$b ] || ln -s ../usr/$$d/$$b sysroot/$$d/$$b; \
+			done; \
+		done; \
 	fi
 
-# aurora-run (user/musl/apps/aurora-run): el lanzador que decide si un programa
+# aurora-run (user/glibc/apps/aurora-run): el lanzador que decide si un programa
 # es de Aurora, Linux o Windows. Sus reglas por programa: /etc/aurora/run.conf.
 	@mkdir -p sysroot/etc/aurora
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
@@ -566,11 +603,15 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		bash scripts/fetch-wine.sh || exit 1; \
 		echo "[Makefile] Instalando Wine..."; \
 		cp -a build/wine/root/usr/. sysroot/usr/; \
+		python3 -I scripts/patch-wine.py sysroot || exit 1; \
 		rm -f sysroot/usr/share/applications/wine.desktop; \
 		mkdir -p sysroot/usr/share/aurora/wine sysroot/usr/share/aurora/apps; \
 		cp -f installer/wine/*.reg sysroot/usr/share/aurora/wine/ 2>/dev/null || true; \
+		for f in installer/wine/*.msstyles.xz; do xz -dc "$$f" > sysroot/usr/share/aurora/wine/$$(basename "$$f" .xz) || exit 1; done; \
+		cp -f installer/wine/desktop-wait/aurora-desktop.exe sysroot/usr/share/aurora/wine/ 2>/dev/null || true; \
 		for f in installer/wine/*.desktop; do if [ -e "$$f" ]; then install -m 644 "$$f" sysroot/usr/share/applications/; fi; done; \
-		for f in installer/wine/aurora-wine; do if [ -e "$$f" ]; then install -m 755 "$$f" sysroot/usr/bin/; fi; done; \
+		for f in installer/wine/aurora-wine installer/wine/aurora-wine-diag; do if [ -e "$$f" ]; then install -m 755 "$$f" sysroot/usr/bin/; fi; done; \
+		bash scripts/make-wine-prefix.sh sysroot; \
 	fi
 
 # ---------------------------------------------------------------------------
@@ -592,9 +633,15 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		rm -rf sysroot/usr/share/aurora-installer sysroot/usr/sbin/aurora-install sysroot/etc/aurora-installer sysroot/system/brand; \
 	fi
 
-	@scripts/check-sysroot-libc.sh
+	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
+ifeq ($(ROOT_ON_MEDIA),1)
+	@mkdir -p build
+	scripts/mk-boot-initrd.sh sysroot $(BOOT_INITRD)
+	scripts/mk-root-img.sh sysroot $(ROOT_IMG) $(ROOT_LABEL) $(if $(filter 1,$(INSTALLER)),installer/initrd-exclude.txt)
+else
 	tar --format=ustar --owner=0 --group=0 $(INITRD_TAR_OPTS) -cf kernel/initrd.tar -C sysroot .
 	@ls -lh kernel/initrd.tar
+endif
 
 kernel: initrd.tar
 	$(MAKE) -C kernel
@@ -606,10 +653,21 @@ kernel: initrd.tar
 #     sepa leer ISO9660: solo FAT, que es lo único garantizado por UEFI.
 # ===========================================================================
 
+ifeq ($(ROOT_ON_MEDIA),1)
+ESP_INITRD := $(BOOT_INITRD)
+else
+ESP_INITRD := kernel/initrd.tar
+endif
+
 $(EFI_IMG): kernel initrd.tar $(BOOTX64_EFI) $(BIOS_IMG) $(AURORA_CONF)
 	@mkdir -p build
-	@bs=$$(stat -c%s $(KERNEL_ELF)); \
-	 is=$$(stat -c%s kernel/initrd.tar); \
+	@conf=$(AURORA_CONF); \
+	 if [ "$(ROOT_ON_MEDIA)" = "1" ]; then \
+	   awk -v add="root=LABEL=$(ROOT_LABEL) rootwait=60" 'BEGIN{d=0} /^cmdline=/{ if ($$0 !~ /(^| )root=/) $$0=$$0" "add; d=1 } {print} END{ if(!d) print "cmdline=" add }' $(AURORA_CONF) > build/aurora-live.conf; \
+	   conf=build/aurora-live.conf; \
+	 fi; \
+	 bs=$$(stat -c%s $(KERNEL_ELF)); \
+	 is=$$(stat -c%s $(ESP_INITRD)); \
 	 total=$$((bs + is)); \
 	 size_mb=$$(awk "BEGIN { print int($$total/1048576) + 32 }"); \
 	 if [ $$size_mb -lt 64 ]; then size_mb=64; fi; \
@@ -622,8 +680,8 @@ $(EFI_IMG): kernel initrd.tar $(BOOTX64_EFI) $(BIOS_IMG) $(AURORA_CONF)
 	 mmd -i $(EFI_IMG) ::/aurora; \
 	 mcopy -i $(EFI_IMG) $(BOOTX64_EFI)      ::/EFI/BOOT/BOOTX64.EFI; \
 	 mcopy -i $(EFI_IMG) $(KERNEL_ELF)       ::/aurora/kernel.elf; \
-	 mcopy -i $(EFI_IMG) kernel/initrd.tar   ::/aurora/initrd.tar; \
-	 mcopy -i $(EFI_IMG) $(AURORA_CONF)      ::/aurora/aurora.conf; \
+	 mcopy -i $(EFI_IMG) $(ESP_INITRD)       ::/aurora/initrd.tar; \
+	 mcopy -i $(EFI_IMG) $$conf              ::/aurora/aurora.conf; \
 	 echo "[ISO] $(EFI_IMG) listo:"; \
 	 ls -lh $(EFI_IMG)
 
@@ -654,14 +712,17 @@ USB_DATA_FS ?= ext2
 # ---------------------------------------------------------------------------
 $(ISO_OUT): iso_root
 	@echo "[ISO] Generando $(ISO_OUT) con xorriso (BIOS + UEFI)..."
+	@# ROOT_ON_MEDIA=1: la raiz ext2 (root.img) va como fichero de la ISO y se
+	@# anuncia ademas como particion MBR (mas abajo) para que el kernel la vea
+	@# como disco tanto en un USB (volcado de la ISO) como en un CD.
 	@xorriso -as mkisofs \
 		-V "AURORA_OS" \
-		-R -J -joliet-long \
+		-R -J -joliet-long -iso-level 3 \
 		-b boot/bios.img -no-emul-boot -boot-load-size 128 \
 		-eltorito-alt-boot \
 		-e efi.img -no-emul-boot \
 		-o $(ISO_OUT) \
-		$(ISO_ROOT)
+		$(if $(filter 1,$(ROOT_ON_MEDIA)),-graft-points /=$(ISO_ROOT) $(ROOT_ISO_PATH)=$(ROOT_IMG),$(ISO_ROOT))
 
 	@echo "[ISO] Convirtiendo en ISO híbrida (BIOS desde USB)..."
 	@mkdir -p build
@@ -697,6 +758,24 @@ $(ISO_OUT): iso_root
 	 \
 	 echo "  [ISO] Inyectando stage2.bin en LBA 1"; \
 	 dd if=bootloader/bios/stage2.bin of=$(ISO_OUT) bs=512 seek=1 conv=notrunc status=none
+
+	@# ROOT_ON_MEDIA=1: particion 2 = root.img (ext2, tipo 0x83) dentro de la ISO, y
+	@# firma de disco MBR aleatoria (bytes 440..443): el cargador la pasa al kernel
+	@# (kernel_boot_info.boot_dev_*) para reconocer el disco del que se arranco.
+	@if [ "$(ROOT_ON_MEDIA)" = "1" ]; then \
+	 lba2k=$$(xorriso -indev $(ISO_OUT) -find $(ROOT_ISO_PATH) -exec report_lba 2>/dev/null | awk -F' *, *' '/^File data lba:/ {print $$2; exit}'); \
+	 [ -n "$$lba2k" ] || { echo "[ISO] ERROR: no se encuentra $(ROOT_ISO_PATH) en la ISO"; exit 1; }; \
+	 rlba=$$((lba2k * 4)); rsec=$$(( $$(stat -c%s $(ROOT_IMG)) / 512 )); \
+	 echo "  [ISO] raiz $(ROOT_LABEL): LBA $$lba2k (2048B) -> $$rlba (512B), $$rsec sectores (particion 2)"; \
+	 printf "00 fe ff ff 83 fe ff ff" > build/mbr_part_root.hex; \
+	 printf " %02x%02x%02x%02x" $$((rlba & 255)) $$(((rlba >> 8) & 255)) $$(((rlba >> 16) & 255)) $$(((rlba >> 24) & 255)) >> build/mbr_part_root.hex; \
+	 printf " %02x%02x%02x%02x\n" $$((rsec & 255)) $$(((rsec >> 8) & 255)) $$(((rsec >> 16) & 255)) $$(((rsec >> 24) & 255)) >> build/mbr_part_root.hex; \
+	 xxd -r -p build/mbr_part_root.hex build/mbr_part_root.bin; \
+	 dd if=build/mbr_part_root.bin of=$(ISO_OUT) bs=1 seek=462 conv=notrunc status=none; \
+	 head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n' > build/mbr_sig.hex; \
+	 xxd -r -p build/mbr_sig.hex build/mbr_sig.bin; \
+	 dd if=build/mbr_sig.bin of=$(ISO_OUT) bs=1 seek=440 conv=notrunc status=none; \
+	fi
 
 	@# Particion 2 (FAT32 "AURORADATA") al final de la imagen: al volcar la ISO
 	@# a un USB el kernel la monta en /data y ahi escribe el log en vivo
@@ -737,11 +816,24 @@ $(ISO_OUT): iso_root
 	 printf " %02x%02x%02x%02x" $$((start_lba & 255)) $$(((start_lba >> 8) & 255)) $$(((start_lba >> 16) & 255)) $$(((start_lba >> 24) & 255)) >> build/mbr_part2.hex; \
 	 printf " %02x%02x%02x%02x\n" $$((n_sec & 255)) $$(((n_sec >> 8) & 255)) $$(((n_sec >> 16) & 255)) $$(((n_sec >> 24) & 255)) >> build/mbr_part2.hex; \
 	 xxd -r -p build/mbr_part2.hex build/mbr_part2.bin; \
-	 dd if=build/mbr_part2.bin of=$(ISO_OUT) bs=1 seek=462 conv=notrunc status=none; \
+	 dd if=build/mbr_part2.bin of=$(ISO_OUT) bs=1 seek=$(if $(filter 1,$(ROOT_ON_MEDIA)),478,462) conv=notrunc status=none; \
 	 fi
 
 	@echo "[ISO] $(ISO_OUT) listo para CD/USB:"
 	@ls -lh $(ISO_OUT)
+
+# ISO de diagnostico para crocus (3D por hardware de la i915): igual que la ISO
+# normal pero con aur.gpu3d=1. Si el kernel cae, la pantalla muestra el panic
+# con simbolos, todos los registros y los ultimos eventos de GPU/fork/mmap.
+# Uso: make crocus-diag  ->  aurora-crocus-diag.iso
+CROCUS_DIAG_ISO ?= aurora-crocus-diag.iso
+crocus-diag:
+	@# vma_set_file() cambio de inline a funcion en un .h que las reglas de linuxkpi
+	@# no vigilan: sin limpiar, el i915 seguiria usando la version vieja.
+	$(MAKE) --no-print-directory linuxkpi-clean
+	@mkdir -p build
+	@awk '/^cmdline=/{print $$0 " aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1 aur.hangdump=1"; d=1; next} {print} END{if(!d) print "cmdline=aur.gpu3d=1 aur.flight=1 lkpi.slab_debug=1 aur.nmiwd=1 aur.hangdump=1"}' $(AURORA_CONF) > build/aurora-crocus-diag.conf
+	$(MAKE) --no-print-directory AURORA_CONF=build/aurora-crocus-diag.conf ISO_OUT=$(CROCUS_DIAG_ISO) $(CROCUS_DIAG_ISO)
 
 # ISO instaladora ligera (aurora-installer.iso): solo lo esencial para instalar.
 INSTALLER_ISO ?= aurora-installer.iso
@@ -813,9 +905,9 @@ image: $(ISO_OUT)
 # QEMU
 # ===========================================================================
 
-# RAM del guest: el initrd (~500 MB) se carga entero en memoria; con 512M el
-# firmware devuelve EFI_OUT_OF_RESOURCES ("initrd no cargado"), no hay init y
-# no arranca ni el dock ni las apps. Con Mesa (por defecto) subir a 3G.
+# RAM del guest. Con ROOT_ON_MEDIA=1 (por omision) el initrd es de ~50 MB y
+# basta con 2G (la raiz se lee de la ISO bajo demanda); con ROOT_ON_MEDIA=0 el
+# initrd (~2 GB) se carga entero en memoria y hacen falta ~6G.
 QEMU_MEM ?= 3G
 
 # Aceleracion para 'run' / 'run-smp': KVM si /dev/kvm es accesible (el
@@ -838,6 +930,11 @@ QEMU_FLAGS_DEBUG = \
 QEMU_FLAGS_KVM = \
 	-enable-kvm \
 	-cpu host
+
+# En q35 el -cdrom cuelga del AHCI integrado como ATAPI, y ahci.aur solo sirve discos:
+# con la raiz en el medio (ROOT_ON_MEDIA=1) aurora-boot no la encontraba. La ISO es
+# hibrida (la raiz es su particion 2), asi que ademas se presenta como disco.
+QEMU_ISO_DISK = -drive if=none,id=isodisk,format=raw,snapshot=on,file=$(ISO_OUT) -device ide-hd,drive=isodisk,bus=ide.0
 
 QEMU_STORAGE_PC = \
 	-drive if=none,id=disk0,format=raw,file=aurora.iso \
@@ -976,6 +1073,7 @@ run-smp-kvm-ahci: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \
@@ -991,6 +1089,7 @@ run-smp-kvm-ahci-debug: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \
@@ -1033,6 +1132,7 @@ run-smp-kvm-xhci: iso
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0,port=1 \
 		-device usb-mouse,bus=xhci.0,port=2 \
@@ -1048,6 +1148,7 @@ run-smp-kvm-xhci-debug: iso
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0,port=1 \
 		-device usb-mouse,bus=xhci.0,port=2 \
@@ -1068,6 +1169,7 @@ run-smp-kvm-xhci-storage: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1085,6 +1187,7 @@ run-smp-kvm-xhci-storage-debug: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1104,6 +1207,7 @@ run-smp-kvm-xhci-cd: iso
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1120,6 +1224,7 @@ run-smp-kvm-xhci-hub: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-hub,bus=xhci.0,port=1 \
 		-device usb-kbd,bus=xhci.0,port=1.1 \
@@ -1138,6 +1243,7 @@ run-smp-kvm-xhci-hub-debug: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-hub,bus=xhci.0,port=1 \
 		-device usb-kbd,bus=xhci.0,port=1.1 \
@@ -1157,6 +1263,7 @@ run-smp-kvm-xhci-uas: iso tests/test_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-device qemu-xhci,id=xhci \
 		-device usb-kbd,bus=xhci.0 \
 		-device usb-mouse,bus=xhci.0 \
@@ -1173,6 +1280,7 @@ run-kvm-ahci: iso tests/test_disk.img
 		$(QEMU_FLAGS_KVM) \
 		$(QEMU_NET_SLIRP) \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \
@@ -1187,6 +1295,7 @@ run-smp-kvm-ahci-3disk: iso tests/test_disk.img tests/extra_disk.img
 		$(QEMU_NET_SLIRP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-drive if=none,id=extradisk,format=raw,file=tests/extra_disk.img \
 		-device ahci,id=ahci \
@@ -1203,6 +1312,7 @@ run-smp-kvm-ahci-tap: iso tests/test_disk.img
 		$(QEMU_NET_TAP) \
 		-smp 4 \
 		-cdrom $(ISO_OUT) \
+		$(QEMU_ISO_DISK) \
 		-drive if=none,id=testdisk,format=raw,file=tests/test_disk.img \
 		-device ahci,id=ahci \
 		-device ide-hd,drive=testdisk,bus=ahci.0 \
@@ -1492,7 +1602,7 @@ clean:
 	$(MAKE) -C bootloader/bios clean
 	$(MAKE) -C kernel clean
 	$(MAKE) -C user clean
-	@if [ -f user/musl/Makefile ]; then $(MAKE) -C user/musl clean; fi
+	@if [ -f user/glibc/Makefile ]; then $(MAKE) -C user/glibc clean; fi
 	rm -rf sysroot kernel/initrd.tar esp
 	rm -rf build/efi.img build/iso_root build/mbr_part.bin
 	rm -f aurora.iso

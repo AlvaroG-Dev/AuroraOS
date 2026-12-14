@@ -111,6 +111,7 @@ _Static_assert(sizeof(wait_queue_t) == 32 && offsetof(wait_queue_t, lock) == 0,
 #include "apic.h"
 #include "idt.h"
 #include "irq_threaded.h"
+#include "iommu.h"
 #include "sysfs_dyn.h"
 KEXPORT_SYMBOL(bus_del_driver);
 KEXPORT_SYMBOL(device_unregister);
@@ -180,6 +181,7 @@ KEXPORT_SYMBOL(nl_uevent_broadcast);
 KEXPORT_SYMBOL(lkpi_netif_register);
 KEXPORT_SYMBOL(lkpi_netif_unregister);
 KEXPORT_SYMBOL(lkpi_netif_rx);
+KEXPORT_SYMBOL(lkpi_netif_rx_sg);
 KEXPORT_SYMBOL(lkpi_netif_carrier);
 KEXPORT_SYMBOL(drm_backend_claim);
 KEXPORT_SYMBOL(drm_backend_release);
@@ -268,9 +270,42 @@ _Static_assert(sizeof(task_info_t) == 48 && offsetof(task_info_t, proc) == 16 &&
 // Apagado/reinicio (Plan_Power.md P7): LinuxKPI registra sus notificadores y
 // pide el apagado desde kernel_power_off()/kernel_restart().
 KEXPORT_SYMBOL(power_request);
+
+// Barra de menús: estado de red publicado por el módulo Wi-Fi.
+#include "gfx/sysstatus.h"
+KEXPORT_SYMBOL(sysstatus_wifi_publish);
+KEXPORT_SYMBOL(sysstatus_wifi_cmd_hook);
 KEXPORT_SYMBOL(power_register_notifier);
 KEXPORT_SYMBOL(power_unregister_notifier);
 
 // Diagnostico NVIDIA (fs/file.c de LinuxKPI): `strace=NOMBRE` en /dev/kmsg.
 extern char g_strace_comm[32];
 KEXPORT_SYMBOL(g_strace_comm);
+
+// L9: IOMMU / VT-d
+KEXPORT_SYMBOL(iommu_active);
+KEXPORT_SYMBOL(iommu_domain_get);
+KEXPORT_SYMBOL(iommu_domain_find);
+KEXPORT_SYMBOL(iommu_domain_release);
+KEXPORT_SYMBOL(iommu_dma_map);
+KEXPORT_SYMBOL(iommu_dma_unmap);
+KEXPORT_SYMBOL(iommu_iova_to_phys);
+KEXPORT_SYMBOL(iommu_domain_get_stats);
+KEXPORT_SYMBOL(iommu_get_stats);
+KEXPORT_SYMBOL(iommu_fault_poll);
+KEXPORT_SYMBOL(iommu_suspend);
+KEXPORT_SYMBOL(iommu_resume);
+
+// [LinuxKPI USB] Puente del bus USB para drivers de Linux (kernel/usb/usb_lkpi.c).
+extern void *lkpi_usb_drv_register(const char *, const void *, int, int (*)(void *, int), void (*)(void *));
+extern void lkpi_usb_drv_unregister(void *);
+extern void lkpi_usb_info_get(void *, void *);
+extern int lkpi_usb_ctrl(void *, uint8_t, uint8_t, uint16_t, uint16_t, void *, uint16_t, int);
+extern void lkpi_usb_ep_forget(void *);
+extern int lkpi_usb_xfer(void *, uint8_t, uint8_t, uint16_t, uint8_t, void *, int, int, int *);
+KEXPORT_SYMBOL(lkpi_usb_drv_register);
+KEXPORT_SYMBOL(lkpi_usb_drv_unregister);
+KEXPORT_SYMBOL(lkpi_usb_info_get);
+KEXPORT_SYMBOL(lkpi_usb_ctrl);
+KEXPORT_SYMBOL(lkpi_usb_ep_forget);
+KEXPORT_SYMBOL(lkpi_usb_xfer);

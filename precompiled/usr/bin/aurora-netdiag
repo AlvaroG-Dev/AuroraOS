@@ -1,0 +1,30 @@
+#!/bin/bash
+# aurora-netdiag: diagnostico de red/Bluetooth en un solo comando, para probar drivers en equipos
+# que no son los del desarrollador. Escribe todo en /tmp/aurora-netdiag.txt (y en /data si se puede)
+# y muestra un resumen corto. Uso: aurora-netdiag   (sin argumentos; no cambia nada del sistema)
+OUT=/tmp/aurora-netdiag.txt
+{
+  echo "== AuroraOS netdiag $(date 2>/dev/null)"
+  echo "== kernel"; cat /proc/version 2>/dev/null; cat /proc/cmdline 2>/dev/null
+  echo "== PCI (red / Bluetooth / otros)"; lspci -nn 2>/dev/null
+  echo "== USB"; lsusb 2>/dev/null
+  echo "== modulos cargados"; cat /proc/modules 2>/dev/null
+  echo "== interfaces"; ip addr 2>/dev/null || ifconfig -a 2>/dev/null
+  echo "== rutas"; ip route 2>/dev/null
+  echo "== /proc/net/dev"; cat /proc/net/dev 2>/dev/null
+  echo "== Wi-Fi"; aurora-wifi status 2>/dev/null; aurora-wifi scan 2>/dev/null | head -30
+  echo "== Bluetooth"; ls /dev/hci* 2>/dev/null; cat /run/aurora-bt/state 2>/dev/null; aurora-bt list 2>/dev/null
+  echo "== ping puerta de enlace / Internet"
+  GW=$(ip route 2>/dev/null | awk '/default/ {print $3; exit}')
+  [ -n "$GW" ] && ping -c 2 "$GW" 2>&1 | tail -3
+  ping -c 2 1.1.1.1 2>&1 | tail -3
+  echo "== log del kernel (LKPI, red, firmware, Bluetooth)"
+  dmesg 2>/dev/null | grep -i -E "lkpi|kur|firmware|iwl|mt76|mt79|ath|rtw|rtl|igc|igb|e1000|tg3|r8169|alx|sky2|bnx|usbnet|asix|smsc|btusb|hci|bluetooth|eth[0-9]|wlan[0-9]|dhcp|link" | tail -150
+} > "$OUT" 2>&1
+cp "$OUT" "/data/aurora-netdiag-$(date +%Y%m%d-%H%M%S 2>/dev/null).txt" 2>/dev/null
+echo "Resumen (completo en $OUT):"
+grep -E "^[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f] .*(Ethernet|Network|Bluetooth)" "$OUT" | head -8
+grep -E "inet |link/ether" "$OUT" | head -8
+grep -E "lkpi_[a-z0-9_]+" -o "$OUT" | sort -u | tr '\n' ' '; echo
+grep -c . "$OUT" | sed 's/^/lineas: /'
+echo "Envia ese fichero (o una foto de esta pantalla) a quien mantiene el driver."

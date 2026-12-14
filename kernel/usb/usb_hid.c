@@ -258,6 +258,11 @@ static void usb_hid_kbd_emit_key(usb_hid_dev_t *h, uint32_t usage) {
   // El input subsystem recibe siempre la tecla (usage HID).
   usb_hid_emit(h, (uint8_t)usage, 1, 0);
 
+  // Alt+Tab y Esc del selector de apps son del escritorio, no del TTY.
+  if ((usage == 0x2B && evdev_key_is_shortcut(15)) ||
+      (usage == 0x29 && evdev_key_is_shortcut(1)))
+    return;
+
   // Teclas extendidas: secuencia ANSI al TTY.
   const char *seq = hid_usage_ansi(usage);
   if (seq) {
@@ -605,6 +610,19 @@ static void usb_hid_process_mouse_boot(usb_hid_dev_t *h, const uint8_t *data,
   int16_t dy = (int8_t)data[2];
   usb_hid_emit(h, btn, dx, dy);
   memcpy(h->prev_data, data, len < 8 ? len : 8);
+}
+
+// Informes de boot inyectados por quien no es un dispositivo USB (aurora-bt:
+// teclado/raton Bluetooth por /dev/hidinject). Pasan por el mismo camino que
+// uno USB en Boot Protocol: input nativo, TTY y evdev.
+void usb_hid_inject(int mouse, const uint8_t *data, int len) {
+  static usb_hid_dev_t vk = {.kind = HID_KIND_KEYBOARD, .name = "bt-kbd"};
+  static usb_hid_dev_t vm = {.kind = HID_KIND_MOUSE, .name = "bt-mouse"};
+
+  if (mouse)
+    usb_hid_process_mouse_boot(&vm, data, len);
+  else
+    usb_hid_process_kbd_boot(&vk, data, len);
 }
 
 // ===========================================================================

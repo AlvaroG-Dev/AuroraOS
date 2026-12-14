@@ -20,6 +20,14 @@ void *lkpi_netif_register(const uint8_t mac[6], void *cookie,
 void lkpi_netif_unregister(void *handle);
 // Entrega una trama Ethernet completa a la pila. 0 si se aceptó.
 int lkpi_netif_rx(void *handle, const void *frame, size_t len);
+
+// Igual que lkpi_netif_rx pero con la trama en trozos (cabecera lineal + frags
+// de pagina): se copia una sola vez al skb del pool, sin aplanar antes.
+struct lkpi_rx_seg {
+  const void *p;
+  size_t len;
+};
+int lkpi_netif_rx_sg(void *handle, const struct lkpi_rx_seg *seg, int nseg);
 // Enlace físico: la primera vez que sube, lanza DHCP.
 void lkpi_netif_carrier(void *handle, int up);
 

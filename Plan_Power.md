@@ -113,7 +113,7 @@ Alcance acotado: solo BIOS legacy, **detección en el bootloader BIOS** (modo re
 ### P6: Syscall `reboot` y userspace
 - `k_reboot` completo: comprobar `uid==0`/capacidad (`CAP_SYS_BOOT` cuando exista), magics `MAGIC2` aceptando las variantes de Linux (`672274793`, `85072278`, `369367448`, `537993216`), comandos `RESTART`, `HALT`, `POWER_OFF`, `RESTART2` (arg cadena: `"bootloader"`, `"recovery"`, `"efi"`, `"acpi"`, `"bios"`, `"warm"`, `"cold"` → selección de backend), `CAD_ON/CAD_OFF` (Ctrl-Alt-Del en TTY envía SIGINT a init, tomando el enlace con `ps2.c`/`tty`), `SW_SUSPEND` → `-EOPNOTSUPP`, `KEXEC` → `-EINVAL` hasta que haya `kexec_load`; `Linux: reboot()` debe sincronizar y avisar al resto antes de llamar a `power_request` (no hace falta que `halt` apague físicamente: `HALT` detiene CPUs y deja el equipo encendido, `POWER_OFF` apaga).
 - Syscalls `kexec_load`/`kexec_file_load` como stubs `-ENOSYS`/`-EPERM`, `/proc/sys/kernel/{ctrl-alt-del,poweroff_cmd,panic}` (sysctl, si existe `/proc`).
-- Utilidades en `user/`: `poweroff`, `reboot`, `halt`, `shutdown [-h|-r] [now|+min]`, mensaje wall opcional; compatibles con BusyBox (`build_busybox.sh` ya se usa: su `reboot/poweroff/halt` llaman a `reboot(2)` y mandan `SIGTERM/SIGUSR1/SIGUSR2/SIGINT` a PID 1; implementar esa convención en el init de Aurora o hacer que init llame a `power_request`).
+- Utilidades en `user/`: `poweroff`, `reboot`, `halt`, `shutdown [-h|-r] [now|+min]`, mensaje wall opcional; compatibles con las utilidades de Linux (sus `reboot/poweroff/halt` llaman a `reboot(2)` y mandan `SIGTERM/SIGUSR1/SIGUSR2/SIGINT` a PID 1; implementar esa convención en el init de Aurora o hacer que init llame a `power_request`).
 - GUI: menú Apple-style «Apagar / Reiniciar / Cerrar sesión» y el botón de encendido (P4) usan el mismo `power_request` mediante syscall (o IPC con el compositor); diálogo de confirmación y cuenta atrás de 60 s.
 - Panic: `panic=N` (segundos) en cmdline → `power_request(PWR_RESTART)` desde `panic.c`, usando solo la vía mínima (sin sync/sin locks) con backends marcados «seguros en panic».
 
@@ -154,7 +154,7 @@ Registro por serie imprescindible: cada backend loguea «intento / resultado / t
 4. **S3/S4**: fuera del alcance; el mismo core (`power_request(PWR_SUSPEND)`) deja el hueco.
 5. **Orden con GPU**: i915 en la Portégé y NVIDIA en el 12700KF deben quedar parados antes del S5; si no, pantalla colgada y reinicios mal. Añadir `shutdown` real a LinuxKPI/i915 (hito 2 de L7) antes de probar en hardware.
 6. **Seguridad**: syscall `reboot` solo root; no exponer `kexec` hasta tener validación de imágenes.
-7. **¿`halt` físico o solo parar?** Linux `halt` detiene y deja encendido; BusyBox `halt` llama `RB_HALT_SYSTEM`. Se mantiene esa semántica.
+7. **¿`halt` físico o solo parar?** Linux `halt` detiene y deja encendido; `halt` de Linux llama `RB_HALT_SYSTEM`. Se mantiene esa semántica.
 
 ## 6. Orden de entrega recomendado
 

@@ -36,6 +36,7 @@ struct lkpi_pci_vec {
 struct lkpi_pci_irqs {
 	int type;
 	int nvec;
+	bool legacy;			/* creado por request_irq(pdev->irq) sin pci_alloc_irq_vectors */
 	void __iomem *msix_table;
 	int msix_table_size;
 	struct cpumask *masks;		/* afinidad por vector (pci_irq_get_affinity) */
@@ -495,6 +496,28 @@ static int lkpi_enable_intx(struct pci_dev *dev, unsigned int flags)
 	return 1;
 }
 
+/* Drivers antiguos (8139, e100, e1000, pcnet32...) piden request_irq(pdev->irq)
+ * sin pci_alloc_irq_vectors: se arma la INTx del dispositivo al vuelo. */
+bool lkpi_pci_legacy_irqs(struct pci_dev *dev)
+{
+	struct lkpi_pci_irqs *irqs = dev->lkpi_irqs;
+
+	return irqs && irqs->legacy;
+}
+
+int lkpi_pci_setup_legacy_irq(struct pci_dev *dev)
+{
+	int rc;
+
+	if (dev->lkpi_irqs)
+		return 0;
+	rc = lkpi_enable_intx(dev, 0);
+	if (rc < 0)
+		return rc;
+	((struct lkpi_pci_irqs *)dev->lkpi_irqs)->legacy = true;
+	return 0;
+}
+
 int lkpi_pci_alloc_irq_vectors_affinity(struct pci_dev *dev, unsigned int min_vecs,
 					unsigned int max_vecs, unsigned int flags,
 					struct irq_affinity *affd)
@@ -503,6 +526,8 @@ int lkpi_pci_alloc_irq_vectors_affinity(struct pci_dev *dev, unsigned int min_ve
 
 	if (!min_vecs || max_vecs < min_vecs)
 		return -EINVAL;
+	if (dev->lkpi_irqs && lkpi_pci_legacy_irqs(dev))
+		lkpi_pci_free_irq_vectors(dev);
 	if (dev->lkpi_irqs) {
 		pci_err(dev, "pci_alloc_irq_vectors: ya tiene vectores\n");
 		return -EINVAL;

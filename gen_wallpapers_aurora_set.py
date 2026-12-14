@@ -57,7 +57,7 @@ col += glow(0.5, 0.86, 0.75, 0.30, GREEN * 0.55) + glow(0.30, 0.9, 0.5, 0.2, TEA
 ridge = 0.80 + 0.04 * np.sin(2 * np.pi * (u * 1.3 + 0.2)) + 0.02 * np.sin(2 * np.pi * (u * 3.1 + 0.6))
 mask = sstep(-0.004, 0.004, v - ridge)[..., None]
 col = col * (1 - mask) + np.array([2, 6, 7.0]) * mask
-col = 255 * (1 - np.exp(-col / 190)); col += stars(2, 520, gain=190) * (1 - sstep(0.15, 0.75, v))[..., None]
+col = 255 * (1 - np.exp(-col / 190)); col += stars(2, 140, gain=150) * (1 - sstep(0.15, 0.75, v))[..., None]
 finish(col, "aurora-noche")
 
 # 3) Bruma: manchas suaves tipo degradado de malla
@@ -113,10 +113,51 @@ for base_y, amp, f, ph, shade, g in [(0.80, 0.045, 1.1, 0.2, np.array([176, 218,
     col = col * (1 - m) + shade * m
 finish(col, "aurora-alba", vig_amt=0.04)
 
+
+# 7-8) Sereno (oscuro, por defecto) y Claro (modo claro, por defecto): capas de
+# ondas amplias con un filo de luz muy fino; sin estrellas ni detalles sueltos.
+A = np.array
+def edge_of(base,amp,f,ph,tilt):
+    return base+tilt*(u-0.5)+amp*np.sin(2*np.pi*(u*f+ph))
+def wave(col,base,amp,f,ph,tilt,c_top,c_bot,soft=0.004,rim=None,rimw=0.006):
+    e=edge_of(base,amp,f,ph,tilt); d=v-e
+    m=sstep(-soft,soft,d)
+    t=np.clip(d/0.45,0,1)[...,None]
+    c=c_top+(c_bot-c_top)*t
+    out=col*(1-m[...,None])+c*m[...,None]
+    if rim is not None:
+        r=np.exp(-(d/rimw)**2)*(d>-rimw*2)
+        out+= r[...,None]*rim
+    # sombra suave sobre la capa de detrás
+    sh=np.exp(-np.clip(-d,0,None)/0.03)*(d<0)*0.18
+    out=out*(1-sh[...,None]*(1-m[...,None]))
+    return out
+def build(dark):
+    if dark:
+        top=A([9,14,20.]); bot=A([12,24,30.])
+        col=top+(bot-top)*v[...,None]
+        col+=glow(0.80,0.10,0.6,0.5,A([16,46,56.]))
+        L=[(0.30,0.10,0.42,0.05,-0.20,A([16,34,42.]),A([10,20,26.]),A([30,70,74.])*0.35),
+           (0.50,0.09,0.50,0.40,-0.16,A([17,46,52.]),A([10,24,28.]),A([40,110,105.])*0.35),
+           (0.68,0.08,0.46,0.75,-0.10,A([14,52,52.]),A([8,22,24.]),A([50,150,125.])*0.35),
+           (0.86,0.06,0.55,0.20,-0.04,A([10,30,32.]),A([6,14,16.]),A([40,100,95.])*0.25)]
+    else:
+        top=A([238,243,246.]); bot=A([226,236,238.])
+        col=top+(bot-top)*v[...,None]
+        L=[(0.30,0.10,0.42,0.05,-0.20,A([228,238,242.]),A([222,234,238.]),A([255,255,255.])*0.10),
+           (0.50,0.09,0.50,0.40,-0.16,A([214,232,234.]),A([206,226,228.]),A([255,255,255.])*0.13),
+           (0.68,0.08,0.46,0.75,-0.10,A([196,224,220.]),A([186,214,212.]),A([255,255,255.])*0.13),
+           (0.86,0.06,0.55,0.20,-0.04,A([176,206,204.]),A([166,198,196.]),A([255,255,255.])*0.10)]
+    for b,a,f,p,t,ct,cb,rim in L:
+        col=wave(col,b,a,f,p,t,ct,cb,rim=rim)
+    return col
+finish(build(True), "aurora-sereno", vig_amt=0.22)
+finish(build(False), "aurora-claro", vig_amt=0.03)
+
 # hoja de contacto
-names = ["aurora-calma", "aurora-noche", "aurora-bruma", "aurora-cima", "aurora-grafito", "aurora-alba"]
+names = ["aurora-sereno", "aurora-claro", "aurora-calma", "aurora-noche", "aurora-bruma", "aurora-cima", "aurora-grafito", "aurora-alba"]
 tw, th = 640, 360
-sheet = Image.new("RGB", (tw * 2 + 30, th * 3 + 40), (12, 14, 14))
+sheet = Image.new("RGB", (tw * 2 + 30, th * 4 + 50), (12, 14, 14))
 for i, n_ in enumerate(names):
     im = Image.open(OUT / f"{n_}.bmp").resize((tw, th), Image.LANCZOS)
     sheet.paste(im, (10 + (i % 2) * (tw + 10), 10 + (i // 2) * (th + 10)))

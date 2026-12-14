@@ -49,4 +49,10 @@
 #define prefetch(x) __builtin_prefetch(x)
 #define prefetchw(x) __builtin_prefetch(x, 1)
 
+#ifndef __counted_by_le
+#define __counted_by_le(m)
+#endif
+#ifndef __counted_by
+#define __counted_by(m)
+#endif
 #endif

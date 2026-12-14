@@ -18,8 +18,29 @@ WINE_VER="${WINE_VER:-11.22-1}"
 ARCH_MIRROR="${ARCH_MIRROR:-https://geo.mirror.pkgbuild.com}"
 PKG="$OUT/arch/wine-$WINE_VER-x86_64.pkg.tar.zst"
 
+INF="$TREE/usr/share/wine/wine.inf"
+aurora_inf() { # $1 = wine.inf; deja el fragmento de Aurora al dia
+    python3 -I - "$1" "$ROOT/installer/wine/aurora-wine.inf" <<'PY'
+import sys
+inf, frag = sys.argv[1], sys.argv[2]
+s = open(inf, encoding="utf-8", newline="").read()
+f = open(frag, encoding="utf-8", newline="").read()
+i = s.find("; ---- AuroraOS")
+if i < 0:
+    i = s.find("\n[AuroraTheme]")
+if i >= 0:
+    s = s[:i].rstrip("\n") + "\n"  # fragmento anterior: se sustituye
+else:
+    a = s.index("[BaseInstall]")
+    b = s.index("ThemeManager", a)
+    s = s[:b] + "ThemeManager,\\\n    AuroraTheme" + s[b + len("ThemeManager"):]
+s += f
+open(inf, "w", encoding="utf-8", newline="").write(s)
+PY
+}
 [ "${1:-}" = "--force" ] && rm -rf "$TREE"
 if [ -x "$TREE/usr/bin/wine" ] && [ -f "$TREE/.aurora-wine-$WINE_VER" ]; then
+    aurora_inf "$INF" # el fragmento puede haber cambiado
     echo "[wine] ya esta en $TREE"; exit 0
 fi
 command -v zstd >/dev/null || { echo "[wine] falta zstd en el host: apt install zstd" >&2; exit 1; }
@@ -27,27 +48,18 @@ command -v zstd >/dev/null || { echo "[wine] falta zstd en el host: apt install 
 mkdir -p "$OUT/arch" "$OUT/debs"
 if [ ! -s "$PKG" ]; then
     echo "[wine] bajando wine $WINE_VER (Arch, ~80 MB)..."
-    curl -fL --retry 4 -o "$PKG.part" "$ARCH_MIRROR/extra/os/x86_64/wine-$WINE_VER-x86_64.pkg.tar.zst"
+    # El espejo solo guarda la ultima version (da 404 al salir otra): se cae al archivo historico.
+    F="wine-$WINE_VER-x86_64.pkg.tar.zst"
+    curl -fL --retry 4 -o "$PKG.part" "$ARCH_MIRROR/extra/os/x86_64/$F" ||
+        curl -fL --retry 4 -o "$PKG.part" "https://archive.archlinux.org/packages/w/wine/$F"
     mv "$PKG.part" "$PKG"
 fi
 rm -rf "$TREE"; mkdir -p "$TREE"
 tar --zstd -xf "$PKG" -C "$TREE" usr
 rm -rf "$TREE/usr/share/man"
 # Aspecto de Aurora en cada prefijo nuevo: wine.inf aplica installer/wine/
-# aurora-wine.inf (paleta, Inter, sin msstyles) despues de ThemeManager.
-INF="$TREE/usr/share/wine/wine.inf"
-if ! grep -q '^\[AuroraTheme\]' "$INF"; then
-    python3 -I - "$INF" "$ROOT/installer/wine/aurora-wine.inf" <<'PY'
-import sys
-inf, frag = sys.argv[1], sys.argv[2]
-s = open(inf, encoding="utf-8", newline="").read()
-a = s.index("[BaseInstall]")
-b = s.index("ThemeManager", a)
-s = s[:b] + "ThemeManager,\\\n    AuroraTheme" + s[b + len("ThemeManager"):]
-s += open(frag, encoding="utf-8", newline="").read()
-open(inf, "w", encoding="utf-8", newline="").write(s)
-PY
-fi
+# aurora-wine.inf (paleta, Inter, estilo visual) despues de ThemeManager.
+aurora_inf "$INF"
 
 # Librerias que Wine carga (NEEDED o dlopen) y la ISO no trae. Ubuntu 24.04:
 # misma glibc. Las que ya estan en libs/glibc se saltan.
@@ -81,7 +93,8 @@ for d in alsa; do
 done
 
 # Comprobacion: todo NEEDED de Wine debe resolverse con libs/glibc + lo anterior.
-export LD_LIBRARY_PATH="$TREE/usr/lib/x86_64-linux-gnu:$GLIBC"
+# (readelf solo lee cabeceras: no hace falta LD_LIBRARY_PATH, y apuntarlo a libs/glibc rompe
+# sed/touch del host cuando su glibc es mas nueva que la 2.39 de la ISO)
 miss=0
 for f in "$TREE"/usr/lib/wine/x86_64-unix/*.so "$TREE"/usr/bin/wine "$TREE"/usr/bin/wineserver; do
     for n in $(readelf -d "$f" 2>/dev/null | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p'); do

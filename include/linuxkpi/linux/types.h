@@ -55,6 +55,7 @@ typedef __u32 u_int32_t;
 typedef __u64 u_int64_t;
 
 typedef unsigned char u_char;
+typedef char *caddr_t;
 typedef unsigned short u_short;
 typedef unsigned int u_int;
 typedef unsigned long u_long;

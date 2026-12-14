@@ -79,6 +79,7 @@ int paging_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys,
 void paging_test_set_alloc_fail_after(int successful_allocs);
 int paging_unmap_page_in(uint64_t *pml4, uint64_t virt);
 uint64_t paging_get_phys_in(uint64_t *pml4, uint64_t virt);
+uint64_t paging_count_present_in(uint64_t *pml4, uint64_t start, uint64_t end);
 void paging_free_user_space(uint64_t pml4_phys);
 
 // ---------------------------------------------------------------------------

@@ -202,7 +202,7 @@ isr_common:
     swapgs
     mov ebx, 1
 .gs_kernel:
-    push r15                         ; slot: puntero al area FPU
+    push r15                         ; slot: puntero al area FPU (y alineación a 16)
 
     FPU_SAVE
     mov [r12], rsp                   ; slot [regs-8] = area FPU (ver signal/fork)
@@ -256,7 +256,7 @@ irq_common:
     jz .irq_common_k_in
     swapgs
 .irq_common_k_in:
-    push r15                         ; slot: puntero al area FPU
+    push r15                         ; slot: puntero al area FPU (y alineación a 16)
 
     FPU_SAVE
     mov [r12], rsp                   ; slot [regs-8] = area FPU (ver signal/fork)
@@ -459,7 +459,7 @@ msi_common:
     jz .msi_common_k_in
     swapgs
 .msi_common_k_in:
-    push r15                         ; slot: puntero al area FPU
+    push r15                         ; slot: puntero al area FPU (y alineación a 16)
 
     FPU_SAVE
     mov [r12], rsp                   ; slot [regs-8] = area FPU (ver signal/fork)

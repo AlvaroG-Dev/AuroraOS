@@ -37,6 +37,13 @@ const EFI_GUID gEfiGraphicsOutputProtocolGuid = {
     0x23DC,
     0x4A38,
     {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
+static const EFI_GUID gEfiDevicePathProtocolGuid = {
+    0x09576e91, 0x6d3f, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+static const EFI_GUID gEfiBlockIoProtocolGuid = {
+    0x964e5b21, 0x6459, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+/* Volumen (SimpleFileSystem) del que salio el kernel: su device path dice de
+ * que disco/particion se arranco (kernel_boot_info.boot_dev_*). */
+static EFI_HANDLE g_kernel_volume_handle;
 /* EFI_EDID_ACTIVE_PROTOCOL / EFI_EDID_DISCOVERED_PROTOCOL */
 static const EFI_GUID gEfiEdidActiveGuid = {
     0xBD8C1056, 0x9F36, 0x44EC, {0x92, 0xA8, 0xA6, 0x33, 0x7F, 0x81, 0x79, 0x86}};
@@ -406,6 +413,7 @@ static EFI_STATUS find_file_in_any_volume(EFI_HANDLE image_handle,
         *out_root = root;
       else
         root->Close(root);
+      g_kernel_volume_handle = handles[i];
       gBS->FreePool(handles);
       return EFI_SUCCESS;
     }
@@ -1153,6 +1161,81 @@ static void find_acpi_rsdp(EFI_SYSTEM_TABLE *st, uint8_t *out_rsdp) {
   efi_print(L"[BOOT] ACPI RSDP no encontrado\n");
 }
 
+
+/* ===========================================================================
+ * Medio de arranque: del device path del volumen que contiene el kernel se
+ * saca la particion (HD: numero, inicio, tamano, firma MBR o GUID GPT) o la
+ * unidad optica (CD). El kernel lo casa con sus block devices.
+ * ===========================================================================
+ */
+static void fill_boot_dev(struct kernel_boot_info *k) {
+  if (!g_kernel_volume_handle)
+    return;
+  VOID *dp = NULL;
+  EFI_STATUS st = gBS->OpenProtocol(
+      g_kernel_volume_handle, (EFI_GUID *)&gEfiDevicePathProtocolGuid, &dp,
+      gImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+  if (EFI_ERROR(st) || !dp)
+    return;
+
+  /* Tamano de bloque del medio (las posiciones del device path van en
+   * bloques logicos). */
+  UINT64 bs = 512;
+  VOID *bio = NULL;
+  st = gBS->OpenProtocol(g_kernel_volume_handle,
+                         (EFI_GUID *)&gEfiBlockIoProtocolGuid, &bio,
+                         gImageHandle, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+  if (!EFI_ERROR(st) && bio) {
+    struct bio_media {
+      UINT32 MediaId;
+      UINT8 Removable, Present, Logical, ReadOnly, WriteCaching;
+      UINT32 BlockSize;
+    };
+    struct { UINT64 Revision; struct bio_media *Media; } *b = bio;
+    if (b->Media && b->Media->BlockSize >= 512 && b->Media->BlockSize <= 65536)
+      bs = b->Media->BlockSize;
+  }
+
+  const UINT8 *n = (const UINT8 *)dp;
+  for (int guard = 0; guard < 64; guard++) {
+    UINT8 type = n[0], sub = n[1];
+    UINT16 len = (UINT16)(n[2] | (n[3] << 8));
+    if (type == 0x7F || len < 4)
+      break;
+    if (type == 4 && sub == 1 && len >= 42) { /* Media / HardDrive */
+      UINT32 pn = 0;
+      UINT64 start = 0, size = 0;
+      copy_mem(&pn, n + 4, 4);
+      copy_mem(&start, n + 8, 8);
+      copy_mem(&size, n + 16, 8);
+      k->boot_dev_type = BOOTDEV_HD;
+      k->boot_dev_part = (uint16_t)pn;
+      k->boot_dev_start = start * bs;
+      k->boot_dev_size = size * bs;
+      k->boot_dev_sigtype = n[41];
+      if (n[41] == 1) /* MBR: 4 bytes de firma */
+        copy_mem(&k->boot_dev_mbr_sig, n + 24, 4);
+      else if (n[41] == 2) /* GPT: GUID de la particion */
+        copy_mem(k->boot_dev_guid, n + 24, 16);
+    } else if (type == 4 && sub == 2) { /* Media / CD-ROM (El Torito) */
+      /* BootEntry u32 @4, PartitionStart u64 @8, PartitionSize u64 @16, en
+       * bloques de 2048 B: es la posicion de efi.img dentro de la ISO. Si la
+       * ISO esta volcada a un USB el kernel solo ve un disco normal y casa
+       * por esta posicion (la ISO hibrida anuncia efi.img como particion 1). */
+      UINT64 start = 0, size = 0;
+      copy_mem(&start, n + 8, 8);
+      copy_mem(&size, n + 16, 8);
+      k->boot_dev_type = BOOTDEV_CD;
+      k->boot_dev_start = start * bs; /* bloques del medio (512 en un USB, 2048 en un CD) */
+      k->boot_dev_size = size * bs;
+    }
+    n += len;
+  }
+  efi_print(L"[BOOT] medio de arranque: tipo=%lu part=%lu inicio=%lu tam=%lu\n",
+            (UINT64)k->boot_dev_type, (UINT64)k->boot_dev_part,
+            (UINT64)k->boot_dev_start, (UINT64)k->boot_dev_size);
+}
+
 /* ===========================================================================
  * Salto al kernel
  * ===========================================================================
@@ -1579,6 +1662,7 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
   kinfo.plog_base = g_plog_base;
   kinfo.plog_size = g_plog_base ? PLOG_PAGES * 4096ULL : 0;
   kinfo.efi_runtime_services = (UINT64)(UINTN)system_table->RuntimeServices;
+  fill_boot_dev(&kinfo);
 
   find_acpi_rsdp(system_table, kinfo.acpi_rsdp);
   if (cfg.have_cmdline)

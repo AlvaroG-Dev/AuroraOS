@@ -16,6 +16,8 @@ typedef enum {
   FONT_ID_TITLEBAR,
   FONT_ID_MONO,
   FONT_ID_MONO_BOLD,
+  FONT_ID_MENUBAR,      /* Inter Medium 13, cifras de ancho fijo */
+  FONT_ID_MENUBAR_BOLD, /* Inter Bold 13 (nombre de la app activa) */
   FONT_ID_COUNT
 } font_id_t;
 
@@ -131,6 +133,11 @@ void gfx_draw_shadow_aurora_ex(uint32_t *dst, int dst_stride, rect_t clip,
 void gfx_backdrop_blur_rounded(uint32_t *dst, int dst_stride, rect_t clip,
                                rect_t r, int corner_radius, int blur_radius,
                                uint32_t *tmp, size_t tmp_px);
+
+/* Igual, con saturación (256 = sin cambio): base del cristal de ventanas. */
+void gfx_backdrop_blur_sat(uint32_t *dst, int dst_stride, rect_t clip,
+                           rect_t r, int corner_radius, int blur_radius,
+                           int sat256, uint32_t *tmp, size_t tmp_px);
 
 /* Panel de "cristal líquido" (Dock, menús, tooltips): desenfoque + saturación
  * del fondo ya compuesto, tinte, brillo superior y borde especular. `tmp` es

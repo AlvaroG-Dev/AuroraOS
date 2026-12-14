@@ -4,7 +4,7 @@
 
 ## 1. Alcance y criterio de éxito
 
-El objetivo no es portar glibc al kernel: AuroraOS proporciona una ABI Linux x86-64 suficiente para ejecutar binarios Linux dinámicos enlazados con glibc, además de los binarios musl ya soportados. La compatibilidad se amplía por aplicaciones reales y regresiones reproducibles, no por contar syscalls implementadas.
+El objetivo no es portar glibc al kernel: AuroraOS proporciona una ABI Linux x86-64 suficiente para ejecutar binarios Linux dinámicos enlazados con glibc. La compatibilidad se amplía por aplicaciones reales y regresiones reproducibles, no por contar syscalls implementadas.
 
 **Estado global:** compatibilidad avanzada y útil en userspace, pero todavía parcial. Bash interactivo, coreutils, utilidades de texto/compresión, editores de terminal, Perl 5.38 dinámico, Python 3.12 y Git 2.43 figuran como operativos en el entorno del proyecto. No equivale a compatibilidad completa con una distribución Linux.
 

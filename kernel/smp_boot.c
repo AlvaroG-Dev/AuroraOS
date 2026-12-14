@@ -309,7 +309,14 @@ void ap_entry(void) {
 // ---------------------------------------------------------------------------
 // smp_boot_aps
 // ---------------------------------------------------------------------------
+// Cuenta final de APs, fijada al terminar smp_boot_aps. La pagina de parametros
+// esta en memoria baja que luego se reutiliza: leerla en vivo daba basura
+// (el Monitor mostraba 64 nucleos tras un rato).
+static int g_aps_final = -1;
+
 int smp_aps_ready(void) {
+  if (g_aps_final >= 0)
+    return g_aps_final;
   return smp_boot_params ? smp_boot_params->aps_ready : 0;
 }
 
@@ -412,6 +419,7 @@ void smp_boot_aps(void) {
     }
   }
 
+  g_aps_final = smp_boot_params->aps_ready;
   if (smp_boot_params->aps_ready == expected) {
     LOG_INFO("[SMP] %d/%d APs listos y operativos", smp_boot_params->aps_ready,
              expected);

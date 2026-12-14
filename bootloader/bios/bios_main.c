@@ -185,6 +185,10 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
 
   bump_init(e820, e820_count);
 
+  /* Medio de arranque para kernel_boot_info (kernel/bootdev.c lo casa con sus
+   * block devices): unidad INT 13h + particion MBR de la que se carga. */
+  uint32_t bd_part_no = 0, bd_part_lba = 0, bd_part_sectors = 0, bd_mbr_sig = 0;
+
   /* Detectar medio: CD o USB */
   int is_cd = 0;
   /* [FIX] Si drive es 0x80, es un disco/USB. No intentamos leer LBA 16
@@ -227,9 +231,13 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
       if (p[4] == 0xEF || p[4] == 0x0C) {
         part_lba = *(uint32_t *)(p + 8);
         part_sectors = *(uint32_t *)(p + 12);
+        bd_part_no = (uint32_t)i + 1;
         break;
       }
     }
+    bd_part_lba = part_lba;
+    bd_part_sectors = part_sectors;
+    bd_mbr_sig = *(uint32_t *)(mbr + 440);
     if (part_lba == 0) {
       bios_log("[MBR] particion EF no encontrada\n");
       bios_halt();
@@ -463,6 +471,17 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
   copy_mem(kinfo.acpi_rsdp, rsdp, 64);
   kinfo.initrd_base = initrd_phys;
   kinfo.initrd_size = initrd_size;
+  kinfo.boot_bios_drive = drive;
+  if (is_cd) {
+    kinfo.boot_dev_type = BOOTDEV_CD;
+  } else if (bd_part_lba) {
+    kinfo.boot_dev_type = BOOTDEV_HD;
+    kinfo.boot_dev_part = (uint16_t)bd_part_no;
+    kinfo.boot_dev_start = (uint64_t)bd_part_lba * 512u;
+    kinfo.boot_dev_size = (uint64_t)bd_part_sectors * 512u;
+    kinfo.boot_dev_mbr_sig = bd_mbr_sig;
+    kinfo.boot_dev_sigtype = bd_mbr_sig ? 1 : 0;
+  }
   if (cfg.have_cmdline)
     copy_mem(kinfo.cmdline, cfg.cmdline, sizeof(kinfo.cmdline) - 1);
   kinfo.cmdline[sizeof(kinfo.cmdline) - 1] = 0;

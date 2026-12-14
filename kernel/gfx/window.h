@@ -16,6 +16,15 @@
 /* Menu/popup de un cliente: sin Dock, sin tomar el foco ni al crearse ni al
  * hacer clic (el cliente sigue recibiendo el puntero). */
 #define WIN_FLAGS_POPUP (1 << 7)
+/* Pantalla de bloqueo/inicio de sesion (solo root): ventana a pantalla
+ * completa y siempre arriba que esconde el Dock y la barra de menus y se
+ * queda con todo el teclado y el raton hasta que se cierra. */
+#define WIN_FLAGS_LOCK (1 << 8)
+/* Panel superpuesto (lanzador Aplicaciones): sin marco, cubre la zona bajo la
+ * barra de menus, desenfoca lo que hay debajo (los pixeles ARGB de la app se
+ * mezclan encima), aparece y desaparece con un fundido y no es una ventana
+ * normal (sin sombra ni genie). El Dock y la barra siguen visibles. */
+#define WIN_FLAGS_OVERLAY (1 << 9)
 
 #define ALIGN_LEFT (1 << 0)
 #define ALIGN_RIGHT (1 << 1)
@@ -69,6 +78,7 @@ static inline int win_hit_is_resize(win_hit_t h) {
 }
 
 typedef struct window {
+  uint32_t bar_ref; /* color de fondo de la app con el que se pintó la barra de título */
   int x;
   int y;
   int width;
@@ -84,6 +94,7 @@ typedef struct window {
   int content_dirty; // 1 = solo cambió el contenido (camino barato)
 
   uint32_t flags;
+  uint32_t menu_caps; /* MENU_CAP_* que declara la app (ASYS_WIN_SET_MENU) */
   uint8_t cursor; /* cursor_shape_t sobre el area de cliente (por defecto flecha) */
   int z_order;
 
@@ -134,6 +145,7 @@ typedef struct window {
 
   /* Maximizado / restauración */
   int maximized;
+  int tiled; /* ocupa media pantalla (arrastrada a un borde); restore_* guarda su tamaño */
   int pending_max; // 0 = ninguna, 1 = maximizar, 2 = restaurar al acabar la anim
   int restore_x, restore_y, restore_w, restore_h;
 } window_t;
@@ -212,3 +224,4 @@ void window_start_restore_animation(window_t *win, rect_t target);
 // Resize de la ventana. Realloca content_buffer y surface. Solo debe
 // llamarse desde el hilo del compositor. No emite WINSRV_EV_RESIZE.
 void window_resize(window_t *win, int new_w, int new_h);
+

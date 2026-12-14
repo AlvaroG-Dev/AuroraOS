@@ -1,497 +1,133 @@
 # Aurora OS
 
-Aurora OS es un sistema operativo **bare-metal x86_64** desarrollado desde cero, con arranque UEFI, kernel monolítico, multitarea preventiva, SMP, memoria virtual, procesos aislados en Ring 3, almacenamiento persistente FAT32 y un entorno gráfico basado en framebuffer.
+Aurora OS es un sistema operativo **bare-metal de 64 bits (x86_64)** escrito desde cero, con arranque **UEFI y BIOS**, kernel monolítico con SMP, memoria virtual, procesos aislados en Ring 3, una **capa de compatibilidad con Linux**, drivers de kernel (`.kur`) y de usuario (`.aur`) y un escritorio gráfico propio con estilo macOS y personalidad Aurora (verde aurora `#3EE89B` como identidad).
 
-El proyecto está orientado a aprender y construir un sistema operativo real a bajo nivel: boot, memoria, scheduler, interrupciones, drivers, VFS, userland, IPC y gráficos forman parte del mismo sistema.
+El objetivo es un sistema **completo y usable**: que arranque en un PC real, instale en disco, tenga red, gráficos acelerados, aplicaciones propias, apps de Linux y Windows (Wine) y herramientas para compilarse a sí mismo.
 
-> **Estado actual:** Aurora OS ya supera la fase de kernel experimental. El núcleo, SMP, memoria virtual, almacenamiento FAT32 y entorno gráfico están integrados. El userland ha avanzado hasta una **ABI Linux x86_64 compatible en progreso**, ejecución de binarios estáticos compilados con **musl**, TTY real, `poll/select`, pipes, redirecciones y `busybox sh` interactivo. Networking, USB y partes avanzadas de POSIX/seguridad siguen pendientes.
+> **Idioma:** el proyecto, sus comentarios y su documentación están en español.
 
-## Características implementadas
+## La libc es solo glibc
 
-### Boot y plataforma
+Aurora usa **glibc 2.39** (la de Ubuntu 24.04) en todo el sistema. No hay musl ni BusyBox:
 
-- UEFI + carga de ejecutables **ELF64**.
-- Framebuffer UEFI/GOP.
-- GDT e IDT.
-- ISR/IRQ y manejo de excepciones.
-- TSS por CPU.
-- ACPI.
-- MADT para descubrimiento de CPUs.
-- AP startup mediante mecanismos SMP modernos de ACPI cuando están disponibles.
-- Soporte para LAPIC, IOAPIC e IPI.
-- Per-CPU state mediante `%gs`.
-- PIT, RTC y TSC.
-- CPUID y detección de capacidades SIMD.
-- SSE, AVX, AVX2, FMA y AVX-512 cuando la CPU lo soporta.
+- los programas de Linux (bash, coreutils, Python, Perl, Git, apt/dpkg, GTK, Qt, Mesa, Wine…) son binarios de Ubuntu sin tocar que corren sobre la capa de compatibilidad Linux del kernel con las bibliotecas de `libs/glibc/`;
+- las apps y herramientas propias de Aurora (`init`, Terminal, Archivos, Calculadora, Notas, Imágenes, Configuración, Monitor, instalador, `aurora-run`…) viven en `user/glibc/` y se enlazan **estáticas contra glibc 2.39**;
+- el compilador sale de `scripts/glibc-cc.sh`: toolchain propio si existe, y si no `gcc` del host contra un sysroot con la glibc 2.39 de Ubuntu (puente que también vale en Kali/Debian). Ver [Toolchain](#toolchain-glibc-propio).
 
-### Memoria y aislamiento
+## Estado actual
 
-- Physical Memory Manager (PMM).
-- Bitmap allocator.
-- Buddy allocator.
-- Kernel heap.
-- SLAB allocator.
-- Paging x86_64 de 4 niveles.
-- Address spaces independientes para procesos.
-- Demand paging.
-- `mmap()` / `munmap()`.
-- VMA management.
-- Page faults de usuario.
-- Protección de permisos de páginas.
-- NX.
-- SMEP.
-- SMAP.
-- `copy_to_user()` / `copy_from_user()` y validación de accesos user/kernel.
-- TLB shootdown entre CPUs.
-- Separación Ring 0 / Ring 3.
+Leyenda: ✅ hecho y probado en QEMU · 🧪 hecho, pendiente de probar en hardware real · 🟡 parcial · ⬜ pendiente. El detalle y la fecha de cada cosa están en el plan correspondiente.
 
-### Scheduler y multitarea
+| Área | Estado | Notas |
+|---|---|---|
+| Boot UEFI + BIOS, ELF64, GOP, ISO live, instalador a disco | ✅ | «Raíz en el medio» ([docs/Arranque_Raiz_en_Medio.md](docs/Arranque_Raiz_en_Medio.md)); instalador gráfico `aurora-installer` |
+| Kernel: GDT/IDT, PMM/buddy/slab, paging, demand paging, COW en `fork`, NX/SMEP/SMAP | ✅ | |
+| SMP (ACPI/MADT, LAPIC/IOAPIC, IPI, TLB shootdown), scheduler, hilos, futex | ✅ | [SMP_Impl.md](SMP_Impl.md) |
+| Sistemas de ficheros: FAT32, ext2/ext4, ISO9660, tmpfs, devtmpfs, procfs, sysfs | ✅ | ext4 con diario y recuperación ([docs/Plan_Ext2.md](docs/Plan_Ext2.md)); NTFS no |
+| Almacenamiento: ATA, AHCI/SATA, particiones MBR/GPT/EBR | ✅ | |
+| ABI Linux x86_64 (≈ cientos de syscalls, epoll, signalfd, memfd, SysV shm/sem/msg, AF_UNIX, netlink, rseq…) | ✅ | Pruebas en `tests/compat/` |
+| Usuarios y permisos reales: login, `su`, `sudo`, `passwd`, setuid, `/etc/shadow` | ✅ | [Plan_Usuarios.md](Plan_Usuarios.md) |
+| Drivers de usuario `.aur` (AHCI, xHCI, PS/2…) y de kernel `.kur` | ✅ | |
+| **LinuxKPI**: drivers de Linux 6.18 cargados como `.kur` | ✅ | Capas L0–L7 y L9 (IOMMU, pm_runtime, suspend, ASPM…) en [Plan_LinuxKPI.md](Plan_LinuxKPI.md) |
+| Gráficos: Intel i915 (Haswell…), virtio-gpu, bochs, simpledrm | ✅ / 🧪 | i915 se prueba en un portátil Haswell |
+| Gráficos: NVIDIA RTX 4060 (módulos abiertos, modeset, Vulkan/GL) | 🧪 | ≈ 52-56 fps en `vkcube`; ver [Plan_NVIDIA.md](Plan_NVIDIA.md) |
+| Red: pila TCP/IP propia (ARP, IP, ICMP, UDP, TCP, DHCP, DNS) | ✅ | |
+| Red cableada: e1000e, igb, e1000, virtio-net ✅; igc, r8169, alx, tg3 y más 🧪 | ✅ / 🧪 | [docs/Inventario_Drivers_Red.md](docs/Inventario_Drivers_Red.md) |
+| Wi-Fi: cfg80211 + mac80211 + iwlwifi (AX201, AC 3160) | 🧪 | WPA2-PSK y red abierta; sin WPA3/TKIP/802.1X. Simulador `lkpi_wlansim` en QEMU |
+| Bluetooth: HCI + btusb, `aurora-bt` (escaneo, emparejado, teclados HID) | 🧪 | [Plan_Bluetooth.md](Plan_Bluetooth.md) |
+| USB: xHCI, hubs, almacenamiento, HID | ✅ / 🧪 | |
+| Energía: ACPI S5, botón de encendido, reinicio con cadena de fallbacks | ✅ / 🧪 | S3/S4 reales pendientes ([Plan_Power.md](Plan_Power.md)) |
+| Escritorio Aurora: compositor, Dock, lanzador, Alt+Tab, encajar ventanas, notificaciones, pantalla de bloqueo y login, modo claro/oscuro, fondos | ✅ | Diseño en [docs/Diseno_Identidad_Grafica.md](docs/Diseno_Identidad_Grafica.md) |
+| Wayland propio (`aurora-wayland`), Xwayland, GTK3/Qt5 con tema Aurora | ✅ | [docs/Wayland_Estado_y_Decisiones.md](docs/Wayland_Estado_y_Decisiones.md) |
+| Wine 11 (Windows en ventanas Aurora) | 🟡 | `notepad`, `winemine`, `winecfg` funcionan; fallos con GPU NVIDIA real |
+| Apps nativas: Terminal, Archivos, Calculadora, Notas, Imágenes, Configuración, Monitor, Aplicaciones | ✅ | |
+| Apps de Linux: bash, Python 3.12, Perl, Git, apt/dpkg de Ubuntu 24.04, nano, less… | ✅ | |
+| **Autocompilación**: gcc/g++ 13, binutils, make, nasm, xorriso… dentro de la ISO | 🟡 | `aurora-src` extrae el código; compila hello y paquetes pequeños. Ver [docs/Plan_GCC_Autocompilacion.md](docs/Plan_GCC_Autocompilacion.md) |
+| Toolchain glibc propio (`x86_64-pc-aurora-gnu`) | 🟡 | Cross compilado desde el host; ver [Toolchain](#toolchain-glibc-propio) |
+| Seguridad avanzada: ASLR/KASLR, canarios en el kernel, sandboxing | ⬜ | |
 
-- Scheduler preventivo Round-Robin.
-- Procesos y threads.
-- Context switching en assembly.
-- `current_task` per-CPU.
-- Runqueue global.
-- Wait queues.
-- Blocking/wakeup.
-- Timeouts.
-- `waitpid()`.
-- Task lifecycle y refcounting.
-- CPU affinity.
-- Migración de tareas entre CPUs.
-- Idle tasks.
-- Preempción mediante timer.
-- IPI de reschedule.
-- Protección frente a carreras de publicación de tareas SMP.
-- Generación `wait_seq` para evitar wakeups producidos por timeouts obsoletos.
+## Hoja de ruta (futuras cosas)
 
-La auditoría SMP realizada durante el desarrollo cubre scheduler, migración, wake/block, timeouts, IPI, TLB shootdown, lifecycle y arranque de APs.
+Orden aproximado de prioridad. El detalle técnico vive en cada plan; los hitos cerrados se quedan en [ROADMAP.md](ROADMAP.md).
 
-### Procesos y userland
-
-- Ejecución de aplicaciones en **Ring 3**.
-- ELF loader.
-- ELF loader streaming desde VFS, evitando depender de un buffer contiguo gigante.
-- `spawn()` / `execve()` in-place.
-- Argumentos `argc/argv` y bloque de argumentos compatible con el ABI Linux.
-- Variables de entorno (`envp`, `environ`, `getenv()` / `setenv()`).
-- `waitpid()` / `wait4()` con `struct rusage` y contabilidad de CPU.
-- `getpid()`, `exit()`, `kill()`.
-- Soporte inicial de señales y `rt_sigaction`/`rt_sigprocmask`.
-- `sbrk()`, `brk()`, `mmap()` / `munmap()`, incluido `MAP_FIXED`.
-- CWD por proceso: `chdir()` / `getcwd()`.
-- ABI Linux x86_64 en progreso, con tabla dual Linux/Aurora.
-- `arch_prctl(SET_FS/GET_FS)` y `fs_base` per-task.
-- `stat` Linux x86_64 y traducción desde los metadatos VFS.
-- `readv()` / `writev()`, `getdents64()`, `fcntl()` y syscalls POSIX/Linux adicionales.
-- Pipes anónimos, `dup2()`, redirecciones y pipelines.
-- TTY real con line discipline, modo canonical/raw, echo, señales de terminal, `poll/select/pselect6/ppoll` e ioctls básicos.
-- Libc propia parcial + soporte para binarios estáticos compilados con **musl**.
-- `malloc()` / `free()` / `calloc()` / `realloc()` mediante el userland soportado.
-- IPC mediante mailboxes.
-- Identificación de tareas y servicios.
-- Syscalls gráficas para crear/destruir ventanas, blit y eventos.
-
-El kernel mantiene una ABI Aurora y una compatibilidad Linux x86_64 en paralelo. La compatibilidad Linux está orientada inicialmente a binarios estáticos y se amplía progresivamente según las necesidades de musl/BusyBox.
-
-### Storage
-
-Aurora OS dispone actualmente de una pila de almacenamiento persistente:
-
-- Block layer.
-- BIO/read/write/completions.
-- ATA PIO.
-- ATA DMA.
-- ATAPI básico.
-- AHCI/SATA.
-- Detección mediante PCI.
-- MSI para AHCI.
-- Particiones:
-  - MBR
-  - GPT
-  - EBR / particiones extendidas
-- VFS con mount points.
-- FAT32 persistente.
-- Lectura y escritura.
-- Creación y eliminación de archivos.
-- Directorios.
-- `mkdir`.
-- `unlink`.
-- `truncate`.
-- `rename`, incluyendo movimientos soportados entre directorios.
-- Long File Names (LFN).
-- Caché de FAT.
-- Montaje de FAT32 como raíz `/`.
-- TarFS/initrd conservado en `/initrd`.
-
-El loader puede ejecutar ELFs directamente desde VFS/FAT32 mediante lectura streaming.
-
-### Aplicaciones y shell
-
-El userland actual incluye aplicaciones nativas y una colección creciente de programas compilados con musl:
-
-**Nativas / sistema**
-- `shell`
-- `ls`
-- `cat`
-- `mkdir`
-- `rm`
-- `cp`
-- `mv`
-- `pwd`
-- `calc`
-- aplicaciones de prueba de memoria, ELF, VMA, IPC, procesos y filesystem.
-
-**Userland sobre musl**
-- `hello_musl`
-- `echo`
-- `cat`
-- `ls`
-- `touch`
-- `pwd`
-- `wc`
-- `head`
-- `grep`
-- `tee`
-- `sort`
-- `cp`
-- `mv`
-- `rm`
-- `mkdir`
-- `kill`
-- `calc`
-
-### Shell y TTY
-
-Aurora dispone de dos capas de terminal:
-
-- consola gráfica/nativa;
-- TTY real compatible con las necesidades de un shell tipo Linux.
-
-El shell actual soporta:
-
-- argumentos y cwd;
-- ejecución de programas mediante `fork` + `execve`;
-- `cd`, `pwd`, `help`, `echo`, `clear`, `exit`;
-- pipes `|`;
-- redirecciones `<`, `>`, `>>`;
-- pipelines de varias etapas;
-- `Ctrl+C` mediante SIGINT;
-- espera y terminación de hijos;
-- parser ANSI CSI;
-- fuente JetBrains Mono antialiased.
-
-El TTY implementa line discipline con modos canonical/raw, echo, `VINTR`, `VERASE`, `VEOF`, `VSUSP`, `ICRNL`, `ONLCR`, wait queues, `poll/select` y varios ioctls de terminal. `/dev/tty` se expone mediante devfs.
-
-### ABI Linux x86_64
-
-Aurora incorpora una capa de compatibilidad Linux en progreso:
-
-- números de syscall Linux x86_64 en el rango correspondiente;
-- syscalls Aurora adicionales en un espacio separado;
-- `arch_prctl` y TLS mediante `FS_BASE`;
-- `struct stat` Linux;
-- `writev/readv`;
-- `getdents64`;
-- `open/openat/stat/fstat/lstat/fstatat/access`;
-- `mkdirat/unlinkat/renameat`;
-- `brk/mmap/munmap`;
-- `clock_gettime/getrandom`;
-- `wait4`;
-- `rt_sigaction/rt_sigprocmask`;
-- ABI probado con un binario de regresión que usa directamente números de syscall Linux.
-
-Esto permite ejecutar binarios estáticos compilados con musl sin recompilarlos contra la libc propia de Aurora.
-
-### Gráficos y escritorio
-
-Aurora OS dispone de un entorno gráfico basado en framebuffer:
-
-- Compositor.
-- Window server.
-- Ventanas.
-- Terminal gráfica.
-- Taskbar.
-- Temas.
-- Fuentes bitmap y fuentes con antialiasing.
-- Iconos.
-- Sombras.
-- Animaciones.
-- Damage tracking / renderizado por regiones.
-- Eventos de teclado y ventana.
-- Registro de consola gráfica.
-- Blitting desde userland mediante `WIN_BLIT`.
-- Protección mediante `copy_from_user()` para buffers gráficos de procesos.
-
-Todavía no existe aceleración GPU: el rendering se realiza sobre framebuffer.
-
-## Drivers y hardware
-
-Actualmente existen componentes para:
-
-| Componente | Estado |
-|---|---|
-| PS/2 teclado | Implementado |
-| PS/2 mouse | Implementado |
-| PCI | Implementado |
-| PIT | Implementado |
-| RTC | Implementado |
-| ATA PIO | Implementado |
-| ATA DMA | Implementado |
-| ATAPI | Parcial |
-| AHCI/SATA | Implementado |
-| LAPIC | Implementado |
-| IOAPIC | Implementado |
-| ACPI | Implementado |
-| GOP/framebuffer | Implementado |
-| USB host | Pendiente |
-| USB HID | Pendiente |
-| NVMe | Pendiente |
-| Ethernet | Pendiente |
-| GPU acceleration | Pendiente |
-
-## Seguridad
-
-Ya están implementadas varias protecciones importantes:
-
-- Ring 0 / Ring 3.
-- Aislamiento de address spaces.
-- NX.
-- SMEP.
-- SMAP.
-- Validación de accesos user/kernel.
-- Protección de páginas según permisos ELF/VMA.
-- Manejo de page faults de procesos.
-- TLB shootdown SMP.
-
-Pendiente:
-
-- ASLR/KASLR.
-- Stack canaries del kernel.
-- CFI o equivalente.
-- Usuarios/grupos.
-- Permisos de archivos.
-- Capabilities/sandboxing.
-- Hardening adicional de syscalls.
-- Criptografía y TLS.
-
-## Testing
-
-El repositorio incluye un framework de tests del kernel y numerosas regresiones de userland.
-
-Se prueban, entre otras cosas:
-
-- PMM y allocators.
-- Paging.
-- Page faults.
-- NX y permisos ELF.
-- VMA isolation.
-- `mmap()` / `munmap()`.
-- `sbrk()`.
-- Scheduler.
-- SMP.
-- CPU affinity.
-- Migración de tareas.
-- Wait queues.
-- Timeouts.
-- IPI.
-- TLB shootdown.
-- IPC.
-- procesos y `waitpid()`.
-- AHCI y acceso a disco.
-- FAT32.
-- VFS.
-- operaciones de archivos.
-- gráficos y accesos de buffers userland.
-- validación de ELFs malformados.
-- errores de memoria y recursos.
-
-La CI ejecuta builds y boots con diferentes configuraciones de QEMU, incluyendo pruebas SMP y configuraciones con almacenamiento AHCI.
-
-## Arquitectura del repositorio
-
-La organización principal es:
-
-```
-AuroraOS/
-├── bootloader/       # Aplicación UEFI y carga del kernel
-├── kernel/            # Kernel monolítico
-│   ├── acpi.*         # ACPI
-│   ├── apic.*         # LAPIC/IOAPIC
-│   ├── ahci.*         # AHCI/SATA
-│   ├── ata_*.*        # ATA/ATAPI/DMA
-│   ├── block.*        # Block layer
-│   ├── fat32.*        # FAT32
-│   ├── vfs.*          # Virtual File System
-│   ├── paging.*       # Paging y address spaces
-│   ├── pmm.*          # Memoria física
-│   ├── buddy.*        # Buddy allocator
-│   ├── heap.*         # Heap
-│   ├── slab.*         # SLAB allocator
-│   ├── pf.*           # Page faults y VMA/mmap
-│   ├── sched.*        # Scheduler
-│   ├── process.*      # Procesos
-│   ├── elf.*          # ELF loader
-│   ├── syscall.*      # Syscalls
-│   ├── wait.*         # Wait queues
-│   ├── ipc.*          # IPC/mailboxes
-│   ├── ipi.*          # IPIs y TLB shootdown
-│   ├── smp_boot.*     # Arranque SMP
-│   ├── uaccess.*      # Acceso seguro a userland
-│   ├── driver.*       # Framework de drivers
-│   ├── input.*        # Input
-│   ├── tty.*          # TTY
-│   ├── gfx/            # Compositor, ventanas, taskbar y window server
-│   └── tests/          # Tests del kernel
-├── user/
-│   ├── apps/           # Aplicaciones userland
-│   └── lib/            # Librerías userland
-├── scripts/             # Scripts de build/boot/test
-├── tests/               # Imágenes y recursos de pruebas
-├── Makefile
-└── ROADMAP.md
-```
+1. **Probar en hardware real lo hecho en QEMU** (lo que más pesa): `igc`/`r8169`/`alx`, Wi-Fi AX201, Bluetooth, NVIDIA con 3D estable a 60 Hz (rejilla de vblank en `claude/nvidia-vblank-arranque`), i915 en el portátil Haswell y `make iso` en las dos máquinas.
+2. **Toolchain y autocompilación** ([Plan_GCC_Autocompilacion.md](docs/Plan_GCC_Autocompilacion.md)): sustituir el `gcc` del host por el cross propio en todo el build, binutils/GCC/glibc construidos desde fuentes con bootstrap de 3 etapas, y compilar kernel e ISO dentro de AuroraOS.
+3. **Rendimiento**: medir con KVM los fallos de página lentos (`PF-SLOW`), arranque de apps GTK/Qt, reloj del kernel a 1 kHz ([docs/Evaluacion_Reloj_Kernel.md](docs/Evaluacion_Reloj_Kernel.md)).
+4. **Gráficos**: explicit sync y modo MAILBOX en NVIDIA, multi-monitor y cambio de resolución en caliente, Wine con aceleración.
+5. **Red**: Wi-Fi Realtek/MediaTek/Atheros, Ethernet por USB, WPA3/TKIP/802.1X, `/var` persistente ([Plan_Red.md](Plan_Red.md)).
+6. **Energía**: S3 (suspensión) y S4 reales, gestión de batería ([Plan_Power.md](Plan_Power.md)).
+7. **Almacenamiento**: NVMe, fase E8 de ext2/ext4, instalación guiada con particionado.
+8. **Máquina virtual mínima** para Windows (`aurora-vm`, rama `claude/mini-vm-teclado`, pendiente de fusionar).
+9. **Seguridad**: ASLR/KASLR, hardening de syscalls, capabilities y sandboxing, TLS.
+10. **Documentación y SDK**: guía de compilación de apps para Aurora con el toolchain propio.
 
 ## Compilar
 
-### Dependencias Debian/Ubuntu
+El `Makefile` prepara el entorno solo (`make env`: paquetes del host, sysroot de glibc 2.39, pila Wayland, fuentes de Linux fijadas para LinuxKPI). Necesita red la primera vez.
 
 ```bash
-sudo apt update
-sudo apt install build-essential nasm qemu-system-x86 ovmf gnu-efi mtools xorriso
+# Debian / Ubuntu / Kali
+sudo apt install build-essential nasm clang lld qemu-system-x86 ovmf mtools \
+     dosfstools xorriso gdisk python3 python3-pil zstd rsync patch git curl
+
+make iso                      # genera aurora.iso (live USB/CD, UEFI y BIOS)
+make run-iso                  # arranca la ISO en QEMU
 ```
 
-### Fedora
+Variables útiles: `WITH_NVIDIA=0`, `WITH_MESA=0` (ISO mucho más ligera, sin NVIDIA ni Mesa), `WITH_DEVTOOLS=0`, `WITH_SOURCE=0`, `KUR_CC=gcc`, `GLIBC_CC=...` (fuerza el compilador del userland), `SKIP_ENV=1`.
+
+Otros destinos: `make run`, `make run-smp-kvm`, `make run-smp-kvm-ahci` (Q35 + AHCI + SMP con KVM), `make installer-iso`, `make clean`.
+
+Apps nativas por separado: `make -C user/glibc` (compila y copia a `sysroot/usr/bin`).
+
+### Toolchain glibc propio
+
+`scripts/glibc-cc.sh` decide con qué compilador se construye el userland, siempre contra glibc 2.39:
+
+1. `GLIBC_CC=...` si lo defines tú;
+2. el cross propio `build/aurora-toolchain/bin/x86_64-pc-aurora-gnu-gcc` (`scripts/build-aurora-toolchain.sh`: binutils 2.42 + GCC 13.3 parcheados contra el sysroot de Aurora);
+3. el `gcc` del host con `--sysroot=build/aurora-sysroot`, que se crea la primera vez con las cabeceras y `libc.a` de Ubuntu noble (`scripts/fetch-devtools.sh` + `scripts/mk-aurora-sysroot.sh`);
+4. el `gcc` nativo (dentro de AuroraOS).
+
+El plan completo (qué falta para construir glibc y GCC desde fuentes sin depender del host) está en [docs/Plan_Toolchain_glibc.md](docs/Plan_Toolchain_glibc.md).
+
+## Probar
 
 ```bash
-sudo dnf install gcc nasm qemu edk2-ovmf gnu-efi-devel mtools xorriso
+# Suite del kernel (en QEMU) y batería completa
+python3 scripts/qemu-drive.py -t 1500 -m 6G --cmdline "lkpi.auto=off" --done 'passed, '
+python3 scripts/qemu-drive.py -t 1500 -m 6G --cmdline "lkpi.auto=off" \
+        --boot-test /usr/bin/lkpi_test --done 'LKPI-TEST:'
 ```
 
-### Arch Linux
+Las pruebas de userland están en `tests/` (compatibilidad Linux en `tests/compat/`, ext2 en `tests/ext2/`, Wayland en `tests/wayland/`, LinuxKPI en `tests/linuxkpi/`). `scripts/qemu-live-test.sh`, `session-test.sh` y `users-test.sh` cubren el arranque, la sesión y el login. Sin KVM (TCG) todo es mucho más lento.
 
-```bash
-sudo pacman -S base-devel nasm qemu edk2-ovmf gnu-efi mtools xorriso
+## Estructura del repositorio
+
+```
+AuroraOS/
+├── bootloader/          # UEFI (clang + lld-link) y BIOS
+├── kernel/              # Kernel monolítico: mm, sched, vfs, ext2/fat32, net/, gfx/, drm/, linuxkpi/, tests/
+├── user/
+│   ├── apps/            # Apps con la ABI Aurora nativa (pruebas de memoria, ELF, IPC...)
+│   ├── glibc/           # init, apps de escritorio y herramientas (estáticas, glibc 2.39)
+│   ├── aurora-wayland/  # Servidor Wayland y puente X11
+│   ├── aurora-users/    # login, su, sudo, passwd
+│   └── aurora-gtk-module, aurora-qt-theme   # tema Aurora para GTK y Qt
+├── libs/glibc/          # glibc 2.39 y bibliotecas de ejecución (Ubuntu 24.04)
+├── drivers/             # Drivers de usuario .aur
+├── precompiled/         # Binarios de Ubuntu ya preparados (bash, coreutils, weston, foot...)
+├── installer/           # Instalador y lista de exclusiones del initrd
+├── scripts/             # Build, fetch de dependencias, pruebas en QEMU, toolchain
+├── tests/               # Pruebas de userland, compat, ext2, LinuxKPI, Wayland
+├── docs/                # Planes y notas de diseño
+└── Plan_*.md, ROADMAP.md, TODO.md
 ```
 
-El Makefile detecta el toolchain disponible para el bootloader y el kernel.
+## Documentación
 
-Construir la imagen:
-
-```bash
-make
-```
-
-Esto genera la imagen FAT32 `aurora.img` y el entorno de arranque necesario.
-
-## Ejecutar con QEMU
-
-### 1 CPU
-
-```bash
-make run
-```
-
-### Debug con GDB
-
-```bash
-make run-debug
-```
-
-QEMU queda detenido con el servidor GDB disponible en el puerto 1234.
-
-### SMP
-
-Para probar SMP con virtualización por hardware:
-
-```bash
-make run-smp-kvm
-```
-
-Este target utiliza KVM y expone 8 CPUs virtuales.
-
-Para depuración SMP:
-
-```bash
-make run-smp-kvm-debug
-```
-
-### AHCI + SMP
-
-```bash
-make run-smp-kvm-ahci
-```
-
-Este target utiliza Q35/AHCI y permite probar la pila de almacenamiento SATA junto con SMP.
-
-### Arranque desde ISO
-
-```bash
-make iso
-make run-iso
-```
-
-También se puede utilizar `aurora.iso` con otros hipervisores compatibles con UEFI.
-
-## Estado del proyecto
-
-| Subsistema | Estado |
-|---|---|
-| Boot UEFI + ELF64 | ✅ |
-| GDT / IDT / IRQ / excepciones | ✅ |
-| Memoria física y allocators | ✅ |
-| Paging / address spaces | ✅ |
-| Demand paging / VMA / mmap | ✅ |
-| NX / SMEP / SMAP / uaccess | ✅ |
-| Scheduler preventivo | ✅ |
-| Procesos / threads / Ring 3 | ✅ |
-| SMP / AP startup / IPI | ✅ |
-| CPU affinity / migración | ✅ |
-| TLB shootdown | ✅ |
-| ATA / DMA / AHCI | ✅ |
-| MBR / GPT / EBR | ✅ |
-| VFS | ✅ |
-| FAT32 persistente + LFN + rename | ✅ |
-| ELF streaming desde VFS | ✅ |
-| Syscalls Aurora | ✅ |
-| ABI Linux x86_64 | 🟡 En expansión |
-| musl estático | 🟡 Funcional |
-| TTY / poll / select | 🟡 Funcional |
-| Pipes / redirecciones / pipelines | 🟡 Funcional |
-| BusyBox sh interactivo | 🟡 Funcional |
-| libc propia | 🟡 Parcial |
-| Shell y aplicaciones | 🟡 En expansión |
-| Escritorio framebuffer | 🟡 Funcional, sin GPU |
-| Networking | ⬜ Pendiente |
-| USB | ⬜ Pendiente |
-| GPU acceleration | ⬜ Pendiente |
-| ASLR/KASLR | ⬜ Pendiente |
-| Seguridad avanzada | ⬜ En desarrollo |
-
-## Próximos grandes bloques
-
-El desarrollo posterior se centra en:
-
-1. **Compatibilidad Linux / BusyBox:** ampliar la superficie syscall/libc para ejecutar más applets y binarios estáticos reales.
-2. **Userland:** completar entorno, señales, job control, PTY y APIs POSIX/Linux necesarias.
-3. **Filesystem:** robustez ante corrupción/apagados durante escritura, alias 8.3 y boot configurable desde filesystem.
-4. **Desktop:** resize, focus/input routing, ventanas, clipboard y workspaces.
-5. **Networking:** NIC, Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP y DNS.
-6. **USB:** xHCI, HID y almacenamiento USB.
-7. **Seguridad avanzada:** ASLR/KASLR, permisos, usuarios/grupos y sandboxing.
-8. **Drivers y hardware moderno.**
-9. **Performance y escalabilidad.**
-10. **SDK/toolchain y documentación.**
-
-Para conocer el estado detallado de cada tarea, consultar **[ROADMAP.md](ROADMAP.md)**.
+[ROADMAP.md](ROADMAP.md) (hitos cerrados) · [TODO.md](TODO.md) · [Plan_LinuxKPI.md](Plan_LinuxKPI.md) · [Plan_NVIDIA.md](Plan_NVIDIA.md) · [Plan_Red.md](Plan_Red.md) · [Plan_Bluetooth.md](Plan_Bluetooth.md) · [Plan_Power.md](Plan_Power.md) · [Plan_Usuarios.md](Plan_Usuarios.md) · [Plan_Wayland_Unificado.md](Plan_Wayland_Unificado.md) · [docs/Plan_Ext2.md](docs/Plan_Ext2.md) · [docs/Plan_GCC_Autocompilacion.md](docs/Plan_GCC_Autocompilacion.md) · [docs/Plan_Toolchain_glibc.md](docs/Plan_Toolchain_glibc.md) · [glibc_port.md](glibc_port.md)
 
 ## Filosofía
 
-Aurora OS prioriza:
-
-1. **Corrección**
-2. **Aislamiento**
-3. **Observabilidad**
-4. **Funcionalidad**
-5. **Rendimiento**
-
-Las correcciones de bugs importantes deben ir acompañadas, cuando sea posible, de una regresión automatizada para evitar que vuelvan a aparecer.
+Corrección, aislamiento, observabilidad, funcionalidad y rendimiento, por ese orden. Cada corrección importante debe llevar, cuando se pueda, una regresión automatizada.

@@ -6,3 +6,8 @@
 // usa como FONT_ID_MONO en font_manager. Devuelve un puntero a la
 // tabla, que vive en .rodata del binario.
 const font_aa_t *font_system_mono(void);
+
+// Fuente de interfaz de las apps nativas: Inter 14 (regular y negrita), la
+// misma que usa el escritorio. La mono queda para terminal y editor.
+const font_aa_t *font_system_ui(void);
+const font_aa_t *font_system_ui_bold(void);

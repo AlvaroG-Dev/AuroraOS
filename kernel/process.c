@@ -1,4 +1,5 @@
 // kernel/process.c
+#include "flight.h"
 #include "process.h"
 #include "aur_loader.h"   // [FASE 4.2] struct aur_module_info + parse
 #include "cpu.h"
@@ -724,6 +725,7 @@ static process_t *process_spawn_with_ppid(const char *name,
   proc->heap_max = USER_HEAP_MAX;
 
   proc->vma_list = NULL;
+  proc->vma_cache = NULL;
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -1048,6 +1050,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   proc->next_mmap_addr = USER_MMAP_BASE;
 
   proc->vma_list = NULL;
+  proc->vma_cache = NULL;
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -1917,30 +1920,9 @@ void *process_sbrk(process_t *proc, int64_t increment) {
       return (void *)-1;
     }
 
-    uint64_t start_page = (old_brk + PAGE_SIZE - 1) & ~0xFFFULL;
-    uint64_t end_page = (new_brk + PAGE_SIZE - 1) & ~0xFFFULL;
-    uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
-
-    for (uint64_t page = start_page; page < end_page; page += PAGE_SIZE) {
-      if (!paging_get_phys_in(pml4, page)) {
-        uint64_t phys = pmm_alloc_page();
-        if (!phys) {
-          LOG_ERR("[PROC] sbrk: sin memoria física libre");
-          mm_unlock(proc);
-          return (void *)-1;
-        }
-        if (paging_map_page_in(pml4, page, phys,
-                               PTE_USER | PTE_WRITABLE | PTE_PRESENT |
-                                   PTE_NX) != 0) {
-          pmm_free_page(phys);
-          LOG_ERR("[PROC] sbrk: error mapeando página");
-          mm_unlock(proc);
-          return (void *)-1;
-        }
-        memset(phys_to_virt(phys), 0, PAGE_SIZE);
-      }
-    }
-
+    // Las paginas nuevas se asignan al primer acceso (try_heap_demand en
+    // pf.c): antes se reservaban y ponian a cero aqui, y cada brk de glibc o
+    // Wine costaba decenas de ms aunque no se tocara la memoria.
     proc->heap_end = new_brk;
     mm_unlock(proc);
     return (void *)old_brk;
@@ -1999,6 +1981,7 @@ void *process_sbrk(process_t *proc, int64_t increment) {
 // saltamos ramas ausentes en un solo test.
 // ---------------------------------------------------------------------------
 static int clone_user_space(uint64_t *parent_pml4, uint64_t *child_pml4) {
+  flight_rec("clone_user_space", (uint64_t)parent_pml4, (uint64_t)child_pml4, 0);
   for (int i = 0; i < 256; i++) {
     uint64_t pml4e = parent_pml4[i];
     if (!(pml4e & PTE_PRESENT))
@@ -2136,6 +2119,7 @@ static int clone_user_space(uint64_t *parent_pml4, uint64_t *child_pml4) {
 // ---------------------------------------------------------------------------
 static int clone_vmas(process_t *parent, process_t *child) {
   child->vma_list = NULL;
+  child->vma_cache = NULL;
   vma_t **tail = &child->vma_list;
 
   for (vma_t *v = parent->vma_list; v; v = v->next) {
@@ -2253,11 +2237,12 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   }
 
   // 3. Crear tarea del hijo con los regs del padre.
-  // Con los regs originales (no una copia): justo debajo de ellos está el
-  // puntero al estado FPU/SSE que el hijo hereda (fpu_regs_area). Una copia
-  // en la pila leía basura ahí y podía hacer un memcpy desde 0xffff...0000.
-  task_t *child_task =
-      sched_create_forked_user_task_ex(regs, child_pml4_phys, child_rsp);
+  registers_t fork_regs = *regs;
+  if (child_rsp)
+    fork_regs.rsp = child_rsp;
+  task_t *child_task = sched_create_forked_user_task(&fork_regs, child_pml4_phys);
+  if (child_task)
+    sched_inherit_fpu(child_task, regs); // regs original, no la copia local
   if (!child_task) {
     LOG_ERR("[FORK] sched_create_forked_user_task falló");
     paging_free_user_space(child_pml4_phys);
@@ -2469,6 +2454,8 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
 
   task_t *child_task =
       sched_create_forked_user_task_ex(regs, parent->pml4_phys, stack);
+  if (child_task)
+    sched_inherit_fpu(child_task, regs);
   if (!child_task) {
     LOG_ERR("[CLONE] sched_create_forked_user_task_ex falló");
     return NULL;

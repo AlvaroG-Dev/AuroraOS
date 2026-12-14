@@ -103,7 +103,7 @@ glifo neutro).
 ## Menus, energia y monitor
 
 - Menu Aurora: Acerca de, Modo claro/oscuro, Reiniciar, Apagar (via `power_request`). Menu "Aplicaciones": Terminal, Monitor de rendimiento, Acerca de.
-- Monitor de rendimiento (`user/musl/apps/taskmgr`): pestañas Procesos y Rendimiento; usa `ASYS_SYSINFO` / `ASYS_PROCLIST` (CPU por nucleo desde `sched_tick`, memoria del PMM, memoria virtual por proceso; no hay RSS barato).
+- Monitor de rendimiento (`user/glibc/apps/taskmgr`): pestañas Procesos y Rendimiento; usa `ASYS_SYSINFO` / `ASYS_PROCLIST` (CPU por nucleo desde `sched_tick`, memoria del PMM, memoria virtual por proceso; no hay RSS barato).
 - Pendiente: GTK4/libadwaita en vivo, confirmacion antes de apagar, pulir detalles del Qt claro.
 
 ## Iconos de las apps

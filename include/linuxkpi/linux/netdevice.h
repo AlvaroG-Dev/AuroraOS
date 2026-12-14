@@ -42,6 +42,7 @@ struct nlattr;
 #define NETIF_F_HW_CSUM		(1ULL << 3)
 #define NETIF_F_IPV6_CSUM	(1ULL << 4)
 #define NETIF_F_HIGHDMA		(1ULL << 5)
+#define NETIF_F_VLAN_CHALLENGED (1ULL << 10)
 #define NETIF_F_HW_VLAN_CTAG_TX	(1ULL << 7)
 #define NETIF_F_HW_VLAN_CTAG_RX	(1ULL << 8)
 #define NETIF_F_HW_VLAN_CTAG_FILTER (1ULL << 9)
@@ -56,6 +57,9 @@ struct nlattr;
 #define NETIF_F_LOOPBACK	(1ULL << 18)
 #define NETIF_F_GRO		(1ULL << 19)
 #define NETIF_F_NTUPLE		(1ULL << 20)
+#ifndef NETIF_F_LRO
+#define NETIF_F_LRO		(1ULL << 60)
+#endif
 #define NETIF_F_ALL_TSO		(NETIF_F_TSO | NETIF_F_TSO6)
 #define NETIF_F_CSUM_MASK	(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_HW_CSUM)
 #define NETIF_F_GSO_UDP_L4	(1ULL << 21)
@@ -66,6 +70,8 @@ struct nlattr;
 #define NETIF_F_GSO_UDP_TUNNEL	(1ULL << 25)
 #define NETIF_F_HW_TC		(1ULL << 26)
 #define NETIF_F_GSO_SOFTWARE (NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_GSO_UDP_L4)
+#define NETIF_F_FRAGLIST	(1ULL << 28)
+#define NETIF_F_GSO_MASK	(NETIF_F_GSO_GRE | NETIF_F_GSO_GRE_CSUM | NETIF_F_GSO_IPXIP4 | NETIF_F_GSO_IPXIP6 | NETIF_F_GSO_UDP_TUNNEL | NETIF_F_GSO_UDP_TUNNEL_CSUM | NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_GSO_UDP_L4)
 #define NETIF_F_GSO_GRE		(1ULL << 40)
 #define NETIF_F_GSO_GRE_CSUM	(1ULL << 41)
 #define NETIF_F_GSO_IPXIP4	(1ULL << 42)
@@ -83,6 +89,7 @@ struct nlattr;
 #define NET_NAME_ENUM 1
 #define NET_ADDR_PERM 0
 #define NET_ADDR_RANDOM 1
+#define NET_ADDR_STOLEN 2
 #define NETDEV_ALIGN 32
 #define MAX_ADDR_LEN 32
 #define IFNAMSIZ 16
@@ -120,6 +127,8 @@ struct nlattr;
 #define netif_msg_timer(p) ((p)->msg_enable & NETIF_MSG_TIMER)
 
 enum netdev_tx { NETDEV_TX_OK = 0x00, NETDEV_TX_BUSY = 0x10 };
+#define NET_RX_SUCCESS 0
+#define NET_RX_DROP 1
 typedef enum netdev_tx netdev_tx_t;
 #define NETDEV_TX_LOCKED 0x20
 
@@ -180,7 +189,9 @@ struct ifreq;
 #include <net/net_namespace.h>
 struct wireless_dev;
 struct net_device {
+	bool threaded;
 	char name[IFNAMSIZ];
+	unsigned long base_addr;
 	struct wireless_dev *ieee80211_ptr;
 	possible_net_t nd_net;
 	bool netns_immutable;
@@ -317,6 +328,8 @@ typedef enum { GRO_MERGED, GRO_MERGED_FREE, GRO_HELD, GRO_NORMAL, GRO_CONSUMED, 
 gro_result_t napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb);
 struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int length);
 struct sk_buff *__netdev_alloc_skb(struct net_device *dev, unsigned int length, gfp_t gfp);
+static inline struct sk_buff *__dev_alloc_skb(unsigned int length, gfp_t gfp)
+{ return __netdev_alloc_skb(NULL, length, gfp); }
 static inline struct sk_buff *netdev_alloc_skb(struct net_device *dev, unsigned int length)
 { return __netdev_alloc_skb(dev, length, GFP_ATOMIC); }
 static inline struct sk_buff *netdev_alloc_skb_ip_align(struct net_device *dev, unsigned int length)
@@ -346,6 +359,14 @@ static inline void __netif_tx_unlock_bh(struct netdev_queue *txq) { }
 #define NETDEV_QUEUE_TYPE_RX 0
 #define NETDEV_QUEUE_TYPE_TX 1
 static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) { }
+#define netif_napi_set_irq_locked(napi, irq) netif_napi_set_irq(napi, irq)
+#define netif_napi_add_locked(dev, napi, poll) netif_napi_add(dev, napi, poll)
+#define napi_enable_locked(n) napi_enable(n)
+#define napi_disable_locked(n) napi_disable(n)
+static inline void netdev_lock(struct net_device *dev) { }
+static inline void netdev_unlock(struct net_device *dev) { }
+static inline unsigned int netif_get_num_default_rss_queues(void) { return 1; }
+static inline int device_get_mac_address(struct device *dev, char *addr) { return -ENODEV; }
 static inline void netif_queue_set_napi(struct net_device *dev, unsigned int q_idx, int type, struct napi_struct *napi) { }
 static inline unsigned long dev_trans_start(struct net_device *dev) { return jiffies; }
 static inline void netdev_rss_key_fill(void *buffer, size_t len) { memset(buffer, 0x5a, len); }
@@ -455,7 +476,7 @@ static inline bool dev_is_pci_dummy(void) { return false; }
 
 /* mensajes */
 const char *netdev_name(const struct net_device *dev);
-#define netdev_printk(lvl, dev, fmt, ...) dev_printk(lvl, &(dev)->dev, "%s: " fmt, (dev)->name, ##__VA_ARGS__)
+#define netdev_printk(lvl, ndev, fmt, ...) dev_printk(lvl, &(ndev)->dev, "%s: " fmt, (ndev)->name, ##__VA_ARGS__)
 #define netdev_emerg(dev, fmt, ...) printk(KERN_EMERG "%s: " fmt, (dev)->name, ##__VA_ARGS__)
 #define netdev_alert(dev, fmt, ...) printk(KERN_ALERT "%s: " fmt, (dev)->name, ##__VA_ARGS__)
 #define netdev_crit(dev, fmt, ...) printk(KERN_CRIT "%s: " fmt, (dev)->name, ##__VA_ARGS__)
@@ -474,6 +495,7 @@ const char *netdev_name(const struct net_device *dev);
 #define netif_dbg(priv, type, dev, fmt, ...) do { } while (0)
 #define netif_level(l, priv, type, dev, fmt, ...) do { } while (0)
 
+static inline void dev_get_tstats64(struct net_device *dev, struct rtnl_link_stats64 *s) { memset(s, 0, sizeof(*s)); }
 static inline struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev, struct rtnl_link_stats64 *storage)
 {
 	if (dev->netdev_ops->ndo_get_stats64) { memset(storage, 0, sizeof(*storage)); dev->netdev_ops->ndo_get_stats64(dev, storage); }
@@ -512,6 +534,11 @@ struct net_device_path { int type; };
 enum net_device_path_type { DEV_PATH_ETHERNET = 0, DEV_PATH_VLAN, DEV_PATH_BRIDGE, DEV_PATH_PPPOE, DEV_PATH_DSA, DEV_PATH_MTK_WDMA };
 struct net_device_path_ctx { const struct net_device *dev; u8 daddr[6]; int num_vlans; };
 static inline void netif_addr_lock_bh(struct net_device *dev) { }
+static inline void netif_addr_lock(struct net_device *dev) { }
+static inline void netif_tx_lock(struct net_device *dev) { }
+static inline void netif_tx_unlock(struct net_device *dev) { }
+static inline void netif_addr_unlock(struct net_device *dev) { }
+static inline void netif_threaded_enable(struct net_device *dev) { }
 static inline void netif_addr_unlock_bh(struct net_device *dev) { }
 static inline void netif_receive_skb_list(struct list_head *head)
 { struct sk_buff *skb, *n; list_for_each_entry_safe(skb, n, head, list) { list_del(&skb->list); netif_receive_skb(skb); } }
@@ -535,4 +562,11 @@ static inline struct sk_buff *napi_get_frags(struct napi_struct *napi) { return 
 static inline gro_result_t napi_gro_frags(struct napi_struct *napi) { return GRO_DROP; }
 static inline void napi_free_frags(struct napi_struct *napi) { }
 #define netdev_WARN_ONCE(dev, fmt, ...) WARN_ONCE(1, fmt, ##__VA_ARGS__)
+
+static inline int dev_set_mac_address(struct net_device *dev, void *sa, void *extack)
+{
+	if (!dev->netdev_ops || !dev->netdev_ops->ndo_set_mac_address)
+		return -EOPNOTSUPP;
+	return dev->netdev_ops->ndo_set_mac_address(dev, sa);
+}
 #endif

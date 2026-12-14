@@ -1,0 +1,27 @@
+#!/bin/sh
+# lsb_release minimo (AuroraOS es compatible con Ubuntu 24.04 noble).
+s=0; out=
+for a; do
+  case "$a" in
+    --short) s=1 ;; --id) out="$out i" ;; --description) out="$out d" ;; --release) out="$out r" ;;
+    --codename) out="$out c" ;; --all) out=" i d r c" ;;
+    --*) ;;
+    -*) fl=${a#-}
+        while [ -n "$fl" ]; do
+          case "${fl%"${fl#?}"}" in
+            s) s=1 ;; i) out="$out i" ;; d) out="$out d" ;; r) out="$out r" ;; c) out="$out c" ;; a) out=" i d r c" ;;
+          esac
+          fl=${fl#?}
+        done ;;
+  esac
+done
+[ -n "$out" ] || out=" v"
+for k in $out; do
+  case "$k" in
+    i) v=Ubuntu; l="Distributor ID" ;; d) v="Ubuntu 24.04 LTS (AuroraOS)"; l="Description" ;;
+    r) v=24.04; l="Release" ;; c) v=noble; l="Codename" ;;
+    v) echo "No LSB modules are available."; continue ;;
+  esac
+  if [ "$s" = 1 ]; then echo "$v"; else printf '%s:\t%s\n' "$l" "$v"; fi
+done
+exit 0

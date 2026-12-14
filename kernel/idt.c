@@ -1,12 +1,14 @@
 // kernel/idt.c
 // IDT, ISR handlers y PIC
 
+#include "nmi_wd.h"
 #include "idt.h"
 #include "gdt.h"
 #include "rseq.h"
 #include "ipi.h"
 #include "irq_threaded.h"
 #include "klog.h"
+#include "uaccess.h"
 #include "paging.h"
 #include "panic.h"
 #include "process.h"
@@ -308,7 +310,76 @@ void idt_init(void) {
 // ---------------------------------------------------------------------------
 // ISR handler principal
 // ---------------------------------------------------------------------------
+// Diagnostico (Electron/V8 abortan con int3/ud2 o SIGSEGV sin dejar mensaje):
+// registros y direcciones de retorno halladas en lo alto de la pila (las que
+// caen en el binario PIE 0x5555_5555_4000..0x5555_8000_0000).
+void user_diag_stack(registers_t *regs) {
+  uint64_t st[256];
+  size_t n = sizeof(st);
+  while (n >= 64 && copy_from_user(st, (const void *)regs->rsp, n) != 0)
+    n /= 2;
+  LOG_INFO("[ISR-DIAG] rip=%lx rdi=%lx rsi=%lx rdx=%lx rax=%lx rbx=%lx rbp=%lx",
+           (unsigned long)regs->rip, (unsigned long)regs->rdi,
+           (unsigned long)regs->rsi, (unsigned long)regs->rdx,
+           (unsigned long)regs->rax, (unsigned long)regs->rbx,
+           (unsigned long)regs->rbp);
+  LOG_INFO("[ISR-DIAG] rcx=%lx r8=%lx r9=%lx r10=%lx r11=%lx r12=%lx r13=%lx r14=%lx r15=%lx",
+           (unsigned long)regs->rcx, (unsigned long)regs->r8,
+           (unsigned long)regs->r9, (unsigned long)regs->r10,
+           (unsigned long)regs->r11, (unsigned long)regs->r12,
+           (unsigned long)regs->r13, (unsigned long)regs->r14,
+           (unsigned long)regs->r15);
+  {
+    // Bytes de codigo realmente en memoria alrededor de rip (16 antes, 16
+    // desde rip): permite comparar con el fichero y detectar paginas de
+    // texto corruptas o saltos a mitad de instruccion.
+    uint8_t cb[32];
+    if (copy_from_user(cb, (const void *)(regs->rip - 16), 32) == 0)
+      LOG_INFO("[ISR-DIAG] code[rip-16]=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
+               " rip: %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+               cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7], cb[8],
+               cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15], cb[16],
+               cb[17], cb[18], cb[19], cb[20], cb[21], cb[22], cb[23], cb[24],
+               cb[25], cb[26], cb[27], cb[28], cb[29], cb[30], cb[31]);
+    else
+      LOG_INFO("[ISR-DIAG] code en rip no legible");
+  }
+  {
+    // Hash FNV-1a de las paginas de codigo alrededor de rip (mismo calculo
+    // offline sobre el fichero: detecta paginas de texto desplazadas/corruptas).
+    static uint8_t pgbuf[4096];
+    uint64_t base = regs->rip & ~0xFFFULL;
+    for (int k = 0; k <= 0; k++) {
+      uint64_t va = base + (int64_t)k * 4096;
+      if (va < 0x0000555555554000ULL || va >= 0x0000555580000000ULL)
+        continue;
+      if (copy_from_user(pgbuf, (const void *)va, 4096) != 0)
+        continue;
+      uint64_t h = 0xcbf29ce484222325ULL;
+      for (int b = 0; b < 4096; b++)
+        h = (h ^ pgbuf[b]) * 0x100000001b3ULL;
+      LOG_INFO("[ISR-DIAG] pg+%d va=%lx fnv=%016lx", k, (unsigned long)va,
+               (unsigned long)h);
+    }
+  }
+  for (size_t i = 0; i + 3 < n / 8 && i < 40; i += 4)
+    LOG_INFO("[ISR-DIAG] raw[%lu] %lx %lx %lx %lx", (unsigned long)i,
+             (unsigned long)st[i], (unsigned long)st[i + 1],
+             (unsigned long)st[i + 2], (unsigned long)st[i + 3]);
+  int shown = 0;
+  for (size_t i = 0; n >= 64 && i < n / 8 && shown < 24; i++) {
+    if (st[i] >= 0x0000555555554000ULL && st[i] < 0x0000555580000000ULL) {
+      LOG_INFO("[ISR-DIAG] pila[%lu]=%lx (code+%lx)", (unsigned long)i,
+               (unsigned long)st[i],
+               (unsigned long)(st[i] - 0x0000555555554000ULL));
+      shown++;
+    }
+  }
+}
+
 void isr_handler(registers_t *regs) {
+  if (regs->int_num == 2 && nmi_wd_handle(regs))
+    return;
   // [DEBUG] Escribir al puerto 0xE9 sin locks ni buffers.
   {
     uint8_t _c = 'I';
@@ -373,6 +444,8 @@ void isr_handler(registers_t *regs) {
                (unsigned long)regs->int_num,
                (regs->int_num < 32) ? exception_names[regs->int_num] : "?",
                (void *)regs->rip, (unsigned long)regs->error_code, sig);
+      if (regs->int_num == 3 || regs->int_num == 6)
+        user_diag_stack(regs);
       signal_force_fault(sig, code, (regs->int_num == 3) ? 0 : regs->rip, regs);
       return;
     }

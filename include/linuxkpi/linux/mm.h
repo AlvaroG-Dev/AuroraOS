@@ -310,10 +310,12 @@ void lkpi_unmap_mapping_range(struct address_space *mapping, loff_t holebegin,
 #include <linux/mmap_lock.h>
 
 
-static inline void vma_set_file(struct vm_area_struct *vma, struct file *file)
-{
-	vma->vm_file = file;
-}
+/* Como Linux: el VMA toma una referencia al fichero nuevo y suelta la del viejo
+ * (kernel/linuxkpi/mm/mmap.c). Con una simple asignacion, el fput() de la
+ * referencia inicial que hace el llamante (i915 mmap_offset) liberaba el fichero. */
+struct file;
+void lkpi_vma_set_file(struct vm_area_struct *vma, struct file *file);
+#define vma_set_file(vma, file) lkpi_vma_set_file(vma, file)
 static inline struct vm_area_struct *find_vma(struct mm_struct *mm, unsigned long addr) { return NULL; }
 static inline struct vm_area_struct *find_vma_intersection(struct mm_struct *mm, unsigned long s, unsigned long e) { return NULL; }
 

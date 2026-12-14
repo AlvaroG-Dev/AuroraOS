@@ -115,6 +115,14 @@ void serial_init(void) {
 // un IRQ handler disparado durante un LOG, etc.) produce un deadlock
 // irrecuperable en todo el sistema.
 // ---------------------------------------------------------------------------
+// Solo para panic(): tras parar las demas CPUs, la que cayo puede haber dejado
+// el lock cogido (en pleno LOG); sin romperlo, el propio panic se colgaba al
+// primer mensaje y la pantalla se quedaba congelada sin decir nada.
+void serial_lock_break(void) {
+  spin_init(&serial_lock);
+  serial_lock_owner_cpu = -1;
+}
+
 void serial_lock_acquire(unsigned long *flags) {
   // Deshabilitar IRQs lo antes posible. Guardamos RFLAGS en *flags.
   __asm__ volatile("pushfq; pop %0; cli" : "=r"(*flags) : : "memory");

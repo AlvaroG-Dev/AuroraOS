@@ -107,7 +107,7 @@ Tamaño: `linuxkpi.kur` ≈ 140 KiB, 457 secciones, 167 exports.
 
 - El fallo inicial venía de `.gitignore` (`*.bin` dejaba fuera `precompiled/lib/firmware/aurora/selftest.bin`); corregido en commit aparte.
 - En una de las dos regresiones completas, el `bash` de `clipboard-x11.sh` se quedó sin terminar después de `head` (las comprobaciones de portapapeles ya habían pasado). Repetida con el mismo código, pasó todo. La capa se descarga antes de que arranque el userland, así que no parece relacionado, pero no se aisló la causa.
-- Cómo reproducir: `make iso MUSL_CC=/usr/bin/musl-gcc KUR_CC=gcc` y arrancar con `scripts/qemu-drive.py -m 6G`; la suite del kernel imprime `[TEST] N tests: …` y cada prueba `linuxkpi: …`.
+- Cómo reproducir: `make iso KUR_CC=gcc` y arrancar con `scripts/qemu-drive.py -m 6G`; la suite del kernel imprime `[TEST] N tests: …` y cada prueba `linuxkpi: …`.
 
 ## 6. Qué no se ha podido comprobar
 

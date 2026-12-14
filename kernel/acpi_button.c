@@ -118,12 +118,15 @@ static int ec_wait(uint16_t cmd_port, uint8_t mask, int want_set) {
 
 // Devuelve el numero de consulta (0..255), 0 si no habia, -1 si hay error.
 static int ec_query(void) {
-  if (ec_wait(g_ec.cmd_port, EC_IBF, 0))
-    return -1;
-  outb(g_ec.cmd_port, EC_QR);
-  if (ec_wait(g_ec.cmd_port, EC_OBF, 1))
-    return -1;
-  return inb(g_ec.data_port);
+  int r = -1;
+  aml_ec_lock(); // no mezclar con lecturas del intérprete (batería)
+  if (!ec_wait(g_ec.cmd_port, EC_IBF, 0)) {
+    outb(g_ec.cmd_port, EC_QR);
+    if (!ec_wait(g_ec.cmd_port, EC_OBF, 1))
+      r = inb(g_ec.data_port);
+  }
+  aml_ec_unlock();
+  return r;
 }
 
 static int ec_is_button_q(int q) {

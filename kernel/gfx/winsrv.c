@@ -8,6 +8,7 @@
 #include "../tty.h"
 #include "../uaccess.h"
 #include "../vfs.h"
+#include "../process.h"
 #include "compositor.h"
 #include "cursor.h"
 #include "theme.h"
@@ -95,7 +96,7 @@ void winsrv_init(void) {
 // ---------------------------------------------------------------------------
 #define WINSRV_USER_FLAGS                                                      \
   (WIN_FLAGS_NODECORATION | WIN_FLAGS_FIXED_SIZE | WIN_FLAGS_POPUP |           \
-   WIN_FLAGS_RAW_INPUT)
+   WIN_FLAGS_RAW_INPUT | WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY)
 
 int winsrv_create_window(task_t *owner, int x, int y, int w, int h,
                          const char *title) {
@@ -107,9 +108,16 @@ int winsrv_create_window_ex(task_t *owner, int x, int y, int w, int h,
   if (!g_ready || !owner)
     return -1;
   wflags &= WINSRV_USER_FLAGS;
+  if (wflags & WIN_FLAGS_LOCK) {
+    // Pantalla de bloqueo: solo root, y una sola a la vez.
+    process_t *lp = process_current();
+    if (!lp || lp->euid != 0 || aurora_locked())
+      return -1;
+  }
   // Un popup puede ser mas pequeno que una ventana normal (menus, tooltips).
   int min = (wflags & WIN_FLAGS_POPUP) ? 8 : 64;
-  if (w < min || h < min || w > (aurora_kiosk() ? 4096 : 2048) || h > (aurora_kiosk() ? 4096 : 2048))
+  int big = aurora_kiosk() || (wflags & (WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY));
+  if (w < min || h < min || w > (big ? 4096 : 2048) || h > (big ? 4096 : 2048))
     return -1;
 
   char ktitle[64];
@@ -163,6 +171,26 @@ int winsrv_create_window_ex(task_t *owner, int x, int y, int w, int h,
   // eventos FOCUS/BLUR se perderían.
   if (!(wflags & WIN_FLAGS_POPUP))
     compositor_focus_window(win);
+
+  /* Apps nativas de /usr/bin: app_id "aurora.<ejecutable>", para que su
+   * ventana cuelgue del icono fijado en el Dock aunque la abra otra app
+   * (Aplicaciones, el menú Ir...). Si la app pone el suyo, ese manda. */
+  if (!(wflags & WIN_FLAGS_POPUP)) {
+    process_t *p = process_current();
+    if (p && p->task == owner && strncmp(p->exe_path, "/usr/bin/", 9) == 0) {
+      const char *b = p->exe_path + 9;
+      static const char *const k_native[] = {
+          "archivos", "terminal", "notas", "imagenes", "configuracion",
+          "calculadora", "taskmgr", "aplicaciones"};
+      for (size_t i = 0; i < sizeof(k_native) / sizeof(k_native[0]); i++)
+        if (strcmp(b, k_native[i]) == 0) {
+          char id[48] = "aurora.";
+          strncpy(id + 7, b, sizeof(id) - 8);
+          compositor_set_app_id(win, id);
+          break;
+        }
+    }
+  }
 
   LOG_INFO("[WINSRV] ventana %d creada para task %u (%dx%d '%s')", slot,
            owner->id, w, h, ktitle);
@@ -683,6 +711,20 @@ int winsrv_set_cursor(task_t *owner, int win_id, int shape) {
   window_t *win = e->win;
   spin_unlock_irqrestore(&winsrv_lock, flags);
   compositor_set_cursor(win, shape);
+  return 0;
+}
+
+int winsrv_set_menu(task_t *owner, int win_id, uint32_t caps) {
+  if (!g_ready || win_id < 0 || win_id >= WINSRV_MAX_WINDOWS)
+    return -1;
+  unsigned long flags = spin_lock_irqsave(&winsrv_lock);
+  winsrv_entry_t *e = &g_windows[win_id];
+  if (!e->in_use || e->owner != owner || !e->win) {
+    spin_unlock_irqrestore(&winsrv_lock, flags);
+    return -1;
+  }
+  e->win->menu_caps = caps & 0xFFFFu; /* MENU_CAP_NEW lo pone el compositor */
+  spin_unlock_irqrestore(&winsrv_lock, flags);
   return 0;
 }
 

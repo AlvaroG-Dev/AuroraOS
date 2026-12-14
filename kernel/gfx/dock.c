@@ -3,6 +3,7 @@
 #include "brand.h"
 #include "../bmp.h"
 #include "../heap.h"
+#include "../string.h"
 #include "font_manager.h"
 #include "gfx_filter.h"
 #include "theme.h"
@@ -375,13 +376,6 @@ taskbar_item_t *dock_hit_test(int x, int y) {
 // ---------------------------------------------------------------------------
 // Icono de la caché: BMP escalado, o baldosa con degradado + símbolo.
 // ---------------------------------------------------------------------------
-static uint32_t lighten(uint32_t c, int amt) {
-  int r = imin(255, (int)((c >> 16) & 0xFF) + amt);
-  int g = imin(255, (int)((c >> 8) & 0xFF) + amt);
-  int b = imin(255, (int)(c & 0xFF) + amt);
-  return 0xFF000000 | (uint32_t)(r << 16) | (uint32_t)(g << 8) | (uint32_t)b;
-}
-
 /* Baldosa por defecto (apps sin icono propio): cuadrado redondeado de color
  * liso con un degradado vertical muy suave (más claro arriba, más oscuro
  * abajo) y la inicial o el símbolo en blanco. */
@@ -487,15 +481,33 @@ static void bake_shadow_and_premultiply(uint32_t *icon) {
 /* Si el icono no es una baldosa a sangre (p. ej. un glifo de GTK/Qt sobre
  * fondo transparente), lo monta sobre una baldosa del color del tema, para que
  * todos los iconos del Dock tengan fondo y respeten el modo claro/oscuro. */
-static void apply_theme_backing(uint32_t *icon) {
+static void apply_theme_backing(uint32_t *icon, int ours) {
   const int S = DOCK_ICON_SRC;
   static uint32_t glyph[DOCK_ICON_SRC * DOCK_ICON_SRC];
   long cover = 0;
   for (int i = 0; i < S * S; i++)
     cover += icon[i] >> 24;
   /* Cobertura media de alfa; una baldosa redondeada a sangre pasa del 80 %. */
-  if (cover * 100 / ((long)S * S * 255) >= 70)
+  /* Un icono que ya es una baldosa (los de Aurora, con un juego por modo, y los
+   * de terceros con fondo propio como xeyes) se deja tal cual. */
+  (void)ours;
+  if (cover * 100 / ((long)S * S * 255) >= 70) {
+    /* Ya es una baldosa: se recorta con la misma forma que las demás para
+     * que todos los iconos del Dock tengan idénticas esquinas y tamaño. */
+    static uint32_t mask[DOCK_ICON_SRC * DOCK_ICON_SRC];
+    rect_t mclip = {0, 0, S, S};
+    const int inset = S / 24, radius = S * 9 / 40;
+    for (int i = 0; i < S * S; i++)
+      mask[i] = 0;
+    gfx_fill_rounded_rect(mask, S, mclip,
+                          (rect_t){inset, inset, S - 2 * inset, S - 2 * inset},
+                          radius, 0xFFFFFFFF);
+    for (int i = 0; i < S * S; i++) {
+      uint32_t a = (icon[i] >> 24) * (mask[i] >> 24) / 255;
+      icon[i] = (icon[i] & 0x00FFFFFF) | (a << 24);
+    }
     return;
+  }
   for (int i = 0; i < S * S; i++) {
     glyph[i] = icon[i];
     icon[i] = 0;
@@ -529,6 +541,13 @@ static void apply_theme_backing(uint32_t *icon) {
                   GFX_FILTER_BILINEAR);
 }
 
+static int strstr_ours(const char *nm) {
+  for (; *nm; nm++)
+    if (strncmp(nm, "system/icons/", 13) == 0)
+      return 1;
+  return 0;
+}
+
 static int ensure_icon(taskbar_item_t *it) {
   if (it->dock_icon && it->dock_icon_state == 1)
     return 1;
@@ -542,9 +561,32 @@ static int ensure_icon(taskbar_item_t *it) {
 
   int ok = 0;
   if (it->icon_bmp_node) {
-    ok = (bmp_draw_icon_scaled(it->icon_bmp_node, it->dock_icon, S, S) == 0);
+    tar_node_t *node = it->icon_bmp_node;
+    /* Modo claro: cada icono app-X.bmp tiene su version app-X-claro.bmp
+     * (baldosa clara con glifo teal). */
+    if (theme_is_light()) {
+      const char *nm = node->name;
+      const char *b = nm;
+      while (*b && strncmp(b, "app-", 4) != 0)
+        b++;
+      if (!*b)
+        b = NULL;
+      size_t l = strlen(nm);
+      if (b && l > 10 && !strcmp(nm + l - 4, ".bmp") && l - (size_t)(b - nm) < 80 &&
+          strcmp(nm + l - 10, "-claro.bmp") != 0) {
+        char alt[96] = "system/icons/";
+        size_t k = strlen(alt), m = l - (size_t)(b - nm) - 4;
+        memcpy(alt + k, b, m);
+        strcpy(alt + k + m, "-claro.bmp");
+        tar_node_t *n2 = tar_find_file(alt);
+        if (n2)
+          node = n2;
+      }
+    }
+    int ours = strstr_ours(node->name);
+    ok = (bmp_draw_icon_scaled(node, it->dock_icon, S, S) == 0);
     if (ok)
-      apply_theme_backing(it->dock_icon);
+      apply_theme_backing(it->dock_icon, ours);
   }
   if (!ok) {
     for (int i = 0; i < S * S; i++)
@@ -609,9 +651,9 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
     /* Indicador de app abierta: punto blanco bajo el icono (más brillante si
      * es la activa; tenue mientras un lanzador se está abriendo). Un lanzador
      * sin ventanas no lleva punto. */
-    if (!it->pinned || it->win_count > 0 || it->launching > 0) {
-      uint32_t col = it->is_active ? 0xF2FFFFFF : 0x80FFFFFF;
-      if (it->pinned && it->win_count == 0)
+    if ((!it->pinned && !it->recent) || it->win_count > 0 || it->launching > 0) {
+      uint32_t col = it->is_active ? 0xFFFFFFFF : 0x90FFFFFF;
+      if ((it->pinned || it->recent) && it->win_count == 0)
         col = 0x50FFFFFF;
       gfx_fill_circle(dst, stride, clip, (float)r.x + r.w / 2.0f,
                       (float)(p.y + p.h) - 5.0f, 2.0f, col);

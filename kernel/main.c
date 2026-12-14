@@ -1,6 +1,7 @@
 // kernel/main.c
 // Punto de entrada del kernel Aurora OS.
 
+#include "flight.h"
 #include "power.h"
 #include "../bootloader/include/kernel_boot_info.h"
 #include "cmdline.h"
@@ -18,6 +19,7 @@
 #include "atapi.h"
 #include "aur_bus.h"
 #include "lkpi_boot.h"
+#include "iommu.h"
 #include "block.h"
 #include "block_proxy.h"
 #include "gpu_proxy.h"
@@ -79,6 +81,7 @@
 #include "swap.h"
 #include "syscall.h"
 #include "tarfs.h"
+#include "bootdev.h"
 #include "test.h"
 #include "time.h"
 #include "tty.h"
@@ -706,6 +709,13 @@ static int mount_rc_of(const char *name, int *rc) {
 }
 
 static int try_mount_data(block_device_t *b) {
+  {
+    // La raiz del sistema vivo (ext2 AURORALIVE) no es /data: la monta
+    // aurora-boot como "/".
+    char lbl[17] = "";
+    if (ext2_read_label(b, lbl) == 0 && strcmp(lbl, "AURORALIVE") == 0)
+      return -ENODEV;
+  }
   if (boot_probe_is_ext2(b)) { // ext2/3/4: solo lectura al arrancar (D9)
     // Solo la partición etiquetada AURORADATA se monta para escribir (la que
     // crea el Makefile con USB_DATA_FS=ext2); cualquier otro ext2, solo lectura.
@@ -740,6 +750,73 @@ static int try_mount_data(block_device_t *b) {
     etc_persist_on_data_mount(); // [U2.3]
   }
   return rc;
+}
+
+// Resumen de USB para diagnosticar "no veo el pendrive" desde una foto: los
+// controladores PCI (clase 0x0C03) y las ultimas lineas del log del arranque
+// que hablan de xHCI/USB (el overlay F12 solo muestra el final del log).
+static int diag_has(const char *h, const char *n) {
+  size_t nl = strlen(n);
+  for (; *h; h++)
+    if (strncmp(h, n, nl) == 0)
+      return 1;
+  return 0;
+}
+
+static void boot_usb_diag(void) {
+  int cnt = 0;
+  const pci_device_t *devs = pci_get_devices(&cnt);
+  for (int i = 0; devs && i < cnt; i++) {
+    if (devs[i].class_id != 0x0C || devs[i].subclass_id != 0x03)
+      continue;
+    LOG_WARN("[DIAG]  USB ctrl %02x:%02x.%x %04x:%04x progif=%02x (%s)",
+             devs[i].bus, devs[i].slot, devs[i].func, devs[i].vendor_id,
+             devs[i].device_id, devs[i].prog_if,
+             devs[i].prog_if == 0x30 ? "xHCI" : devs[i].prog_if == 0x20 ? "EHCI"
+             : devs[i].prog_if == 0x10 ? "OHCI" : devs[i].prog_if == 0x00 ? "UHCI"
+                                                                           : "?");
+  }
+  enum { KEEP = 12, LW = 100 };
+  static char keep[KEEP][LW + 1];
+  int nk = 0;
+  uint64_t pos = 0;
+  char *chunk = (char *)kmalloc(4096);
+  char line[LW + 1];
+  int ll = 0, skipping = 0;
+  if (!chunk)
+    return;
+  size_t got;
+  while ((got = plog_cur_read(&pos, chunk, 4096)) > 0) {
+    for (size_t k = 0; k < got; k++) {
+      char c = chunk[k];
+      if (c == '\n' || c == '\r') {
+        if (ll > 0 && !skipping) {
+          line[ll] = '\0';
+          if ((diag_has(line, "xHCI") || diag_has(line, "xhci") ||
+               diag_has(line, "UPROXY") || diag_has(line, "USB-STG") ||
+               diag_has(line, "[USB]") || diag_has(line, "usbproxy")) &&
+              !diag_has(line, "[DIAG]") && !diag_has(line, "[TEST") &&
+              !diag_has(line, "PASS") && !diag_has(line, "RUN ")) {
+            if (nk == KEEP) {
+              for (int q = 1; q < KEEP; q++)
+                memcpy(keep[q - 1], keep[q], LW + 1);
+              nk--;
+            }
+            memcpy(keep[nk++], line, LW + 1);
+          }
+        }
+        ll = 0;
+        skipping = 0;
+      } else if (ll < LW) {
+        line[ll++] = c;
+      } else {
+        skipping = 0; // linea larga: se queda el principio
+      }
+    }
+  }
+  kfree(chunk);
+  for (int q = 0; q < nk; q++)
+    LOG_WARN("[DIAG]  > %s", keep[q]);
 }
 
 // Resumen de ~10 lineas de los block devices y del intento de montar /data.
@@ -788,6 +865,7 @@ static void boot_media_diag(const char *why, uint64_t secs) {
   if (n == 0)
     LOG_WARN("[DIAG]  ningun block device: el USB no se enumero como disco "
              "(buscar [xHCI]/[USB-STG] en el log)");
+  boot_usb_diag();
   { /* quiosco (instalador): sin overlay de logs sobre la UI; F12 lo muestra */
     extern int aurora_kiosk(void);
     if (!aurora_kiosk())
@@ -824,17 +902,52 @@ static int boot_may_automount(block_device_t *b) {
   return 0;
 }
 
+// Con el medio de arranque identificado (bootdev.c) /data sale de ese disco:
+// otro pendrive o disco enchufado no se monta como /data aunque tenga FAT32 o
+// una particion AURORADATA (el log y los datos de usuario irian al disco
+// equivocado). Si el arranque fue desde CD o el cargador no informo del medio,
+// se mantiene el criterio anterior (primer USB / volumen AURORADATA).
+static int boot_media_allowed(block_device_t *b) {
+  if (!bootdev_resolve())
+    return 1;
+  block_device_t *bd = bootdev_disk();
+  if (!bd || bd->sector_size == 2048) // CD: no tiene datos escribibles
+    return 1;
+  static int all = -1;
+  if (all < 0) {
+    char v[8];
+    all = cmdline_get("automount", v, sizeof(v)) && strcmp(v, "all") == 0;
+  }
+  if (all || bootdev_on_boot_disk(b))
+    return 1;
+  static char noted[16][16];
+  for (int i = 0; i < 16; i++) {
+    if (strcmp(noted[i], b->name) == 0)
+      return 0;
+    if (!noted[i][0]) {
+      strncpy(noted[i], b->name, sizeof(noted[i]) - 1);
+      LOG_INFO("[INIT] %s: no es el disco de arranque (%s): no se monta en "
+               "/data", b->name, bd->name);
+      break;
+    }
+  }
+  return 0;
+}
+
 static void mount_boot_media(void) {
+  bootdev_resolve();
   for (int i = 0; i < blk_count() && !g_data_mounted; i++) {
     block_device_t *b = blk_get_by_index(i);
-    if (!b || b->is_partition || b->is_read_only || !boot_may_automount(b))
+    if (!b || b->is_partition || b->is_read_only || !boot_may_automount(b) ||
+        !boot_media_allowed(b))
       continue;
     try_mount_data(b);
   }
   // Particiones FAT32 (p. ej. la de datos AURORADATA al final del USB).
   for (int i = 0; i < blk_count() && !g_data_mounted; i++) {
     block_device_t *b = blk_get_by_index(i);
-    if (!b || !b->is_partition || b->is_read_only || !boot_may_automount(b))
+    if (!b || !b->is_partition || b->is_read_only || !boot_may_automount(b) ||
+        !boot_media_allowed(b))
       continue;
     try_mount_data(b);
   }
@@ -863,6 +976,30 @@ static void mount_boot_media(void) {
 // ---------------------------------------------------------------------------
 static char g_klog_file_path[128];
 
+// El desmontaje de /data (aurora-boot lo repara tras un apagado brusco) liberaba el
+// superbloque mientras este hilo tenia un inodo de aurora.log en la mano: el siguiente
+// write caia en memoria liberada (pánico #GP en los tests de arranque). El desmontaje
+// pide aqui pausa y espera a que acabe la escritura en curso.
+static mutex_t g_klog_io;
+static int g_klog_io_init, g_klog_paused;
+static void klog_io_init(void) {
+  if (!g_klog_io_init) {
+    mutex_init(&g_klog_io);
+    g_klog_io_init = 1;
+  }
+}
+void klog_file_quiesce(const char *mnt) {
+  klog_io_init();
+  size_t l = strlen(mnt);
+  if (!g_klog_file_path[0] || strncmp(g_klog_file_path, mnt, l) != 0 ||
+      (g_klog_file_path[l] != '/' && g_klog_file_path[l] != '\0'))
+    return;
+  mutex_lock(&g_klog_io);
+  g_klog_paused = 1;
+  mutex_unlock(&g_klog_io);
+}
+void klog_file_resume(void) { g_klog_paused = 0; }
+
 static void klog_file_sleep(uint64_t ms) {
   static completion_t never;
   static int init;
@@ -871,6 +1008,17 @@ static void klog_file_sleep(uint64_t ms) {
     init = 1;
   }
   wait_for_completion_timeout(&never, ms);
+}
+
+// aur.panic_test=1: provoca un #GP en el kernel a los 5 s para comprobar como
+// sale el panic (simbolos, registros, registrador de vuelo) sin tener la GPU.
+static int panic_test_task(void *arg) {
+  (void)arg;
+  klog_file_sleep(5000);
+  flight_rec("panic_test", 1, 2, 3);
+  LOG_WARN("[PANIC-TEST] desreferenciando un puntero no canonico");
+  volatile uint64_t *bad = (volatile uint64_t *)0x8000000000001000ULL;
+  return (int)*bad;
 }
 
 static int klog_file_task(void *arg) {
@@ -947,7 +1095,9 @@ static int klog_file_task(void *arg) {
   for (;;) {
     size_t n;
     int wrote = 0;
-    while ((n = plog_cur_read(&pos, chunk, sizeof(chunk))) > 0) {
+    klog_io_init();
+    mutex_lock(&g_klog_io);
+    while (!g_klog_paused && (n = plog_cur_read(&pos, chunk, sizeof(chunk))) > 0) {
       vfs_node_t *node = vfs_lookup(g_klog_file_path);
       if (!node)
         break;
@@ -959,6 +1109,7 @@ static int klog_file_task(void *arg) {
         node->ops->fsync(node);
       vfs_node_free(node);
     }
+    mutex_unlock(&g_klog_io);
     (void)wrote;
     klog_file_sleep(100);
   }
@@ -968,6 +1119,11 @@ static int klog_file_task(void *arg) {
 static void klog_file_start(void) {
   // Sin `klog.file=` el log va a /data/aurora.log; `klog.file=off` (o una
   // ruta no absoluta) lo desactiva.
+  {
+    char pt[8];
+    if (cmdline_get("aur.panic_test", pt, sizeof(pt)) && pt[0] == '1')
+      kthread_run(panic_test_task, NULL, "panic-test");
+  }
   if (!cmdline_get("klog.file", g_klog_file_path, sizeof(g_klog_file_path)))
     strcpy(g_klog_file_path, "/data/aurora.log");
   if (g_klog_file_path[0] != '/')
@@ -1115,6 +1271,9 @@ static void system_init_task(void) {
 
   // Drivers de Linux (LinuxKPI) pedidos con `lkpi.load=`: despues del
   // compositor, porque su scanout abre ventanas, y antes del userland.
+  // IOMMU (VT-d) si se pidio con iommu=on: antes de cargar drivers que hagan
+  // DMA, para que sus mapeos ya salgan por las tablas del dominio.
+  iommu_init();
   lkpi_boot_load();
 
   // 11. Tests en kthread paralelo. No bloquea: /usr/bin/init arranca
@@ -1176,6 +1335,7 @@ void kmain(struct kernel_boot_info *kinfo) {
   // 4. Boot info.
   memcpy(&boot, kinfo, sizeof(boot));
   g_boot_info = boot;
+  bootdev_init(&boot);
   cmdline_init(boot.cmdline);
   {
     // Salida por UART: solo en VM por defecto (ver serial.c); serial=on|off fuerza.

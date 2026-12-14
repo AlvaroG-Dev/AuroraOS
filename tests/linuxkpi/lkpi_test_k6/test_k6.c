@@ -14,7 +14,7 @@
  *    drenador abierto), con SMBus emulado y un NAK de direccion;
  *  - backlight por /sys; debugfs (entradas y borrado); identidad de current.
  * Lo que necesita un proceso (fds, mmap, poll, senales) esta en
- * lkpi_test_dev + user/musl/apps/lkpi_test.
+ * lkpi_test_dev + user/glibc/apps/lkpi_test.
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -298,7 +298,8 @@ static void test_dma_edu(void)
 		msleep(10);
 	dma_unmap_single(&pdev->dev, d, EDU_DMA_SIZE, DMA_FROM_DEVICE);
 	KT_ASSERT(kt_check(buf, EDU_DMA_SIZE, 21), "edu: datos de vuelta por el bounce");
-	KT_EQ(atomic64_read(&lkpi_dma_stats.bounces), bounces + 2);
+	/* Con IOMMU el mapeo es por IOVA bajo la mascara: no hay rebote. */
+	KT_EQ(atomic64_read(&lkpi_dma_stats.bounces), bounces + (device_iommu_mapped(&pdev->dev) ? 0 : 2));
 out_pages:
 	while (n--)
 		__free_pages(pg[n], 9);

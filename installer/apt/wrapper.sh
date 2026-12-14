@@ -4,6 +4,8 @@
 # En la ISO en vivo /usr es de solo lectura: el estado va a /var/lib/aurora-apt-state
 # (tmpfs /var, 1/4 de la RAM; /run es de solo 4 MB y no cabe) y solo funcionan update/search/show (no se puede instalar en una raiz ro).
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# Sin terminal: nada de preguntas (debconf, listchanges, conffiles).
+export DEBIAN_FRONTEND=noninteractive DEBCONF_NONINTERACTIVE_SEEN=true APT_LISTCHANGES_FRONTEND=none
 B=/usr/lib/aurora-apt
 S=$B
 if ! mkdir -p $B/.rw 2>/dev/null; then
@@ -16,8 +18,71 @@ if ! mkdir -p $B/.rw 2>/dev/null; then
 fi
 mkdir -p /run/aurora-apt $S/state/lists/partial $S/cache/archives/partial $S/dpkg/updates $S/dpkg/info $S/dpkg/alternatives 2>/dev/null
 export APT_CONFIG=$S/apt.conf
-export DPKG_ADMINDIR=$S/dpkg
 n=$(basename "$0")
-case "$n" in dpkg|dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
+# Raiz de solo lectura (ISO en vivo): dpkg no puede desempaquetar en /usr y falla con
+# "error code (1)" tras decenas de avisos. Se dice claro y se sale antes.
+if [ "$S" != "$B" ]; then
+  for a in "$@"; do
+    case "$n:$a" in
+      apt:install|apt:upgrade|apt:full-upgrade|apt:reinstall|apt:remove|apt:purge|apt:autoremove|\
+      apt-get:install|apt-get:upgrade|apt-get:dist-upgrade|apt-get:reinstall|apt-get:remove|apt-get:purge|apt-get:autoremove|\
+      dpkg:-i|dpkg:--install|dpkg:-r|dpkg:--remove|dpkg:-P|dpkg:--purge|dpkg:--unpack|dpkg:--configure)
+        echo "$n: la raiz de la ISO en vivo es de solo lectura: no se pueden instalar ni quitar paquetes." >&2
+        echo "Instala AuroraOS en el disco (aurora-install) y usa 'sudo aurora-pkg install ...' desde ahi." >&2
+        echo "En vivo solo funcionan: apt update, apt search, apt show, apt-cache, dpkg -l." >&2
+        exit 1 ;;
+    esac
+  done
+fi
+# Paquetes base que AuroraOS no implementa (systemd, udev...): constan como instalados y
+# retenidos (hold: apt no los actualiza ni los desempaqueta). Para no depender de una version
+# fija, antes de apt/apt-get se iguala su version a la candidata del repositorio, asi las
+# dependencias exactas (= version) entre paquetes de systemd siguen cumpliendose. Los *t64
+# (libgnutls30t64...) tambien "proveen" su nombre antiguo (libgnutls30 (= version)): los .deb
+# de terceros (code -> libcurl4 -> librtmp1) dependen del nombre sin t64.
+case "$n" in apt|apt-get)
+  if [ -s $B/fake-packages ] && [ -f $S/dpkg/status ]; then
+    $B/bin/apt-cache policy $(cat $B/fake-packages) 2>/dev/null | awk '/^[^ ].*:$/ {p=$0; sub(/:$/,"",p)} /^  Candidate: / && $2!="(none)" {print p, $2}' > $S/fake-cand
+    if [ -s $S/fake-cand ]; then
+      awk 'NR==FNR {c[$1]=$2; next} /^Package: / {p=substr($0,10)} /^Provides: / && (p in c) {next} /^Version: / && (p in c) {print "Version: " c[p]; if (p ~ /t64$/) print "Provides: " substr(p, 1, length(p) - 3) " (= " c[p] ")"; next} {print}' $S/fake-cand $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && [ -s $S/dpkg/status.new ] && mv -f $S/dpkg/status.new $S/dpkg/status || echo "AuroraOS: aviso: no se pudieron igualar las versiones de los paquetes base" >&2
+    fi
+  fi ;;
+esac
+export DPKG_ADMINDIR=$S/dpkg
+case "$n" in dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
   set -- "--admindir=$S/dpkg" "$@" ;; esac
+
+# Scripts de mantenimiento tolerantes. Los postinst/prerm/postrm de Ubuntu dan por hecho un
+# sistema con systemd, debconf real, usuarios gestionados por shadow, etc. En AuroraOS
+# algunos fallan por cosas que no aplican, y un solo fallo deja sin configurar a TODOS sus
+# dependientes. Tras desempaquetar, cada script de un paquete que no sea base se envuelve:
+# se ejecuta igual, pero si falla se avisa y se sigue (el paquete queda configurado).
+soften() {
+  for f in $(grep -L AURORA-SOFT $S/dpkg/info/*.postinst $S/dpkg/info/*.prerm $S/dpkg/info/*.postrm 2>/dev/null); do
+    b=${f##*/}; stem=${b%.*}; pkg=${stem%%:*}
+    grep -qx "$pkg" $B/fake-packages 2>/dev/null && continue
+    # Se escribe el envoltorio aparte y se cambia al final: si algo falla a mitad, el script
+    # original sigue en su sitio (dpkg no se queda sin postinst).
+    printf '#!/bin/sh\n# AURORA-SOFT\n"$0.aurora" "$@"; rc=$?\n[ $rc -eq 0 ] || echo "AuroraOS: $0 devolvio $rc; se continua" >&2\nexit 0\n' > "$f.soft" || { mv -f "$f.soft" "$f.soft.bad" 2>/dev/null; continue; }
+    chmod 755 "$f.soft" && cp -p "$f" "$f.aurora" && mv -f "$f.soft" "$f"
+  done
+}
+if [ "$n" = dpkg ]; then
+  set -- "--admindir=$S/dpkg" "--path-exclude=/usr/sbin/pam-auth-update" "--force-confdef" "--force-confold" "$@"
+  # dpkg -i hace desempaquetar+configurar en un solo proceso: se parte en dos para poder
+  # envolver los scripts entre medias (apt ya lo hace asi por su cuenta).
+  inst=0; c=$#
+  while [ $c -gt 0 ]; do
+    a=$1; shift
+    case "$a" in -i|--install) a=--unpack; inst=1 ;; esac
+    set -- "$@" "$a"; c=$((c - 1))
+  done
+  soften
+  $B/bin/dpkg "$@"; rc=$?
+  soften
+  if [ "$inst" = 1 ] && [ $rc -eq 0 ]; then
+    $B/bin/dpkg "--admindir=$S/dpkg" --configure --pending; rc=$?
+  fi
+  exit $rc
+fi
 exec $B/bin/"$n" "$@"

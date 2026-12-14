@@ -12,6 +12,34 @@ DRIVERS = [
     ("lkpi_igc", "drivers/net/ethernet/intel/igc/igc_main.c", "igc_pci_tbl", ["drivers/net/ethernet/intel/igc"]),
     ("lkpi_e1000", "drivers/net/ethernet/intel/e1000/e1000_main.c", "e1000_pci_tbl", ["drivers/net/ethernet/intel/e1000"]),
     ("lkpi_igb", "drivers/net/ethernet/intel/igb/igb_main.c", "igb_pci_tbl", ["drivers/net/ethernet/intel/igb"]),
+    ("lkpi_tg3", "drivers/net/ethernet/broadcom/tg3.c", "tg3_pci_tbl", ["drivers/net/ethernet/broadcom"]),
+    ("lkpi_atl1c", "drivers/net/ethernet/atheros/atl1c/atl1c_main.c", "atl1c_pci_tbl", ["drivers/net/ethernet/atheros/atl1c"]),
+    ("lkpi_atl1e", "drivers/net/ethernet/atheros/atl1e/atl1e_main.c", "atl1e_pci_tbl", ["drivers/net/ethernet/atheros/atl1e"]),
+    ("lkpi_sky2", "drivers/net/ethernet/marvell/sky2.c", "sky2_id_table", ["drivers/net/ethernet/marvell"]),
+    ("lkpi_forcedeth", "drivers/net/ethernet/nvidia/forcedeth.c", "pci_tbl", ["drivers/net/ethernet/nvidia"]),
+    ("lkpi_mii,lkpi_8139too,lkpi_8139cp", "drivers/net/ethernet/realtek/8139too.c", "rtl8139_pci_tbl", ["drivers/net/ethernet/realtek"]),
+    ("lkpi_mii,lkpi_8139cp", "drivers/net/ethernet/realtek/8139cp.c", "cp_pci_tbl", ["drivers/net/ethernet/realtek"]),
+    ("lkpi_mii,lkpi_via_rhine", "drivers/net/ethernet/via/via-rhine.c", "rhine_pci_tbl", ["drivers/net/ethernet/via"]),
+    ("lkpi_via_velocity", "drivers/net/ethernet/via/via-velocity.c", "velocity_pci_id_table", ["drivers/net/ethernet/via"]),
+    ("lkpi_mii,lkpi_pcnet32", "drivers/net/ethernet/amd/pcnet32.c", "pcnet32_pci_tbl", ["drivers/net/ethernet/amd"]),
+    ("lkpi_mii,lkpi_e100", "drivers/net/ethernet/intel/e100.c", "e100_id_table", ["drivers/net/ethernet/intel"]),
+    ("lkpi_bnx2", "drivers/net/ethernet/broadcom/bnx2.c", "bnx2_pci_tbl", ["drivers/net/ethernet/broadcom"]),
+    ("lkpi_vmxnet3", "drivers/net/vmxnet3/vmxnet3_drv.c", "vmxnet3_pciid_table", ["drivers/net/vmxnet3"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8822b", "drivers/net/wireless/realtek/rtw88/rtw8822be.c", "rtw_8822be_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8822c", "drivers/net/wireless/realtek/rtw88/rtw8822ce.c", "rtw_8822ce_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8821c", "drivers/net/wireless/realtek/rtw88/rtw8821ce.c", "rtw_8821ce_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw88,lkpi_rtw88_8723d", "drivers/net/wireless/realtek/rtw88/rtw8723de.c", "rtw_8723de_id_table", ["drivers/net/wireless/realtek/rtw88"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852a", "drivers/net/wireless/realtek/rtw89/rtw8852ae.c", "rtw89_8852ae_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852b", "drivers/net/wireless/realtek/rtw89/rtw8852be.c", "rtw89_8852be_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852b,lkpi_rtw89_8852bt", "drivers/net/wireless/realtek/rtw89/rtw8852bte.c", "rtw89_8852bte_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8852c", "drivers/net/wireless/realtek/rtw89/rtw8852ce.c", "rtw89_8852ce_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8851b", "drivers/net/wireless/realtek/rtw89/rtw8851be.c", "rtw89_8851be_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_rtw89,lkpi_rtw89_8922a", "drivers/net/wireless/realtek/rtw89/rtw8922ae.c", "rtw89_8922ae_id_table", ["drivers/net/wireless/realtek/rtw89"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7921e", "drivers/net/wireless/mediatek/mt76/mt7921/pci.c", "mt7921_pci_device_table", ["drivers/net/wireless/mediatek/mt76"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7915e", "drivers/net/wireless/mediatek/mt76/mt7915/pci.c", "mt7915_pci_device_table", ["drivers/net/wireless/mediatek/mt76"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_mt76,lkpi_mt7925e", "drivers/net/wireless/mediatek/mt76/mt7925/pci.c", "mt7925_pci_device_table", ["drivers/net/wireless/mediatek/mt76"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_ath,lkpi_ath9k", "drivers/net/wireless/ath/ath9k/pci.c", "ath_pci_id_table", ["drivers/net/wireless/ath/ath9k"]),
+    ("lkpi_cfg80211,lkpi_mac80211,lkpi_ath,lkpi_ath10k", "drivers/net/wireless/ath/ath10k/pci.c", "ath10k_pci_id_table", ["drivers/net/wireless/ath/ath10k"]),
     ("lkpi_alx", "drivers/net/ethernet/atheros/alx/main.c", "alx_pci_tbl", ["drivers/net/ethernet/atheros/alx"]),
 ]
 # Atendidos por un .aur nativo: el .aur manda salvo que aur.skip lo omita (entonces, Linux).
@@ -47,6 +75,8 @@ for mod, f, tbl, dirs in DRIVERS:
     body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
     for e in re.finditer(r"INTEL_E1000_ETHERNET_DEVICE\(\s*(0x[0-9a-fA-F]+)\s*\)", body):
         out.append((0x8086, int(e.group(1), 16), mod))
+    for e in re.finditer(r"INTEL_8255X_ETHERNET_DEVICE\(\s*(0x[0-9a-fA-F]+)\s*,", body):
+        out.append((0x8086, int(e.group(1), 16), mod))
     for e in re.finditer(r"\{([^{}]*)\}", body):
         raw = e.group(1).strip()
         if not raw or raw == "0": continue
@@ -62,7 +92,7 @@ for mod, f, tbl, dirs in DRIVERS:
         if mm:
             vend = defs.get("PCI_VENDOR_ID_" + mm.group(1)); dev = val(mm.group(2))
         else:
-            mm = re.match(r"PCI_DEVICE\(\s*(\w+)\s*,\s*(\w+)\s*\)", raw)
+            mm = re.match(r"PCI_DEVICE(?:_SUB)?\(\s*(\w+)\s*,\s*(\w+)\s*[,)]", raw)
             if mm: vend = val(mm.group(1)); dev = val(mm.group(2))
             else:
                 a = [x.strip() for x in raw.split(",")]

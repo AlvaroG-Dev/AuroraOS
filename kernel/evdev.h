@@ -21,6 +21,14 @@ void evdev_publish_udev(void);
 
 // Teclado. `value`: 1 = pulsada, 0 = soltada (2 = autorepeat, se deduce solo).
 void evdev_kbd_key(uint16_t linux_key, int value);
+// ¿Está pulsada la tecla (KEY_*)? Estado común de PS/2 y USB.
+int evdev_key_down(uint16_t linux_key);
+// Atajos del escritorio (Alt+Tab, Super): el compositor recibe cada cambio
+// de tecla. Se llama desde el contexto de la interrupción: no puede dormir.
+extern void (*evdev_shortcut_hook)(uint16_t linux_key, int value);
+// 1 si la tecla (KEY_*) que acaba de pulsarse es un atajo del escritorio y
+// no debe llegar al TTY.
+int evdev_key_is_shortcut(uint16_t linux_key);
 // PS/2 set 1: code = byte & 0x7F, ext = precedido de 0xE0.
 void evdev_ps2_key(uint8_t code, int ext, int pressed);
 // USB HID: prev/cur son bitmaps de 256 bits (indice = HID usage de la pagina

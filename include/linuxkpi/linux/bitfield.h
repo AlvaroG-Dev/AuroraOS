@@ -39,6 +39,8 @@ static __always_inline u8 u8_get_bits(u8 v, u8 field)
 { return (v & field) / (field & -field); }
 static __always_inline u8 u8_replace_bits(u8 old, u8 val, u8 field)
 { return (old & ~field) | u8_encode_bits(val, field); }
+static __always_inline void u8p_replace_bits(u8 *p, u8 val, u8 field)
+{ *p = (*p & ~field) | u8_encode_bits(val, field); }
 __MAKE_OP(16)
 __MAKE_OP(32)
 __MAKE_OP(64)

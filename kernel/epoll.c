@@ -217,9 +217,14 @@ static int64_t epoll_create_internal(int flags) {
   wait_queue_init(&fd->read_wq);
   wait_queue_init(&fd->write_wq);
 
-  proc->fds[free_fd] = fd;
-  if (flags & EPOLL_CLOEXEC)
-    fd_cloexec_set(proc, free_fd);
+  // El fd se instala bajo fd_lock: dos hilos creando fds a la vez recibian
+  // el mismo numero (cierre doble -> EBADF; Chromium/perfetto abortaba).
+  free_fd = vfs_fd_install_ref(proc, fd, (flags & EPOLL_CLOEXEC) ? 1 : 0);
+  if (free_fd < 0) {
+    vfs_node_free(n);
+    kfree(fd);
+    return free_fd;
+  }
   return (int64_t)free_fd;
 }
 
@@ -255,6 +260,7 @@ static void epoll_entry_arm(epoll_entry_t *e) {
 // Evalúa una entrada y devuelve los eventos a reportar (0 = nada). Con
 // consume=true aplica los efectos de haber reportado (ET / ONESHOT).
 // Llamar con ep->lock cogido.
+uint64_t g_prof_ep_cyc, g_prof_ep_cnt; // /proc/aurora-prof
 static uint32_t epoll_entry_eval(epoll_entry_t *e, bool consume) {
   if (e->disabled || !e->target || !e->target->node)
     return 0;
@@ -268,7 +274,10 @@ static uint32_t epoll_entry_eval(epoll_entry_t *e, bool consume) {
     req |= 4;
   if (e->events & EPOLLPRI)
     req |= 2;
+  uint64_t t0 = __builtin_ia32_rdtsc();
   int rev = vfs_node_poll(e->target->node, req);
+  __atomic_fetch_add(&g_prof_ep_cyc, __builtin_ia32_rdtsc() - t0, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&g_prof_ep_cnt, 1, __ATOMIC_RELAXED);
   if (rev == 0)
     return 0;
   uint32_t reported = 0;
@@ -771,9 +780,12 @@ static int64_t eventfd_create_internal(uint64_t initval, int flags) {
   wait_queue_init(&fd->read_wq);
   wait_queue_init(&fd->write_wq);
 
-  proc->fds[free_fd] = fd;
-  if (flags & EFD_CLOEXEC)
-    fd_cloexec_set(proc, free_fd);
+  free_fd = vfs_fd_install_ref(proc, fd, (flags & EFD_CLOEXEC) ? 1 : 0);
+  if (free_fd < 0) {
+    vfs_node_free(n);
+    kfree(fd);
+    return free_fd;
+  }
   return (int64_t)free_fd;
 }
 

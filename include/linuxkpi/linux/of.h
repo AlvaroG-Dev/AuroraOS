@@ -31,6 +31,14 @@ struct of_phandle_args {
 };
 
 static inline struct device_node *of_node_get(struct device_node *node) { return node; }
+static inline struct device_node *of_get_child_by_name(const struct device_node *n, const char *name) { return NULL; }
+static inline const void *of_get_property(const struct device_node *n, const char *name, int *len) { if (len) *len = 0; return NULL; }
+static inline struct property *of_find_property(const struct device_node *n, const char *name, int *len) { return NULL; }
+static inline const char *of_prop_next_string(struct property *prop, const char *cur) { return NULL; }
+static inline int of_get_mac_address(struct device_node *n, u8 *mac) { return -ENODEV; }
+static inline int of_property_read_string_index(const struct device_node *np, const char *p, int i, const char **out) { return -EINVAL; }
+static inline int of_property_read_u8_array(const struct device_node *np, const char *p, u8 *v, size_t n) { return -EINVAL; }
+static inline int of_property_read_u8(const struct device_node *np, const char *p, u8 *v) { return -EINVAL; }
 static inline void of_node_put(struct device_node *node) { }
 static inline bool of_property_present(const struct device_node *np, const char *propname)
 {

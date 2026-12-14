@@ -1,0 +1,10 @@
+#!/bin/sh
+# AuroraOS no usa systemd. Las consultas de estado responden "no"; el resto "bien".
+for a; do
+  case "$a" in
+    --version) echo "systemd 0 (AuroraOS: sin systemd)"; exit 0 ;;
+    is-active|is-enabled|is-failed|is-system-running) exit 1 ;;
+    show|list-units|list-unit-files|list-timers|status) [ "$a" = status ] && exit 3; exit 0 ;;
+  esac
+done
+exit 0

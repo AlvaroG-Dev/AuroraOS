@@ -4,6 +4,8 @@
 // Fuentes exportadas con convert-font.py
 #include "fonts/font_inter_bold14.h"
 #include "fonts/font_inter_regular14.h"
+#include "fonts/font_inter_medium13.h"
+#include "fonts/font_inter_bold13.h"
 #include "fonts/font_jetbrains_bold14.h"
 #include "fonts/font_jetbrains_regular14.h"
 
@@ -20,9 +22,11 @@ void font_manager_init(void) {
   // Interfaz: Inter. Terminal y texto técnico: JetBrains Mono.
   system_fonts[FONT_ID_MAIN_REGULAR] = &AURORA_FONT_UI_REGULAR;
   system_fonts[FONT_ID_MAIN_BOLD] = &AURORA_FONT_UI_BOLD;
-  system_fonts[FONT_ID_TITLEBAR] = &AURORA_FONT_UI_BOLD;
+  system_fonts[FONT_ID_TITLEBAR] = &AURORA_FONT_UI_REGULAR;
   system_fonts[FONT_ID_MONO] = &font_jetbrainsmono_regular_regular_14;
   system_fonts[FONT_ID_MONO_BOLD] = &font_jetbrainsmono_bold_bold_14;
+  system_fonts[FONT_ID_MENUBAR] = &font_inter_medium_regular_13;
+  system_fonts[FONT_ID_MENUBAR_BOLD] = &font_inter_bold_bold_13;
 }
 
 const font_aa_t *font_manager_get(font_id_t id) {

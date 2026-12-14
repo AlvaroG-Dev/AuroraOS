@@ -71,6 +71,11 @@ typedef struct taskbar_item {
   int fixed;          /* del sistema (Aplicaciones): no se puede quitar ni
                          sustituir desde userspace */
   const char *launch_path; /* app nativa que lanza el kernel (o NULL) */
+  /* Reciente: app no fijada que se cerró; se queda en el Dock (tras el
+   * separador) como lanzador hasta que la desplazan otras más recientes. */
+  int recent;
+  uint32_t recent_seq;
+  char launch_buf[64]; /* almacén de launch_path para las recientes */
 } taskbar_item_t;
 
 // API de abstracción de la Taskbar

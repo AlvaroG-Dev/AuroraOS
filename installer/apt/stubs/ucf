@@ -1,0 +1,6 @@
+#!/bin/sh
+# ucf minimo: instala el fichero de configuracion solo si no existe (nunca pisa los cambios del usuario).
+for a; do case "$a" in -*) ;; *) if [ -z "$src" ]; then src=$a; else dst=$a; fi ;; esac; done
+[ -n "$src" ] && [ -n "$dst" ] || exit 0
+[ -e "$dst" ] || { mkdir -p "$(dirname "$dst")" && cp "$src" "$dst"; }
+exit 0

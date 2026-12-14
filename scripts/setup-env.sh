@@ -6,7 +6,7 @@
 # a mano. Cada paso solo actua si le falta algo:
 #
 #   1. paquetes del host (apt)            -> sudo apt-get install
-#   2. toolchain musl (toolchain/*.tgz)   -> se descomprime
+#   2. sysroot glibc 2.39 (build/aurora-sysroot) para compilar user/glibc
 #   3. cabeceras del kernel               -> una vez, limpia objetos sin .d
 #   4. imagenes de disco de prueba        -> tests/test_disk.img, extra_disk.img
 #   5. iconos del Dock y del sistema      -> assets/system/icons/*.bmp
@@ -60,7 +60,7 @@ soft_step() {
 PKGS=(build-essential binutils nasm clang lld git curl file xxd
       qemu-system-x86 ovmf mtools dosfstools xorriso gdisk
       python3 python3-pil librsvg2-bin fonts-dejavu-core dpkg-dev
-      rsync musl-tools patch                                   # python-stdlib; musl-gcc de las pruebas
+      rsync patch                                              # python-stdlib
       libpng-dev libxcb1-dev libxcb-composite0-dev libxcb-xfixes0-dev)  # aurora-wayland
 
 missing=()
@@ -80,13 +80,17 @@ if [ ${#missing[@]} -gt 0 ]; then
     fi
 fi
 
-# --- 2. Toolchain musl --------------------------------------------------------
-MUSL_DIR=toolchain/x86_64-linux-musl-cross
-if [ ! -x "$MUSL_DIR/bin/x86_64-linux-musl-gcc" ]; then
-    if [ -f "$MUSL_DIR.tgz" ]; then
-        run_step "descomprimiendo $MUSL_DIR.tgz" tar -xzf "$MUSL_DIR.tgz" -C toolchain
+# --- 2. Compilador glibc para el userland ---------------------------------------
+# user/glibc (init, apps, herramientas) se enlaza estatico contra la glibc 2.39 de
+# la ISO. scripts/glibc-cc.sh elige el compilador (toolchain propio, o gcc del host
+# con el sysroot de glibc 2.39 que se baja una vez con fetch-devtools.sh).
+if [ -z "${GLIBC_CC:-}" ] && [ ! -x build/aurora-toolchain/bin/x86_64-pc-aurora-gnu-gcc ] \
+   && [ ! -f build/aurora-sysroot/usr/lib/x86_64-linux-gnu/libc.a ]; then
+    if [ "$OFFLINE" = "1" ]; then
+        warn "falta build/aurora-sysroot (glibc 2.39): se usara el gcc del host tal cual"
     else
-        warn "falta $MUSL_DIR y no hay $MUSL_DIR.tgz: user/musl no compilara (init, apps...)"
+        soft_step "sysroot glibc 2.39 para user/glibc (fetch-devtools.sh + mk-aurora-sysroot.sh)" \
+            bash -c 'bash scripts/fetch-devtools.sh && bash scripts/mk-aurora-sysroot.sh build/aurora-sysroot'
     fi
 fi
 
@@ -218,7 +222,7 @@ if [ "${WITH_LKPI:-1}" = "1" ]; then
 fi
 
 # --- Avisos de cosas que no se pueden regenerar solas --------------------------
-[ -x build/tcc_stage/usr/bin/tcc ]    || warn "falta build/tcc_stage (tcc+musl+ncurses): 'git checkout build/tcc_stage'"
+[ -x build/tcc_stage/usr/bin/tcc ]    || warn "falta build/tcc_stage (tcc): 'git checkout build/tcc_stage'"
 [ -f third_party/zork1.z3 ]           || warn "falta third_party/zork1.z3 (Zork no estara en la ISO)"
 [ -x third_party/frotz/frotz ]        || warn "falta third_party/frotz/frotz (frotz no estara en la ISO)"
 

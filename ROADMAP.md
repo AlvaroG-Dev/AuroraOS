@@ -20,14 +20,14 @@ Aurora OS ya dispone de una base de kernel x86_64 bare-metal bastante completa:
 - [x] FAT32 buffer cache LRU
 - [x] Ring 3 + ELF loader + syscalls + libc propia parcial
 - [x] ABI Linux x86_64 dual (Linux + Aurora)
-- [x] **Enlazado dinámico** (PT_INTERP + ld-musl-x86_64.so.1 cargado en runtime)
-- [x] Binarios dinámicos compilados con musl ejecutándose en Aurora
+- [x] **Enlazado dinámico** (PT_INTERP + `ld-linux-x86-64.so.2` de glibc cargado en runtime)
+- [x] Binarios dinámicos y estáticos de glibc 2.39 ejecutándose en Aurora (la libc del sistema es solo glibc)
 - [x] `execve` in-place + `wait4/rusage` + variables de entorno
 - [x] Pipes + `dup2` + redirecciones + pipelines
 - [x] TTY real + line discipline + `poll/select`
 - [x] PTYs (master/slave completo + /dev/ptmx + /dev/pts/N)
 - [x] **Job control completo** (Ctrl+Z, SIGTSTP/SIGCONT, fg, bg, jobs, WUNTRACED/WCONTINUED)
-- [x] `busybox sh` interactivo (build dinámico con ~200 applets)
+- [x] `bash` interactivo y coreutils/utilidades GNU de Ubuntu 24.04 (glibc)
 - [x] Permisos POSIX reales (mode/uid/gid por nodo, umask, chmod/chown, setuid/setgid en execve)
 - [x] `/etc/passwd`, `/etc/group`, `/etc/shadow`
 - [x] rlimits por proceso
@@ -59,7 +59,7 @@ Aurora OS ya dispone de una base de kernel x86_64 bare-metal bastante completa:
 - [x] **vDSO**: clock_gettime/gettimeofday/time en userspace.
 - [x] **tmpfs**: FS en RAM para /etc, /tmp, /var, /run.
 
-La prioridad ahora es completar userland y filesystem, después networking/USB, y seguir validando Aurora OS sobre hardware real. En paralelo, el objetivo a más largo plazo del proyecto es que Aurora sea tan abierto y eficiente como Linux pero tan "todo hecho" como Windows: eso implica un BusyBox completo como base de userland (3.5), una capa de compatibilidad para ejecutar binarios Linux/ELF reales sin recompilar (3.6), y — de forma más experimental y acotada — un loader de ejecutables Windows/PE de consola (3.7). Ver el resumen de prioridad relativa al final de la Fase 3.
+La prioridad ahora es completar userland y filesystem, después networking/USB, y seguir validando Aurora OS sobre hardware real. En paralelo, el objetivo a más largo plazo del proyecto es que Aurora sea tan abierto y eficiente como Linux pero tan "todo hecho" como Windows: eso implica un userland GNU completo sobre glibc como base (3.5), una capa de compatibilidad para ejecutar binarios Linux/ELF reales sin recompilar (3.6), y — de forma más experimental y acotada — un loader de ejecutables Windows/PE de consola (3.7). Ver el resumen de prioridad relativa al final de la Fase 3.
 
 ---
 
@@ -166,10 +166,10 @@ Objetivo: convertir el kernel en una plataforma para aplicaciones.
 - [x] `arch_prctl(SET_FS/GET_FS)` + `fs_base` per-task.
 - [x] Layout Linux de `struct stat`.
 - [x] `writev/readv`, `fcntl`, `getdents64` y primeras syscalls POSIX/Linux.
-- [x] Primer binario estático compilado con musl ejecutándose en Aurora.
-- [x] Apps básicas compiladas con musl.
-- [x] Utilidades adicionales compiladas con musl.
-- [x] Enlazado dinámico: PT_INTERP + `ld-musl-x86_64.so.1` + `AT_BASE` real + ejecución de binarios PIE.
+- [x] Primer binario estático compilado con glibc ejecutándose en Aurora (antes musl; musl se eliminó el 2026-12-03).
+- [x] Apps básicas y de escritorio compiladas con glibc (`user/glibc`).
+- [x] Utilidades adicionales compiladas con glibc.
+- [x] Enlazado dinámico: PT_INTERP + `ld-linux-x86-64.so.2` + `AT_BASE` real + ejecución de binarios PIE.
 - [ ] Ampliar la libc propia.
 - [ ] Completar `errno`, tiempo, procesos, archivos y memoria.
 - [ ] Headers y ABI estable documentados.
@@ -189,13 +189,13 @@ Objetivo: convertir el kernel en una plataforma para aplicaciones.
 - [x] TTY real con line discipline canonical/raw.
 - [x] `poll`, `select`, `pselect6`, `ppoll` y `nanosleep`.
 - [x] ioctls básicos de TTY y `/dev/tty`.
-- [x] `busybox sh` interactivo mediante fork/exec.
+- [x] `bash` interactivo mediante fork/exec.
 - [x] Fuente antialiased y mejoras ANSI de la consola.
 - [x] PTYs (`/dev/ptmx`, `/dev/pts/N`, TIOCGPTN, TIOCSPTLCK, EOF del master tras cierre del slave).
 - [x] Job control completo (Ctrl+Z, SIGTSTP/SIGCONT dentro del wait, WUNTRACED/WCONTINUED, SIGCHLD al padre en exit, shell interactivo `jobs`/`fg`/`bg`/`kill %N`).
 - [x] Background/jobs del shell.
 - [ ] Señales POSIX completas.
-- [x] Historial y autocompletado (vía busybox `FEATURE_EDITING` + `FEATURE_TAB_COMPLETION`).
+- [x] Historial y autocompletado (readline de bash).
 
 ### 3.3 VFS y /dev
 - [x] /proc para observabilidad (`/proc/{uptime,version,meminfo,stat,mounts,loadavg,self}` + `/proc/<pid>/{stat,status,cmdline,comm,statm}`).
@@ -224,8 +224,8 @@ Objetivo: convertir el kernel en una plataforma para aplicaciones.
       
 ### 3.4 Shell
 - [x] Parser ANSI CSI en la consola gráfica: SGR (colores + bold), `K`/`J` con sus tres modos, `H`/`D`/`C`/`G`/`P`. Distingue `\033[J` local (post-backspace) de `\033[H\033[J` global (patrón de `clear` de busybox con `TERM=linux`).
-- [x] Historial (busybox `FEATURE_EDITING_HISTORY`, `FEATURE_REVERSE_SEARCH`).
-- [x] Autocompletado (busybox `FEATURE_TAB_COMPLETION`, `FEATURE_USERNAME_COMPLETION`).
+- [x] Historial (readline: historial y búsqueda inversa).
+- [x] Autocompletado (readline).
 - [x] Variables de entorno.
 - [x] Pipes/redirecciones.
 - [x] Jobs/background.
@@ -234,40 +234,34 @@ Objetivo: convertir el kernel en una plataforma para aplicaciones.
       de glibc tenga un directorio RW real.
 - [x] `TMPDIR` exportado en el env de init.
 
-### 3.5 BusyBox completo
+### 3.5 Userland GNU completo sobre glibc
 
-Objetivo: convertir BusyBox en una base de userland mucho más completa.
+Objetivo: base de userland completa. Se hizo primero con BusyBox y musl; ambos se eliminaron (2026-12-03) y todo es ahora glibc 2.39 de Ubuntu 24.04 (bash, coreutils, utilidades de texto, apt/dpkg…).
 
 Estado actual:
-- [x] `busybox sh` interactivo (binario dinámico, ~200 applets).
-- [x] Ejecución de applets externos mediante `fork` + `execve`.
-- [x] Build dinámico (`CONFIG_STATIC=n`, `CONFIG_PIE=y`).
-- [x] `FEATURE_DEVPTS`, `CTTYHACK`.
-- [x] `USE_BB_PWD_GRP`, `USE_BB_SHADOW`.
-- [x] Editors y procesado de texto: `vi`, `ed`, `sed`, `awk`, `grep`, `diff`, `patch`, `cmp`.
+- [x] `bash` interactivo y ejecución de programas externos mediante `fork` + `execve`.
+- [x] Binarios dinámicos de Ubuntu con `ld.so` y `/etc/ld.so.cache` reales.
+- [x] `devpts`, `CTTYHACK`, usuarios/grupos/shadow reales (`/etc/passwd`, `/etc/group`, `/etc/shadow`).
+- [x] Editores y procesado de texto: `vi`/`nano`, `ed`, `sed`, `awk`, `grep`, `diff`, `patch`, `cmp`.
 - [x] Pagers: `less`, `more` (con scroll, search, marcas).
 - [x] Grabación de sesión: `script`, `scriptreplay`.
-- [x] Gestión de procesos: `pgrep`, `pkill`, `pidof`, `fuser`, `ps -l`, `top`.
+- [x] Gestión de procesos: `pgrep`, `pkill`, `pidof`, `fuser`, `ps`, `top`.
 - [x] TTY: `stty`, `setsid`, `hostname`, `watch`.
 - [x] Binario: `hexedit`, `xxd`, `hexdump`, `od`, `strings`.
 - [x] Pipes y redirecciones necesarios para el shell.
-- [x] `futex` (WAIT/WAKE), `clone(CLONE_THREAD)`, `flock`, `klogctl` (dmesg), `waitid`, `setdomainname`.
-- [ ] Completar superficie syscall/libc para un build BusyBox completo (queda `chroot`, `futex` robusto, `clone` con más flags).
-- [ ] `stat/fstat/lstat` y metadatos completos.
-- [ ] `dup/dup2/pipe/fcntl` con semántica suficiente para más applets.
-- [ ] `ioctl` de terminal más completo.
-- [ ] `chmod/chown/umask` coherentes con el modelo de permisos (hecho a nivel de kernel; falta exponer más a userland).
-- [x] `symlink/readlink`.
-- [x] `sync`, timestamps.
-- [x] `/proc` mínimo para applets como `ps`, `top`, `free`.
+- [x] `futex` (WAIT/WAKE/BITSET/REQUEUE/WAKE_OP), `clone(CLONE_THREAD)`, `clone3`, `flock`, `klogctl` (dmesg), `waitid`, `setdomainname`.
+- [x] `stat/fstat/lstat/statx` y metadatos completos; `chmod/chown/umask` con el modelo de permisos real.
+- [x] `symlink/readlink`, `sync`, timestamps.
+- [x] `/proc` y `/sys` para `ps`, `top`, `free`, `lspci`, `lsusb`…
 - [x] Job control y PTYs.
+- [ ] `chroot` y flags de `clone` poco usados; `ptrace` mínimo para depuración con GDB.
 
 ### 3.6 Ejecutar binarios Linux (ELF) — "personalidad Linux"
-Objetivo: ejecutar binarios ELF reales de Linux (BusyBox oficial, coreutils, bash, etc.) sin recompilarlos contra la ABI de Aurora, mediante una capa de traducción de syscalls — el mismo enfoque que WSL1 (Linux sobre un kernel no-Linux) en vez de un hipervisor o VM.
+Objetivo: ejecutar binarios ELF reales de Linux (coreutils, bash, Python, Git, etc.) sin recompilarlos contra la ABI de Aurora, mediante una capa de traducción de syscalls — el mismo enfoque que WSL1 (Linux sobre un kernel no-Linux) en vez de un hipervisor o VM.
 
-**Estado**: la infraestructura de enlazado dinámico (PT_INTERP, AT_BASE, ld.so cargado en runtime) ya está operativa con binarios compilados para musl. Falta la capa de traducción para binarios de distros Linux (glibc).
+**Estado**: la infraestructura de enlazado dinámico (PT_INTERP, AT_BASE, ld.so cargado en runtime) ya está operativa con binarios de glibc (la libc del sistema). Los binarios de Ubuntu 24.04 se ejecutan sin recompilar.
 
-**Alcance recomendado para empezar: solo binarios estáticos musl.** Excluye enlazado dinámico de distros glibc del alcance inicial y reduce el problema a "traducir syscalls", que es abarcable.
+**Alcance:** binarios x86-64 de glibc 2.39 (estáticos y dinámicos); el problema se reduce a traducir syscalls y completar `/proc`, `/sys` y devtmpfs.
 
 - [ ] Detectar un ELF "Linux" (vs. un ELF nativo de Aurora) por `e_ident`/`.note.ABI-tag` o por el `PT_INTERP`.
 - [ ] Convención de syscall de Linux x86_64 (ya implementada en el dispatcher dual).
@@ -275,7 +269,7 @@ Objetivo: ejecutar binarios ELF reales de Linux (BusyBox oficial, coreutils, bas
 - [x] `struct stat` con el layout exacto de Linux x86_64.
 - [x] Mapeo de `errno`.
 - [x] `futex()` (WAIT/WAKE, PRIVATE).
-- [x] `clone()` con flags de musl para pthread (CLONE_VM|CLONE_THREAD|CLONE_SETTLS|...).
+- [x] `clone()`/`clone3` con los flags de glibc para pthread (CLONE_VM|CLONE_THREAD|CLONE_SETTLS|...).
 - [x] `pthread_create` / `pthread_join` / `pthread_mutex` / `pthread_cond` operativos.
 - [ ] Suite de smoke tests con binarios reales.
 - [x] `statx` (332) completo.
@@ -292,7 +286,7 @@ Objetivo: ejecutar binarios ELF reales de Linux (BusyBox oficial, coreutils, bas
 ### 3.7 Ejecutar ejecutables Windows (PE/COFF) — expectativas realistas
 *(sin cambios, sigue pendiente)*
 
-**Prioridad relativa de 3.5/3.6/3.7:** BusyBox completo (3.5) ya está prácticamente cerrado. La personalidad Linux (3.6) da más beneficio por esfuerzo invertido que el loader de PE (3.7). Recomendación: 3.5 → 3.6 → 3.7.
+**Prioridad relativa de 3.5/3.6/3.7:** el userland GNU (3.5) está cerrado. La personalidad Linux (3.6) da más beneficio por esfuerzo invertido que el loader de PE (3.7). Recomendación: 3.5 → 3.6 → 3.7.
 
 ---
 
@@ -389,7 +383,7 @@ Objetivo: pasar del compositor/terminal actual a un entorno gráfico usable.
 8. **Drivers/hardware adicional**
 9. **Performance/NUMA/escalabilidad**
 10. **SDK/toolchain/ecosistema**
-11. **BusyBox completo + personalidad Linux (ELF)** — la parte BusyBox está hecha; la personalidad Linux (3.6) es el siguiente bloque de peso.
+11. **Userland GNU + personalidad Linux (ELF)** — hecho con glibc; Wayland/X11, Wine y apt ya corren sobre ella.
 12. **Compatibilidad PE/Windows (experimental)**
 
 ---
@@ -405,8 +399,8 @@ Objetivo: pasar del compositor/terminal actual a un entorno gráfico usable.
 - [ ] Aurora OS puede utilizar teclado/ratón USB.
 - [~] Aurora OS dispone de un modelo de seguridad coherente. (Usuarios y permisos POSIX funcionando; falta sandboxing/capabilities.)
 - [ ] Aurora OS tiene SDK/documentación suficientes para desarrollar aplicaciones de terceros.
-- [~] Aurora OS ejecuta un userland tipo BusyBox completo. (`busybox sh` dinámico con ~200 applets, futex+clone, pthreads funcional; falta superficie de syscalls para builds completos.)
-- [ ] Aurora OS puede ejecutar binarios Linux (ELF) reales sin recompilar (estáticos/musl primero, ver 3.6). La infraestructura de enlazado dinámico ya existe.
+- [~] Aurora OS ejecuta un userland GNU completo sobre glibc (bash, coreutils, Python, Perl, Git, apt; futex+clone, pthreads).
+- [ ] Aurora OS puede ejecutar binarios Linux (ELF) reales sin recompilar (glibc 2.39, ver 3.6).
 - [ ] Aurora OS puede ejecutar un subconjunto acotado de ejecutables Windows de consola (PE/x64).
 
 > **Principio:** priorizar primero corrección, aislamiento y observabilidad; después funcionalidad; y finalmente optimización. Cada bug importante corregido debería, cuando sea posible, quedar acompañado de una regresión automatizada.
