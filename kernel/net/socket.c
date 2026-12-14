@@ -59,7 +59,7 @@ struct socket {
 };
 
 // Tabla global de sockets UDP, indexada por puerto local.
-#define UDP_SOCK_MAX 64
+#define UDP_SOCK_MAX 1024
 static socket_t *g_udp_socks[UDP_SOCK_MAX];
 static spinlock_t g_socks_lock;
 

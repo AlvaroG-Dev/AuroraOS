@@ -422,6 +422,10 @@ static uint64_t g_klog_err_tokens = 200, g_klog_err_tsc;
 void klog_throttle_enable(void) {
   g_klog_tok_tsc = g_klog_err_tsc = rdtsc();
   g_klog_throttle_on = 1;
+  // En regimen no hace falta DEBUG por el serie ([SOCK], [COMP-PERF]...: ~2,6 ms
+  // por linea en QEMU). sysctl/klog_set_level lo vuelve a subir si se quiere.
+  if (min_level > KLOG_INFO)
+    min_level = KLOG_INFO;
 }
 
 // Llamar con el cerrojo de serial tomado. 0 = descartar la linea.
