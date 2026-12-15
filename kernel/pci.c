@@ -1327,7 +1327,8 @@ static void test_pci_msix_table_size(void) {
     int n = pci_msix_table_size(d->bus, d->slot, d->func);
     int has = pci_find_capability(d->bus, d->slot, d->func, PCI_CAP_ID_MSIX) != 0;
     TEST_ASSERT(has ? (n >= 1 && n <= 2048) : n == 0, "tamaño tabla MSI-X");
-    pci_disable_msix(d->bus, d->slot, d->func);
+    // Sin pci_disable_msix aquí: esta prueba solo lee el tamaño, y apagar el
+    // MSI-X de un dispositivo en uso (NVMe, NIC...) le quitaba las interrupciones.
   }
   uint8_t v = 0x63;
   TEST_ASSERT(pci_enable_msix(0xFF, 0x1F, 7, &v, 1, 0) != 0,

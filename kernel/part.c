@@ -205,6 +205,10 @@ static int register_partition(block_device_t *disk, uint64_t start,
   int n = 0;
   for (int i = 0; disk->name[i] && n < (int)sizeof(p->name) - 4; i++)
     p->name[n++] = disk->name[i];
+  // nvme0n1 + 1 -> nvme0n1p1 (como Linux: si el disco acaba en dígito, 'p').
+  if (n > 0 && disk->name[n - 1] >= '0' && disk->name[n - 1] <= '9' &&
+      n < (int)sizeof(p->name) - 3)
+    p->name[n++] = 'p';
   // Índice decimal.
   char num[8];
   int nn = 0;

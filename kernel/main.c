@@ -109,6 +109,7 @@ static uint8_t syscall_kernel_stack[8192] __attribute__((aligned(16)));
 extern struct driver ata_pio_driver;
 extern struct driver atapi_driver;
 extern struct driver ahci_driver;
+extern struct driver nvme_driver;
 extern struct driver xhci_driver;
 
 extern uint8_t __text_start;
@@ -460,6 +461,7 @@ static int drivers_init_task(void *arg) {
   driver_register(&aur_bus_driver); // <-- AÑADIR ESTA LÍNEA
 
   driver_register(&ahci_driver); // NEW: va por bus_add_driver
+  driver_register(&nvme_driver);
   driver_register(&xhci_driver); // NEW
 
   LOG_INFO("[INIT] Drivers legacy...");
