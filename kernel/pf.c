@@ -1675,6 +1675,9 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
         return -ENOMEM;
       v->type = VMA_SHARED;
       v->pad = VMA_F_PRIVRO;
+      if ((prot & MMAP_PROT_EXEC) && len >= (4ull << 20) && f->node->fs &&
+          f->node->fs->name && strcmp(f->node->fs->name, "ext2") == 0)
+        ext2_warm_mapping(f->node, offset, len); // precarga asincrona
       return (int64_t)base;
     }
     // MAP_SHARED escribible sobre un FS sin get_page no se puede honrar. De

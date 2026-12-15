@@ -169,6 +169,7 @@ typedef struct ext2_ino {
   uint32_t goal; // último bloque asignado (localidad)
   int live;      // tenía enlaces al cargarse: puede evictarse
   int orphan;    // está en la lista de huérfanos del superbloque
+  uint8_t warmed;   // precarga de mmap ya pedida
   uint64_t ra_next; // fin de la última lectura (detecta lectura secuencial)
   ext2_pg_t *pages; // páginas mapeadas (MAP_SHARED, o MAP_PRIVATE compartido)
   ext2_pg_t **pg_hash; // EXT2_PG_HASH cubetas por pgoff (se crea con la 1a página)
@@ -3722,6 +3723,90 @@ int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out) {
   }
   mutex_unlock(&en->fs->lock);
   return rc;
+}
+
+
+// ---------------------------------------------------------------------------
+// Precarga de binarios grandes al mapearlos (Electron: 224 MB de `code`).
+// Sin ella el arranque son miles de fallos de pagina con lecturas cortas y
+// aleatorias (~40 s de ventana lenta en QEMU/USB). Un kthread lee el rango
+// mapeado en bloques de 1 MiB, secuencialmente y SIN el cerrojo del FS, y solo
+// con memoria de sobra; cada inodo se precarga una vez por arranque.
+// ---------------------------------------------------------------------------
+#define WARM_Q 16
+#define WARM_MAX_BYTES (256ull << 20)
+static struct { vfs_node_t *node; uint64_t off, len; } g_warm_q[WARM_Q];
+static int g_warm_head, g_warm_tail, g_warm_started;
+static spinlock_t g_warm_lock;
+static completion_t g_warm_cv;
+
+static int ext2_warmd(void *arg) {
+  (void)arg;
+  while (!kthread_should_stop()) {
+    unsigned long fl = spin_lock_irqsave(&g_warm_lock);
+    if (g_warm_head == g_warm_tail) {
+      spin_unlock_irqrestore(&g_warm_lock, fl);
+      wait_for_completion_timeout(&g_warm_cv, 1000);
+      continue;
+    }
+    vfs_node_t *node = g_warm_q[g_warm_head].node;
+    uint64_t off = g_warm_q[g_warm_head].off, len = g_warm_q[g_warm_head].len;
+    g_warm_head = (g_warm_head + 1) % WARM_Q;
+    spin_unlock_irqrestore(&g_warm_lock, fl);
+
+    ext2_node_t *en = node->priv;
+    if (en && en->ip) {
+      ext2_fs_t *fs = en->fs;
+      uint64_t end = off + len;
+      for (uint64_t o = off & ~0xFFFFFull; o < end; o += (1u << 20)) {
+        // Solo con RAM de sobra: no competir con los procesos por memoria.
+        if (pmm_free_pages_count() < pmm_total_usable_pages() / 3)
+          break;
+        struct ext2_run runs[16];
+        mutex_lock(&fs->lock);
+        int nr = ext2_prefetch_collect(fs, &en->ip->di, en->ip->size,
+                                       o / fs->bs, (1u << 20) / fs->bs, runs, 16);
+        mutex_unlock(&fs->lock);
+        for (int i = 0; i < nr; i++)
+          bc_readahead(fs->bdev, runs[i].pblk, runs[i].run, fs->bs);
+      }
+    }
+    vfs_node_free(node);
+  }
+  return 0;
+}
+
+// Llamado por mmap de un fichero ext2 ejecutable/biblioteca grande.
+void ext2_warm_mapping(vfs_node_t *node, uint64_t off, uint64_t len) {
+  ext2_node_t *en = node ? node->priv : NULL;
+  if (!en || !en->ip || node->ops != &ext2_node_ops || len < (4u << 20))
+    return;
+  if (__atomic_exchange_n(&en->ip->warmed, 1, __ATOMIC_ACQ_REL))
+    return; // ya precargado (o en cola) en este arranque
+  if (len > WARM_MAX_BYTES)
+    len = WARM_MAX_BYTES;
+  if (!g_warm_started) {
+    g_warm_started = 1;
+    spin_init(&g_warm_lock);
+    completion_init(&g_warm_cv);
+    if (!kthread_run(ext2_warmd, NULL, "ext2-warmd"))
+      return;
+  }
+  vfs_node_ref(node);
+  unsigned long fl = spin_lock_irqsave(&g_warm_lock);
+  int nt = (g_warm_tail + 1) % WARM_Q;
+  if (nt == g_warm_head) {
+    spin_unlock_irqrestore(&g_warm_lock, fl);
+    vfs_node_free(node);
+    __atomic_store_n(&en->ip->warmed, 0, __ATOMIC_RELEASE);
+    return;
+  }
+  g_warm_q[g_warm_tail].node = node;
+  g_warm_q[g_warm_tail].off = off;
+  g_warm_q[g_warm_tail].len = len;
+  g_warm_tail = nt;
+  spin_unlock_irqrestore(&g_warm_lock, fl);
+  complete(&g_warm_cv);
 }
 
 // mmap(MAP_SHARED) de un fichero ext2: desde ahora sus páginas pueden
