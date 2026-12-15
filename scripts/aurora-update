@@ -6,10 +6,14 @@
 #   aurora-update apply [--url U] [--yes]   descarga, verifica y aplica a la raiz
 #   aurora-update rollback             deshace la ultima actualizacion aplicada
 #   aurora-update bootloader           instala el cargador UEFI nuevo (con soporte de slots)
-#   aurora-update boot-check           (lo lanza init) confirma o revierte tras un arranque de prueba
+#   aurora-update boot-check           confirma o revierte tras un arranque de prueba
+#   aurora-update daemon               (lo lanza init) boot-check + comprobacion periodica
 #
-# Servidor: --url, o 'url=' en /data/etc/aurora-update.conf, p. ej.
+# Servidor: --url, o 'url=' en /data/etc/aurora-update.conf; por omision el canal dev de
+# GitHub (pre-release dev-latest del repo publico). Para el canal LAN, p. ej.:
 #   url=http://192.168.1.10:8000      (canal LAN: scripts/mk-update-bundle.sh)
+# Automatico (conf): auto=off|check|apply (por omision check: avisa; apply: tambien aplica y
+# pide reiniciar), interval=<horas> (6). Estado en /run/aurora-update.status.
 # Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
 # sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
 # ficheros del manifiesto: apt, /etc, /data y /home no se modifican.
@@ -37,6 +41,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$URL" ] || URL=$(sed -n 's/^url=//p' "$CONF" 2>/dev/null | head -1)
+DEFAULT_URL=https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest
+[ -n "$URL" ] || URL=$DEFAULT_URL
 URL=${URL%/}
 INST_VER=$(cat "$SHARE/version" 2>/dev/null || echo "(sin version)")
 INST_MAN=$SHARE/installed.manifest
@@ -45,7 +51,9 @@ ESPDIR=${AURORA_UPDATE_ESP:-/run/aurora-esp}
 SLOTS_MAX_TRIES=3
 
 enc() { sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g'; }
-get() { curl -fsS --connect-timeout 10 --max-time "${2:-120}" -o "$3" "$URL/$1"; }
+# En modo archive (GitHub Releases) los ficheros de boot/ van sueltos como boot-<nombre>.
+asset() { if [ "${MODE:-files}" = archive ]; then case $1 in boot/*) echo "boot-${1#boot/}"; return ;; esac; fi; echo "$1"; }
+get() { curl -fsSL --connect-timeout 10 --max-time "${2:-120}" -o "$3" "$URL/$(asset "$1")"; }
 
 fetch_meta() {
   [ -n "$URL" ] || die "sin servidor: usa --url o url= en $CONF"
@@ -60,6 +68,7 @@ fetch_meta() {
       -sigfile "$STAGE/MANIFEST.sig" >/dev/null 2>&1 || die "FIRMA INVALIDA: no se aplica nada"
   grep -P '^b\t' "$STAGE/MANIFEST" > "$STAGE/BOOT.manifest" || : > "$STAGE/BOOT.manifest"
   grep -vP '^b\t' "$STAGE/MANIFEST" > "$STAGE/MANIFEST.root"
+  MODE=files; grep -q '"mode":"archive"' "$STAGE/channel.json" && MODE=archive
   NEW_VER=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$STAGE/channel.json")
   [ -n "$NEW_VER" ] || die "channel.json sin version"
 }
@@ -150,19 +159,38 @@ case $cmd in
     say "actualizando $INST_VER -> $NEW_VER: $NF ficheros, $ND a borrar"
     if [ "$YES" != 1 ] && [ -t 0 ]; then printf 'Continuar? [s/N] '; read -r a; [ "$a" = s ] || [ "$a" = S ] || die cancelado; fi
     # 1) descargar y verificar TODO junto a su destino (.aurora-new); aun no cambia nada
-    : > "$STAGE/curl.cfg"
-    awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do
-      d=$ROOT/$r; mkdir -p "$(dirname "$d")"
-      printf 'url = "%s/files/%s"\noutput = "%s.aurora-new"\n' "$URL" "$(printf '%s' "$r" | enc)" "$d" >> "$STAGE/curl.cfg"
-    done
     cleanup_new() { awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do rm -f "$ROOT/$r.aurora-new"; done; }
-    if [ -s "$STAGE/curl.cfg" ]; then
-      curl -fsS --connect-timeout 10 --retry 3 -K "$STAGE/curl.cfg" || { cleanup_new; die "fallo la descarga; no se ha cambiado nada"; }
+    awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do mkdir -p "$(dirname "$ROOT/$r")"; done
+    if [ "$MODE" = archive ]; then
+      # GitHub Releases: delta.tar.xz si parte de la version instalada; si no, los full-NN.tar.xz.
+      FROM=$(sed -n 's/.*"delta_from":"\([^"]*\)".*/\1/p' "$STAGE/channel.json")
+      if [ -n "$FROM" ] && [ "$FROM" = "$INST_VER" ]; then ARCH="delta.tar.xz"
+      else ARCH=$(sed -n 's/.*"full":\[\([^]]*\)\].*/\1/p' "$STAGE/channel.json" | tr -d '"' | tr ',' ' '); fi
+      mkdir -p "$STAGE/x"; awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" > "$STAGE/todo.list"
+      if [ -s "$STAGE/todo.list" ]; then
+        for a in $ARCH; do
+          say "descargando $a ..."
+          curl -fsSL --connect-timeout 10 --retry 3 -o "$STAGE/$a" "$URL/$a" || { cleanup_new; die "fallo la descarga de $a; no se ha cambiado nada"; }
+          tar -C "$STAGE/x" -xJf "$STAGE/$a" -T "$STAGE/todo.list" 2>/dev/null; rm -f "$STAGE/$a"
+        done
+        while IFS= read -r r; do
+          [ -f "$STAGE/x/$r" ] && { cp "$STAGE/x/$r" "$ROOT/$r.aurora-new" || { cleanup_new; die "sin espacio o error al copiar $r"; }; }
+        done < "$STAGE/todo.list"
+        rm -rf "$STAGE/x"
+      fi
+    else
+      : > "$STAGE/curl.cfg"
+      awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do
+        printf 'url = "%s/files/%s"\noutput = "%s.aurora-new"\n' "$URL" "$(printf '%s' "$r" | enc)" "$ROOT/$r" >> "$STAGE/curl.cfg"
+      done
+      if [ -s "$STAGE/curl.cfg" ]; then
+        curl -fsSL --connect-timeout 10 --retry 3 -K "$STAGE/curl.cfg" || { cleanup_new; die "fallo la descarga; no se ha cambiado nada"; }
+      fi
     fi
     bad=0
     while IFS=$'\t' read -r t h m o r; do
       [ "$t" = f ] || continue
-      [ "$(sha256sum "$ROOT/$r.aurora-new" | cut -d' ' -f1)" = "$h" ] || { say "sha256 incorrecto: $r"; bad=1; }
+      [ -f "$ROOT/$r.aurora-new" ] && [ "$(sha256sum "$ROOT/$r.aurora-new" | cut -d' ' -f1)" = "$h" ] || { say "sha256 incorrecto: $r"; bad=1; }
     done < "$STAGE/todo"
     [ "$bad" = 0 ] || { cleanup_new; die "verificacion fallida; no se ha cambiado nada"; }
     # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
@@ -218,6 +246,31 @@ case $cmd in
     [ -f "$D/BOOTX64.OLD" ] || cp "$D/BOOTX64.EFI" "$D/BOOTX64.OLD"
     mv -f "$D/BOOTX64.NEW" "$D/BOOTX64.EFI"; esp_umount
     say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)" ;;
+  daemon)
+    # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
+    "$0" boot-check &
+    # 2) comprobacion periodica
+    auto=$(sed -n 's/^auto=//p' "$CONF" 2>/dev/null | head -1); [ -n "$auto" ] || auto=check
+    [ "$auto" != off ] || exit 0
+    hours=$(sed -n 's/^interval=//p' "$CONF" 2>/dev/null | head -1); [ -n "$hours" ] || hours=6
+    notify() { command -v aurora-notify >/dev/null 2>&1 && aurora-notify -a "Actualizaciones" "$1" "$2" 2>/dev/null; }
+    sleep "${AURORA_UPDATE_FIRST_DELAY:-120}"
+    last=
+    while :; do
+      out=$("$0" check 2>&1); rc=$?
+      if [ $rc != 0 ]; then echo "error: $(printf '%s' "$out" | tail -1)" > /run/aurora-update.status
+      elif printf '%s' "$out" | grep -q "^al dia" && ! printf '%s' "$out" | grep -q "kernel/initrd nuevos"; then echo "uptodate: $INST_VER" > /run/aurora-update.status
+      else
+        v=$(printf '%s' "$out" | sed -n 's/.*servidor: *//p' | head -1)
+        echo "available: $v" > /run/aurora-update.status
+        if [ "$auto" = apply ] && [ "$v" != "$last" ]; then
+          if "$0" apply --yes >/dev/null 2>&1; then echo "applied: $v (reinicia para probar)" > /run/aurora-update.status; notify "AuroraOS actualizado" "Version $v instalada. Reinicia para probar el kernel nuevo."
+          else echo "error: fallo al aplicar $v" > /run/aurora-update.status; notify "Actualizacion fallida" "No se aplico $v; el sistema no ha cambiado."; fi
+        elif [ "$v" != "$last" ]; then notify "Actualizacion disponible" "Version $v. Ejecuta: sudo aurora-update apply"; fi
+        last=$v
+      fi
+      sleep $((hours * 3600))
+    done ;;
   boot-check)
     # Lo lanza init en cada arranque (en segundo plano). Si el kernel actual es un slot en
     # prueba: tras la espera, lo confirma. Si el cargador volvio atras: restaura la raiz.
@@ -249,6 +302,11 @@ case $cmd in
     while IFS= read -r r; do rm -f "$ROOT/$r"; done < "$B/added"
     if [ -f "$B/installed.manifest" ]; then cp "$B/installed.manifest" "$INST_MAN"; else rm -f "$INST_MAN"; fi
     cat "$B/version" > "$SHARE/version"; rm -rf "$B"; sync
+    # si habia un slot de kernel en prueba, se cancela (la raiz vuelve a ser la anterior)
+    if esp_mount 2>/dev/null; then
+      [ -z "$(st_get trial)" ] || { st_write "$(st_get default)" "" 0 ""; rm -f "$SHARE/boot.installed"; say "prueba de kernel cancelada"; }
+      esp_umount
+    fi
     say "restaurado." ;;
-  *) sed -n 2,14p "$0"; exit 2 ;;
+  *) sed -n 2,20p "$0"; exit 2 ;;
 esac

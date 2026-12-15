@@ -2,6 +2,9 @@
 # mk-update-bundle.sh: genera el paquete de actualizacion de AuroraOS (canal dev).
 #
 #   scripts/mk-update-bundle.sh --genkey [--key RUTA]        (una sola vez)
+#   ... --archive [--prev-manifest F --prev-version V]   formato para GitHub Releases: sin
+#        espejo files/; delta.tar.xz (cambios respecto a la version previa) + full-NN.tar.xz
+#        (trozos <1,5 GiB) + boot-kernel.elf/boot-initrd.tar/BOOTX64.EFI como ficheros sueltos
 #   scripts/mk-update-bundle.sh --embed --sysroot sysroot    (lo llama make: deja en el
 #        sysroot el manifiesto 'instalado' para que el primer update solo mande diferencias)
 #   scripts/mk-update-bundle.sh --sysroot sysroot --out build/update
@@ -17,11 +20,14 @@
 set -eu
 cd "$(dirname "$0")/.."
 KEY=${AURORA_UPDATE_KEY:-$HOME/.aurora-update/dev.key}
-SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; GEN=0; EMBED=0
+SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; GEN=0; EMBED=0; ARCHIVE=0; PREV_MAN=; PREV_VER=
 while [ $# -gt 0 ]; do
   case $1 in
     --genkey) GEN=1; shift ;;
     --embed) EMBED=1; shift ;;
+    --archive) ARCHIVE=1; shift ;;
+    --prev-manifest) PREV_MAN=$2; shift 2 ;;
+    --prev-version) PREV_VER=$2; shift 2 ;;
     --key) KEY=$2; shift 2 ;;
     --sysroot) SYSROOT=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
@@ -71,21 +77,52 @@ if [ "$EMBED" = 1 ]; then
   echo "base-$(date -u +%Y%m%d-%H%M)" > "$SYSROOT/usr/share/aurora-update/version"
   rm -rf "$OUT"; echo "[bundle] manifiesto instalado embebido en $SYSROOT"; exit 0
 fi
+if [ "$ARCHIVE" = 0 ]; then
 echo "[bundle] espejo de ficheros ..."
 awk -F'\t' '$1=="f"||$1=="l"||$1=="d"{print $5}' "$OUT/MANIFEST" > "$OUT/.list"
 tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.list" | tar -C "$OUT/files" -xpf -
 rm -f "$OUT/.list"
+else
+rmdir "$OUT/files"
+echo "[bundle] archivos para release (full en trozos) ..."
+awk -F'\t' '$1=="f"{print $5}' "$OUT/MANIFEST" > "$OUT/.files"
+# trozos de <1,5 GiB sin comprimir (los assets de GitHub admiten <2 GiB)
+n=0; acc=0; : > "$OUT/.chunk"
+while IFS= read -r r; do
+  sz=$(stat -c %s "$SYSROOT/$r")
+  if [ $((acc + sz)) -gt 1610612736 ] && [ "$acc" -gt 0 ]; then
+    tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -6 > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); acc=0; : > "$OUT/.chunk"
+  fi
+  echo "$r" >> "$OUT/.chunk"; acc=$((acc + sz))
+done < "$OUT/.files"
+[ "$acc" -eq 0 ] || { tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -6 > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); }
+FULLS=$(cd "$OUT" && ls full-*.tar.xz | sed 's/.*/"&"/' | paste -sd,)
+DELTA_JSON=
+if [ -n "$PREV_MAN" ] && [ -f "$PREV_MAN" ]; then
+  awk -F'\t' 'NR==FNR{a[$5]=$0; next} $1=="f" && a[$5]!=$0 {print $5}' "$PREV_MAN" "$OUT/MANIFEST" > "$OUT/.delta"
+  tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.delta" | xz -T0 -6 > "$OUT/delta.tar.xz"
+  DELTA_JSON=",\"delta_from\":\"$PREV_VER\",\"delta\":\"delta.tar.xz\""
+  echo "[bundle] delta: $(wc -l < "$OUT/.delta") ficheros"
+fi
+rm -f "$OUT/.files" "$OUT/.chunk" "$OUT/.delta"
+fi
 if [ -n "$KERNEL$INITRD$LOADER" ]; then
+  BD="$OUT/boot"; [ "$ARCHIVE" = 0 ] || BD="$OUT"; PFX=; [ "$ARCHIVE" = 0 ] || PFX=boot-
   mkdir -p "$OUT/boot"
-  [ -z "$KERNEL" ] || cp "$KERNEL" "$OUT/boot/kernel.elf"
-  [ -z "$INITRD" ] || cp "$INITRD" "$OUT/boot/initrd.tar"
-  [ -z "$LOADER" ] || cp "$LOADER" "$OUT/boot/BOOTX64.EFI"
+  [ -z "$KERNEL" ] || cp "$KERNEL" "$BD/${PFX}kernel.elf"
+  [ -z "$INITRD" ] || cp "$INITRD" "$BD/${PFX}initrd.tar"
+  [ -z "$LOADER" ] || cp "$LOADER" "$BD/${PFX}BOOTX64.EFI"
   # Lineas 'b' del MANIFEST (van firmadas): kernel/initrd/cargador para los slots A/B.
   for f in kernel.elf initrd.tar BOOTX64.EFI; do
-    [ -f "$OUT/boot/$f" ] && printf 'b\t%s\t644\t0:0\tboot/%s\n' "$(sha256sum "$OUT/boot/$f" | cut -d' ' -f1)" "$f" >> "$OUT/MANIFEST"
+    [ -f "$BD/${PFX}$f" ] && printf 'b\t%s\t644\t0:0\tboot/%s\n' "$(sha256sum "$BD/${PFX}$f" | cut -d' ' -f1)" "$f" >> "$OUT/MANIFEST"
   done
+  [ "$ARCHIVE" = 0 ] || rmdir "$OUT/boot" 2>/dev/null || true
 fi
-printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1}\n' "$VERSION" "$(date -u +%FT%TZ)" > "$OUT/channel.json"
+if [ "$ARCHIVE" = 1 ]; then
+  printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1,"mode":"archive","full":[%s]%s}\n' "$VERSION" "$(date -u +%FT%TZ)" "$FULLS" "$DELTA_JSON" > "$OUT/channel.json"
+else
+  printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1}\n' "$VERSION" "$(date -u +%FT%TZ)" > "$OUT/channel.json"
+fi
 cat "$OUT/channel.json" "$OUT/MANIFEST" > "$OUT/.signed"
 openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$OUT/.signed" -out "$OUT/MANIFEST.sig"
 rm -f "$OUT/.signed"

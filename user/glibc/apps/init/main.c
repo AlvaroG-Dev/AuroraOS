@@ -545,7 +545,7 @@ static void run_wifi(void) {
   }
 }
 
-// aurora-update U1: tras un arranque de prueba confirma el slot (o, si el cargador
+// aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
 // volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
 static void run_update_bootcheck(void) {
   if (access("/usr/sbin/aurora-update", X_OK) != 0)
@@ -553,7 +553,7 @@ static void run_update_bootcheck(void) {
   pid_t pid = fork();
   if (pid == 0) {
     setsid();
-    char *argv[] = {"sh", "-c", "exec /usr/sbin/aurora-update boot-check > /dev/kmsg 2>&1", NULL};
+    char *argv[] = {"sh", "-c", "exec /usr/sbin/aurora-update daemon > /dev/kmsg 2>&1", NULL};
     execve("/bin/bash", argv, default_envp);
     _exit(127);
   }

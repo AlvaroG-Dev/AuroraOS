@@ -220,3 +220,27 @@ Alvaro confirmó: empezar por U0 + canal LAN; el repo es **público** (U2 sin to
   hacer `aurora-update bootloader` (o reinstalar). El `init` modificado no se ha probado
   arrancando (solo compila): `boot-check` se probo invocandolo por boot-tests. Portatil
   sin probar; BIOS sin slots.
+
+## 9. Estado U2 + U3 (2026-12-15, misma rama, sin fusionar)
+**U2 — GitHub Releases.** `.github/workflows/update.yml` (push a main o manual): `make iso`,
+descarga `MANIFEST`/`channel.json` de la release anterior, genera el paquete con
+`mk-update-bundle.sh --archive` y recrea la pre-release **`dev-latest`**. Assets: `channel.json`,
+`MANIFEST(.sig)`, `delta.tar.xz` (cambios respecto a la version previa), `full-NN.tar.xz`
+(trozos <1,5 GiB, por el limite de 2 GiB de GitHub), `boot-kernel.elf`, `boot-initrd.tar`,
+`boot-BOOTX64.EFI`. El cliente usa por omision
+`https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest` (repo publico, sin
+token): con la version instalada = `delta_from` baja solo el delta; si no, los `full-NN`.
+Probado en el host con un servidor local en modo archive (full, delta, rollback); el workflow
+**no se ha ejecutado** (no se puede desde aqui).
+**Para activarlo (una vez):** `scripts/mk-update-bundle.sh --genkey`, commit de
+`installer/update-dev.pub`, y crear el secreto del repo `AURORA_UPDATE_KEY` con el contenido de
+`~/.aurora-update/dev.key` (Settings > Secrets > Actions). Sin eso el workflow falla con un aviso.
+Limites: sin tags fechados (solo `dev-latest`), el espacio de la runner (~14 GB) es justo
+con Wine; el primer `full` baja ~1-2 GB.
+
+**U3 — automatico.** `init` lanza `aurora-update daemon`: hace `boot-check` y, tras 2 min,
+comprueba cada `interval=` horas (6). `auto=` en `/data/etc/aurora-update.conf`: `off`,
+`check` (por omision: notificacion con `aurora-notify` y estado en `/run/aurora-update.status`)
+o `apply` (descarga, aplica y avisa de que hay que reiniciar). Pendiente: panel
+"Actualizaciones" en la app Configuracion (version, canal, comprobar, revertir) y confirmar el
+slot por "llego al escritorio" en vez de por tiempo.
