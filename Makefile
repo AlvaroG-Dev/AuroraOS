@@ -695,11 +695,11 @@ iso_root: $(EFI_IMG) $(BOOTX64_EFI) $(BIOS_IMG)
 # fuentes + espacio de trabajo: USB_DATA_MB=3072. WITH_SOURCE=0 -> 64 MB.
 WITH_SOURCE ?= 1
 SRC_DATA_MB ?= 3072
-USB_DATA_MB ?= $(if $(filter ext2-1,$(USB_DATA_FS)-$(WITH_SOURCE)),$(SRC_DATA_MB),64)
-# Sistema de ficheros de la particion de datos (AURORADATA): fat32 (por defecto)
-# o ext2 (por defecto; rw si se desmontó limpio; uid/gid/modos reales; necesita
-# mke2fs/e2fsprogs). USB_DATA_FS=fat32 vuelve a FAT32. Ver docs/Plan_Ext2.md.
-USB_DATA_FS ?= ext2
+USB_DATA_MB ?= $(if $(filter ext2-1 ext4-1,$(USB_DATA_FS)-$(WITH_SOURCE)),$(SRC_DATA_MB),64)
+# Sistema de ficheros de la particion de datos (AURORADATA): ext4 (por defecto,
+# con journal jbd2: tras un corte de luz se repara solo al montar; uid/gid/modos
+# reales; necesita mke2fs/e2fsprogs), ext2 o fat32. Ver docs/Plan_Ext2.md.
+USB_DATA_FS ?= ext4
 
 # aurora.iso: ISO híbrida (BIOS + UEFI) para CD y USB.
 # ---------------------------------------------------------------------------
@@ -781,9 +781,9 @@ $(ISO_OUT): iso_root
 	 dd if=/dev/null of=$(ISO_OUT) bs=1M seek=$$start_mb count=0 status=none; \
 	 rm -f build/usbdata.img; \
 	 dd if=/dev/zero of=build/usbdata.img bs=1M count=$(USB_DATA_MB) status=none; \
-	 if [ "$(USB_DATA_FS)" = "ext2" ]; then \
+	 if [ "$(USB_DATA_FS)" = "ext2" ] || [ "$(USB_DATA_FS)" = "ext4" ]; then \
 	   export PATH="$$PATH:/sbin:/usr/sbin"; \
-	   command -v mke2fs >/dev/null || { echo "[ISO] ERROR: USB_DATA_FS=ext2 necesita mke2fs (paquete e2fsprogs)"; exit 1; }; \
+	   command -v mke2fs >/dev/null || { echo "[ISO] ERROR: USB_DATA_FS=$(USB_DATA_FS) necesita mke2fs (paquete e2fsprogs)"; exit 1; }; \
 	   srcopt=""; \
 	   if [ "$(WITH_SOURCE)" = "1" ]; then \
 	     echo "[ISO] Copiando fuentes del repo a /AuroraOS de la particion de datos..."; \
@@ -795,9 +795,14 @@ $(ISO_OUT): iso_root
 	     fi; \
 	     srcopt="-d build/src_tree"; \
 	   fi; \
-	   mke2fs -q -F -t ext2 -b 4096 -I 256 -L AURORADATA -m 0 -O none,sparse_super,large_file,filetype,ext_attr,dir_index -E root_owner=0:0 $$srcopt build/usbdata.img || exit 1; \
+	   if [ "$(USB_DATA_FS)" = "ext4" ]; then \
+	     dfeat=none,has_journal,extent,flex_bg,huge_file,dir_nlink,extra_isize,metadata_csum,sparse_super,large_file,filetype,ext_attr,dir_index; \
+	   else \
+	     dfeat=none,sparse_super,large_file,filetype,ext_attr,dir_index; \
+	   fi; \
+	   mke2fs -q -F -t $(USB_DATA_FS) -b 4096 -I 256 -L AURORADATA -m 0 -O $$dfeat -E root_owner=0:0 $$srcopt build/usbdata.img || exit 1; \
 	   rm -rf build/src_tree; \
-	   echo "[ISO] ext2 creado: $$(dumpe2fs -h build/usbdata.img 2>/dev/null | grep -i '^Filesystem features' | tr -s ' ')"; \
+	   echo "[ISO] $(USB_DATA_FS) creado: $$(dumpe2fs -h build/usbdata.img 2>/dev/null | grep -i '^Filesystem features' | tr -s ' ')"; \
 	   ptype=83; \
 	 else \
 	   mkfs.fat -F 32 -n AURORADATA build/usbdata.img >/dev/null; \

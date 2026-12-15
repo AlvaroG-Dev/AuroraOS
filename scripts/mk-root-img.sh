@@ -7,8 +7,9 @@
 # Uso: scripts/mk-root-img.sh <sysroot> <salida.img> [etiqueta] [lista-exclusion]
 #   lista-exclusion: fichero con patrones de tar --exclude (ISO instaladora).
 #
-# ext2 con 4 KiB y las mismas opciones que la particion AURORADATA (las que
-# soporta el kernel). Propietario: con usuario normal se usa un user namespace
+# ext4 (por omision; ROOT_FS=ext2 vuelve a ext2) con 4 KiB: extents + flex_bg,
+# sin journal ni checksums (medio de solo lectura con capa COW en RAM). Solo
+# usa opciones que soporta el kernel. Propietario: con usuario normal se usa un user namespace
 # (unshare -r) para que todo salga como root:root, igual que el tar del initrd.
 set -e
 SYS=${1:?sysroot}; OUT=${2:?salida.img}; LABEL=${3:-AURORALIVE}; EXCL=${4:-}
@@ -35,11 +36,18 @@ nmeta=$(find "$SRC" \( -type d -o -type l \) | wc -l)
 inodes=$(( nfiles + nfiles / 20 + 500 ))
 base=$(( data_blocks + data_blocks / 1000 + nmeta + inodes * 256 / 4096 + 2048 ))
 
+ROOT_FS=${ROOT_FS:-ext4}
+case "$ROOT_FS" in
+  ext4) FEATS=none,extent,flex_bg,huge_file,dir_nlink,extra_isize,sparse_super,large_file,filetype,ext_attr,dir_index ;;
+  ext2) FEATS=none,sparse_super,large_file,filetype,ext_attr,dir_index ;;
+  *) echo "[root.img] ROOT_FS debe ser ext4 o ext2"; exit 1 ;;
+esac
+
 run_mke2fs() {
   local blocks=$1
   rm -f "$OUT"
-  local cmd=(mke2fs -q -F -t ext2 -b 4096 -I 256 -L "$LABEL" -m 0 -N "$inodes"
-             -O none,sparse_super,large_file,filetype,ext_attr,dir_index
+  local cmd=(mke2fs -q -F -t "$ROOT_FS" -b 4096 -I 256 -L "$LABEL" -m 0 -N "$inodes"
+             -O "$FEATS"
              -E root_owner=0:0 -d "$SRC" "$OUT" "$blocks")
   if [ "$(id -u)" = 0 ]; then
     "${cmd[@]}"
@@ -67,4 +75,4 @@ done
 # comprobar el sistema de ficheros.
 e2fsck -fn "$OUT" >/dev/null || { echo "[root.img] e2fsck -fn fallo"; exit 1; }
 # Etiqueta de solo lectura: marcar como limpio y sin montajes.
-echo "[root.img] $(du -h --apparent-size "$OUT" | cut -f1) ext2 '$LABEL' ($nfiles ficheros)"
+echo "[root.img] $(du -h --apparent-size "$OUT" | cut -f1) $ROOT_FS '$LABEL' ($nfiles ficheros)"

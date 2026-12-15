@@ -4,9 +4,9 @@
 #
 #   aurora-install --disk /dev/sdb [--root-label AURORAROOT] [--esp-mb 512]
 #                  [--data-mb 1024] [--user NOMBRE --hash-file F] [--packages "g1 g2"]
-#                  [--yes] [--no-reboot]
+#                  [--fs ext4|ext2] [--yes] [--no-reboot]
 #
-# Hace: tabla GPT (ESP FAT32 + raiz ext2) -> mkfs -> copia del sistema -> ESP con
+# Hace: tabla GPT (ESP FAT32 + raiz ext4 con journal; --fs ext2 para ext2) -> mkfs -> copia del sistema -> ESP con
 # BOOTX64.EFI + kernel + initrd minimo + aurora.conf (root=UUID=...) -> comprueba.
 # Progreso: "<porcentaje> <mensaje>" por la salida y en /run/aurora-install.progress.
 # DESTRUYE el contenido del disco. Sin --yes pide confirmacion escribiendo el nombre.
@@ -15,7 +15,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 ASSETS=${AURORA_INSTALL_ASSETS:-/usr/share/aurora-installer}
 PROG=/run/aurora-install.progress
 DISK=; LABEL=AURORAROOT; ESP_MB=512; DATA_MB=1024; YES=0; REBOOT=1; DRY=0
-UNAME=; HASHFILE=; PACKAGES=; FULLNAME=
+UNAME=; HASHFILE=; PACKAGES=; FULLNAME=; FS=ext4
 while [ $# -gt 0 ]; do
   case $1 in
     --disk) DISK=$2; shift 2 ;;
@@ -26,6 +26,7 @@ while [ $# -gt 0 ]; do
     --full-name) FULLNAME=$2; shift 2 ;;
     --hash-file) HASHFILE=$2; shift 2 ;;
     --packages) PACKAGES=$2; shift 2 ;;
+    --fs) FS=$2; shift 2 ;;
     --yes) YES=1; shift ;;
     --no-reboot) REBOOT=0; shift ;;
     -h|--help) sed -n 2,14p "$0"; exit 0 ;;
@@ -35,6 +36,11 @@ done
 step() { echo "$1 $2"; echo "$1 $2" > "$PROG" 2>/dev/null; echo "[aurora-install] $2" > /dev/kmsg 2>/dev/null; }
 die()  { echo "ERROR: $*" >&2; echo "-1 $*" > "$PROG" 2>/dev/null; echo "[aurora-install] ERROR: $*" > /dev/kmsg 2>/dev/null; exit 1; }
 
+case $FS in
+  ext4) FEATS=none,has_journal,extent,flex_bg,huge_file,dir_nlink,extra_isize,metadata_csum,sparse_super,large_file,filetype,ext_attr,dir_index ;;
+  ext2) FEATS=none,sparse_super,large_file,filetype,ext_attr,dir_index ;;
+  *) echo "--fs debe ser ext4 o ext2" >&2; exit 2 ;;
+esac
 [ -n "$DISK" ] && [ -b "$DISK" ] || die "indica --disk /dev/<disco> (bloque existente)"
 case $DISK in *[0-9]) PART=${DISK}p ;; *) PART=$DISK ;; esac
 # Sin 'p': en Aurora los discos son sda -> sda1; nvme0n1 -> nvme0n1p1.
@@ -47,7 +53,7 @@ if [ "$YES" != 1 ]; then
   read -r ans; [ "$ans" = "${DISK#/dev/}" ] || die "cancelado"
 fi
 
-step 2 "Particionando $DISK (GPT: ESP ${ESP_MB} MiB + raiz ext2 + datos)"
+step 2 "Particionando $DISK (GPT: ESP ${ESP_MB} MiB + raiz $FS + datos)"
 DISK_KB=$(awk -v d="${DISK#/dev/}" '$4==d{print $3}' /proc/partitions)
 [ -n "$DISK_KB" ] || die "no se pudo leer el tamano de $DISK"
 DISK_MB=$((DISK_KB / 1024))
@@ -61,21 +67,21 @@ sleep 1
 
 step 8 "Formateando la ESP (FAT32)"
 mkfs.fat -F 32 -s 8 -n AURORAESP "${PART}1" $((ESP_MB * 1024 - 1024)) >/dev/null || die "mkfs.fat fallo"
-step 12 "Creando el sistema de ficheros raiz (ext2, 4 KiB)"
-mke2fs -q -F -t ext2 -b 4096 -I 256 -i 32768 -L "$LABEL" -m 1 \
-  -O none,sparse_super,large_file,filetype,ext_attr,dir_index -E root_owner=0:0 "${PART}2" \
+step 12 "Creando el sistema de ficheros raiz ($FS, 4 KiB)"
+mke2fs -q -F -t "$FS" -b 4096 -I 256 -i 32768 -L "$LABEL" -m 1 \
+  -O "$FEATS" -E root_owner=0:0 "${PART}2" \
   || die "mke2fs fallo"
 UUID=$(blkid -s UUID -o value "${PART}2" 2>/dev/null)
 [ -n "$UUID" ] || UUID=$(dumpe2fs -h "${PART}2" 2>/dev/null | awk '/^Filesystem UUID/{print $3}')
 [ -n "$UUID" ] || die "no se pudo leer el UUID de ${PART}2"
 
 step 14 "Creando la particion de datos (/data)"
-mke2fs -q -F -t ext2 -b 4096 -I 256 -L AURORADATA -m 0 \
-  -O none,sparse_super,large_file,filetype,ext_attr,dir_index -E root_owner=0:0 "${PART}3" \
+mke2fs -q -F -t "$FS" -b 4096 -I 256 -L AURORADATA -m 0 \
+  -O "$FEATS" -E root_owner=0:0 "${PART}3" \
   || die "mke2fs (datos) fallo"
 step 15 "Montando destino"
 mkdir -p /run/aurora-target
-mount -t ext2 "${PART}2" /run/aurora-target || die "no se pudo montar ${PART}2"
+mount -t "$FS" "${PART}2" /run/aurora-target || die "no se pudo montar ${PART}2"
 
 step 20 "Copiando el sistema (puede tardar varios minutos)"
 mkdir -p /run/aurora-target/{proc,dev,sys,run,tmp,data,root,mnt,oldroot,newroot}
@@ -90,7 +96,7 @@ rm -f /run/aurora-target/usr/sbin/aurora-install
 step 80 "Escribiendo /etc/fstab"
 {
   echo "# /etc/fstab (generado por aurora-install)"
-  echo "UUID=$UUID  /  ext2  defaults,noatime  0 1"
+  echo "UUID=$UUID  /  $FS  defaults,noatime  0 1"
 } > /run/aurora-target/etc/fstab 2>/dev/null || true
 if [ -n "$PACKAGES" ]; then
   # Se instalan en el primer arranque con red (aurora-firstboot en el init).
@@ -104,7 +110,7 @@ step 82 "Creando la cuenta y /data"
 # init puede haber montado la nueva particion AURORADATA en /data: soltarla
 grep -q " /data " /proc/mounts 2>/dev/null && umount /data 2>/dev/null
 mkdir -p /run/aurora-data
-mount -t ext2 "${PART}3" /run/aurora-data || die "no se pudo montar ${PART}3"
+mount -t "$FS" "${PART}3" /run/aurora-data || die "no se pudo montar ${PART}3"
 mkdir -p /run/aurora-data/etc /run/aurora-data/home
 if [ -n "$UNAME" ] && [ -f "$HASHFILE" ]; then
   HASH=$(head -1 "$HASHFILE")
