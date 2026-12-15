@@ -172,3 +172,21 @@ assessment estilo systemd-boot** (cambio pequeño en `efi_main.c`, ya sabe leer 
    ESP/UUID/tamaño libre y haga una actualización de prueba con la batería de rollback.
 
 No se necesita hardware para U0: se valida entero en QEMU.
+
+## 7. Estado U0 (2026-12-15, hecho en esta rama, sin fusionar)
+Alvaro confirmó: empezar por U0 + canal LAN; el repo es **público** (U2 sin token).
+* `scripts/mk-update-bundle.sh` (`make update-bundle`): MANIFEST + espejo de ficheros +
+  firma ed25519. Exclusiones en `installer/update-excludes.txt`.
+* `scripts/aurora-update` (instalado en `/usr/sbin`): `status|check|apply|rollback`,
+  baja solo los ficheros cambiados (espejo HTTP, sin necesidad de delta), verifica
+  firma y sha256 antes de tocar nada, copia de seguridad + `rename` atómico.
+  De momento solo la raíz; kernel/initrd se avisan pero no se instalan (U1).
+* Probado en el host (raíz simulada + `python3 -m http.server`): primera instalación,
+  update con borrado y fichero con espacios, rollback, firma manipulada rechazada.
+  **Sin probar aún en QEMU/portátil** (siguiente paso: disco instalado en QEMU).
+* Uso (PC): una vez `scripts/mk-update-bundle.sh --genkey` y commit de
+  `installer/update-dev.pub`; luego `make iso` (o solo `make sysroot`), `make update-bundle`,
+  `cd build/update && python3 -m http.server 8000`.
+  En el portátil: `echo url=http://IP-PC:8000 > /data/etc/aurora-update.conf; sudo aurora-update apply`.
+  La ISO/instalación debe llevar `aurora-update` y la clave pública, así que la primera
+  vez hay que instalar con una ISO construida con ellos.

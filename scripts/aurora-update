@@ -1,0 +1,156 @@
+#!/bin/bash
+# aurora-update: actualiza AuroraOS (canal dev) desde un servidor HTTP(S).
+#
+#   aurora-update status               version instalada y servidor configurado
+#   aurora-update check [--url U]      mira si hay version nueva (no cambia nada)
+#   aurora-update apply [--url U] [--yes]   descarga, verifica y aplica a la raiz
+#   aurora-update rollback             deshace la ultima actualizacion aplicada
+#
+# Servidor: --url, o 'url=' en /data/etc/aurora-update.conf, p. ej.
+#   url=http://192.168.1.10:8000      (canal LAN: scripts/mk-update-bundle.sh)
+# Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
+# sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
+# ficheros del manifiesto: apt, /etc, /data y /home no se modifican.
+# Fase U0: raiz (apps, librerias, scripts). Kernel/initrd/cargador: U1 (solo se avisa).
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+ROOT=${AURORA_UPDATE_ROOT:-}                       # solo para pruebas en el host
+STATE=${AURORA_UPDATE_STATE:-/data/update}
+CONF=${AURORA_UPDATE_CONF:-/data/etc/aurora-update.conf}
+SHARE=$ROOT/usr/share/aurora-update
+PUB=${AURORA_UPDATE_PUB:-$SHARE/dev.pub}
+URL=; YES=0
+say() { echo "[aurora-update] $*"; echo "[aurora-update] $*" > /dev/kmsg 2>/dev/null; }
+die() { say "ERROR: $*" >&2; exit 1; }
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+while [ $# -gt 0 ]; do
+  case $1 in
+    --url) URL=$2; shift 2 ;;
+    --yes) YES=1; shift ;;
+    *) die "opcion desconocida: $1" ;;
+  esac
+done
+[ -n "$URL" ] || URL=$(sed -n 's/^url=//p' "$CONF" 2>/dev/null | head -1)
+URL=${URL%/}
+INST_VER=$(cat "$SHARE/version" 2>/dev/null || echo "(sin version)")
+INST_MAN=$SHARE/installed.manifest
+STAGE=$STATE/stage
+
+enc() { sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g'; }
+get() { curl -fsS --connect-timeout 10 --max-time "${2:-120}" -o "$3" "$URL/$1"; }
+
+fetch_meta() {
+  [ -n "$URL" ] || die "sin servidor: usa --url o url= en $CONF"
+  [ "$ROOT" != "" ] || [ "$(id -u)" = 0 ] || die "necesita root (sudo aurora-update $cmd)"
+  rm -rf "$STAGE"; mkdir -p "$STAGE"
+  get channel.json 30 "$STAGE/channel.json" || die "no se pudo leer $URL/channel.json (red/servidor)"
+  get MANIFEST 300 "$STAGE/MANIFEST" || die "no se pudo descargar MANIFEST"
+  get MANIFEST.sig 30 "$STAGE/MANIFEST.sig" || die "no se pudo descargar MANIFEST.sig"
+  [ -f "$PUB" ] || die "falta la clave publica $PUB"
+  cat "$STAGE/channel.json" "$STAGE/MANIFEST" > "$STAGE/.signed"
+  openssl pkeyutl -verify -pubin -inkey "$PUB" -rawin -in "$STAGE/.signed" \
+      -sigfile "$STAGE/MANIFEST.sig" >/dev/null 2>&1 || die "FIRMA INVALIDA: no se aplica nada"
+  NEW_VER=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$STAGE/channel.json")
+  [ -n "$NEW_VER" ] || die "channel.json sin version"
+}
+
+# Manifiesto "instalado": el guardado, o (primera vez) el calculado sobre los
+# ficheros locales listados en el remoto.
+local_manifest() {
+  if [ -f "$INST_MAN" ]; then cat "$INST_MAN"; return; fi
+  say "primera vez: calculando el estado local (puede tardar)..."
+  awk -F'\t' '{print $5}' "$STAGE/MANIFEST" | while IFS= read -r r; do
+    f=$ROOT/$r
+    if [ -L "$f" ]; then printf 'l\t%s\t%s\t%s\t%s\n' "$(readlink "$f")" 120777 "$(stat -c %u:%g "$f")" "$r"
+    elif [ -d "$f" ]; then printf 'd\t-\t%s\t%s\t%s\n' "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
+    elif [ -f "$f" ]; then printf 'f\t%s\t%s\t%s\t%s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
+    fi
+  done
+}
+
+plan() {   # genera $STAGE/todo (lineas remotas distintas) y $STAGE/del (rutas a borrar)
+  local_manifest > "$STAGE/local.manifest"
+  awk -F'\t' 'NR==FNR{a[$5]=$0; next} !($5 in a) || a[$5]!=$0' \
+      "$STAGE/local.manifest" "$STAGE/MANIFEST" > "$STAGE/todo"
+  if [ -f "$INST_MAN" ]; then
+    awk -F'\t' 'NR==FNR{r[$5]=1; next} !($5 in r){print $1"\t"$5}' "$STAGE/MANIFEST" "$INST_MAN" > "$STAGE/del"
+  else : > "$STAGE/del"; fi
+  NF=$(grep -c '^f' "$STAGE/todo"); NT=$(wc -l < "$STAGE/todo"); ND=$(wc -l < "$STAGE/del")
+}
+
+boot_notice() {
+  if curl -fsS --max-time 15 -o "$STAGE/SHA256SUMS" "$URL/boot/SHA256SUMS" 2>/dev/null; then
+    say "el servidor trae kernel/initrd nuevos; su instalacion (slots A/B) llega en la fase U1: de momento no se tocan."
+  fi
+}
+
+case $cmd in
+  status)
+    echo "version instalada: $INST_VER"; echo "servidor: ${URL:-(no configurado)}"
+    [ -d "$STATE/backup" ] && echo "rollback disponible: $(cat "$STATE/backup/version" 2>/dev/null)"
+    ;;
+  check)
+    fetch_meta; plan
+    echo "instalada: $INST_VER   servidor: $NEW_VER"
+    if [ "$NT" = 0 ] && [ "$ND" = 0 ]; then echo "al dia."; else echo "pendiente: $NF ficheros ($NT entradas), $ND a borrar."; fi
+    boot_notice ;;
+  apply)
+    fetch_meta; plan
+    [ "$NT" != 0 ] || [ "$ND" != 0 ] || { say "al dia ($NEW_VER)."; exit 0; }
+    say "actualizando $INST_VER -> $NEW_VER: $NF ficheros, $ND a borrar"
+    if [ "$YES" != 1 ] && [ -t 0 ]; then printf 'Continuar? [s/N] '; read -r a; [ "$a" = s ] || [ "$a" = S ] || die cancelado; fi
+    # 1) descargar y verificar TODO junto a su destino (.aurora-new); aun no cambia nada
+    : > "$STAGE/curl.cfg"
+    awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do
+      d=$ROOT/$r; mkdir -p "$(dirname "$d")"
+      printf 'url = "%s/files/%s"\noutput = "%s.aurora-new"\n' "$URL" "$(printf '%s' "$r" | enc)" "$d" >> "$STAGE/curl.cfg"
+    done
+    cleanup_new() { awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do rm -f "$ROOT/$r.aurora-new"; done; }
+    if [ -s "$STAGE/curl.cfg" ]; then
+      curl -fsS --connect-timeout 10 --retry 3 -K "$STAGE/curl.cfg" || { cleanup_new; die "fallo la descarga; no se ha cambiado nada"; }
+    fi
+    bad=0
+    while IFS=$'\t' read -r t h m o r; do
+      [ "$t" = f ] || continue
+      [ "$(sha256sum "$ROOT/$r.aurora-new" | cut -d' ' -f1)" = "$h" ] || { say "sha256 incorrecto: $r"; bad=1; }
+    done < "$STAGE/todo"
+    [ "$bad" = 0 ] || { cleanup_new; die "verificacion fallida; no se ha cambiado nada"; }
+    # 2) copia de seguridad de lo que se reemplaza/borra (y lista de lo nuevo)
+    rm -rf "$STATE/backup"; mkdir -p "$STATE/backup"
+    : > "$STATE/backup/existing"; : > "$STATE/backup/added"
+    { awk -F'\t' '{print $5}' "$STAGE/todo"; awk -F'\t' '{print $2}' "$STAGE/del"; } | while IFS= read -r r; do
+      if [ -e "$ROOT/$r" ] || [ -L "$ROOT/$r" ]; then echo "$r" >> "$STATE/backup/existing"; else echo "$r" >> "$STATE/backup/added"; fi
+    done
+    tar -C "${ROOT:-/}" --numeric-owner --no-recursion -cf "$STATE/backup/files.tar" -T "$STATE/backup/existing" 2>/dev/null \
+      || { cleanup_new; die "no se pudo hacer la copia de seguridad; no se ha cambiado nada"; }
+    echo "$INST_VER" > "$STATE/backup/version"
+    [ -f "$INST_MAN" ] && cp "$INST_MAN" "$STATE/backup/installed.manifest"
+    # 3) aplicar (rename atomico por fichero)
+    while IFS=$'\t' read -r t h m o r; do
+      d=$ROOT/$r
+      case $t in
+        d) mkdir -p "$d"; chmod "$m" "$d"; [ -n "$ROOT" ] || chown "$o" "$d" ;;
+        l) ln -sfn "$h" "$d.aurora-new" && mv -T "$d.aurora-new" "$d" ;;
+        f) chmod "$m" "$d.aurora-new"; [ -n "$ROOT" ] || chown "$o" "$d.aurora-new"; mv -f "$d.aurora-new" "$d" ;;
+      esac
+    done < "$STAGE/todo"
+    while IFS=$'\t' read -r t r; do
+      case $t in d) rmdir "$ROOT/$r" 2>/dev/null ;; *) rm -f "$ROOT/$r" ;; esac
+    done < "$STAGE/del"
+    mkdir -p "$SHARE"; cp "$STAGE/MANIFEST" "$INST_MAN"; echo "$NEW_VER" > "$SHARE/version"
+    sync
+    say "actualizado a $NEW_VER. Para volver atras: aurora-update rollback"
+    boot_notice
+    rm -rf "$STAGE" ;;
+  rollback)
+    B=$STATE/backup
+    [ -f "$B/files.tar" ] || die "no hay copia de seguridad que restaurar"
+    say "restaurando $(cat "$B/version")"
+    tar -C "${ROOT:-/}" --numeric-owner -xpf "$B/files.tar" || die "fallo al restaurar"
+    while IFS= read -r r; do rm -f "$ROOT/$r"; done < "$B/added"
+    if [ -f "$B/installed.manifest" ]; then cp "$B/installed.manifest" "$INST_MAN"; else rm -f "$INST_MAN"; fi
+    cat "$B/version" > "$SHARE/version"; rm -rf "$B"; sync
+    say "restaurado." ;;
+  *) sed -n 2,12p "$0"; exit 2 ;;
+esac

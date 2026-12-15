@@ -1,0 +1,79 @@
+#!/bin/bash
+# mk-update-bundle.sh: genera el paquete de actualizacion de AuroraOS (canal dev).
+#
+#   scripts/mk-update-bundle.sh --genkey [--key RUTA]        (una sola vez)
+#   scripts/mk-update-bundle.sh --sysroot sysroot --out build/update
+#        [--version V] [--key RUTA] [--kernel F --initrd F --loader F]
+#
+# Resultado en --out (se sirve tal cual por HTTP, p. ej. python3 -m http.server):
+#   channel.json   version, canal, fecha
+#   MANIFEST       tipo<TAB>sha256|destino<TAB>modo<TAB>uid:gid<TAB>ruta  (una por fichero)
+#   MANIFEST.sig   firma ed25519 de channel.json + MANIFEST (openssl)
+#   files/<ruta>   espejo de los ficheros (el cliente baja solo los que cambian)
+#   boot/          kernel.elf, initrd.tar, BOOTX64.EFI (+ sha256) para U1
+# La clave publica va en installer/update-dev.pub (se instala en el sistema).
+set -eu
+cd "$(dirname "$0")/.."
+KEY=${AURORA_UPDATE_KEY:-$HOME/.aurora-update/dev.key}
+SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; GEN=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --genkey) GEN=1; shift ;;
+    --key) KEY=$2; shift 2 ;;
+    --sysroot) SYSROOT=$2; shift 2 ;;
+    --out) OUT=$2; shift 2 ;;
+    --version) VERSION=$2; shift 2 ;;
+    --kernel) KERNEL=$2; shift 2 ;;
+    --initrd) INITRD=$2; shift 2 ;;
+    --loader) LOADER=$2; shift 2 ;;
+    -h|--help) sed -n 2,16p "$0"; exit 0 ;;
+    *) echo "opcion desconocida: $1" >&2; exit 2 ;;
+  esac
+done
+if [ "$GEN" = 1 ]; then
+  [ ! -e "$KEY" ] || { echo "ya existe $KEY (no se sobrescribe)" >&2; exit 1; }
+  mkdir -p "$(dirname "$KEY")"; umask 077
+  openssl genpkey -algorithm ed25519 -out "$KEY"
+  openssl pkey -in "$KEY" -pubout -out installer/update-dev.pub
+  echo "Clave privada: $KEY  (guardala; no se sube al repo)"
+  echo "Clave publica: installer/update-dev.pub  (hazle git add/commit)"
+  exit 0
+fi
+[ -d "$SYSROOT" ] || { echo "no existe $SYSROOT" >&2; exit 1; }
+[ -f "$KEY" ] || { echo "falta la clave $KEY: ejecuta --genkey" >&2; exit 1; }
+[ -n "$VERSION" ] || VERSION="dev-$(date -u +%Y%m%d-%H%M)-$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
+
+PRUNE=()
+while read -r p; do
+  case $p in ''|'#'*) continue ;; esac
+  PRUNE+=( -path "./$p" -prune -o )
+done < installer/update-excludes.txt
+
+rm -rf "$OUT"; mkdir -p "$OUT/files"
+echo "[bundle] manifiesto de $SYSROOT ..."
+( cd "$SYSROOT"
+  find . "${PRUNE[@]}" \( -type f -o -type l -o -type d \) ! -path . -print0 | sort -z |
+  while IFS= read -r -d '' f; do
+    r=${f#./}
+    if [ -L "$f" ]; then printf 'l\t%s\t%s\t%s\t%s\n' "$(readlink "$f")" 120777 "$(stat -c %u:%g "$f")" "$r"
+    elif [ -d "$f" ]; then printf 'd\t-\t%s\t%s\t%s\n' "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
+    else printf 'f\t%s\t%s\t%s\t%s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
+    fi
+  done ) > "$OUT/MANIFEST"
+echo "[bundle] espejo de ficheros ..."
+awk -F'\t' '$1=="f"||$1=="l"||$1=="d"{print $5}' "$OUT/MANIFEST" > "$OUT/.list"
+tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.list" | tar -C "$OUT/files" -xpf -
+rm -f "$OUT/.list"
+if [ -n "$KERNEL$INITRD$LOADER" ]; then
+  mkdir -p "$OUT/boot"
+  [ -z "$KERNEL" ] || cp "$KERNEL" "$OUT/boot/kernel.elf"
+  [ -z "$INITRD" ] || cp "$INITRD" "$OUT/boot/initrd.tar"
+  [ -z "$LOADER" ] || cp "$LOADER" "$OUT/boot/BOOTX64.EFI"
+  ( cd "$OUT/boot" && sha256sum * > SHA256SUMS )
+fi
+printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1}\n' "$VERSION" "$(date -u +%FT%TZ)" > "$OUT/channel.json"
+cat "$OUT/channel.json" "$OUT/MANIFEST" > "$OUT/.signed"
+openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$OUT/.signed" -out "$OUT/MANIFEST.sig"
+rm -f "$OUT/.signed"
+echo "[bundle] $VERSION: $(grep -c '^f' "$OUT/MANIFEST") ficheros -> $OUT"
+echo "[bundle] servir:  cd $OUT && python3 -m http.server 8000"
