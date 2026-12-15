@@ -19,6 +19,22 @@ Ningún cambio de kernel incluido: este documento solo prioriza y especifica.
 - Los `.kur` llevan hash SHA-256 de manifiesto (`kur_loader.c`): protege contra corrupción, **no** contra un atacante (el hash va dentro del propio fichero).
 - IOMMU VT-d implementado pero apagado por omisión (`iommu=on`).
 
+## Estado de implementación (2026-12-15)
+
+Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` (acumulativas, sin fusionar a main).
+
+| Mejora | Estado |
+|---|---|
+| S1 CSPRNG ChaCha20 (RDSEED/RDRAND por CPUID + jitter) en getrandom, urandom, AT_RANDOM, ISN TCP | hecho, probado en QEMU |
+| S4 `vm.mmap_min_addr` = 64 KiB | hecho, probado |
+| S5 `kernel.kptr_restrict` (y `dmesg_restrict`, apagado por omisión) | hecho; la comparación root/nobody en /proc/modules solo se ejercita con módulos cargados |
+| S2 SMEP/SMAP | el BSP ya los activaba (paging.c) y uaccess.c parchea stac/clac sin SMAP; faltaba en los AP: corregido |
+| S2 UMIP | hecho, opt-in con `sec.umip=1` (falta emular sgdt/sidt/smsw para activarlo por defecto) |
+| M1 ASLR (pila, mmap, brk, PIE, intérprete) | hecho: `kernel.randomize_va_space`, `sec.aslr`, `personality(ADDR_NO_RANDOMIZE)` |
+| Resto (S3 W^X del kernel, S6, M2-M6, L1-L4) | pendiente |
+
+Prueba: `user/glibc/apps/sec_test` (boot-test) y el test de kernel `security: CR4 ...`.
+
 ## Lo que falta (hallazgos)
 
 | Hallazgo | Dónde | Gravedad |
