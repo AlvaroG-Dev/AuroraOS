@@ -1,6 +1,7 @@
 // kernel/process.c
 #include "flight.h"
 #include "process.h"
+#include "ext2.h"
 #include "aur_loader.h"   // [FASE 4.2] struct aur_module_info + parse
 #include "cpu.h"
 #include "gdt.h"
@@ -2930,6 +2931,10 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
         if (lv) {
           lv->type = VMA_SHARED;
           lv->pad = VMA_F_PRIVRO;
+          if (exe_node->fs && exe_node->fs->name &&
+              strcmp(exe_node->fs->name, "ext2") == 0)
+            ext2_warm_mapping(exe_node, exe_segs[i].file_off,
+                              exe_segs[i].vaddr_end - exe_segs[i].vaddr_start);
         } else {
           LOG_ERR("[EXECVE] vma lazy exe seg %d falló", i);
         }
