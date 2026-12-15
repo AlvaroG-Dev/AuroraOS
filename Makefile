@@ -698,7 +698,7 @@ SRC_DATA_MB ?= 3072
 USB_DATA_MB ?= $(if $(filter ext2-1 ext4-1,$(USB_DATA_FS)-$(WITH_SOURCE)),$(SRC_DATA_MB),64)
 # Sistema de ficheros de la particion de datos (AURORADATA): ext4 (por defecto,
 # con journal jbd2: tras un corte de luz se repara solo al montar; uid/gid/modos
-# reales; necesita mke2fs/e2fsprogs), ext2 o fat32. Ver docs/Plan_Ext2.md.
+# reales; necesita mke2fs/e2fsprogs), ext2 o fat32. Ver docs/Plan_Ext2.md y docs/Plan_Ext4.md.
 USB_DATA_FS ?= ext4
 
 # aurora.iso: ISO híbrida (BIOS + UEFI) para CD y USB.

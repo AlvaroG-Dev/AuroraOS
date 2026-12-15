@@ -23,7 +23,7 @@ Leyenda: ✅ hecho y probado en QEMU · 🧪 hecho, pendiente de probar en hardw
 | Boot UEFI + BIOS, ELF64, GOP, ISO live, instalador a disco | ✅ | «Raíz en el medio» ([docs/Arranque_Raiz_en_Medio.md](docs/Arranque_Raiz_en_Medio.md)); instalador gráfico `aurora-installer` |
 | Kernel: GDT/IDT, PMM/buddy/slab, paging, demand paging, COW en `fork`, NX/SMEP/SMAP | ✅ | |
 | SMP (ACPI/MADT, LAPIC/IOAPIC, IPI, TLB shootdown), scheduler, hilos, futex | ✅ | [SMP_Impl.md](SMP_Impl.md) |
-| Sistemas de ficheros: FAT32, ext2/ext4, ISO9660, tmpfs, devtmpfs, procfs, sysfs | ✅ | ext4 con diario y recuperación ([docs/Plan_Ext2.md](docs/Plan_Ext2.md)); NTFS no |
+| Sistemas de ficheros: FAT32, ext2/ext4, ISO9660, tmpfs, devtmpfs, procfs, sysfs | ✅ | ext4 con diario y recuperación ([docs/Plan_Ext4.md](docs/Plan_Ext4.md), [docs/Plan_Ext2.md](docs/Plan_Ext2.md)); NTFS no |
 | Almacenamiento: ATA, AHCI/SATA, particiones MBR/GPT/EBR | ✅ | |
 | ABI Linux x86_64 (≈ cientos de syscalls, epoll, signalfd, memfd, SysV shm/sem/msg, AF_UNIX, netlink, rseq…) | ✅ | Pruebas en `tests/compat/` |
 | Usuarios y permisos reales: login, `su`, `sudo`, `passwd`, setuid, `/etc/shadow` | ✅ | [Plan_Usuarios.md](Plan_Usuarios.md) |
@@ -127,7 +127,7 @@ AuroraOS/
 
 ## Documentación
 
-[ROADMAP.md](ROADMAP.md) (hitos cerrados) · [TODO.md](TODO.md) · [Plan_LinuxKPI.md](Plan_LinuxKPI.md) · [Plan_NVIDIA.md](Plan_NVIDIA.md) · [Plan_Red.md](Plan_Red.md) · [Plan_Bluetooth.md](Plan_Bluetooth.md) · [Plan_Power.md](Plan_Power.md) · [Plan_Usuarios.md](Plan_Usuarios.md) · [Plan_Wayland_Unificado.md](Plan_Wayland_Unificado.md) · [docs/Plan_Ext2.md](docs/Plan_Ext2.md) · [docs/Plan_GCC_Autocompilacion.md](docs/Plan_GCC_Autocompilacion.md) · [docs/Plan_Toolchain_glibc.md](docs/Plan_Toolchain_glibc.md) · [glibc_port.md](glibc_port.md)
+[ROADMAP.md](ROADMAP.md) (hitos cerrados) · [TODO.md](TODO.md) · [Plan_LinuxKPI.md](Plan_LinuxKPI.md) · [Plan_NVIDIA.md](Plan_NVIDIA.md) · [Plan_Red.md](Plan_Red.md) · [Plan_Bluetooth.md](Plan_Bluetooth.md) · [Plan_Power.md](Plan_Power.md) · [Plan_Usuarios.md](Plan_Usuarios.md) · [Plan_Wayland_Unificado.md](Plan_Wayland_Unificado.md) · [docs/Plan_Ext2.md](docs/Plan_Ext2.md) · [docs/Plan_Ext4.md](docs/Plan_Ext4.md) · [docs/Plan_GCC_Autocompilacion.md](docs/Plan_GCC_Autocompilacion.md) · [docs/Plan_Toolchain_glibc.md](docs/Plan_Toolchain_glibc.md) · [glibc_port.md](glibc_port.md)
 
 ## Filosofía
 
