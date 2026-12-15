@@ -1435,6 +1435,189 @@ static void persist_log_setup(EFI_FILE *root) {
   g_plog_base = addr;
 }
 
+
+/* ===========================================================================
+ * Slots A/B de kernel+initrd con contador de arranque (aurora-update, U1).
+ *
+ * \aurora\boot.state (256 bytes de texto, lo escribe aurora-update en el SO):
+ *   default=<slot>   slot confirmado (si falta, vale kernel=/initrd= de aurora.conf)
+ *   trial=<slot>     slot nuevo en prueba
+ *   tries=<n>        arranques ya intentados del slot en prueba
+ *   failed=<slot>    ultimo slot en prueba que no llego a confirmarse
+ * Un slot es \aurora\slots\<slot>\kernel.elf + initrd.tar. Con trial=, el
+ * cargador incrementa tries ANTES de saltar al kernel; si tries ya vale
+ * SLOT_TRIES_MAX, o los ficheros no estan, vuelve al slot por defecto y deja
+ * failed=. El SO confirma (default=<slot>, sin trial) cuando llega al escritorio.
+ * Al kernel se le pasa aur.slot=<slot|base> (y aur.trial=1 si es una prueba).
+ * =========================================================================== */
+#define STATE_PATH L"\\aurora\\boot.state"
+#define STATE_SIZE 256
+#define SLOT_TRIES_MAX 3
+#define SLOT_NAME_MAX 48
+__attribute__((used)) static const char g_slots_marker[] = "AURORA-SLOTS-1";
+typedef EFI_STATUS (*EFI_FILE_WRITE_FN)(EFI_FILE_PROTOCOL *This,
+                                        UINTN *BufferSize, VOID *Buffer);
+
+typedef struct {
+  CHAR8 def[SLOT_NAME_MAX], trial[SLOT_NAME_MAX], failed[SLOT_NAME_MAX];
+  UINT32 tries;
+} slot_state_t;
+
+static BOOLEAN slot_name_ok(const CHAR8 *n) {
+  if (!n[0]) return FALSE;
+  for (UINTN i = 0; n[i]; i++) {
+    CHAR8 c = n[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+          (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.'))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static VOID state_set(CHAR8 *dst, const CHAR8 *v, UINTN n) {
+  UINTN i = 0;
+  while (i < n && i + 1 < SLOT_NAME_MAX && v[i] && v[i] != '\r' && v[i] != ' ')
+    { dst[i] = v[i]; i++; }
+  dst[i] = 0;
+  if (!slot_name_ok(dst)) dst[0] = 0;
+}
+
+static VOID state_read(EFI_FILE *root, slot_state_t *st) {
+  zero_mem(st, sizeof(*st));
+  EFI_FILE *f = NULL;
+  if (!root || EFI_ERROR(root->Open(root, &f, (CHAR16 *)STATE_PATH, EFI_FILE_MODE_READ, 0)) || !f)
+    return;
+  static CHAR8 b[STATE_SIZE + 1];
+  UINTN n = STATE_SIZE;
+  if (EFI_ERROR(f->Read(f, &n, b))) n = 0;
+  f->Close(f);
+  b[n] = 0;
+  UINTN i = 0;
+  while (i < n) {
+    UINTN e = i;
+    while (e < n && b[e] != '\n') e++;
+    const CHAR8 *l = b + i; UINTN len = e - i;
+    if (cfg_key_match(l, len, (const CHAR8 *)"default")) state_set(st->def, l + 8, len > 8 ? len - 8 : 0);
+    else if (cfg_key_match(l, len, (const CHAR8 *)"trial")) state_set(st->trial, l + 6, len > 6 ? len - 6 : 0);
+    else if (cfg_key_match(l, len, (const CHAR8 *)"failed")) state_set(st->failed, l + 7, len > 7 ? len - 7 : 0);
+    else if (cfg_key_match(l, len, (const CHAR8 *)"tries")) {
+      UINT32 v = 0;
+      for (UINTN k = 6; k < len && l[k] >= '0' && l[k] <= '9'; k++) v = v * 10 + (l[k] - '0');
+      st->tries = v;
+    }
+    i = e + 1;
+  }
+}
+
+static UINTN state_put(CHAR8 *o, UINTN p, const char *k, const CHAR8 *v) {
+  while (*k) o[p++] = (CHAR8)*k++;
+  while (*v) o[p++] = *v++;
+  o[p++] = '\n';
+  return p;
+}
+
+static VOID state_write(EFI_FILE *root, const slot_state_t *st) {
+  EFI_FILE *f = NULL;
+  if (!root || EFI_ERROR(root->Open(root, &f, (CHAR16 *)STATE_PATH,
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0)) || !f) {
+    efi_print(L"[BOOT] slots: no se pudo abrir boot.state para escribir\n");
+    return;
+  }
+  static CHAR8 o[STATE_SIZE];
+  for (UINTN i = 0; i < STATE_SIZE; i++) o[i] = '\n';
+  UINTN p = 0;
+  if (st->def[0]) p = state_put(o, p, "default=", st->def);
+  if (st->trial[0]) {
+    p = state_put(o, p, "trial=", st->trial);
+    CHAR8 num[12]; UINTN d = 0; UINT32 v = st->tries; CHAR8 t[12];
+    do { t[d++] = (CHAR8)('0' + v % 10); v /= 10; } while (v && d < 11);
+    for (UINTN k = 0; k < d; k++) num[k] = t[d - 1 - k];
+    num[d] = 0;
+    p = state_put(o, p, "tries=", num);
+  }
+  if (st->failed[0]) p = state_put(o, p, "failed=", st->failed);
+  UINTN n = STATE_SIZE;
+  f->SetPosition(f, 0);
+  ((EFI_FILE_WRITE_FN)f->Write)(f, &n, o);
+  ((EFI_STATUS (*)(EFI_FILE_PROTOCOL *))f->Flush)(f);
+  f->Close(f);
+}
+
+static BOOLEAN slot_files_exist(EFI_FILE *root, const CHAR8 *name) {
+  CHAR16 path[KERNEL_PATH_MAX];
+  static const CHAR16 *tail[2] = {L"\\kernel.elf", L"\\initrd.tar"};
+  for (int t = 0; t < 2; t++) {
+    UINTN i = 0;
+    const CHAR16 *pre = L"\\aurora\\slots\\";
+    while (pre[i]) { path[i] = pre[i]; i++; }
+    for (UINTN k = 0; name[k]; k++) path[i++] = name[k];
+    for (UINTN k = 0; tail[t][k]; k++) path[i++] = tail[t][k];
+    path[i] = 0;
+    EFI_FILE *f = NULL;
+    if (EFI_ERROR(root->Open(root, &f, path, EFI_FILE_MODE_READ, 0)) || !f) return FALSE;
+    f->Close(f);
+  }
+  return TRUE;
+}
+
+static const CHAR16 *slot_w(const CHAR8 *n, CHAR16 *b) {
+  UINTN i = 0;
+  while (n[i] && i + 1 < SLOT_NAME_MAX) { b[i] = n[i]; i++; }
+  b[i] = 0;
+  return b;
+}
+
+static VOID slot_select(EFI_FILE *root, boot_config_t *cfg) {
+  CHAR16 wb[SLOT_NAME_MAX];
+  slot_state_t st;
+  state_read(root, &st);
+  const CHAR8 *use = NULL; BOOLEAN is_trial = FALSE;
+  if (st.def[0] && slot_files_exist(root, st.def)) use = st.def;
+  if (st.trial[0]) {
+    if (st.tries < SLOT_TRIES_MAX && slot_files_exist(root, st.trial)) {
+      st.tries++;
+      state_write(root, &st);           /* contador ANTES de saltar al kernel */
+      use = st.trial; is_trial = TRUE;
+      efi_print(L"[BOOT] slots: prueba del slot %s (intento %u/%u)\n", slot_w(st.trial, wb),
+                (UINT64)st.tries, (UINT64)SLOT_TRIES_MAX);
+    } else {
+      efi_print(L"[BOOT] slots: el slot %s NO arranco bien (intentos=%u); vuelvo al anterior\n",
+                slot_w(st.trial, wb), (UINT64)st.tries);
+      for (UINTN i = 0; i < SLOT_NAME_MAX; i++) st.failed[i] = st.trial[i];
+      st.trial[0] = 0; st.tries = 0;
+      state_write(root, &st);
+    }
+  }
+  if (use) {
+    UINTN i = 0, j = 0;
+    const CHAR16 *pre = L"\\aurora\\slots\\";
+    while (pre[i]) { cfg->kernel_path[i] = pre[i]; cfg->initrd_path[i] = pre[i]; i++; }
+    j = i;
+    for (UINTN k = 0; use[k]; k++) { cfg->kernel_path[j] = use[k]; cfg->initrd_path[i + k] = use[k]; j++; }
+    UINTN ki = j, ii = i + (j - i);
+    const CHAR16 *kt = L"\\kernel.elf", *it = L"\\initrd.tar";
+    for (UINTN k = 0; kt[k]; k++) cfg->kernel_path[ki++] = kt[k];
+    cfg->kernel_path[ki] = 0;
+    for (UINTN k = 0; it[k]; k++) cfg->initrd_path[ii++] = it[k];
+    cfg->initrd_path[ii] = 0;
+    cfg->have_kernel = TRUE; cfg->have_initrd = TRUE;
+  }
+  /* aur.slot=... al final de la cmdline */
+  UINTN c = 0;
+  while (c < CMDLINE_MAX && cfg->cmdline[c]) c++;
+  const char *a = " aur.slot=";
+  CHAR8 *o = cfg->cmdline;
+  if (c + 1 < CMDLINE_MAX) {
+    for (UINTN k = 0; a[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = (CHAR8)a[k];
+    const CHAR8 *nm = use ? use : (const CHAR8 *)"base";
+    for (UINTN k = 0; nm[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = nm[k];
+    if (is_trial) { const char *t = " aur.trial=1"; for (UINTN k = 0; t[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = (CHAR8)t[k]; }
+    if (st.failed[0]) { const char *t = " aur.slotfailed=1"; for (UINTN k = 0; t[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = (CHAR8)t[k]; }
+    o[c] = 0;
+    cfg->have_cmdline = TRUE;
+  }
+}
+
 EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
   gImageHandle = image_handle;
   gST = system_table;
@@ -1470,6 +1653,7 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
    * --------------------------------------------------------------------- */
   static boot_config_t cfg;
   load_boot_config(cfg_root, &cfg);
+  slot_select(cfg_root, &cfg);
 
   /* ---------------------------------------------------------------------
    * 3. Localizar el kernel: primero el path del .conf, después la lista

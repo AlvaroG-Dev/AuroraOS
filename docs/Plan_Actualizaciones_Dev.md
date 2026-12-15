@@ -194,3 +194,29 @@ Alvaro confirmó: empezar por U0 + canal LAN; el repo es **público** (U2 sin to
   En el portátil: `echo url=http://IP-PC:8000 > /data/etc/aurora-update.conf; sudo aurora-update apply`.
   La ISO/instalación debe llevar `aurora-update` y la clave pública, así que la primera
   vez hay que instalar con una ISO construida con ellos.
+
+## 8. Estado U1 (2026-12-15, misma rama, sin fusionar)
+* **Cargador UEFI** (`bootloader/efi/efi_main.c`, marcador `AURORA-SLOTS-1`): lee
+  `\aurora\boot.state` (256 bytes: `default=`, `trial=`, `tries=`, `failed=`). Con `trial=`
+  incrementa `tries` y lo escribe en la ESP **antes** de saltar al kernel; con 3 intentos
+  sin confirmar, o si faltan los ficheros, vuelve a `default=` (o al `kernel=` de aurora.conf)
+  y deja `failed=`. Pasa al kernel `aur.slot=<slot|base>`, `aur.trial=1`, `aur.slotfailed=1`.
+  Slots en `\aurora\slots\<ver>\{kernel.elf,initrd.tar}`. Solo UEFI (la BIOS no lo tiene).
+* **`aurora-update apply`**: si el paquete trae kernel/initrd (lineas `b` firmadas en el
+  MANIFEST; `make update-bundle` las añade), los baja, los copia al slot nuevo, relee y
+  compara sha256, aplica la raiz y por ULTIMO activa `trial=`. `aurora-update bootloader`
+  instala el cargador nuevo (guarda `BOOTX64.OLD`). Un cargador sin slots se detecta y
+  no se arma ninguna prueba.
+* **`aurora-update boot-check`** (lo lanza `init` en segundo plano, `user/glibc/apps/init`):
+  si el arranque es de prueba y pasan 90 s vivo, confirma (`default=<slot>`) y borra slots
+  viejos; si el cargador volvio atras (`aur.slotfailed=1`), restaura la raiz con el backup.
+  OJO: confirmar por tiempo es una aproximacion; si se quiere "llego al escritorio",
+  hay que enganchar el compositor (pendiente).
+* **QEMU** (`tests/installer/run_slots_test.sh`, tras `run_update_test.sh`): PASS. A) apply
+  deja `trial=t2`, el siguiente arranque prueba el slot y boot-check lo confirma;
+  B) kernel roto: 3 intentos y vuelta al slot anterior con `aur.slotfailed=1`.
+* **Pendiente / limites:** la ISO instaladora debe llevar el cargador nuevo (el instalador
+  copia el de la ISO, asi que basta reconstruirla); en un sistema ya instalado hay que
+  hacer `aurora-update bootloader` (o reinstalar). El `init` modificado no se ha probado
+  arrancando (solo compila): `boot-check` se probo invocandolo por boot-tests. Portatil
+  sin probar; BIOS sin slots.

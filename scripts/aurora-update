@@ -5,13 +5,18 @@
 #   aurora-update check [--url U]      mira si hay version nueva (no cambia nada)
 #   aurora-update apply [--url U] [--yes]   descarga, verifica y aplica a la raiz
 #   aurora-update rollback             deshace la ultima actualizacion aplicada
+#   aurora-update bootloader           instala el cargador UEFI nuevo (con soporte de slots)
+#   aurora-update boot-check           (lo lanza init) confirma o revierte tras un arranque de prueba
 #
 # Servidor: --url, o 'url=' en /data/etc/aurora-update.conf, p. ej.
 #   url=http://192.168.1.10:8000      (canal LAN: scripts/mk-update-bundle.sh)
 # Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
 # sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
 # ficheros del manifiesto: apt, /etc, /data y /home no se modifican.
-# Fase U0: raiz (apps, librerias, scripts). Kernel/initrd/cargador: U1 (solo se avisa).
+# U0: raiz (apps, librerias, scripts). U1: kernel+initrd en slots A/B de la ESP
+# (\aurora\slots\<ver>\), con contador de arranque en \aurora\boot.state: el cargador
+# prueba el slot nuevo hasta 3 veces y, si no se confirma, vuelve al anterior; entonces
+# boot-check restaura tambien la raiz (rollback). Requiere el cargador con slots.
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 ROOT=${AURORA_UPDATE_ROOT:-}                       # solo para pruebas en el host
@@ -36,6 +41,8 @@ URL=${URL%/}
 INST_VER=$(cat "$SHARE/version" 2>/dev/null || echo "(sin version)")
 INST_MAN=$SHARE/installed.manifest
 STAGE=$STATE/stage
+ESPDIR=${AURORA_UPDATE_ESP:-/run/aurora-esp}
+SLOTS_MAX_TRIES=3
 
 enc() { sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g'; }
 get() { curl -fsS --connect-timeout 10 --max-time "${2:-120}" -o "$3" "$URL/$1"; }
@@ -51,6 +58,8 @@ fetch_meta() {
   cat "$STAGE/channel.json" "$STAGE/MANIFEST" > "$STAGE/.signed"
   openssl pkeyutl -verify -pubin -inkey "$PUB" -rawin -in "$STAGE/.signed" \
       -sigfile "$STAGE/MANIFEST.sig" >/dev/null 2>&1 || die "FIRMA INVALIDA: no se aplica nada"
+  grep -P '^b\t' "$STAGE/MANIFEST" > "$STAGE/BOOT.manifest" || : > "$STAGE/BOOT.manifest"
+  grep -vP '^b\t' "$STAGE/MANIFEST" > "$STAGE/MANIFEST.root"
   NEW_VER=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$STAGE/channel.json")
   [ -n "$NEW_VER" ] || die "channel.json sin version"
 }
@@ -60,7 +69,7 @@ fetch_meta() {
 local_manifest() {
   if [ -f "$INST_MAN" ]; then cat "$INST_MAN"; return; fi
   say "primera vez: calculando el estado local (puede tardar)..."
-  awk -F'\t' '{print $5}' "$STAGE/MANIFEST" | while IFS= read -r r; do
+  awk -F'\t' '{print $5}' "$STAGE/MANIFEST.root" | while IFS= read -r r; do
     f=$ROOT/$r
     if [ -L "$f" ]; then printf 'l\t%s\t%s\t%s\t%s\n' "$(readlink "$f")" 120777 "$(stat -c %u:%g "$f")" "$r"
     elif [ -d "$f" ]; then printf 'd\t-\t%s\t%s\t%s\n' "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
@@ -72,17 +81,56 @@ local_manifest() {
 plan() {   # genera $STAGE/todo (lineas remotas distintas) y $STAGE/del (rutas a borrar)
   local_manifest > "$STAGE/local.manifest"
   awk -F'\t' 'NR==FNR{a[$5]=$0; next} !($5 in a) || a[$5]!=$0' \
-      "$STAGE/local.manifest" "$STAGE/MANIFEST" > "$STAGE/todo"
+      "$STAGE/local.manifest" "$STAGE/MANIFEST.root" > "$STAGE/todo"
   if [ -f "$INST_MAN" ]; then
-    awk -F'\t' 'NR==FNR{r[$5]=1; next} !($5 in r){print $1"\t"$5}' "$STAGE/MANIFEST" "$INST_MAN" > "$STAGE/del"
+    awk -F'\t' 'NR==FNR{r[$5]=1; next} !($5 in r){print $1"\t"$5}' "$STAGE/MANIFEST.root" "$INST_MAN" > "$STAGE/del"
   else : > "$STAGE/del"; fi
   NF=$(grep -c '^f' "$STAGE/todo"); NT=$(wc -l < "$STAGE/todo"); ND=$(wc -l < "$STAGE/del")
 }
 
-boot_notice() {
-  if curl -fsS --max-time 15 -o "$STAGE/SHA256SUMS" "$URL/boot/SHA256SUMS" 2>/dev/null; then
-    say "el servidor trae kernel/initrd nuevos; su instalacion (slots A/B) llega en la fase U1: de momento no se tocan."
-  fi
+# ---- U1: slots A/B de kernel+initrd en la ESP -------------------------------------
+esp_mount() {   # monta la ESP (disco de arranque: part de /proc/bootdev) en $ESPDIR
+  [ -n "${AURORA_UPDATE_ESP:-}" ] && return 0
+  mountpoint -q "$ESPDIR" 2>/dev/null && return 0
+  local part; part=$(sed -n 's/^part=//p' /proc/bootdev 2>/dev/null | head -1)
+  [ -n "$part" ] && [ -b "/dev/$part" ] || return 1
+  mkdir -p "$ESPDIR" && mount -t vfat "/dev/$part" "$ESPDIR"
+}
+esp_umount() { [ -n "${AURORA_UPDATE_ESP:-}" ] || { sync; umount "$ESPDIR" 2>/dev/null; }; }
+st_get() { sed -n "s/^$1=//p" "$ESPDIR/aurora/boot.state" 2>/dev/null | head -1 | tr -d '\r\0'; }
+st_write() {   # st_write default trial tries failed   (256 bytes, relleno con \n)
+  { [ -z "$1" ] || echo "default=$1"
+    if [ -n "$2" ]; then echo "trial=$2"; echo "tries=${3:-0}"; fi
+    [ -z "$4" ] || echo "failed=$4"
+    head -c 256 /dev/zero | tr '\0' '\n'; } | head -c 256 > "$ESPDIR/aurora/boot.state.new" \
+    && mv -f "$ESPDIR/aurora/boot.state.new" "$ESPDIR/aurora/boot.state"
+}
+slot_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40; }
+boot_wanted() {   # hay kernel/initrd nuevos respecto a los instalados?
+  [ -s "$STAGE/BOOT.manifest" ] || return 1
+  ! cmp -s "$STAGE/BOOT.manifest" "$SHARE/boot.installed" 2>/dev/null
+}
+boot_fetch() {   # descarga y verifica kernel/initrd a $STAGE/boot (no toca nada)
+  mkdir -p "$STAGE/boot"
+  while IFS=$'\t' read -r t h m o r; do
+    case $r in boot/kernel.elf|boot/initrd.tar) ;; *) continue ;; esac
+    get "$r" 900 "$STAGE/$r" || return 1
+    [ "$(sha256sum "$STAGE/$r" | cut -d' ' -f1)" = "$h" ] || { say "sha256 incorrecto: $r"; return 1; }
+  done < "$STAGE/BOOT.manifest"
+  [ -s "$STAGE/boot/kernel.elf" ] && [ -s "$STAGE/boot/initrd.tar" ]
+}
+loader_has_slots() { grep -aq 'AURORA-SLOTS-1' "$ESPDIR/EFI/BOOT/BOOTX64.EFI" 2>/dev/null; }
+boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del slot en $SLOT
+  SLOT=$(slot_name "$NEW_VER")
+  local d=$ESPDIR/aurora/slots/$SLOT; mkdir -p "$d" || return 1
+  for f in kernel.elf initrd.tar; do
+    cp "$STAGE/boot/$f" "$d/$f.new" && sync && \
+    [ "$(sha256sum "$d/$f.new" | cut -d' ' -f1)" = "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ] || return 1
+    mv -f "$d/$f.new" "$d/$f"
+  done
+}
+boot_arm() {   # deja el slot en prueba: trial=<slot> tries=0, conservando default
+  st_write "$(st_get default)" "$SLOT" 0 ""
 }
 
 case $cmd in
@@ -94,10 +142,11 @@ case $cmd in
     fetch_meta; plan
     echo "instalada: $INST_VER   servidor: $NEW_VER"
     if [ "$NT" = 0 ] && [ "$ND" = 0 ]; then echo "al dia."; else echo "pendiente: $NF ficheros ($NT entradas), $ND a borrar."; fi
-    boot_notice ;;
+    if boot_wanted; then echo "kernel/initrd nuevos disponibles (se instalan con 'apply' en un slot de prueba)."; fi ;;
   apply)
     fetch_meta; plan
-    [ "$NT" != 0 ] || [ "$ND" != 0 ] || { say "al dia ($NEW_VER)."; exit 0; }
+    BOOTCHG=0; boot_wanted && BOOTCHG=1
+    [ "$NT" != 0 ] || [ "$ND" != 0 ] || [ "$BOOTCHG" = 1 ] || { say "al dia ($NEW_VER)."; exit 0; }
     say "actualizando $INST_VER -> $NEW_VER: $NF ficheros, $ND a borrar"
     if [ "$YES" != 1 ] && [ -t 0 ]; then printf 'Continuar? [s/N] '; read -r a; [ "$a" = s ] || [ "$a" = S ] || die cancelado; fi
     # 1) descargar y verificar TODO junto a su destino (.aurora-new); aun no cambia nada
@@ -116,6 +165,16 @@ case $cmd in
       [ "$(sha256sum "$ROOT/$r.aurora-new" | cut -d' ' -f1)" = "$h" ] || { say "sha256 incorrecto: $r"; bad=1; }
     done < "$STAGE/todo"
     [ "$bad" = 0 ] || { cleanup_new; die "verificacion fallida; no se ha cambiado nada"; }
+    # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
+    if [ "$BOOTCHG" = 1 ]; then
+      if ! esp_mount; then say "AVISO: no se pudo montar la ESP; kernel/initrd no se actualizan"; BOOTCHG=0
+      elif ! loader_has_slots; then
+        say "AVISO: el cargador de la ESP no tiene slots A/B: ejecuta 'aurora-update bootloader' antes; kernel/initrd no se actualizan"; esp_umount; BOOTCHG=0
+      else
+        boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }
+        boot_slot_copy || { cleanup_new; esp_umount; die "no se pudo escribir el slot en la ESP; no se ha cambiado nada"; }
+      fi
+    fi
     # 2) copia de seguridad de lo que se reemplaza/borra (y lista de lo nuevo)
     rm -rf "$STATE/backup"; mkdir -p "$STATE/backup"
     : > "$STATE/backup/existing"; : > "$STATE/backup/added"
@@ -138,11 +197,50 @@ case $cmd in
     while IFS=$'\t' read -r t r; do
       case $t in d) rmdir "$ROOT/$r" 2>/dev/null ;; *) rm -f "$ROOT/$r" ;; esac
     done < "$STAGE/del"
-    mkdir -p "$SHARE"; cp "$STAGE/MANIFEST" "$INST_MAN"; echo "$NEW_VER" > "$SHARE/version"
+    mkdir -p "$SHARE"; cp "$STAGE/MANIFEST.root" "$INST_MAN"; echo "$NEW_VER" > "$SHARE/version"
     sync
+    if [ "$BOOTCHG" = 1 ]; then
+      boot_arm && cp "$STAGE/BOOT.manifest" "$SHARE/boot.installed" && say "kernel/initrd nuevos en el slot $SLOT: se probaran en el proximo reinicio (hasta $SLOTS_MAX_TRIES intentos; si no arrancan, vuelve el anterior y se restaura la raiz)" \
+        || say "AVISO: no se pudo activar el slot de prueba"
+      esp_umount
+    fi
     say "actualizado a $NEW_VER. Para volver atras: aurora-update rollback"
-    boot_notice
     rm -rf "$STAGE" ;;
+  bootloader)
+    fetch_meta
+    grep -q 'boot/BOOTX64.EFI' "$STAGE/BOOT.manifest" || die "el servidor no ofrece BOOTX64.EFI"
+    esp_mount || die "no se pudo montar la ESP"
+    h=$(awk -F'\t' '$5=="boot/BOOTX64.EFI"{print $2}' "$STAGE/BOOT.manifest")
+    get boot/BOOTX64.EFI 120 "$STAGE/BOOTX64.EFI" && [ "$(sha256sum "$STAGE/BOOTX64.EFI" | cut -d' ' -f1)" = "$h" ] || die "descarga/verificacion del cargador fallida"
+    grep -aq 'AURORA-SLOTS-1' "$STAGE/BOOTX64.EFI" || die "ese cargador no tiene soporte de slots"
+    D=$ESPDIR/EFI/BOOT
+    cp "$STAGE/BOOTX64.EFI" "$D/BOOTX64.NEW" && sync && [ "$(sha256sum "$D/BOOTX64.NEW" | cut -d' ' -f1)" = "$h" ] || die "no se pudo escribir en la ESP"
+    [ -f "$D/BOOTX64.OLD" ] || cp "$D/BOOTX64.EFI" "$D/BOOTX64.OLD"
+    mv -f "$D/BOOTX64.NEW" "$D/BOOTX64.EFI"; esp_umount
+    say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)" ;;
+  boot-check)
+    # Lo lanza init en cada arranque (en segundo plano). Si el kernel actual es un slot en
+    # prueba: tras la espera, lo confirma. Si el cargador volvio atras: restaura la raiz.
+    sleep "${AURORA_UPDATE_CONFIRM_DELAY:-90}"
+    CL=$(cat /proc/cmdline 2>/dev/null)
+    case " $CL " in *" aur.trial=1 "*|*" aur.slotfailed=1 "*) ;; *) exit 0 ;; esac
+    esp_mount || { say "boot-check: no se pudo montar la ESP"; exit 1; }
+    cur=$(printf '%s\n' "$CL" | tr ' ' '\n' | sed -n 's/^aur\.slot=//p' | head -1)
+    case " $CL " in
+      *" aur.trial=1 "*)
+        old=$(st_get default)
+        st_write "$cur" "" 0 "" && say "slot $cur CONFIRMADO tras arrancar bien"
+        # limpiar slots antiguos (se conserva el confirmado y el anterior)
+        for d in "$ESPDIR"/aurora/slots/*/; do n=$(basename "$d"); [ "$n" = "$cur" ] || [ "$n" = "$old" ] || rm -rf "$d"; done ;;
+      *" aur.slotfailed=1 "*)
+        say "el slot de prueba no arranco: se vuelve al kernel anterior; restaurando la raiz"
+        failed=$(st_get failed); st_write "$(st_get default)" "" 0 ""
+        [ -f "$STATE/backup/files.tar" ] && "$0" rollback
+        rm -f "$SHARE/boot.installed"
+        echo "slot $failed no arranco; sistema restaurado" > "$STATE/last-failure" ;;
+    esac
+    esp_umount ;;
+
   rollback)
     B=$STATE/backup
     [ -f "$B/files.tar" ] || die "no hay copia de seguridad que restaurar"
@@ -152,5 +250,5 @@ case $cmd in
     if [ -f "$B/installed.manifest" ]; then cp "$B/installed.manifest" "$INST_MAN"; else rm -f "$INST_MAN"; fi
     cat "$B/version" > "$SHARE/version"; rm -rf "$B"; sync
     say "restaurado." ;;
-  *) sed -n 2,12p "$0"; exit 2 ;;
+  *) sed -n 2,14p "$0"; exit 2 ;;
 esac

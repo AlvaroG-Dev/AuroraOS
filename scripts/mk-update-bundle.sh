@@ -80,7 +80,10 @@ if [ -n "$KERNEL$INITRD$LOADER" ]; then
   [ -z "$KERNEL" ] || cp "$KERNEL" "$OUT/boot/kernel.elf"
   [ -z "$INITRD" ] || cp "$INITRD" "$OUT/boot/initrd.tar"
   [ -z "$LOADER" ] || cp "$LOADER" "$OUT/boot/BOOTX64.EFI"
-  ( cd "$OUT/boot" && sha256sum * > SHA256SUMS )
+  # Lineas 'b' del MANIFEST (van firmadas): kernel/initrd/cargador para los slots A/B.
+  for f in kernel.elf initrd.tar BOOTX64.EFI; do
+    [ -f "$OUT/boot/$f" ] && printf 'b\t%s\t644\t0:0\tboot/%s\n' "$(sha256sum "$OUT/boot/$f" | cut -d' ' -f1)" "$f" >> "$OUT/MANIFEST"
+  done
 fi
 printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1}\n' "$VERSION" "$(date -u +%FT%TZ)" > "$OUT/channel.json"
 cat "$OUT/channel.json" "$OUT/MANIFEST" > "$OUT/.signed"
