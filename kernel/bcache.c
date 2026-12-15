@@ -11,7 +11,7 @@
 #define BC_HASH_BUCKETS 65536u
 #define BC_DEFAULT_LIMIT (16u * 1024u * 1024u)
 #define BC_MAX_BS 4096u
-#define BC_RA_MAX 64u // bloques por lectura anticipada
+#define BC_RA_MAX 128u // bloques por lectura anticipada
 #define BC_HEAP_CAP (512ULL << 20)
 
 struct bc_buf {
@@ -678,8 +678,23 @@ int bc_sync_all(void) {
   if (!g_bc_inited)
     return 0;
   mutex_lock(&g_bc_lock);
+  // Dispositivos con sucios: el driver ya no vacía su caché tras cada escritura,
+  // así que se les manda un FLUSH al terminar.
+  block_device_t *wd[4] = {0};
+  for (bc_buf_t *b = g_stats.dirty ? g_lru_tail : NULL; b; b = b->prev) {
+    if (!b->dirty)
+      continue;
+    int d = 0;
+    while (d < 4 && wd[d] && wd[d] != b->bdev)
+      d++;
+    if (d < 4 && !wd[d])
+      wd[d] = b->bdev;
+  }
   int rc = bc_sync_locked(NULL);
   mutex_unlock(&g_bc_lock);
+  for (int d = 0; d < 4; d++)
+    if (wd[d] && bdev_flush(wd[d]) != 0)
+      rc = -EIO;
   return rc;
 }
 

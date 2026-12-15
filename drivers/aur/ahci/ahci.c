@@ -153,7 +153,7 @@ _Static_assert(sizeof(struct aur_blk_done) == 32, "ABI aur_blk_done");
 #define OFF_IDENT 3072 // 512 B
 #define CTBL_PRDT 0x80
 
-#define BOUNCE_BYTES (256u * 1024u)
+#define BOUNCE_BYTES (1024u * 1024u)
 #define PORTS_PER_HBA 32
 #define MAX_HBAS 4
 #define MAX_DISKS 8 // = BLKP_MAX_DISKS del kernel
@@ -201,6 +201,15 @@ static inline uint32_t prd(const struct port *p, uint32_t off) {
 static inline void pwr(const struct port *p, uint32_t off, uint32_t v) {
   *(volatile uint32_t *)(p->abar + PORT_BASE + p->n * PORT_STRIDE + off) = v;
 }
+
+static uint64_t now_us(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000 + (uint64_t)ts.tv_nsec / 1000;
+}
+static struct {
+  uint64_t n, bytes, t_fetch, t_serve, t_done, waits, h[4], seq, wr, nxt;
+} st;
 
 static uint64_t now_ms(void) {
   struct timespec ts;
@@ -401,7 +410,7 @@ static int port_cmd(struct port *p, uint8_t cmd, uint64_t lba, uint32_t count,
       goto fail;
     }
     if (p->ep >= 0 && spin > 20)
-      wait_irq(p->ep, 1); // el MSI despierta; el timeout (corto) cubre una pérdida
+      { st.waits++; wait_irq(p->ep, 1); } // el MSI despierta; el timeout (corto) cubre una pérdida
     else if (spin > 2000)
       usleep(100);
   }
@@ -729,12 +738,14 @@ int main(void) {
     f.buf = (uint64_t)(uintptr_t)bounce;
     f.buf_size = BOUNCE_BYTES;
 
+    uint64_t t0 = now_us();
     if (ioctl(fd_blk, BLKP_FETCH, &f) != 0) {
       if (errno == EINTR)
         continue;
       perror("[ahci.aur] BLKP_FETCH");
       return 1;
     }
+    uint64_t t1 = now_us();
 
     struct aur_blk_done dn;
     memset(&dn, 0, sizeof(dn));
@@ -742,8 +753,32 @@ int main(void) {
     dn.error = serve(&f.req);
     dn.buf = (uint64_t)(uintptr_t)bounce;
     dn.buf_size = BOUNCE_BYTES;
+    uint64_t t2 = now_us();
     if (ioctl(fd_blk, BLKP_COMPLETE, &dn) != 0 && errno != EINTR)
       perror("[ahci.aur] BLKP_COMPLETE");
+    uint64_t t3 = now_us();
+    st.n++;
+    st.bytes += (uint64_t)f.req.count * 512;
+    st.h[f.req.count <= 8 ? 0 : f.req.count <= 64 ? 1 : f.req.count <= 256 ? 2 : 3]++;
+    if (f.req.lba == st.nxt) st.seq++;
+    st.nxt = f.req.lba + f.req.count;
+    if (f.req.op == AUR_BLK_OP_WRITE) st.wr++;
+    st.t_fetch += t1 - t0;
+    st.t_serve += t2 - t1;
+    st.t_done += t3 - t2;
+    if ((st.n & 255) == 0) {
+      printf("[ahci.aur] stat: %llu peticiones, %llu KiB medios, fetch %llu us, "
+             "cmd %llu us, complete %llu us, esperas-irq %llu (medias por peticion)\n",
+             (unsigned long long)st.n, (unsigned long long)(st.bytes / st.n / 1024),
+             (unsigned long long)(st.t_fetch / st.n), (unsigned long long)(st.t_serve / st.n),
+             (unsigned long long)(st.t_done / st.n), (unsigned long long)(st.waits / st.n));
+      printf("[ahci.aur] stat2: <=4K %llu, <=32K %llu, <=128K %llu, mayores %llu; secuenciales %llu, escrituras %llu\n",
+             (unsigned long long)st.h[0], (unsigned long long)st.h[1], (unsigned long long)st.h[2],
+             (unsigned long long)st.h[3], (unsigned long long)st.seq, (unsigned long long)st.wr);
+      uint64_t keep = st.nxt;
+      memset(&st, 0, sizeof(st));
+      st.nxt = keep;
+    }
   }
   return 0;
 }

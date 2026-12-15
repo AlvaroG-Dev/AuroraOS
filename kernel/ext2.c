@@ -430,8 +430,8 @@ static int64_t ext2_read_data_x(ext2_fs_t *fs, const ext2_inode_t *di,
         uint64_t want = ((size - done) + boff + fs->bs - 1) / fs->bs + extra;
         if (want > flast - lblk)
           want = flast - lblk;
-        if (want > 64)
-          want = 64;
+        if (want > 128)
+          want = 128;
         uint32_t run = 1;
         while (run < want) {
           uint32_t nb;
@@ -2472,7 +2472,7 @@ static void ext2_prefetch(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t fsize,
       continue;
     }
     uint32_t run = 1;
-    while (run < 64 && lb + run < end) {
+    while (run < 128 && lb + run < end) {
       uint32_t nb;
       if (ext2_bmap(fs, di, lb + run, &nb) != 0 || nb != pblk + run ||
           bc_present(fs->bdev, nb))
@@ -2509,7 +2509,7 @@ static int ext2_prefetch_collect(ext2_fs_t *fs, const ext2_inode_t *di,
       continue;
     }
     uint32_t run = 1;
-    while (run < 64 && lb + run < end) {
+    while (run < 128 && lb + run < end) {
       uint32_t nb;
       if (ext2_bmap(fs, di, lb + run, &nb) != 0 || nb != pblk + run ||
           bc_present(fs->bdev, nb))

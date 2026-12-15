@@ -2605,6 +2605,26 @@ static const devfs_entry_t devfs_entries[] = {
 // 4 KB en pila por llamada.
 // ===========================================================================
 
+// Tamaño del trozo con el que read/write/pread/pwrite pasan datos entre usuario
+// y el nodo (buffer intermedio del kernel). Los FS con caché y E/S por extensión
+// (ext2/ext4) y los discos en crudo piden trozos grandes: con 4 KiB cada lectura
+// de 1 MiB eran 256 llamadas al FS (cada una con su cerrojo) y una anticipación
+// minúscula.
+static vfs_ops_t devfs_block_ops;
+static inline size_t vfs_io_chunk(const vfs_node_t *n, size_t count) {
+  size_t c = 4096;
+  if (n && n->ops && count > 4096) {
+    if (n->ops == &devfs_block_ops)
+      c = 512u * 1024u;
+    else if (n->fs && n->fs->name && n->fs->name[0] == 'e' &&
+             strcmp(n->fs->name, "ext2") == 0)
+      c = 256u * 1024u;
+    if (c > count)
+      c = count;
+  }
+  return c;
+}
+
 static int64_t devfs_block_read(vfs_node_t *node, uint64_t offset, size_t size,
                                 void *buf) {
   block_device_t *bdev = (block_device_t *)node->priv;
@@ -2631,6 +2651,18 @@ static int64_t devfs_block_read(vfs_node_t *node, uint64_t offset, size_t size,
     uint32_t first_off = (uint32_t)(cur % ssz);
 
     size_t want = size - done;
+    // Alineado y con sectores enteros de sobra: directo al buffer, en peticiones
+    // de hasta 512 KiB (antes todo iba de 4 KiB en 4 KiB).
+    if (first_off == 0 && want >= ssz) {
+      uint32_t nfull = (uint32_t)(want / ssz);
+      if (nfull > (512u * 1024u) / ssz)
+        nfull = (512u * 1024u) / ssz;
+      int rc = bdev_read(bdev, first_lba, nfull, out + done);
+      if (rc != 0)
+        return done > 0 ? (int64_t)done : rc;
+      done += (size_t)nfull * ssz;
+      continue;
+    }
     uint32_t nsec = (uint32_t)((first_off + want + ssz - 1) / ssz);
     if (nsec > MAX_SECTORS)
       nsec = MAX_SECTORS;
@@ -2678,6 +2710,16 @@ static int64_t devfs_block_write(vfs_node_t *node, uint64_t offset, size_t size,
     uint32_t first_off = (uint32_t)(cur % ssz);
 
     size_t want = size - done;
+    if (first_off == 0 && want >= ssz) { // directo, hasta 512 KiB por petición
+      uint32_t nfull = (uint32_t)(want / ssz);
+      if (nfull > (512u * 1024u) / ssz)
+        nfull = (512u * 1024u) / ssz;
+      int rc = bdev_write(bdev, first_lba, nfull, in + done);
+      if (rc != 0)
+        return done > 0 ? (int64_t)done : rc;
+      done += (size_t)nfull * ssz;
+      continue;
+    }
     uint32_t nsec = (uint32_t)((first_off + want + ssz - 1) / ssz);
     if (nsec > MAX_SECTORS)
       nsec = MAX_SECTORS;
@@ -3504,7 +3546,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
@@ -3652,7 +3694,7 @@ static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
@@ -3762,7 +3804,7 @@ int64_t vfs_pread_for_proc(void *proc_ptr, int fd, void *buf, size_t count,
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
@@ -3839,7 +3881,7 @@ int64_t vfs_pwrite_for_proc(void *proc_ptr, int fd, const void *buf,
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
