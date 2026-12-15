@@ -2,6 +2,7 @@
 // Scheduler preemptivo Round-Robin con soporte SMP
 
 #include "sched.h"
+#include "ksyms.h"
 #include "cpu.h"
 #include "gdt.h"
 #include "heap.h"
@@ -1448,6 +1449,15 @@ void sched_dump_tasks(void) {
                  t->proc ? t->proc->name : "(kthread)", (int)t->state,
                  (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3],
                  ra[4], ra[5]);
+        if (t->proc) { // nombres de funcion de las 4 primeras direcciones (sin ELF)
+          char s0[48] = "", s1[48] = "", s2[48] = "", s3[48] = "";
+          if (ra[0]) kernel_symbolize(ra[0], s0, sizeof(s0));
+          if (ra[1]) kernel_symbolize(ra[1], s1, sizeof(s1));
+          if (ra[2]) kernel_symbolize(ra[2], s2, sizeof(s2));
+          if (ra[3]) kernel_symbolize(ra[3], s3, sizeof(s3));
+          LOG_INFO("[TASKS]   pid=%u tid=%u: %s < %s < %s < %s", t->proc->pid,
+                   t->tid, s0, s1, s2, s3);
+        }
         n++;
       }
       t = t->next;
