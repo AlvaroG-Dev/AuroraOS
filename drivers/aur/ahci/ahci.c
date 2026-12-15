@@ -766,7 +766,7 @@ int main(void) {
     st.t_fetch += t1 - t0;
     st.t_serve += t2 - t1;
     st.t_done += t3 - t2;
-    if ((st.n & 255) == 0) {
+    if ((st.n & 1023) == 0) {
       printf("[ahci.aur] stat: %llu peticiones, %llu KiB medios, fetch %llu us, "
              "cmd %llu us, complete %llu us, esperas-irq %llu (medias por peticion)\n",
              (unsigned long long)st.n, (unsigned long long)(st.bytes / st.n / 1024),
