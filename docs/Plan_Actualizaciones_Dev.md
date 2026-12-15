@@ -244,3 +244,18 @@ comprueba cada `interval=` horas (6). `auto=` en `/data/etc/aurora-update.conf`:
 o `apply` (descarga, aplica y avisa de que hay que reiniciar). Pendiente: panel
 "Actualizaciones" en la app Configuracion (version, canal, comprobar, revertir) y confirmar el
 slot por "llego al escritorio" en vez de por tiempo.
+
+## 10. Panel y confirmación por escritorio (2026-12-15)
+* **Panel "Actualizaciones"** en Configuración (grupo Sistema, antes de "Acerca de"): estado,
+  versión instalada, servidor, kernel en uso (`aur.slot`), si el arranque es de prueba, modo
+  automático, último resultado y botones Comprobar / Actualizar / Revertir. La app no corre como
+  root: escribe `check|apply|rollback` en `/run/aurora-update/cmd` y el servicio
+  (`aurora-update daemon`, lanzado por init) lo ejecuta y publica `status` (`estado|texto`) y `log`.
+  Compila (`gcc -fsyntax-only`) y se instala en la ISO; **no se ha visto en pantalla** (los tests
+  QEMU usan `boot-tests`, que no arranca el compositor).
+* **Confirmación por escritorio:** en un arranque de prueba `boot-check` espera a que
+  `aurora-wayland` lleve 45 s vivo con el mismo pid (máx. 10 min); si no llega, no confirma y el
+  cargador sigue contando intentos. `AURORA_UPDATE_CONFIRM_DELAY` la sustituye por una espera fija (tests).
+* **QEMU repetido con el código final:** `run_update_test.sh` PASS y `run_slots_test.sh` PASS
+  (slot bueno confirmado, kernel roto vuelve al anterior tras 3 intentos, el servicio atiende
+  una orden `check` y deja `status`).

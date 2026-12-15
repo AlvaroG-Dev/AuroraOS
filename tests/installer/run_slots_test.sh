@@ -80,5 +80,21 @@ done
 grep -aq "NO arranco bien" /tmp/slt-b$n.log || { echo "FAIL: no volvio al slot anterior"; exit 1; }
 grep -a "cmdline=" /tmp/slt-b$n.log | grep -q "aur.slotfailed=1" || { echo "FAIL: sin aur.slotfailed"; exit 1; }
 state | grep -q "default=t2" && ! state | grep -q "trial=\|failed=" || { echo "FAIL: estado final"; exit 1; }
+echo "== C: servicio (daemon) atiende ordenes del panel"
+cat > $W/c.sh <<'EOT'
+echo SLT: c
+for i in $(seq 90); do curl -fs --max-time 3 http://10.0.2.2:PORT/channel.json >/dev/null && break; sleep 2; done
+echo url=http://10.0.2.2:PORT > /data/etc/aurora-update.conf
+AURORA_UPDATE_TICK=1 AURORA_UPDATE_FIRST_DELAY=99999 AURORA_UPDATE_CONFIRM_DELAY=1 aurora-update daemon &
+sleep 4
+echo check > /run/aurora-update/cmd
+for i in $(seq 40); do st=$(cut -d'|' -f1 /run/aurora-update/status); case $st in uptodate|available|error) break ;; esac; sleep 1; done
+echo "SLT_DAEMON_STATE=$(cat /run/aurora-update/status)"
+echo SLT_DONE
+EOT
+sed -i "s/PORT/$PORT/g" $W/c.sh; rootput $W/c.sh system/c.sh
+bootrun c.sh /tmp/slt-c.log SLT_DONE 400
+grep -a "SLT_DAEMON_STATE" /tmp/slt-c.log | sed 's/^.*\] //'
+grep -aq "SLT_DAEMON_STATE=\(uptodate\|available\)" /tmp/slt-c.log || { echo "FAIL: daemon"; exit 1; }
 START=$P2; e2fsck -fn "$RIMG" >/dev/null || { echo "FAIL: e2fsck"; exit 1; }
 echo "PASS: slots A/B"

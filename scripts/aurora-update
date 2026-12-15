@@ -13,7 +13,8 @@
 # GitHub (pre-release dev-latest del repo publico). Para el canal LAN, p. ej.:
 #   url=http://192.168.1.10:8000      (canal LAN: scripts/mk-update-bundle.sh)
 # Automatico (conf): auto=off|check|apply (por omision check: avisa; apply: tambien aplica y
-# pide reiniciar), interval=<horas> (6). Estado en /run/aurora-update.status.
+# pide reiniciar), interval=<horas> (6). Estado en /run/aurora-update/{status,log}; el panel
+# de Configuracion escribe check|apply|rollback en /run/aurora-update/cmd.
 # Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
 # sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
 # ficheros del manifiesto: apt, /etc, /data y /home no se modifican.
@@ -249,40 +250,76 @@ case $cmd in
   daemon)
     # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
     "$0" boot-check &
-    # 2) comprobacion periodica
+    # 2) servicio: atiende las ordenes del panel de Configuracion (/run/aurora-update/cmd:
+    #    check|apply|rollback) y comprueba cada interval= horas segun auto=off|check|apply.
+    RD=${AURORA_UPDATE_RUN:-/run/aurora-update}
+    mkdir -p "$RD"; chmod 755 "$RD"; : > "$RD/cmd"; chmod 666 "$RD/cmd"
+    setst() { echo "$1|$2" > "$RD/status.new"; mv -f "$RD/status.new" "$RD/status"; chmod 644 "$RD/status"; }
     auto=$(sed -n 's/^auto=//p' "$CONF" 2>/dev/null | head -1); [ -n "$auto" ] || auto=check
-    [ "$auto" != off ] || exit 0
     hours=$(sed -n 's/^interval=//p' "$CONF" 2>/dev/null | head -1); [ -n "$hours" ] || hours=6
     notify() { command -v aurora-notify >/dev/null 2>&1 && aurora-notify -a "Actualizaciones" "$1" "$2" 2>/dev/null; }
-    sleep "${AURORA_UPDATE_FIRST_DELAY:-120}"
-    last=
-    while :; do
-      out=$("$0" check 2>&1); rc=$?
-      if [ $rc != 0 ]; then echo "error: $(printf '%s' "$out" | tail -1)" > /run/aurora-update.status
-      elif printf '%s' "$out" | grep -q "^al dia" && ! printf '%s' "$out" | grep -q "kernel/initrd nuevos"; then echo "uptodate: $INST_VER" > /run/aurora-update.status
-      else
-        v=$(printf '%s' "$out" | sed -n 's/.*servidor: *//p' | head -1)
-        echo "available: $v" > /run/aurora-update.status
-        if [ "$auto" = apply ] && [ "$v" != "$last" ]; then
-          if "$0" apply --yes >/dev/null 2>&1; then echo "applied: $v (reinicia para probar)" > /run/aurora-update.status; notify "AuroraOS actualizado" "Version $v instalada. Reinicia para probar el kernel nuevo."
-          else echo "error: fallo al aplicar $v" > /run/aurora-update.status; notify "Actualizacion fallida" "No se aplico $v; el sistema no ha cambiado."; fi
-        elif [ "$v" != "$last" ]; then notify "Actualizacion disponible" "Version $v. Ejecuta: sudo aurora-update apply"; fi
-        last=$v
+    setst idle "Sin comprobar todavia"
+    run_cmd() {   # run_cmd check|apply|rollback [auto]
+      local c=$1 mode=${2:-manual} out rc v
+      case $c in
+        check)    setst busy "Comprobando..."; out=$("$0" check 2>&1); rc=$? ;;
+        apply)    setst busy "Actualizando (no apagues el equipo)..."; out=$("$0" apply --yes 2>&1); rc=$? ;;
+        rollback) setst busy "Revirtiendo..."; out=$("$0" rollback 2>&1); rc=$? ;;
+        *) return ;;
+      esac
+      printf '%s\n' "$out" | tail -40 > "$RD/log"; chmod 644 "$RD/log"
+      v=$(printf '%s' "$out" | sed -n 's/.*servidor: *//p' | head -1)
+      if [ $rc != 0 ]; then setst error "$(printf '%s' "$out" | tail -1)"
+        [ "$mode" != auto ] || [ "$c" != apply ] || notify "Actualizacion fallida" "El sistema no ha cambiado."
+      elif [ "$c" = apply ]; then setst applied "Instalado. Reinicia para probar el kernel nuevo."
+        [ "$mode" != auto ] || notify "AuroraOS actualizado" "Reinicia para probar el kernel nuevo."
+      elif [ "$c" = rollback ]; then setst idle "Revertido a la version anterior"
+      elif printf '%s' "$out" | grep -q "^al dia" && ! printf '%s' "$out" | grep -q "kernel/initrd nuevos"; then setst uptodate "Al dia ($INST_VER)"
+      else setst available "Hay una version nueva: ${v:-?}"
+        [ "$mode" != auto ] || notify "Actualizacion disponible" "Version ${v:-?}. Abre Configuracion > Actualizaciones."
       fi
-      sleep $((hours * 3600))
+    }
+    next=$(( $(date +%s) + ${AURORA_UPDATE_FIRST_DELAY:-120} ))
+    while :; do
+      c=$(head -1 "$RD/cmd" 2>/dev/null | tr -d '\r\0 ')
+      if [ -n "$c" ]; then
+        : > "$RD/cmd"; run_cmd "$c"; next=$(( $(date +%s) + hours * 3600 )); continue
+      fi
+      if [ "$auto" != off ] && [ "$(date +%s)" -ge "$next" ]; then
+        run_cmd check auto
+        if [ "$auto" = apply ] && [ "$(cut -d'|' -f1 "$RD/status")" = available ]; then run_cmd apply auto; fi
+        next=$(( $(date +%s) + hours * 3600 ))
+      fi
+      sleep "${AURORA_UPDATE_TICK:-2}"
     done ;;
   boot-check)
     # Lo lanza init en cada arranque (en segundo plano). Si el kernel actual es un slot en
     # prueba: tras la espera, lo confirma. Si el cargador volvio atras: restaura la raiz.
-    sleep "${AURORA_UPDATE_CONFIRM_DELAY:-90}"
     CL=$(cat /proc/cmdline 2>/dev/null)
     case " $CL " in *" aur.trial=1 "*|*" aur.slotfailed=1 "*) ;; *) exit 0 ;; esac
+    case " $CL " in
+      *" aur.trial=1 "*)
+        if [ -n "${AURORA_UPDATE_CONFIRM_DELAY:-}" ]; then sleep "$AURORA_UPDATE_CONFIRM_DELAY"   # pruebas
+        else
+          # Confirmar solo cuando el escritorio ha llegado: el compositor (aurora-wayland) lleva
+          # 45 s vivo con el mismo pid. Si en 10 min no pasa, no se confirma (el cargador
+          # seguira contando intentos y, agotados, volvera al kernel anterior).
+          t0=$(date +%s); pid=; since=0
+          while [ $(( $(date +%s) - t0 )) -lt 600 ]; do
+            cur=$(grep -l '^aurora-wayland' /proc/[0-9]*/comm 2>/dev/null | head -1 | cut -d/ -f3)
+            if [ -n "$cur" ] && [ "$cur" = "$pid" ]; then [ $(( $(date +%s) - since )) -ge 45 ] && break
+            else pid=$cur; since=$(date +%s); fi
+            sleep 5
+          done
+          [ -n "$cur" ] && [ "$cur" = "$pid" ] && [ $(( $(date +%s) - since )) -ge 45 ] || { say "boot-check: el escritorio no llego; no se confirma el slot"; exit 1; }
+        fi ;;
+    esac
     esp_mount || { say "boot-check: no se pudo montar la ESP"; exit 1; }
     cur=$(printf '%s\n' "$CL" | tr ' ' '\n' | sed -n 's/^aur\.slot=//p' | head -1)
     case " $CL " in
       *" aur.trial=1 "*)
         old=$(st_get default)
-        st_write "$cur" "" 0 "" && say "slot $cur CONFIRMADO tras arrancar bien"
+        st_write "$cur" "" 0 "" && say "slot $cur CONFIRMADO (escritorio estable)"
         # limpiar slots antiguos (se conserva el confirmado y el anterior)
         for d in "$ESPDIR"/aurora/slots/*/; do n=$(basename "$d"); [ "$n" = "$cur" ] || [ "$n" = "$old" ] || rm -rf "$d"; done ;;
       *" aur.slotfailed=1 "*)
