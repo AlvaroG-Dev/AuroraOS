@@ -28,8 +28,10 @@ for d in /dev/sd? /dev/nvme?n?; do
   done
 done
 say "-- ficheros en /data"
-if [ -w /data ] && [ "$(awk '/ \/data /{print 1}' /proc/mounts)" = 1 ]; then
-  grep " /data " /proc/mounts | tee -a $OUT
+grep -a " /data \| /data/" /proc/mounts | tee -a $OUT
+dmesg 2>/dev/null | grep -a "\[EXT2\]\|\[aurora-boot\].*data\|AURORADATA" | tail -8 | cut -c1-160 | tee -a $OUT
+if touch /data/.dbtest 2>/dev/null; then
+  rm -f /data/.dbtest
   D=/data/.diskbench; mkdir -p $D
   t0=$(now); dd if=/dev/zero of=$D/big bs=1M count=256 2>/dev/null; sync; t1=$(now)
   say "escritura 256 MiB + sync: $(mbs 268435456 $((t1-t0)))"
