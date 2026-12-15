@@ -209,6 +209,11 @@ typedef struct ext2_fs {
   // mientras otro inodo sin volcar aún lo referencia.
   uint32_t *pend_blk, *pend_ino;
   struct ext2_dc *dcache; // caché de nombres de directorios grandes
+  uint32_t hash_seed[4]; // s_hash_seed (htree)
+  uint8_t hash_unsigned; // s_flags & UNSIGNED_HASH
+  uint8_t dx_ok;         // búsqueda por htree activa (se apaga si se contradice)
+  uint32_t dx_neg_checked; // negativos de htree contrastados con el escaneo lineal
+  uint64_t dx_hits, dx_walks;
   uint32_t npend_blk, cap_blk, npend_ino, cap_ino;
 } ext2_fs_t;
 
@@ -479,47 +484,334 @@ static int ext2_dirent_ok(const ext2_fs_t *fs, const uint8_t *blk, uint32_t off,
   return 1;
 }
 
+// Busca `name` en el bloque lógico `l` de un directorio. 1 = encontrado,
+// 0 = no está en este bloque, -errno.
+static int ext2_blk_search(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t l,
+                           const char *name, size_t nlen, uint32_t *ino_out) {
+  uint32_t pblk;
+  int rc = ext2_bmap(fs, di, l, &pblk);
+  if (rc != 0)
+    return rc;
+  if (pblk == 0)
+    return 0;
+  bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
+  if (!b)
+    return -EIO;
+  const uint8_t *blk = bc_data(b);
+  uint32_t off = 0;
+  int bad = 0;
+  for (int steps = 0; off < fs->bs && steps < EXT2_MAX_DIR_ENTRIES_PER_BLOCK;
+       steps++) {
+    uint16_t rl;
+    uint32_t ino;
+    uint8_t nl;
+    if (!ext2_dirent_ok(fs, blk, off, &rl, &ino, &nl)) {
+      bad = 1;
+      break;
+    }
+    if (ino != 0 && nl == nlen && memcmp(blk + off + 8, name, nlen) == 0) {
+      bc_put(b);
+      if (ino > fs->inodes_count)
+        return -EIO;
+      *ino_out = ino;
+      return 1;
+    }
+    off += rl;
+  }
+  bc_put(b);
+  if (bad) {
+    LOG_WARN("[EXT2] %s: directorio corrupto (bloque lógico %llu)",
+             fs->bdev->name, (unsigned long long)l);
+    return -EIO;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// htree (EXT2_INDEX_FL): hash de nombres (legacy, half_md4, tea; con y sin
+// signo) como el del kernel Linux, y descenso por el índice hasta la hoja.
+// ---------------------------------------------------------------------------
+static inline uint32_t dx_rol(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }
+
+static void dx_str2hashbuf(const char *msg, int len, uint32_t *buf, int num,
+                           int uns) {
+  uint32_t pad = (uint32_t)len | ((uint32_t)len << 8);
+  pad |= pad << 16;
+  uint32_t val = pad;
+  if (len > num * 4)
+    len = num * 4;
+  for (int i = 0; i < len; i++) {
+    int32_t c = uns ? (int32_t)(uint8_t)msg[i] : (int32_t)(int8_t)msg[i];
+    val = (uint32_t)c + (val << 8);
+    if ((i % 4) == 3) {
+      *buf++ = val;
+      val = pad;
+      num--;
+    }
+  }
+  if (--num >= 0)
+    *buf++ = val;
+  while (--num >= 0)
+    *buf++ = pad;
+}
+
+static void dx_tea(uint32_t buf[4], const uint32_t in[4]) {
+  uint32_t sum = 0, b0 = buf[0], b1 = buf[1];
+  uint32_t a = in[0], b = in[1], c = in[2], d = in[3];
+  for (int n = 0; n < 16; n++) {
+    sum += 0x9E3779B9u;
+    b0 += ((b1 << 4) + a) ^ (b1 + sum) ^ ((b1 >> 5) + b);
+    b1 += ((b0 << 4) + c) ^ (b0 + sum) ^ ((b0 >> 5) + d);
+  }
+  buf[0] += b0;
+  buf[1] += b1;
+}
+
+#define DX_F(x, y, z) ((z) ^ ((x) & ((y) ^ (z))))
+#define DX_G(x, y, z) (((x) & (y)) + (((x) ^ (y)) & (z)))
+#define DX_H(x, y, z) ((x) ^ (y) ^ (z))
+#define DX_ROUND(f, a, b, c, d, x, s) ((a) += f(b, c, d) + (x), (a) = dx_rol((a), (s)))
+static void dx_half_md4(uint32_t buf[4], const uint32_t in[8]) {
+  uint32_t a = buf[0], b = buf[1], c = buf[2], d = buf[3];
+  const uint32_t K2 = 013240474631UL, K3 = 015666365641UL;
+  DX_ROUND(DX_F, a, b, c, d, in[0], 3);
+  DX_ROUND(DX_F, d, a, b, c, in[1], 7);
+  DX_ROUND(DX_F, c, d, a, b, in[2], 11);
+  DX_ROUND(DX_F, b, c, d, a, in[3], 19);
+  DX_ROUND(DX_F, a, b, c, d, in[4], 3);
+  DX_ROUND(DX_F, d, a, b, c, in[5], 7);
+  DX_ROUND(DX_F, c, d, a, b, in[6], 11);
+  DX_ROUND(DX_F, b, c, d, a, in[7], 19);
+  DX_ROUND(DX_G, a, b, c, d, in[1] + K2, 3);
+  DX_ROUND(DX_G, d, a, b, c, in[3] + K2, 5);
+  DX_ROUND(DX_G, c, d, a, b, in[5] + K2, 9);
+  DX_ROUND(DX_G, b, c, d, a, in[7] + K2, 13);
+  DX_ROUND(DX_G, a, b, c, d, in[0] + K2, 3);
+  DX_ROUND(DX_G, d, a, b, c, in[2] + K2, 5);
+  DX_ROUND(DX_G, c, d, a, b, in[4] + K2, 9);
+  DX_ROUND(DX_G, b, c, d, a, in[6] + K2, 13);
+  DX_ROUND(DX_H, a, b, c, d, in[3] + K3, 3);
+  DX_ROUND(DX_H, d, a, b, c, in[7] + K3, 9);
+  DX_ROUND(DX_H, c, d, a, b, in[2] + K3, 11);
+  DX_ROUND(DX_H, b, c, d, a, in[6] + K3, 15);
+  DX_ROUND(DX_H, a, b, c, d, in[1] + K3, 3);
+  DX_ROUND(DX_H, d, a, b, c, in[5] + K3, 9);
+  DX_ROUND(DX_H, c, d, a, b, in[0] + K3, 11);
+  DX_ROUND(DX_H, b, c, d, a, in[4] + K3, 15);
+  buf[0] += a;
+  buf[1] += b;
+  buf[2] += c;
+  buf[3] += d;
+}
+
+static uint32_t dx_hack_hash(const char *name, int len, int uns) {
+  uint32_t hash0 = 0x12a3fe2d, hash1 = 0x37abe8f9;
+  while (len--) {
+    int32_t c = uns ? (int32_t)(uint8_t)*name : (int32_t)(int8_t)*name;
+    name++;
+    uint32_t hash = hash1 + (hash0 ^ (uint32_t)(c * 7152373));
+    if (hash & 0x80000000u)
+      hash -= 0x7fffffffu;
+    hash1 = hash0;
+    hash0 = hash;
+  }
+  return hash0 << 1;
+}
+
+// Hash mayor (bit 0 a cero) de `name`; ver = 0 legacy, 1 half_md4, 2 tea,
+// 3..5 sus variantes sin signo. -1 si la versión no se conoce.
+static int dx_hash(const ext2_fs_t *fs, int ver, const char *name, int len,
+                   uint32_t *out) {
+  uint32_t buf[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+  if (fs->hash_seed[0] | fs->hash_seed[1] | fs->hash_seed[2] | fs->hash_seed[3])
+    memcpy(buf, fs->hash_seed, sizeof(buf));
+  uint32_t hash, in[8];
+  int uns = 0;
+  const char *p = name;
+  int left = len;
+  switch (ver) {
+  case 3: // legacy sin signo
+    hash = dx_hack_hash(name, len, 1);
+    break;
+  case 0:
+    hash = dx_hack_hash(name, len, 0);
+    break;
+  case 4: // half_md4 sin signo
+    uns = 1;
+    // fallthrough
+  case 1:
+    while (left > 0) {
+      dx_str2hashbuf(p, left, in, 8, uns);
+      dx_half_md4(buf, in);
+      left -= 32;
+      p += 32;
+    }
+    hash = buf[1];
+    break;
+  case 5: // tea sin signo
+    uns = 1;
+    // fallthrough
+  case 2:
+    while (left > 0) {
+      dx_str2hashbuf(p, left, in, 4, uns);
+      dx_tea(buf, in);
+      left -= 16;
+      p += 16;
+    }
+    hash = buf[0];
+    break;
+  default:
+    return -1;
+  }
+  hash &= ~1u;
+  if (hash == (0x7fffffffu << 1))
+    hash = (0x7fffffffu - 1) << 1;
+  *out = hash;
+  return 0;
+}
+
+// Busca por el índice htree. 1 = encontrado, 0 = no está (según el índice),
+// -1 = el índice no se puede usar (se hace el escaneo lineal), -EIO.
+static int ext2_dx_find(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t dsize,
+                        const char *name, size_t nlen, uint32_t *ino_out) {
+  uint64_t nblocks = (dsize + fs->bs - 1) / fs->bs;
+  uint32_t pblk;
+  if (ext2_bmap(fs, di, 0, &pblk) != 0 || pblk == 0)
+    return -1;
+  bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
+  if (!b)
+    return -EIO;
+  const uint8_t *root = bc_data(b);
+  // "." (12 B) y ".." (resto del bloque), luego dx_root_info en el byte 24.
+  uint16_t dot_rl, dd_rl;
+  memcpy(&dot_rl, root + 4, 2);
+  memcpy(&dd_rl, root + 12 + 4, 2);
+  uint8_t ver = root[24 + 4], ilen = root[24 + 5], levels = root[24 + 6];
+  if (dot_rl != 12 || dd_rl != fs->bs - 12 || ilen != 8 || levels > 3 ||
+      root[24 + 7] != 0 /* unused_flags: sin DX_FLAG_* conocidos */) {
+    bc_put(b);
+    return -1;
+  }
+  uint32_t hash;
+  if (dx_hash(fs, ver, name, (int)nlen, &hash) != 0) {
+    bc_put(b);
+    return -1;
+  }
+  uint32_t resumed_hash = hash;
+  (void)resumed_hash;
+  // Descenso: `blk` = datos del nodo actual; `cnt` de entradas en `ents`.
+  const uint8_t *node = root;
+  uint32_t eoff = 32; // countlimit en 32; entradas desde ahí
+  uint32_t leaf_lblk = 0, next_hash = 0xFFFFFFFFu;
+  bc_buf_t *cur = b;
+  for (int lvl = 0;; lvl++) {
+    uint16_t limit, count;
+    memcpy(&limit, node + eoff, 2);
+    memcpy(&count, node + eoff + 2, 2);
+    uint32_t maxent = (fs->bs - eoff) / 8;
+    if (count == 0 || count > limit || limit > maxent) {
+      bc_put(cur);
+      return -1;
+    }
+    // Último índice i >= 0 con hash(i) <= hash (la entrada 0 no lleva hash).
+    uint32_t lo = 1, hi = count; // búsqueda binaria en [1, count)
+    while (lo < hi) {
+      uint32_t m = lo + (hi - lo) / 2;
+      uint32_t h;
+      memcpy(&h, node + eoff + 8 * m, 4);
+      if (h > hash)
+        hi = m;
+      else
+        lo = m + 1;
+    }
+    uint32_t at = lo - 1;
+    uint32_t bl;
+    memcpy(&bl, node + eoff + 8 * at + 4, 4);
+    bl &= 0x0fffffffu;
+    if (at + 1 < count)
+      memcpy(&next_hash, node + eoff + 8 * (at + 1), 4);
+    else
+      next_hash = 0xFFFFFFFFu;
+    bc_put(cur);
+    cur = NULL;
+    if (bl >= nblocks)
+      return -1;
+    if (lvl == levels) {
+      leaf_lblk = bl;
+      break;
+    }
+    uint32_t ipb;
+    if (ext2_bmap(fs, di, bl, &ipb) != 0 || ipb == 0)
+      return -1;
+    cur = bc_get(fs->bdev, ipb, fs->bs);
+    if (!cur)
+      return -EIO;
+    node = bc_data(cur);
+    // Nodo interior: dirent falso (inodo 0, rec_len = bloque), countlimit en 8.
+    uint32_t fino;
+    uint16_t frl;
+    memcpy(&fino, node, 4);
+    memcpy(&frl, node + 4, 2);
+    if (fino != 0 || frl != fs->bs) {
+      bc_put(cur);
+      return -1;
+    }
+    eoff = 8;
+  }
+  fs->dx_walks++;
+  int rc = ext2_blk_search(fs, di, leaf_lblk, name, nlen, ino_out);
+  if (rc != 0)
+    return rc; // 1 o error
+  // Colisiones: si la entrada siguiente continúa el mismo hash (bit 0 = 1) el
+  // nombre puede estar en el bloque siguiente. (El hash de continuación del
+  // padre no se recupera aquí: caso rarísimo, se resuelve con escaneo lineal.)
+  if (next_hash != 0xFFFFFFFFu && (next_hash & 1) && (next_hash & ~1u) == hash)
+    return -1;
+  return 0;
+}
+
 // Busca `name` en el directorio. 0 y *ino_out, -ENOENT, o -EIO.
 static int ext2_dir_find(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t dsize,
                          const char *name, size_t nlen, uint32_t *ino_out) {
+  if (fs->dx_ok && (di->i_flags & EXT2_INDEX_FL) && dsize >= 2ull * fs->bs) {
+    int r = ext2_dx_find(fs, di, dsize, name, nlen, ino_out);
+    if (r == 1) {
+      fs->dx_hits++;
+      return 0;
+    }
+    if (r == -EIO)
+      return -EIO;
+    if (r == 0) {
+      // Contraste de seguridad: los primeros negativos de cada montaje se
+      // comprueban con el escaneo lineal. Si alguna vez discrepan, el hash no
+      // coincide con el del disco y el índice se deja de usar en este FS.
+      if (fs->dx_neg_checked >= 256)
+        return -ENOENT;
+      fs->dx_neg_checked++;
+      uint64_t nb = (dsize + fs->bs - 1) / fs->bs;
+      for (uint64_t l = 0; l < nb; l++) {
+        int rc = ext2_blk_search(fs, di, l, name, nlen, ino_out);
+        if (rc == 1) {
+          LOG_WARN("[EXT2] %s: el hash htree no coincide con el del disco: "
+                   "índice desactivado (se usa escaneo lineal)",
+                   fs->bdev->name);
+          fs->dx_ok = 0;
+          return 0;
+        }
+        if (rc < 0)
+          return rc;
+      }
+      return -ENOENT;
+    }
+    // r == -1: cae al escaneo lineal
+  }
   uint64_t nblocks = (dsize + fs->bs - 1) / fs->bs;
   for (uint64_t l = 0; l < nblocks; l++) {
-    uint32_t pblk;
-    int rc = ext2_bmap(fs, di, l, &pblk);
-    if (rc != 0)
+    int rc = ext2_blk_search(fs, di, l, name, nlen, ino_out);
+    if (rc == 1)
+      return 0;
+    if (rc < 0)
       return rc;
-    if (pblk == 0)
-      continue;
-    bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
-    if (!b)
-      return -EIO;
-    const uint8_t *blk = bc_data(b);
-    uint32_t off = 0;
-    int bad = 0;
-    for (int steps = 0; off < fs->bs && steps < EXT2_MAX_DIR_ENTRIES_PER_BLOCK;
-         steps++) {
-      uint16_t rl;
-      uint32_t ino;
-      uint8_t nl;
-      if (!ext2_dirent_ok(fs, blk, off, &rl, &ino, &nl)) {
-        bad = 1;
-        break;
-      }
-      if (ino != 0 && nl == nlen && memcmp(blk + off + 8, name, nlen) == 0) {
-        bc_put(b);
-        if (ino > fs->inodes_count)
-          return -EIO;
-        *ino_out = ino;
-        return 0;
-      }
-      off += rl;
-    }
-    bc_put(b);
-    if (bad) {
-      LOG_WARN("[EXT2] %s: directorio corrupto (bloque lógico %llu)",
-               fs->bdev->name, (unsigned long long)l);
-      return -EIO;
-    }
   }
   return -ENOENT;
 }
@@ -3923,6 +4215,13 @@ int ext2_mount(block_device_t *bdev, void **fs_priv_out) {
   fs->incompat = incompat;
   fs->ro_compat = ro_compat;
   memcpy(&fs->journal_ino, sbraw + 224, 4);
+  memcpy(fs->hash_seed, sbraw + 0xEC, 16);
+  {
+    uint32_t sflags;
+    memcpy(&sflags, sbraw + 0x160, 4);
+    fs->hash_unsigned = (sflags & 2) ? 1 : 0;
+    fs->dx_ok = 1;
+  }
   fs->filetype = (incompat & EXT2_FEATURE_INCOMPAT_FILETYPE) != 0;
 
   uint32_t itable_blocks =
@@ -4363,6 +4662,10 @@ void ext2_umount(void *fs_priv) {
   }
   kfree(fs->pend_blk);
   kfree(fs->pend_ino);
+  if (fs->dx_walks)
+    LOG_INFO("[EXT2] %s: htree: %llu búsquedas por índice (%llu aciertos)",
+             fs->bdev->name, (unsigned long long)fs->dx_walks,
+             (unsigned long long)fs->dx_hits);
   kfree(fs->dcache);
   kfree(fs->groups);
   kfree(fs);
