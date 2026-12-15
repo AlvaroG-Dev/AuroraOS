@@ -183,7 +183,11 @@ Alvaro confirmó: empezar por U0 + canal LAN; el repo es **público** (U2 sin to
   De momento solo la raíz; kernel/initrd se avisan pero no se instalan (U1).
 * Probado en el host (raíz simulada + `python3 -m http.server`): primera instalación,
   update con borrado y fichero con espacios, rollback, firma manipulada rechazada.
-  **Sin probar aún en QEMU/portátil** (siguiente paso: disco instalado en QEMU).
+  **QEMU validado (2026-12-15):** `tests/installer/run_update_test.sh` instala en un disco UEFI,
+  lo arranca con red e1000e y ejecuta check/apply/rollback contra un servidor del host:
+  PASS (2 ficheros cambiados + 1 borrado, rollback limpio, e2fsck -fn OK). Portátil sin probar.
+  `make` embebe `installed.manifest` en la imagen (`mk-update-bundle.sh --embed`), así el
+  primer update solo manda diferencias y no hay que hashear toda la raíz en el portátil.
 * Uso (PC): una vez `scripts/mk-update-bundle.sh --genkey` y commit de
   `installer/update-dev.pub`; luego `make iso` (o solo `make sysroot`), `make update-bundle`,
   `cd build/update && python3 -m http.server 8000`.

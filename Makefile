@@ -631,6 +631,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@mkdir -p sysroot/usr/share/aurora-update
 	@if [ -f installer/update-dev.pub ]; then install -m 644 installer/update-dev.pub sysroot/usr/share/aurora-update/dev.pub; fi
 	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
+	@scripts/mk-update-bundle.sh --embed --sysroot sysroot
 ifeq ($(ROOT_ON_MEDIA),1)
 	@mkdir -p build
 	scripts/mk-boot-initrd.sh sysroot $(BOOT_INITRD)

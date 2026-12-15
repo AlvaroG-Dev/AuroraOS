@@ -20,6 +20,7 @@ lost+found
 usr/lib/aurora-apt
 usr/share/aurora-installer
 usr/share/aurora-update/installed.manifest
+usr/share/aurora-update/version
 usr/sbin/aurora-install
 system/boot-tests
 system/brand

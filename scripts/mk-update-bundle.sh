@@ -2,6 +2,8 @@
 # mk-update-bundle.sh: genera el paquete de actualizacion de AuroraOS (canal dev).
 #
 #   scripts/mk-update-bundle.sh --genkey [--key RUTA]        (una sola vez)
+#   scripts/mk-update-bundle.sh --embed --sysroot sysroot    (lo llama make: deja en el
+#        sysroot el manifiesto 'instalado' para que el primer update solo mande diferencias)
 #   scripts/mk-update-bundle.sh --sysroot sysroot --out build/update
 #        [--version V] [--key RUTA] [--kernel F --initrd F --loader F]
 #
@@ -15,10 +17,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 KEY=${AURORA_UPDATE_KEY:-$HOME/.aurora-update/dev.key}
-SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; GEN=0
+SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; GEN=0; EMBED=0
 while [ $# -gt 0 ]; do
   case $1 in
     --genkey) GEN=1; shift ;;
+    --embed) EMBED=1; shift ;;
     --key) KEY=$2; shift 2 ;;
     --sysroot) SYSROOT=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
@@ -40,7 +43,7 @@ if [ "$GEN" = 1 ]; then
   exit 0
 fi
 [ -d "$SYSROOT" ] || { echo "no existe $SYSROOT" >&2; exit 1; }
-[ -f "$KEY" ] || { echo "falta la clave $KEY: ejecuta --genkey" >&2; exit 1; }
+[ "$EMBED" = 1 ] || [ -f "$KEY" ] || { echo "falta la clave $KEY: ejecuta --genkey" >&2; exit 1; }
 [ -n "$VERSION" ] || VERSION="dev-$(date -u +%Y%m%d-%H%M)-$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
 
 PRUNE=()
@@ -49,6 +52,7 @@ while read -r p; do
   PRUNE+=( -path "./$p" -prune -o )
 done < installer/update-excludes.txt
 
+[ "$EMBED" = 0 ] || OUT=$(mktemp -d)
 rm -rf "$OUT"; mkdir -p "$OUT/files"
 echo "[bundle] manifiesto de $SYSROOT ..."
 ( cd "$SYSROOT"
@@ -60,6 +64,13 @@ echo "[bundle] manifiesto de $SYSROOT ..."
     else printf 'f\t%s\t%s\t%s\t%s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
     fi
   done ) > "$OUT/MANIFEST"
+if [ "$EMBED" = 1 ]; then
+  mkdir -p "$SYSROOT/usr/share/aurora-update"
+  # El propio directorio aurora-update esta en el manifiesto: se excluye su contenido variable.
+  grep -v -P '\t(usr/share/aurora-update/(installed\.manifest|version))$' "$OUT/MANIFEST" > "$SYSROOT/usr/share/aurora-update/installed.manifest"
+  echo "base-$(date -u +%Y%m%d-%H%M)" > "$SYSROOT/usr/share/aurora-update/version"
+  rm -rf "$OUT"; echo "[bundle] manifiesto instalado embebido en $SYSROOT"; exit 0
+fi
 echo "[bundle] espejo de ficheros ..."
 awk -F'\t' '$1=="f"||$1=="l"||$1=="d"{print $5}' "$OUT/MANIFEST" > "$OUT/.list"
 tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.list" | tar -C "$OUT/files" -xpf -
