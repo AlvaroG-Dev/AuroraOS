@@ -308,6 +308,7 @@ static int sysctl_swap_high_write(const char *buf, size_t len) {
 // ---------------------------------------------------------------------------
 int g_kptr_restrict = 1;
 int g_dmesg_restrict = 0;
+int g_aslr_mode = 2;
 uint64_t g_mmap_min_addr = 0x10000; // 64 KiB, como Linux
 
 int kptr_visible(void) {
@@ -330,6 +331,16 @@ static int sysctl_kptr_write(const char *buf, size_t len) {
   if ((int)v < g_kptr_restrict && !capable(CAP_SYS_ADMIN))
     return -EPERM;
   g_kptr_restrict = (int)v;
+  return 0;
+}
+static int sysctl_aslr_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, (uint64_t)g_aslr_mode);
+}
+static int sysctl_aslr_write(const char *buf, size_t len) {
+  uint64_t v;
+  if (parse_u64_simple(buf, len, &v) != 0 || v > 2)
+    return -EINVAL;
+  g_aslr_mode = (int)v; // afecta a los procesos que se creen o hagan exec despues
   return 0;
 }
 static int sysctl_dmesg_read(char *buf, size_t cap, size_t *out_len) {
@@ -360,6 +371,7 @@ static const sysctl_entry_t g_entries[] = {
     {"kernel/hostname", 0644, sysctl_hostname_read, sysctl_hostname_write},
     {"kernel/printk", 0644, sysctl_printk_read, sysctl_printk_write},
     {"kernel/kptr_restrict", 0644, sysctl_kptr_read, sysctl_kptr_write},
+    {"kernel/randomize_va_space", 0644, sysctl_aslr_read, sysctl_aslr_write},
     {"kernel/dmesg_restrict", 0644, sysctl_dmesg_read, sysctl_dmesg_write},
     {"vm/mmap_min_addr", 0644, sysctl_mmap_min_read, sysctl_mmap_min_write},
     {"kernel/pid_max", 0644, sysctl_pid_max_read, sysctl_pid_max_write},
@@ -385,14 +397,17 @@ void sysctl_init(void) {
   if (cmdline_get("sec.kptr_restrict", v, sizeof(v)) == 1 &&
       parse_u64_simple(v, strlen(v), &n) == 0 && n <= 2)
     g_kptr_restrict = (int)n;
+  if (cmdline_get("sec.aslr", v, sizeof(v)) == 1 &&
+      parse_u64_simple(v, strlen(v), &n) == 0 && n <= 2)
+    g_aslr_mode = (int)n;
   if (cmdline_get("sec.dmesg_restrict", v, sizeof(v)) == 1 &&
       parse_u64_simple(v, strlen(v), &n) == 0 && n <= 1)
     g_dmesg_restrict = (int)n;
   if (cmdline_get("sec.mmap_min_addr", v, sizeof(v)) == 1 &&
       parse_u64_simple(v, strlen(v), &n) == 0 && n <= 0x100000000ULL)
     g_mmap_min_addr = n;
-  LOG_INFO("[SEC] kptr_restrict=%d dmesg_restrict=%d mmap_min_addr=0x%lx",
-           g_kptr_restrict, g_dmesg_restrict, (unsigned long)g_mmap_min_addr);
+  LOG_INFO("[SEC] aslr=%d kptr_restrict=%d dmesg_restrict=%d mmap_min_addr=0x%lx",
+           g_aslr_mode, g_kptr_restrict, g_dmesg_restrict, (unsigned long)g_mmap_min_addr);
   LOG_INFO("[SYSCTL] %u entradas registradas", (unsigned)SYSCTL_N);
 }
 

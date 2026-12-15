@@ -195,6 +195,7 @@ typedef struct process {
   // groups: grupos suplementarios. Por ahora 0 (nadie los usa).
   // -------------------------------------------------------------------------
   uint32_t uid;
+  uint32_t persona; // personality(2): ADDR_NO_RANDOMIZE (0x0040000)
   uint32_t euid;
   uint32_t suid;
   uint32_t fsuid;

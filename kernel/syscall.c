@@ -2551,11 +2551,17 @@ static int64_t k_munlockall(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 static int64_t k_personality(uint64_t persona, uint64_t a2, uint64_t a3,
                              uint64_t a4, uint64_t a5) {
   (void)a2; (void)a3; (void)a4; (void)a5;
-  if ((uint32_t)persona == 0xffffffffu || (uint32_t)persona == 0)
-    return 0;
-  // ADDR_NO_RANDOMIZE (0x0040000) y similares: aceptados (sin ASLR que quitar).
-  if (((uint32_t)persona & 0xff) == 0)
-    return 0;
+  process_t *pp = process_current();
+  uint32_t old = pp ? pp->persona : 0;
+  if ((uint32_t)persona == 0xffffffffu)
+    return (int64_t)old;
+  // Solo PER_LINUX (byte bajo 0); ADDR_NO_RANDOMIZE (0x0040000) se guarda y
+  // desactiva el ASLR en los exec siguientes. El resto de banderas se ignora.
+  if (((uint32_t)persona & 0xff) == 0) {
+    if (pp)
+      pp->persona = (uint32_t)persona & 0x0040000u;
+    return (int64_t)old;
+  }
   return -EINVAL;
 }
 
