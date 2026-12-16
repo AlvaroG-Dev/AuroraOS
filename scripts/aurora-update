@@ -143,6 +143,18 @@ boot_arm() {   # deja el slot en prueba: trial=<slot> tries=0, conservando defau
   st_write "$(st_get default)" "$SLOT" 0 ""
 }
 
+# Una sola operacion a la vez (el servicio, el panel y la linea de ordenes comparten STAGE/backup).
+LOCK=${AURORA_UPDATE_LOCK:-/run/aurora-update.lock}
+take_lock() {
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    p=$(cat "$LOCK/pid" 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then die "ya hay otra actualizacion en curso (pid $p)"; fi
+    rm -rf "$LOCK"; mkdir "$LOCK" 2>/dev/null || die "no se pudo crear el bloqueo $LOCK"
+  fi
+  echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT
+}
+case $cmd in check|apply|rollback|bootloader) take_lock ;; esac
+
 case $cmd in
   status)
     echo "version instalada: $INST_VER"; echo "servidor: ${URL:-(no configurado)}"
