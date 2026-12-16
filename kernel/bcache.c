@@ -197,12 +197,59 @@ static void bc_free_locked(bc_buf_t *b) {
 // Expulsa búfers sin referencias, del más antiguo al más nuevo, hasta
 // que `g_bytes + extra <= g_limit`. Un sucio que no se puede escribir se
 // deja (la caché puede pasarse de la cota antes que perder datos).
+// Antes de expulsar un sucio, escribe junto con él a sus vecinos contiguos que
+// también están sucios y libres (hasta 64 bloques, 256 KiB): una petición en
+// vez de una por bloque. Con el cerrojo tomado, como bc_write_locked.
+#define BC_CLUSTER_MAX 64u
+static int bc_evictable_dirty(bc_buf_t *b) {
+  return b && b->dirty && b->refs == 0 && !b->loading &&
+         !(!b->datablk && bc_jnl_slot(b->bdev) >= 0);
+}
+static int bc_write_cluster_locked(bc_buf_t *b) {
+  uint32_t bs = b->bs, ss = b->bdev->sector_size;
+  uint64_t first = b->blk, last = b->blk;
+  while (last - first + 1 < BC_CLUSTER_MAX) {
+    bc_buf_t *n = hash_find(b->bdev, last + 1);
+    if (!n || n->bs != bs || !bc_evictable_dirty(n))
+      break;
+    last++;
+  }
+  while (last - first + 1 < BC_CLUSTER_MAX && first > 0) {
+    bc_buf_t *n = hash_find(b->bdev, first - 1);
+    if (!n || n->bs != bs || !bc_evictable_dirty(n))
+      break;
+    first--;
+  }
+  uint32_t run = (uint32_t)(last - first + 1);
+  if (run == 1)
+    return bc_write_locked(b);
+  uint8_t *tmp = kmalloc((size_t)run * bs);
+  if (!tmp)
+    return bc_write_locked(b);
+  for (uint32_t k = 0; k < run; k++)
+    memcpy(tmp + (size_t)k * bs, hash_find(b->bdev, first + k)->data, bs);
+  if (bdev_write(b->bdev, first * (uint64_t)(bs / ss), run * (bs / ss), tmp) != 0) {
+    kfree(tmp);
+    return bc_write_locked(b); // lo reintenta y registra el error
+  }
+  kfree(tmp);
+  for (uint32_t k = 0; k < run; k++) {
+    bc_buf_t *n = hash_find(b->bdev, first + k);
+    n->dirty = 0;
+    n->datablk = 0;
+    if (g_stats.dirty)
+      g_stats.dirty--;
+  }
+  g_stats.writes += run;
+  return 0;
+}
+
 static void bc_shrink_locked(size_t extra) {
   bc_buf_t *b = g_lru_tail;
   while (b && g_bytes + extra > g_limit) {
     bc_buf_t *prev = b->prev;
     if (b->refs == 0 && !(b->dirty && !b->datablk && bc_jnl_slot(b->bdev) >= 0)) {
-      if (!b->dirty || bc_write_locked(b) == 0) {
+      if (!b->dirty || bc_write_cluster_locked(b) == 0) {
         bc_free_locked(b);
         g_stats.evictions++;
       }
