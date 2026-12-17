@@ -322,3 +322,46 @@ static void test_icmp_ping_loopback(void) {
   icmp_set_echo_reply_cb(NULL);
 }
 REGISTER_TEST("net/icmp: ping loopback end-to-end", test_icmp_ping_loopback);
+// [SEC] Un ping a broadcast no se responde (anti-smurf) y un origen imposible
+// (0.0.0.0 / multicast) se descarta en ip_input.
+static void test_icmp_no_reply_broadcast_and_bad_src(void) {
+  mock_setup();
+  icmp_set_echo_reply_cb(NULL);
+  learn_peer();
+
+  skb_t *s = build_icmp_skb(IP_PEER, 0xFFFFFFFFu, 8, 0, 0x1111, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build broadcast");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 0);
+
+  s = build_icmp_skb(0u, IP_TEST, 8, 0, 0x2222, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build src 0");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 0);
+
+  s = build_icmp_skb(0xE0000001u, IP_TEST, 8, 0, 0x3333, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build src multicast");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 0);
+
+  // Y un ping normal sigue contestandose.
+  s = build_icmp_skb(IP_PEER, IP_TEST, 8, 0, 0x4444, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build normal");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 1);
+  mock_teardown();
+}
+REGISTER_TEST("net/icmp: sin respuesta a broadcast ni origen invalido (SEC)",
+              test_icmp_no_reply_broadcast_and_bad_src);

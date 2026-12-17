@@ -393,6 +393,13 @@ int ip_input(skb_t *skb) {
   uint32_t src_ip = rd32be(hdr + 12);
   uint32_t dst_ip = rd32be(hdr + 16);
 
+  // [SEC] Origen imposible (0.0.0.0, broadcast, multicast/reservado): suplantacion.
+  if (src_ip == 0 || src_ip == IP_ADDR_BROADCAST || src_ip >= 0xE0000000u) {
+    LOG_DEBUG("[IP] drop: origen invalido %08x", src_ip);
+    skb_free(skb);
+    return -EINVAL;
+  }
+
   if (!ip_is_local(dst_ip)) {
     LOG_DEBUG("[IP] drop: dst %08x no es local", dst_ip);
     skb_free(skb);

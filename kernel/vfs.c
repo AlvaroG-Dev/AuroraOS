@@ -244,6 +244,10 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
   }
   vfs_node_free(src);
 
+  // [SEC] Un bind hereda las banderas del montaje de origen (nosuid, nodev...):
+  // tras pivot_root los tmpfs se re-montan con bind y perdian nosuid/nodev.
+  unsigned long src_mflags = vfs_mount_flags(norm_source);
+
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
   for (struct vfs_mount *m = g_mounts; m; m = m->next) {
     if (strcmp(m->path, norm_mount) == 0) {
@@ -262,6 +266,7 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
     m->path[i] = norm_mount[i];
   m->path[ml] = '\0';
   m->is_bind = 1;
+  m->mflags = src_mflags;
   size_t sl = strlen(norm_source);
   for (size_t i = 0; i < sl; i++)
     m->bind_source[i] = norm_source[i];

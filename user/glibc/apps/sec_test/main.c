@@ -18,6 +18,8 @@
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -297,6 +299,81 @@ static void test_dmesg(void) {
         WIFEXITED(st) ? WEXITSTATUS(st) : -1);
 }
 
+static int copy_file(const char *src, const char *dst) {
+  int a = open(src, O_RDONLY);
+  if (a < 0)
+    return -1;
+  int b = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  if (b < 0) {
+    close(a);
+    return -1;
+  }
+  char buf[8192];
+  ssize_t n;
+  int rc = 0;
+  while ((n = read(a, buf, sizeof(buf))) > 0)
+    if (write(b, buf, n) != n) {
+      rc = -1;
+      break;
+    }
+  close(a);
+  close(b);
+  return rc;
+}
+
+// Ejecuta `path euid` como nobody y devuelve el euid que ve el programa (-1 si falla).
+static int euid_after_exec(const char *path) {
+  int p[2];
+  if (pipe(p))
+    return -1;
+  pid_t pid = fork();
+  if (pid == 0) {
+    if (setuid(65534) != 0)
+      _exit(127);
+    dup2(p[1], 1);
+    execl(path, path, "euid", (char *)NULL);
+    _exit(127);
+  }
+  close(p[1]);
+  char buf[32] = {0};
+  ssize_t n = read(p[0], buf, sizeof(buf) - 1);
+  close(p[0]);
+  int st = 0;
+  waitpid(pid, &st, 0);
+  return n > 0 ? atoi(buf) : -1;
+}
+
+static void test_mounts(const char *self) {
+  // /tmp es nosuid: un binario setuid-root no eleva privilegios ahi.
+  if (copy_file(self, "/tmp/sec_suid") == 0 && chmod("/tmp/sec_suid", 04755) == 0) {
+    int e = euid_after_exec("/tmp/sec_suid");
+    CHECK(e == 65534, "/tmp deberia ser nosuid (euid=%d)", e);
+    unlink("/tmp/sec_suid");
+  } else {
+    CHECK(0, "no se pudo preparar /tmp/sec_suid");
+  }
+  // Control positivo: en un FS normal el setuid si funciona.
+  const char *ctl = "/usr/bin/sec_suid_ctl";
+  if (copy_file(self, ctl) == 0 && chmod(ctl, 04755) == 0) {
+    int e = euid_after_exec(ctl);
+    CHECK(e == 0, "control setuid en %s fallo (euid=%d)", ctl, e);
+    unlink(ctl);
+  } else {
+    printf("mounts: sin control positivo (raiz de solo lectura)\n");
+  }
+  // nodev: un nodo de dispositivo en /tmp no se puede abrir.
+  if (mknod("/tmp/sec_null", S_IFCHR | 0666, makedev(1, 3)) == 0) {
+    int fd = open("/tmp/sec_null", O_RDWR);
+    CHECK(fd < 0 && (errno == EACCES || errno == EPERM), "/tmp deberia ser nodev");
+    if (fd >= 0)
+      close(fd);
+    unlink("/tmp/sec_null");
+  } else {
+    printf("mounts: mknod en /tmp no disponible (%s), se omite nodev\n",
+           strerror(errno));
+  }
+}
+
 static sigjmp_buf g_jmp;
 static void on_sig(int s) { (void)s; siglongjmp(g_jmp, 1); }
 
@@ -345,6 +422,10 @@ static void test_umip(void) {
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "child") == 0)
     return child_main();
+  if (argc > 1 && strcmp(argv[1], "euid") == 0) {
+    printf("%d\n", (int)geteuid());
+    return 0;
+  }
   const char *self = argv[0][0] == '/' ? argv[0] : "/proc/self/exe";
   setvbuf(stdout, NULL, _IOLBF, 0);
   printf("SEC-TEST: inicio uid=%d\n", (int)getuid());
@@ -354,6 +435,7 @@ int main(int argc, char **argv) {
   test_kptr();
   test_dmesg();
   test_umip();
+  test_mounts(self);
   printf("SEC-TEST: %d correctas, %d fallos\n", g_pass, g_fail);
   printf("SEC-TEST: %s\n", g_fail ? "FAIL" : "PASS");
   return g_fail ? 1 : 0;

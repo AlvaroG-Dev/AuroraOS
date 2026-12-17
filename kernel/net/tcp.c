@@ -984,8 +984,25 @@ static void tcp_handle_syn_sent(tcp_conn_t *c, skb_t *skb, const tcp_hdr_t *h,
   skb_free(skb);
 }
 
+// [SEC] Inundacion de SYN: tope de conexiones a medio abrir por escuchador.
+#define TCP_SYN_RCVD_MAX 64
+static unsigned tcp_count_embryonic(const tcp_conn_t *listener) {
+  unsigned n = 0;
+  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+  for (int i = 0; i < TCP_HASH_BUCKETS; i++)
+    for (tcp_conn_t *p = g_tcp_buckets[i]; p; p = p->next)
+      if (p->parent_listener == listener && p->state == TCP_STATE_SYN_RECEIVED)
+        n++;
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  return n;
+}
+
 static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
                               const tcp_hdr_t *h, uint32_t src_ip) {
+  if (tcp_count_embryonic(listener) >= TCP_SYN_RCVD_MAX) {
+    skb_free(skb); // se descarta el SYN: el cliente reintenta
+    return;
+  }
   tcp_conn_t *child = tcp_conn_alloc();
   if (!child) {
     skb_free(skb);
@@ -1835,6 +1852,13 @@ void tcp_timer_tick(void) {
     tcp_conn_t *c = g_tcp_buckets[i];
     while (c) {
       tcp_conn_t *next = c->next;
+      // [SEC] Conexion a medio abrir que nunca completa el saludo: se da por
+      // muerta a los 30 s (deja de contar para el tope por escuchador).
+      if (c->state == TCP_STATE_SYN_RECEIVED && c->syn_sent_tick &&
+          now - c->syn_sent_tick >= 30000) {
+        c->state = TCP_STATE_CLOSED;
+        c->peer_closed = 1;
+      }
       // ACK retrasado vencido.
       if (c->ack_pending && (c->state == TCP_STATE_ESTABLISHED ||
                              c->state == TCP_STATE_CLOSE_WAIT) &&

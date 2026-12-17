@@ -31,6 +31,8 @@ Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` (acumulativas, sin fusionar a main
 | S2 SMEP/SMAP | el BSP ya los activaba (paging.c) y uaccess.c parchea stac/clac sin SMAP; faltaba en los AP: corregido |
 | S2 UMIP | hecho, opt-in con `sec.umip=1` (falta emular sgdt/sidt/smsw para activarlo por defecto) |
 | M1 ASLR (pila, mmap, brk, PIE, intérprete) | hecho: `kernel.randomize_va_space`, `sec.aslr`, `personality(ADDR_NO_RANDOMIZE)` |
+| S6 parcial: `/tmp`, `/var`, `/run`, `/dev/shm` con nosuid+nodev (los bind tras pivot_root heredan las banderas) | hecho, probado (sec_test) |
+| M4 parcial (red): sin respuesta a ping de broadcast, límite de 200 respuestas/s, origen IP imposible descartado, tope de 64 conexiones a medio abrir por escuchador con caducidad de 30 s | hecho, probado (test de ICMP); falta firewall con reglas y SYN cookies |
 | Resto (S3 W^X del kernel, S6, M2-M6, L1-L4) | pendiente |
 
 Prueba: `user/glibc/apps/sec_test` (boot-test) y el test de kernel `security: CR4 ...`.
