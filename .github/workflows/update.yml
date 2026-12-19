@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: update-dev
-  cancel-in-progress: true
+  cancel-in-progress: false   # un push o un re-run no debe matar una publicacion a medias
 
 permissions:
   contents: write
@@ -21,6 +21,7 @@ jobs:
   publish:
     name: Construir y publicar dev-latest
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,6 +57,11 @@ jobs:
       - name: Compilar sistema (sysroot, kernel, initrd de arranque)
         run: make iso
 
+      - name: Liberar espacio (la ISO y las imagenes ya no hacen falta)
+        run: |
+          rm -f aurora.iso aurora-installer.iso build/root.img build/*.img build/*.iso 2>/dev/null || true
+          df -h /
+
       - name: Version anterior (para el delta)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,7 +80,7 @@ jobs:
           if [ -f prev/MANIFEST ] && [ -s prev/version ]; then
             ARGS=(--prev-manifest prev/MANIFEST --prev-version "$(cat prev/version)")
           fi
-          scripts/mk-update-bundle.sh --archive --sysroot sysroot --out build/update \
+          XZ_LEVEL=3 scripts/mk-update-bundle.sh --archive --sysroot sysroot --out build/update \
             --version "$VER" --key "$RUNNER_TEMP/dev.key" \
             --kernel kernel/kernel.elf --initrd build/boot-initrd.tar \
             --loader bootloader/efi/BOOTX64.EFI "${ARGS[@]}"

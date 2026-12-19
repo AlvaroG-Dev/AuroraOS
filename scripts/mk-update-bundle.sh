@@ -84,23 +84,23 @@ tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.list" | tar -C "$OUT/files" -xp
 rm -f "$OUT/.list"
 else
 rmdir "$OUT/files"
-echo "[bundle] archivos para release (full en trozos) ..."
+echo "[bundle] archivos para release (full en trozos, xz -${XZ_LEVEL:-6}) ..."
 awk -F'\t' '$1=="f"{print $5}' "$OUT/MANIFEST" > "$OUT/.files"
 # trozos de <1,5 GiB sin comprimir (los assets de GitHub admiten <2 GiB)
 n=0; acc=0; : > "$OUT/.chunk"
 while IFS= read -r r; do
   sz=$(stat -c %s "$SYSROOT/$r")
   if [ $((acc + sz)) -gt 1610612736 ] && [ "$acc" -gt 0 ]; then
-    tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -6 > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); acc=0; : > "$OUT/.chunk"
+    tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); acc=0; : > "$OUT/.chunk"
   fi
   echo "$r" >> "$OUT/.chunk"; acc=$((acc + sz))
 done < "$OUT/.files"
-[ "$acc" -eq 0 ] || { tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -6 > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); }
+[ "$acc" -eq 0 ] || { tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); }
 FULLS=$(cd "$OUT" && ls full-*.tar.xz | sed 's/.*/"&"/' | paste -sd,)
 DELTA_JSON=
 if [ -n "$PREV_MAN" ] && [ -f "$PREV_MAN" ]; then
   awk -F'\t' 'NR==FNR{a[$5]=$0; next} $1=="f" && a[$5]!=$0 {print $5}' "$PREV_MAN" "$OUT/MANIFEST" > "$OUT/.delta"
-  tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.delta" | xz -T0 -6 > "$OUT/delta.tar.xz"
+  tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.delta" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/delta.tar.xz"
   DELTA_JSON=",\"delta_from\":\"$PREV_VER\",\"delta\":\"delta.tar.xz\""
   echo "[bundle] delta: $(wc -l < "$OUT/.delta") ficheros"
 fi
