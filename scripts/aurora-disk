@@ -1,0 +1,394 @@
+#!/bin/bash
+# aurora-disk: motor del gestor de discos (app "Discos"; tambien se usa a mano).
+# Hace con fdisk/e2fsprogs lo que un GParted: ver, crear, borrar, formatear,
+# redimensionar, mover, comprobar, etiquetar, montar. Sectores de 512 bytes.
+#
+#   aurora-disk list                              discos, particiones y huecos
+#   aurora-disk mktable DISCO gpt|dos             tabla nueva (BORRA todo el disco)
+#   aurora-disk create DISCO INICIO FIN [fs [etiqueta]]
+#                                                 sectores absolutos; fs: ext4 ext3 ext2 fat32 none
+#   aurora-disk delete PART
+#   aurora-disk format PART fs [etiqueta]
+#   aurora-disk label PART etiqueta               (ext2/3/4)
+#   aurora-disk check PART [--repair]
+#   aurora-disk minsize PART                      minimo en KiB al que se puede reducir (ext)
+#   aurora-disk resize PART NUEVOS_SECTORES       cambia el tamano (ext2/3/4 o sin sistema)
+#   aurora-disk move PART NUEVO_INICIO            mueve la particion copiando sus datos
+#   aurora-disk mount PART [punto] | umount PART
+#
+# Salida de list:  D nombre bytes tabla  /  P disco part inicio sectores fs etiqueta uuid usado_kb montaje tipo
+#                  /  F disco inicio sectores   (hueco libre alineado a 1 MiB)
+# Las operaciones imprimen "<pct> <mensaje>" y lo guardan en /run/aurora-disk.progress;
+# si fallan imprimen "-1 <motivo>" y salen con 1. Registro: /run/aurora-disk.log.
+# Las particiones NO se tocan si estan montadas. Mover y redimensionar necesitan un
+# sistema de ficheros limpio (se comprueba con e2fsck antes).
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+PROG=/run/aurora-disk.progress
+LOG=/run/aurora-disk.log
+ALIGN=2048          # sectores (1 MiB)
+FDISK="fdisk -w never -W never"
+
+log()  { echo "[$(date +%H:%M:%S 2>/dev/null)] $*" >> "$LOG" 2>/dev/null; }
+step() { echo "$1 $2"; echo "$1 $2" > "$PROG" 2>/dev/null; log "$1% $2"; }
+die()  { echo "-1 $*"; echo "-1 $*" > "$PROG" 2>/dev/null; log "ERROR: $*"; exit 1; }
+
+# --- nombres: sdb2 -> disco sdb, numero 2; nvme0n1p3 -> nvme0n1, 3
+split_part() {   # $1 = /dev/xxx o xxx ; define PNAME DNAME PNUM
+  PNAME=${1#/dev/}
+  case $PNAME in
+    nvme*p[0-9]*|mmcblk*p[0-9]*) DNAME=${PNAME%p[0-9]*}; PNUM=${PNAME##*p} ;;
+    *[0-9]) DNAME=${PNAME%%[0-9]*}; PNUM=${PNAME#"$DNAME"} ;;
+    *) die "no es una particion: $1" ;;
+  esac
+}
+part_dev() {     # $1 = disco(nombre) $2 = numero -> /dev/..
+  case $1 in nvme*|mmcblk*) echo "/dev/${1}p$2" ;; *) echo "/dev/$1$2" ;; esac
+}
+is_mounted() { awk -v d="$1" '$1==d{f=1} END{exit !f}' /proc/mounts; }
+mount_point() { awk -v d="$1" '$1==d{print $2; exit}' /proc/mounts; }
+disk_sectors() { awk -v d="$1" '$4==d{print $3*2}' /proc/partitions; }   # 1 KiB bloques -> sectores
+disk_busy() {    # alguna particion del disco montada?
+  awk -v d="/dev/$1" 'index($1,d)==1{f=1} END{exit !f}' /proc/mounts
+}
+table_type() {   # gpt | dos | none
+  local t; t=$(fdisk -l "/dev/$1" 2>/dev/null | sed -n 's/^Disklabel type: *//p' | head -1)
+  case $t in gpt) echo gpt ;; dos) echo dos ;; *) echo none ;; esac
+}
+# Particiones de la tabla: "num inicio sectores tipo" por linea
+parts_of() {
+  local col=Type-UUID; [ "$(table_type "$1")" = dos ] && col=Id
+  fdisk -l -o Device,Start,Sectors,$col "/dev/$1" 2>/dev/null | awk -v d="/dev/$1" '
+    index($1,d)==1 { n=$1; sub(/^.*[^0-9]/,"",n); print n, $2, $3, $4 }'
+}
+sector_size_ok() {
+  fdisk -l "/dev/$1" 2>/dev/null | grep -q 'Sector size (logical/physical): 512 bytes' || die "solo se admiten discos de 512 bytes por sector"
+}
+wait_part() {    # $1 = /dev/part esperado (existe) o 0 = que ya no exista
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if [ "$2" = gone ]; then [ -b "$1" ] || return 0; else [ -b "$1" ] && return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+# --------------------------------------------------------------- list
+cmd_list() {
+  local d name bytes tt
+  for d in $(awk '$4 ~ /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ {print $4}' /proc/partitions); do
+    bytes=$(( $(disk_sectors "$d") * 512 ))
+    tt=$(table_type "$d")
+    echo "D $d $bytes $tt"
+    local total=$(disk_sectors "$d") last_end=$ALIGN n s sec ty
+    local lastusable=$(( total / ALIGN * ALIGN - ALIGN ))
+    while read -r n s sec ty; do
+      [ -n "$n" ] || continue
+      local dev; dev=$(part_dev "$d" "$n")
+      local fs label uuid used mp
+      fs=$(blkid -s TYPE -o value "$dev" 2>/dev/null); label=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr ' ' '_')
+      uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null)
+      mp=$(mount_point "$dev"); used=-1
+      if [ -n "$mp" ]; then
+        used=$(df -k "$mp" 2>/dev/null | awk 'NR==2{print $3}')
+      else
+        case $fs in
+          ext2|ext3|ext4) used=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '
+              /^Block count/{b=$2+0} /^Free blocks/{f=$2+0} /^Block size/{s=$2+0} END{if(s) print (b-f)*s/1024}') ;;
+        esac
+      fi
+      echo "P $d $n $s $sec ${fs:--} ${label:--} ${uuid:--} ${used:--1} ${mp:--} ${ty:--}"
+      # hueco antes de esta particion
+      local gs=$(( (last_end + ALIGN - 1) / ALIGN * ALIGN ))
+      [ $(( s - gs )) -ge $ALIGN ] && echo "F $d $gs $(( (s - gs) / ALIGN * ALIGN ))"
+      last_end=$(( s + sec ))
+    done < <(parts_of "$d" | sort -n -k2)
+    if [ "$tt" != none ] || true; then
+      local gs=$(( (last_end + ALIGN - 1) / ALIGN * ALIGN ))
+      [ $(( lastusable - gs )) -ge $ALIGN ] && echo "F $d $gs $(( (lastusable - gs) / ALIGN * ALIGN ))"
+    fi
+  done
+}
+
+# --------------------------------------------------------------- tabla
+fdisk_run() {    # lee comandos de stdin; registra la salida
+  $FDISK "$1" >> "$LOG" 2>&1
+}
+# Respuestas que fdisk espera para 'n' (nueva particion): GPT siempre pregunta el numero;
+# DOS pregunta siempre el tipo y, mientras queden 2 o mas numeros libres, el numero.
+new_script() {   # TABLA PARTICIONES_EXISTENTES NUM INICIO FIN
+  local tt=$1 cnt=$2 num=$3 s=$4 e=$5
+  if [ "$tt" = gpt ]; then printf 'n\n%s\n%s\n%s\n' "$num" "$s" "$e"
+  elif [ "$cnt" -lt 3 ]; then printf 'n\np\n%s\n%s\n%s\n' "$num" "$s" "$e"
+  else printf 'n\np\n%s\n%s\n' "$s" "$e"; fi
+}
+type_script() {  # PARTICIONES_TRAS_N NUM TIPO ('t' no pregunta el numero si es la unica)
+  if [ "$1" -gt 1 ]; then printf 't\n%s\n%s\n' "$2" "$3"; else printf 't\n%s\n' "$3"; fi
+}
+create_script() { # DISCO NUM INICIO FIN TIPO
+  local d=$1 num=$2 tt cnt
+  tt=$(table_type "$d"); cnt=$(parts_of "$d" | wc -l)
+  new_script "$tt" "$cnt" "$num" "$3" "$4"
+  [ -n "$5" ] && type_script $((cnt + 1)) "$num" "$5"
+}
+delete_script() { # DISCO NUM
+  local cnt; cnt=$(parts_of "$1" | wc -l)
+  [ "$cnt" -gt 1 ] && printf 'd\n%s\n' "$2" || printf 'd\n'
+}
+check_range() {  # DISCO INICIO FIN IGNORAR_NUM : cabe en el disco y no pisa a otra
+  local d=$1 s=$2 e=$3 ign=$4 total n ps pz ty
+  total=$(disk_sectors "$d")
+  [ "$s" -ge "$ALIGN" ] && [ "$e" -lt $(( total - ALIGN / 2 )) ] && [ "$e" -gt "$s" ] || die "rango fuera del disco"
+  while read -r n ps pz ty; do
+    [ -n "$n" ] && [ "$n" != "$ign" ] || continue
+    [ "$s" -le $(( ps + pz - 1 )) ] && [ "$e" -ge "$ps" ] && die "el rango pisa la particion $n"
+  done < <(parts_of "$d")
+  return 0
+}
+next_free_num() { # DISCO -> primer numero libre
+  local d=$1 tt max i used; tt=$(table_type "$d"); max=128; [ "$tt" = dos ] && max=4
+  used=" $(parts_of "$d" | awk '{printf "%s ", $1}')"
+  for i in $(seq 1 $max); do case $used in *" $i "*) ;; *) echo "$i"; return ;; esac; done
+  die "no quedan numeros de particion libres (la tabla $tt admite $max; en dos solo hay 4 primarias)"
+}
+type_for_fs() {  # tabla fs -> codigo de tipo para fdisk
+  case $1:$2 in
+    gpt:fat32) echo ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 ;;
+    dos:fat32) echo c ;;
+    *) echo "" ;;       # Linux por omision
+  esac
+}
+
+# --------------------------------------------------------------- operaciones
+mkfs_on() {      # DEV FS ETIQUETA
+  local dev=$1 fs=$2 label=${3:-}
+  case $fs in
+    ext4) mke2fs -q -F -t ext4 -b 4096 -I 256 ${label:+-L "$label"} -m 1 -O none,has_journal,extent,flex_bg,huge_file,dir_nlink,extra_isize,metadata_csum,sparse_super,large_file,filetype,ext_attr,dir_index "$dev" >> "$LOG" 2>&1 ;;
+    ext3) mke2fs -q -F -t ext3 -b 4096 ${label:+-L "$label"} -m 1 "$dev" >> "$LOG" 2>&1 ;;
+    ext2) mke2fs -q -F -t ext2 -b 4096 ${label:+-L "$label"} -m 1 "$dev" >> "$LOG" 2>&1 ;;
+    fat32|vfat) mkfs.fat -F 32 ${label:+-n "$(echo "$label" | tr a-z A-Z | cut -c1-11)"} "$dev" >> "$LOG" 2>&1 ;;
+    none|"") return 0 ;;
+    *) die "sistema de ficheros no admitido: $fs (ext4, ext3, ext2, fat32)" ;;
+  esac || die "no se pudo crear el sistema de ficheros $fs en $dev"
+}
+cmd_mktable() {
+  local d=${1#/dev/} t=${2:-gpt}
+  [ -b "/dev/$d" ] || die "no existe /dev/$d"
+  disk_busy "$d" && die "hay particiones de $d montadas: desmontalas antes"
+  sector_size_ok "$d"
+  step 10 "Escribiendo tabla $t en $d"
+  dd if=/dev/zero of="/dev/$d" bs=1M count=2 >> "$LOG" 2>&1
+  case $t in gpt) printf 'g\nw\n' ;; dos|msdos|mbr) printf 'o\nw\n' ;; *) die "tabla desconocida: $t (gpt o dos)" ;; esac | fdisk_run "/dev/$d" || die "fdisk fallo"
+  step 100 "Tabla nueva creada en $d"
+}
+cmd_create() {
+  local d=${1#/dev/} s=$2 e=$3 fs=${4:-none} label=${5:-}
+  [ -b "/dev/$d" ] || die "no existe /dev/$d"
+  sector_size_ok "$d"
+  local tt; tt=$(table_type "$d"); [ "$tt" != none ] || die "$d no tiene tabla de particiones: crea una antes"
+  check_range "$d" "$s" "$e" 0
+  local num; num=$(next_free_num "$d"); local dev; dev=$(part_dev "$d" "$num")
+  step 10 "Creando la particion $num en $d"
+  create_script "$d" "$num" "$s" "$e" "$(type_for_fs "$tt" "$fs")" | fdisk_run "/dev/$d" || die "fdisk fallo"
+  wait_part "$dev" || die "el kernel no ve $dev tras crear la particion (relee la tabla o reinicia)"
+  dd if=/dev/zero of="$dev" bs=1M count=1 >> "$LOG" 2>&1   # sin firmas viejas
+  if [ "$fs" != none ]; then step 50 "Formateando $dev ($fs)"; mkfs_on "$dev" "$fs" "$label"; fi
+  step 100 "Particion $dev creada"
+}
+cmd_delete() {
+  split_part "$1"; local dev=/dev/$PNAME
+  [ -b "$dev" ] || die "no existe $dev"
+  is_mounted "$dev" && die "$dev esta montada"
+  sector_size_ok "$DNAME"
+  step 20 "Borrando $dev"
+  { delete_script "$DNAME" "$PNUM"; echo w; } | fdisk_run "/dev/$DNAME" || die "fdisk fallo"
+  wait_part "$dev" gone || log "AVISO: $dev sigue visible hasta releer la tabla"
+  step 100 "Particion $dev borrada"
+}
+cmd_format() {
+  split_part "$1"; local dev=/dev/$PNAME fs=$2 label=${3:-}
+  [ -b "$dev" ] || die "no existe $dev"
+  is_mounted "$dev" && die "$dev esta montada"
+  step 20 "Formateando $dev como $fs"
+  dd if=/dev/zero of="$dev" bs=1M count=1 >> "$LOG" 2>&1
+  mkfs_on "$dev" "$fs" "$label"
+  step 100 "$dev formateada ($fs)"
+}
+cmd_label() {
+  split_part "$1"; local dev=/dev/$PNAME
+  case $(blkid -s TYPE -o value "$dev" 2>/dev/null) in
+    ext2|ext3|ext4) e2label "$dev" "$2" >> "$LOG" 2>&1 || die "e2label fallo" ;;
+    *) die "solo se puede cambiar la etiqueta de ext2/3/4 (en FAT, vuelve a formatear)" ;;
+  esac
+  step 100 "Etiqueta cambiada"
+}
+cmd_check() {
+  split_part "$1"; local dev=/dev/$PNAME mode=-fn
+  [ "${2:-}" = --repair ] && mode=-fy
+  is_mounted "$dev" && die "$dev esta montada"
+  case $(blkid -s TYPE -o value "$dev" 2>/dev/null) in
+    ext2|ext3|ext4) ;;
+    *) die "solo se comprueba ext2/3/4" ;;
+  esac
+  step 30 "Comprobando $dev"
+  e2fsck $mode "$dev" >> "$LOG" 2>&1; local rc=$?
+  if [ "$mode" = -fy ]; then [ $rc -le 1 ] || die "e2fsck no pudo reparar $dev (codigo $rc)"; step 100 "Reparada ($dev)"
+  else [ $rc -eq 0 ] || die "$dev tiene errores (e2fsck codigo $rc): repara"; step 100 "Sin errores ($dev)"; fi
+}
+fs_of() { blkid -s TYPE -o value "$1" 2>/dev/null; }
+cmd_minsize() {
+  split_part "$1"; local dev=/dev/$PNAME fs; fs=$(fs_of "$dev")
+  is_mounted "$dev" && die "$dev esta montada"
+  case $fs in
+    ext2|ext3|ext4)
+      e2fsck -fn "$dev" >> "$LOG" 2>&1 || die "el sistema de ficheros tiene errores: repara antes"
+      local blk; blk=$(resize2fs -P "$dev" 2>/dev/null | sed -n 's/.*: *//p' | tail -1)
+      local bs; bs=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block size/{print $2+0}')
+      [ -n "$blk" ] && [ -n "$bs" ] || die "no se pudo calcular el minimo"
+      echo "min_kb=$(( blk * bs / 1024 ))" ;;
+    "") echo "min_kb=1024" ;;
+    *) die "no se puede redimensionar $fs" ;;
+  esac
+}
+retable() {      # DISCO NUM INICIO FIN : mismo tipo, otro inicio/fin (datos intactos)
+  local d=$1 num=$2 s=$3 e=$4 ty
+  ty=$(parts_of "$d" | awk -v n="$num" '$1==n{print $4}')
+  check_range "$d" "$s" "$e" "$num"
+  { delete_script "$d" "$num"
+    # tras borrar, la tabla tiene una particion menos; tras 'n' vuelve a tener cnt
+    local cnt; cnt=$(parts_of "$d" | wc -l); local tt; tt=$(table_type "$d")
+    new_script "$tt" $((cnt - 1)) "$num" "$s" "$e"
+    [ -n "$ty" ] && type_script "$cnt" "$num" "$ty"
+    echo w; } | fdisk_run "/dev/$d" || die "fdisk fallo al reescribir la tabla"
+  wait_part "$(part_dev "$d" "$num")" || die "el kernel no ve la particion tras reescribir la tabla"
+  # comprueba que quedo donde debe
+  parts_of "$d" | awk -v n="$num" -v s="$s" -v z=$(( e - s + 1 )) '$1==n && $2==s && $3==z{ok=1} END{exit !ok}' \
+    || die "la tabla no quedo como se pidio (inicio $s, fin $e)"
+}
+part_geometry() {  # PART -> GS GZ (inicio y sectores)
+  split_part "$1"
+  local line; line=$(parts_of "$DNAME" | awk -v n="$PNUM" '$1==n')
+  [ -n "$line" ] || die "no encuentro $1 en la tabla"
+  set -- $line; GS=$2; GZ=$3
+}
+need_clean_ext() {   # DEV : e2fsck -fp antes de tocar nada
+  case $(fs_of "$1") in
+    ext2|ext3|ext4)
+      step 5 "Comprobando el sistema de ficheros"
+      e2fsck -fp "$1" >> "$LOG" 2>&1; local rc=$?
+      [ $rc -le 1 ] || die "el sistema de ficheros de $1 tiene errores (e2fsck $rc): repara antes" ;;
+  esac
+}
+cmd_resize() {
+  split_part "$1"; local dev=/dev/$PNAME new=$2 fs
+  [ -b "$dev" ] || die "no existe $dev"
+  is_mounted "$dev" && die "$dev esta montada"
+  sector_size_ok "$DNAME"
+  local d=$DNAME n=$PNUM; part_geometry "$1"
+  fs=$(fs_of "$dev")
+  case $fs in ext2|ext3|ext4|"") ;; *) die "no se puede redimensionar $fs (solo ext2/3/4 o sin sistema)" ;; esac
+  new=$(( new / 8 * 8 ))
+  [ "$new" -ge 4096 ] || die "tamano demasiado pequeno"
+  [ "$new" -eq "$GZ" ] && die "ya tiene ese tamano"
+  need_clean_ext "$dev"
+  if [ "$new" -lt "$GZ" ]; then
+    if [ -n "$fs" ]; then
+      step 20 "Reduciendo el sistema de ficheros"
+      resize2fs "$dev" "$(( new / 2 ))K" >> "$LOG" 2>&1 || die "resize2fs no pudo reducir (¿queda poco espacio?)"
+    fi
+    step 70 "Actualizando la tabla de particiones"
+    retable "$d" "$n" "$GS" $(( GS + new - 1 ))
+  else
+    step 20 "Ampliando la particion"
+    retable "$d" "$n" "$GS" $(( GS + new - 1 ))
+    if [ -n "$fs" ]; then
+      step 60 "Ampliando el sistema de ficheros"
+      resize2fs "$dev" >> "$LOG" 2>&1 || die "resize2fs no pudo ampliar"
+    fi
+  fi
+  [ -n "$fs" ] && { e2fsck -fn "$dev" >> "$LOG" 2>&1 || die "tras redimensionar e2fsck encontro errores"; }
+  step 100 "Tamano cambiado"
+}
+dd_sectors() {   # DISCO ORIGEN DESTINO CUENTA (sectores): 1 MiB por bloque si todo esta alineado
+  local d=/dev/$1 a=$2 b=$3 c=$4
+  if [ $((a % 2048)) -eq 0 ] && [ $((b % 2048)) -eq 0 ] && [ $((c % 2048)) -eq 0 ]; then
+    dd if="$d" of="$d" bs=1M skip=$((a / 2048)) seek=$((b / 2048)) count=$((c / 2048)) conv=notrunc >> "$LOG" 2>&1
+  else
+    dd if="$d" of="$d" bs=512 skip="$a" seek="$b" count="$c" conv=notrunc >> "$LOG" 2>&1
+  fi
+}
+cmd_move() {
+  split_part "$1"; local dev=/dev/$PNAME ns=$2
+  [ -b "$dev" ] || die "no existe $dev"
+  is_mounted "$dev" && die "$dev esta montada"
+  sector_size_ok "$DNAME"
+  local d=$DNAME n=$PNUM; part_geometry "$1"
+  local os=$GS sz=$GZ
+  ns=$(( ns / ALIGN * ALIGN ))
+  [ "$ns" -ne "$os" ] || die "ya esta en esa posicion"
+  check_range "$d" "$ns" $(( ns + sz - 1 )) "$n"
+  need_clean_ext "$dev"
+  # Copia por trozos sobre el disco entero. Hacia delante (baja) da igual el solape;
+  # hacia atras (sube) cada dd copia como mucho la distancia del desplazamiento, para
+  # que origen y destino de UN dd no se pisen (dd copia en orden ascendente).
+  local CH=16384 done_=0 off cnt pct shift=$(( ns - os ))
+  [ "$shift" -lt 0 ] && shift=$(( -shift ))
+  step 10 "Moviendo datos (no apagues el equipo)"
+  if [ "$ns" -lt "$os" ]; then
+    while [ "$done_" -lt "$sz" ]; do
+      cnt=$(( sz - done_ )); [ "$cnt" -gt "$CH" ] && cnt=$CH
+      dd_sectors "$d" $(( os + done_ )) $(( ns + done_ )) "$cnt" || die "fallo copiando datos (¡disco inconsistente!)"
+      done_=$(( done_ + cnt )); pct=$(( 10 + 80 * done_ / sz )); echo "$pct Moviendo datos" > "$PROG"; echo "$pct Moviendo datos"
+    done
+  else
+    [ "$shift" -lt "$CH" ] && CH=$shift
+    while [ "$done_" -lt "$sz" ]; do
+      cnt=$(( sz - done_ )); [ "$cnt" -gt "$CH" ] && cnt=$CH
+      off=$(( sz - done_ - cnt ))
+      dd_sectors "$d" $(( os + off )) $(( ns + off )) "$cnt" || die "fallo copiando datos (¡disco inconsistente!)"
+      done_=$(( done_ + cnt )); pct=$(( 10 + 80 * done_ / sz )); echo "$pct Moviendo datos" > "$PROG"; echo "$pct Moviendo datos"
+    done
+  fi
+  step 92 "Actualizando la tabla de particiones"
+  # La tabla vieja sigue valida hasta aqui; check_range ignora la propia particion.
+  retable "$d" "$n" "$ns" $(( ns + sz - 1 ))
+  case $(fs_of "$dev") in ext2|ext3|ext4) e2fsck -fn "$dev" >> "$LOG" 2>&1 || die "tras mover e2fsck encontro errores" ;; esac
+  step 100 "Particion movida"
+}
+cmd_mount() {
+  split_part "$1"; local dev=/dev/$PNAME mp=${2:-} fs lbl
+  [ -b "$dev" ] || die "no existe $dev"
+  is_mounted "$dev" && die "$dev ya esta montada en $(mount_point "$dev")"
+  fs=$(fs_of "$dev"); [ -n "$fs" ] || die "$dev no tiene sistema de ficheros"
+  [ -n "$mp" ] || { lbl=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr -c 'A-Za-z0-9._-' '_'); mp=/mnt/${lbl:-$PNAME}; }
+  mkdir -p "$mp"
+  case $fs in fat32|vfat) fs=vfat ;; esac
+  mount -t "$fs" "$dev" "$mp" >> "$LOG" 2>&1 || die "no se pudo montar $dev ($fs)"
+  step 100 "Montada en $mp"
+}
+cmd_umount() {
+  split_part "$1"; local dev=/dev/$PNAME
+  is_mounted "$dev" || die "$dev no esta montada"
+  sync; umount "$dev" >> "$LOG" 2>&1 || die "no se pudo desmontar $dev (en uso)"
+  step 100 "Desmontada"
+}
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+[ "$cmd" = list ] || : > "$LOG" 2>/dev/null
+log "aurora-disk $cmd $*"
+case $cmd in
+  list) cmd_list ;;
+  mktable) cmd_mktable "$@" ;;
+  create) cmd_create "$@" ;;
+  delete) cmd_delete "$@" ;;
+  format) cmd_format "$@" ;;
+  label) cmd_label "$@" ;;
+  check) cmd_check "$@" ;;
+  minsize) cmd_minsize "$@" ;;
+  resize) cmd_resize "$@" ;;
+  move) cmd_move "$@" ;;
+  mount) cmd_mount "$@" ;;
+  umount) cmd_umount "$@" ;;
+  ""|-h|--help) sed -n 2,26p "$0" ;;
+  *) echo "orden desconocida: $cmd" >&2; exit 2 ;;
+esac

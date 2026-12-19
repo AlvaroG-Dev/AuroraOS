@@ -628,6 +628,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 
 	@# aurora-update (canal dev): cliente + clave publica (installer/update-dev.pub, ver docs/Plan_Actualizaciones_Dev.md)
 	@install -D -m 755 scripts/aurora-update sysroot/usr/sbin/aurora-update
+	@install -D -m 755 scripts/aurora-disk sysroot/usr/sbin/aurora-disk
 	@mkdir -p sysroot/usr/share/aurora-update
 	@if [ -f installer/update-dev.pub ]; then install -m 644 installer/update-dev.pub sysroot/usr/share/aurora-update/dev.pub; else echo "[Makefile] AVISO: falta installer/update-dev.pub: aurora-update no podra verificar nada (scripts/mk-update-bundle.sh --genkey)"; fi
 	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh

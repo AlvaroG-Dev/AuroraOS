@@ -500,6 +500,7 @@ static rect_t g_btn_next, g_btn_back, g_btn_a, g_btn_ok, g_btn_cancel;
 static int g_next_on, g_back_on, g_a_on;
 static const char *g_next_lbl, *g_a_lbl;
 static rect_t g_disk_rect[MAX_DISKS], g_pkg_rect[N_PKG], g_field_rect[5];
+static rect_t g_btn_disks;
 static rect_t g_show_rect, g_auto_rect, g_root_minus, g_root_plus, g_root_auto;
 #define MAX_VIS_DISKS 5
 static int g_close_on;
@@ -603,6 +604,8 @@ static void draw(void) {
     ctext(cxm, ty + 246, "Solo te harán falta unos minutos.", P->dim, F_BODY);
     g_next_lbl = "Empezar"; g_next_on = 1;
     g_a_lbl = "Abrir terminal"; g_a_on = 1;
+    g_btn_disks = (rect_t){WX + pad + 172, by, 150, BTN_H};
+    button(g_btn_disks, "Discos", 0, 0);
     break;
   case S_DISK: {
     ctext(cxm, ty, "Elige dónde instalar", P->text, F_TITLE);
@@ -932,6 +935,7 @@ static void on_click(int x, int y) {
   // Boton rojo: apagar (no durante la instalacion)
   int dx = x - (WX + 24), dy = y - (WY + BAR_H / 2);
   if (g_close_on && dx * dx + dy * dy <= 100) { run_cmd("/usr/bin/poweroff", NULL); return; }
+  if (g_step == S_WELCOME && hit(g_btn_disks, x, y)) { run_cmd("/usr/bin/discos", NULL); return; }
   if (g_a_on && hit(g_btn_a, x, y)) {
     if (g_step == S_DISK) {
       if (g_sel_disk >= 0 && g_disks[g_sel_disk].aurora) start_repair();

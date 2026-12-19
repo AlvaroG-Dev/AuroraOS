@@ -43,3 +43,26 @@ Bienvenida → Disco → Cuenta → Tu equipo → Extras → (resumen y confirma
 * Zona horaria: `/etc` es tmpfs con seeds fijos; falta un sitio persistente que alguien lea.
 * Instalar junto a otro sistema (redimensionar) y BIOS: solo UEFI y disco entero.
 * Probado solo en QEMU; PC real y Portégé sin probar.
+
+## Discos (gestor de particiones, estilo GParted)
+App `Discos` (`user/glibc/apps/discos`, también en el instalador: botón «Discos» de la
+bienvenida) sobre el motor `scripts/aurora-disk` (`/usr/sbin/aurora-disk`, usable a mano).
+Barra del disco con colores por sistema de archivos, tabla (tamaño, usado, libre, inicio,
+montaje) y botones: Nueva, Borrar, Formatear, Redimensionar/Mover, Comprobar/Reparar,
+Etiqueta, Montar/Desmontar, Tabla nueva (GPT o DOS), Actualizar.
+
+* **Crear/borrar/tablas:** con `fdisk` (sin firmas al borrar). GPT hasta 128, DOS solo
+  4 primarias (sin extendidas/lógicas).
+* **Formatear:** ext4/ext3/ext2/FAT32. **Etiqueta:** solo ext (en FAT, reformatear).
+* **Redimensionar:** ext2/3/4 (e2fsck → resize2fs → tabla) y particiones sin sistema; el
+  mínimo sale de `resize2fs -P`. FAT/NTFS no (no hay herramienta).
+* **Mover:** copia los datos con `dd` por trozos (sentido seguro frente al solape) y
+  reescribe la tabla conservando el tipo; cualquier sistema de archivos vale. Un corte de
+  luz durante el movimiento puede dejar la partición inservible (la app avisa).
+* Nada se toca si la partición está montada. Se pierden el nombre GPT y el PARTUUID al
+  reescribir la tabla (los UUID de los sistemas de archivos no cambian).
+* Las operaciones se aplican al momento tras confirmar (sin cola de pendientes como GParted).
+* Prueba: `tests/installer/run_disk_test.sh` (crear, rellenar con datos aleatorios, crecer,
+  reducir, mover arriba y abajo comprobando el sha256, borrar, formatear, DOS...).
+* No incluido: instalar en particiones existentes sin borrar el disco (el instalador sigue
+  usando el disco entero), extendidas/lógicas, NTFS/FAT redimensionar, cola de operaciones.
