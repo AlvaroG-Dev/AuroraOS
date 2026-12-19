@@ -39,6 +39,7 @@ while [ $# -gt 0 ]; do
     --full-name) FULLNAME=$2; shift 2 ;;
     --hash-file) HASHFILE=$2; shift 2 ;;
     --hostname) HOSTNAME_=$2; shift 2 ;;
+    --force) FORCE=1; shift ;;
     --no-autologin) AUTOLOGIN=0; shift ;;
     --packages) PACKAGES=$2; shift 2 ;;
     --fs) FS=$2; shift 2 ;;
@@ -113,16 +114,23 @@ fi
 
 # ---------------------------------------------------------------- probe
 if [ "$MODE" = probe ]; then
-  N=0; AUR=0; LBLS=
-  for i in 1 2 3 4 5 6; do
+  N=0; AUR=0; LBLS=; FSS=; OS=
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
     [ -b "${PART}$i" ] || continue
+    T=$(blkid -s TYPE -o value "${PART}$i" 2>/dev/null)
+    [ -n "$T" ] || { # extendida (contenedor): no cuenta como contenido
+      SZ=$(awk -v d="${PART#/dev/}$i" '$4==d{print $3}' /proc/partitions)
+      [ "${SZ:-0}" -le 1 ] && continue
+    }
     N=$((N + 1))
     L=$(blkid -s LABEL -o value "${PART}$i" 2>/dev/null)
-    LBLS="$LBLS ${L:-?}"
+    LBLS="$LBLS ${L:-?}"; FSS="$FSS ${T:-?}"
     case $L in AURORAROOT|AURORADATA|AURORAESP) AUR=1 ;; esac
+    case $T in ntfs|exfat|BitLocker) OS="${OS:+$OS,}Windows" ;; ext2|ext3|ext4|btrfs|xfs|swap|linux_raid_member|LVM2_member|crypto_LUKS) [ $AUR = 1 ] || OS="${OS:+$OS,}Linux" ;; hfsplus|apfs) OS="${OS:+$OS,}macOS" ;; esac
   done
-  # Firma de imagen ISO 9660 (el medio de arranque) y de sistemas ajenos.
-  echo "aurora=$AUR parts=$N labels=$(echo $LBLS | tr ' ' ',')"
+  [ $AUR = 1 ] && OS=AuroraOS
+  OS=$(echo "$OS" | tr ',' '\n' | sort -u | tr '\n' ',' | sed 's/,$//')
+  echo "aurora=$AUR parts=$N labels=$(echo $LBLS | tr ' ' ',') fs=$(echo $FSS | tr ' ' ',') os=${OS:-desconocido}"
   exit 0
 fi
 
@@ -132,6 +140,13 @@ log "aurora-install modo=$MODE disco=$DISK ($DISK_MB MiB) raiz=${ROOT_MB}M datos
 for f in kernel.elf BOOTX64.EFI boot-initrd.tar aurora.conf; do
   [ -f "$ASSETS/$f" ] || die "falta $ASSETS/$f (la ISO no es de instalador)"
 done
+# Nunca instalar sobre un disco con particiones (de otro sistema o propias): hay que borrarlas
+# antes (Discos) para que nadie pierda datos sin querer. --force lo omite (pruebas).
+if [ "$MODE" = install ] && [ "${FORCE:-0}" != 1 ]; then
+  CNT=0
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do [ -b "${PART}$i" ] && CNT=$((CNT + 1)); done
+  [ "$CNT" -eq 0 ] || die "$DISK ya tiene $CNT particion(es) de otro sistema: borralas antes con Discos"
+fi
 # Nunca instalar sobre el disco del que se esta arrancando o que esta en uso.
 if awk -v d="$DISK" 'index($1, d)==1 {f=1} END{exit !f}' /proc/mounts 2>/dev/null; then
   die "$DISK tiene particiones montadas (¿es el medio de instalacion?)"

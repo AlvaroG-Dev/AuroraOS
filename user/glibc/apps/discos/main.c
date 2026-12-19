@@ -45,7 +45,7 @@ int main(void) {
       else if (ev.type == WINSRV_EV_TTY_INPUT) dm_on_char(ev.x);
       else if (ev.type == WINSRV_EV_MOUSE) {
         int btn = (int)(ev.data & 0xFF), released = (int)((ev.data >> 8) & 1), motion = (int)((ev.data >> 9) & 1);
-        if (btn == 0 && !released && !motion) dm_on_click(ev.x, ev.y);
+        if (btn == 0) dm_on_mouse(ev.x, ev.y, released ? 2 : (motion ? 1 : 0));
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) dm_g_dirty = 1;
     }
     uint64_t t = dm_now_ms();
