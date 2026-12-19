@@ -129,10 +129,62 @@ boot_fetch() {   # descarga y verifica kernel/initrd a $STAGE/boot (no toca nada
   done < "$STAGE/BOOT.manifest"
   [ -s "$STAGE/boot/kernel.elf" ] && [ -s "$STAGE/boot/initrd.tar" ]
 }
-loader_has_slots() { grep -aq 'AURORA-SLOTS-1' "$ESPDIR/EFI/BOOT/BOOTX64.EFI" 2>/dev/null; }
+# ---- BIOS: el cargador es stage2 (sector 16 de la ESP) + stage1 en el MBR ----
+is_bios() { grep -q 'aur\.fw=bios' "${AURORA_UPDATE_CMDLINE:-/proc/cmdline}" 2>/dev/null; }
+esp_part() { sed -n 's/^part=//p' /proc/bootdev 2>/dev/null | head -1; }
+bios_s2_read() {   # bios_s2_read N  -> stage2 de la ESP (N sectores) por stdout
+  dd if="${AURORA_UPDATE_ESPDEV:-/dev/$(esp_part)}" bs=512 skip=16 count="$1" 2>/dev/null
+}
+loader_has_slots() {
+  if is_bios; then bios_s2_read 120 | grep -aq 'AURORA-SLOTS-1'
+  else grep -aq 'AURORA-SLOTS-1' "$ESPDIR/EFI/BOOT/BOOTX64.EFI" 2>/dev/null; fi
+}
+bios_install_loader() {   # bios_install_loader FICHERO : escribe stage2 y ajusta el MBR (con copias)
+  local f=$1 part dev disk sz ns mbr
+  part=$(esp_part); dev=${AURORA_UPDATE_ESPDEV:-/dev/$part}
+  disk=${AURORA_UPDATE_DISKDEV:-/dev/$(sed -n 's/^disk=//p' /proc/bootdev 2>/dev/null | head -1)}
+  [ -b "$dev" ] && [ -b "$disk" ] || [ -n "${AURORA_UPDATE_ESPDEV:-}" ] || return 1
+  sz=$(wc -c < "$f"); ns=$(( (sz + 511) / 512 ))
+  [ "$ns" -le 120 ] || { say "stage2 demasiado grande"; return 1; }
+  mbr=$(dd if="$disk" bs=512 count=1 2>/dev/null | od -An -tx1 -v -j416 -N4 | tr -d ' \n')
+  [ "$mbr" = 41555242 ] || { say "el MBR no tiene el bloque AURB: no toco el arranque BIOS"; return 1; }
+  mkdir -p "$ESPDIR/aurora" 2>/dev/null
+  [ -f "$ESPDIR/aurora/stage2.old" ] || bios_s2_read 120 > "$ESPDIR/aurora/stage2.old" 2>/dev/null
+  dd if="$disk" bs=512 count=1 of="$ESPDIR/aurora/mbr-before-update.bin" 2>/dev/null
+  # Primero ns (si crece, el sector extra aun no vale: se escribe stage2 antes); orden: stage2 y luego ns.
+  dd if="$f" of="$dev" bs=512 seek=16 conv=notrunc,fsync 2>/dev/null || return 1
+  [ "$(bios_s2_read "$ns" | head -c "$sz" | sha256sum | cut -d' ' -f1)" = "$(sha256sum "$f" | cut -d' ' -f1)" ] || { say "stage2 no coincide tras escribirlo"; return 1; }
+  printf "$(printf '\\x%02x\\x%02x' $((ns & 255)) $((ns >> 8)))" | dd of="$disk" bs=1 seek=$((0x1A8)) conv=notrunc,fsync 2>/dev/null || return 1
+  sync
+}
+install_loader() {   # instala el cargador nuevo (BIOS o UEFI) ya descargado en $STAGE
+  if is_bios; then
+    bios_install_loader "$STAGE/stage2.bin"
+  else
+    local D=$ESPDIR/EFI/BOOT
+    cp "$STAGE/BOOTX64.EFI" "$D/BOOTX64.NEW" && sync && [ "$(sha256sum "$D/BOOTX64.NEW" | cut -d' ' -f1)" = "$LOADER_H" ] || return 1
+    [ -f "$D/BOOTX64.OLD" ] || cp "$D/BOOTX64.EFI" "$D/BOOTX64.OLD"
+    mv -f "$D/BOOTX64.NEW" "$D/BOOTX64.EFI"
+  fi
+}
+loader_fetch() {   # descarga y verifica el cargador de este firmware a $STAGE; deja LOADER_H
+  local n=BOOTX64.EFI; is_bios && n=stage2.bin
+  grep -q "boot/$n" "$STAGE/BOOT.manifest" 2>/dev/null || { say "el servidor no ofrece $n"; return 1; }
+  LOADER_H=$(awk -F'\t' -v n="boot/$n" '$5==n{print $2}' "$STAGE/BOOT.manifest")
+  get "boot/$n" 120 "$STAGE/$n" && [ "$(sha256sum "$STAGE/$n" | cut -d' ' -f1)" = "$LOADER_H" ] || { say "descarga/verificacion del cargador fallida"; return 1; }
+  grep -aq 'AURORA-SLOTS-1' "$STAGE/$n" || { say "ese cargador no tiene soporte de slots"; return 1; }
+}
 boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del slot en $SLOT
   SLOT=$(slot_name "$NEW_VER")
   local d=$ESPDIR/aurora/slots/$SLOT; mkdir -p "$d" || return 1
+  # La ESP es pequena: solo se conservan el slot por defecto, el que esta corriendo y el nuevo.
+  local keep run x; keep=$(st_get default)
+  run=$(tr ' ' '\n' < "${AURORA_UPDATE_CMDLINE:-/proc/cmdline}" 2>/dev/null | sed -n 's/^aur\.slot=//p' | head -1)
+  for x in "$ESPDIR"/aurora/slots/*; do
+    [ -d "$x" ] || continue; x=${x##*/}
+    case $x in "$SLOT"|"$keep"|"$run") continue ;; esac
+    rm -rf "$ESPDIR/aurora/slots/$x"
+  done
   for f in kernel.elf initrd.tar; do
     cp "$STAGE/boot/$f" "$d/$f.new" && sync && \
     [ "$(sha256sum "$d/$f.new" | cut -d' ' -f1)" = "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ] || return 1
@@ -209,8 +261,8 @@ case $cmd in
     # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
     if [ "$BOOTCHG" = 1 ]; then
       if ! esp_mount; then say "AVISO: no se pudo montar la ESP; kernel/initrd no se actualizan"; BOOTCHG=0
-      elif ! loader_has_slots; then
-        say "AVISO: el cargador de la ESP no tiene slots A/B: ejecuta 'aurora-update bootloader' antes; kernel/initrd no se actualizan"; esp_umount; BOOTCHG=0
+      elif ! loader_has_slots && ! { say "el cargador no tiene slots A/B: lo actualizo primero"; loader_fetch && install_loader && loader_has_slots; }; then
+        say "AVISO: no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles); kernel/initrd no se actualizan"; esp_umount; BOOTCHG=0
       else
         boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }
         boot_slot_copy || { cleanup_new; esp_umount; die "no se pudo escribir el slot en la ESP; no se ha cambiado nada"; }
@@ -249,16 +301,12 @@ case $cmd in
     rm -rf "$STAGE" ;;
   bootloader)
     fetch_meta
-    grep -q 'boot/BOOTX64.EFI' "$STAGE/BOOT.manifest" || die "el servidor no ofrece BOOTX64.EFI"
     esp_mount || die "no se pudo montar la ESP"
-    h=$(awk -F'\t' '$5=="boot/BOOTX64.EFI"{print $2}' "$STAGE/BOOT.manifest")
-    get boot/BOOTX64.EFI 120 "$STAGE/BOOTX64.EFI" && [ "$(sha256sum "$STAGE/BOOTX64.EFI" | cut -d' ' -f1)" = "$h" ] || die "descarga/verificacion del cargador fallida"
-    grep -aq 'AURORA-SLOTS-1' "$STAGE/BOOTX64.EFI" || die "ese cargador no tiene soporte de slots"
-    D=$ESPDIR/EFI/BOOT
-    cp "$STAGE/BOOTX64.EFI" "$D/BOOTX64.NEW" && sync && [ "$(sha256sum "$D/BOOTX64.NEW" | cut -d' ' -f1)" = "$h" ] || die "no se pudo escribir en la ESP"
-    [ -f "$D/BOOTX64.OLD" ] || cp "$D/BOOTX64.EFI" "$D/BOOTX64.OLD"
-    mv -f "$D/BOOTX64.NEW" "$D/BOOTX64.EFI"; esp_umount
-    say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)" ;;
+    loader_fetch || die "no se pudo preparar el cargador"
+    install_loader || die "no se pudo instalar el cargador"
+    esp_umount
+    if is_bios; then say "cargador BIOS instalado (copias: aurora/stage2.old y aurora/mbr-before-update.bin en la ESP)"
+    else say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)"; fi ;;
   daemon)
     # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
     "$0" boot-check &

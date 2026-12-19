@@ -375,46 +375,43 @@ int fat16_find(const char *path_8_3, fat_file_t *out) {
 
   while (*path_8_3 == '/' || *path_8_3 == '\\')
     path_8_3++;
-  const char *slash = 0;
-  for (const char *p = path_8_3; *p; p++)
-    if (*p == '/')
-      slash = p;
 
-  uint32_t dir_cluster = 0;
-  uint8_t want[11], dir_want[11];
-  const char *comp = path_8_3, *dir_comp = path_8_3;
-  uint32_t comp_len, dir_len = 0;
-
-  if (slash) {
-    char dirname[32];
-    uint32_t dl = (uint32_t)(slash - path_8_3);
-    if (dl >= sizeof(dirname))
+  /* Ruta con cualquier numero de directorios separados por '/'. */
+  uint32_t dir_cluster = 0, first = 0, size = 0;
+  const char *p = path_8_3;
+  for (;;) {
+    const char *e = p;
+    while (*e && *e != '/')
+      e++;
+    uint32_t len = (uint32_t)(e - p);
+    if (len == 0 || len >= 64)
       return -1;
-    copy_mem(dirname, path_8_3, dl);
-    dirname[dl] = 0;
-    fat_make_8_3(dirname, dir_want);
-    fat_make_8_3(slash + 1, want);
-    dir_len = dl;
-    comp = slash + 1;
-  } else {
-    fat_make_8_3(path_8_3, want);
-  }
-  comp_len = 0;
-  while (comp[comp_len])
-    comp_len++;
-
-  uint32_t first = 0, size = 0;
-  if (slash) {
-    if (dir_lookup(0, dir_want, dir_comp, dir_len, 1, &first, &size) != 0 ||
-        first == 0)
+    char name[64];
+    copy_mem(name, p, len);
+    name[len] = 0;
+    uint8_t want[11];
+    fat_make_8_3(name, want);
+    int is_dir = (*e == '/');
+    if (dir_lookup(dir_cluster, want, p, len, is_dir, &first, &size) != 0)
+      return -1;
+    if (!is_dir)
+      break;
+    if (first == 0)
       return -1;
     dir_cluster = first;
+    p = e + 1;
   }
-  if (dir_lookup(dir_cluster, want, comp, comp_len, 0, &first, &size) != 0)
-    return -1;
   out->first_cluster = first;
   out->size = size;
   return 0;
+}
+
+int fat16_write_first_sector(const fat_file_t *f, const void *buf512) {
+  if (!f || f->first_cluster < 2 || !g_part_lba_512 || g_reader != reader_disk)
+    return -1;
+  uint32_t lba = g_part_lba_512 + g_fat.data_start_lba +
+                 (f->first_cluster - 2) * (g_fat.cluster_size / 512);
+  return int13_write_512(g_drive, lba, 1, buf512);
 }
 
 int fat16_read(uint8_t drive, const fat_file_t *f, uint32_t off, uint32_t len,

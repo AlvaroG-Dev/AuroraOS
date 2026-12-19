@@ -150,6 +150,8 @@ void str_copy(char *dst, const char *src, uint32_t max);
 /* int 13h */
 int int13_read(uint8_t drive, uint32_t lba, uint16_t count, void *buf);
 int int13_read_512(uint8_t drive, uint32_t lba, uint16_t count, void *buf);
+int int13_write_512(uint8_t drive, uint32_t lba, uint16_t count,
+                    const void *buf);
 int int13_reset(uint8_t drive);
 int int13_get_params(uint8_t drive, uint16_t *sector_size_out,
                      uint32_t *total_sectors_out);

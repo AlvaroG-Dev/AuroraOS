@@ -83,7 +83,8 @@ jobs:
           XZ_LEVEL=3 scripts/mk-update-bundle.sh --archive --sysroot sysroot --out build/update \
             --version "$VER" --key "$RUNNER_TEMP/dev.key" \
             --kernel kernel/kernel.elf --initrd build/boot-initrd.tar \
-            --loader bootloader/efi/BOOTX64.EFI "${ARGS[@]}"
+            --loader bootloader/efi/BOOTX64.EFI \
+            --loader-bios bootloader/bios/stage2.bin "${ARGS[@]}"
           ls -la build/update
 
       - name: Publicar dev-latest

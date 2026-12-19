@@ -201,7 +201,12 @@ Alvaro confirmó: empezar por U0 + canal LAN; el repo es **público** (U2 sin to
   incrementa `tries` y lo escribe en la ESP **antes** de saltar al kernel; con 3 intentos
   sin confirmar, o si faltan los ficheros, vuelve a `default=` (o al `kernel=` de aurora.conf)
   y deja `failed=`. Pasa al kernel `aur.slot=<slot|base>`, `aur.trial=1`, `aur.slotfailed=1`.
-  Slots en `\aurora\slots\<ver>\{kernel.elf,initrd.tar}`. Solo UEFI (la BIOS no lo tiene).
+  Slots en `\aurora\slots\<ver>\{kernel.elf,initrd.tar}`. UEFI y BIOS. El cargador BIOS (`bootloader/bios/slots.c`) hace lo mismo: lee `\aurora\boot.state`,
+  suma el intento ANTES de saltar al kernel reescribiendo en su sitio el primer sector del fichero de
+  estado (INT 13h AH=43h, `int13_write_512`; no toca FAT ni directorio) y añade `aur.slot=` etc. a la
+  cmdline. `fat16_find` admite varios niveles de directorio (`aurora/slots/<v>/kernel.elf`).
+  Cargador BIOS = stage2 en el sector 16 de la ESP (+ stage1 en el MBR): `aurora-update bootloader`
+  (o el primer `apply`) escribe `boot/stage2.bin`, reajusta `ns` del bloque AURB (0x1A8) y guarda copias.
 * **`aurora-update apply`**: si el paquete trae kernel/initrd (lineas `b` firmadas en el
   MANIFEST; `make update-bundle` las añade), los baja, los copia al slot nuevo, relee y
   compara sha256, aplica la raiz y por ULTIMO activa `trial=`. `aurora-update bootloader`
@@ -219,7 +224,7 @@ Alvaro confirmó: empezar por U0 + canal LAN; el repo es **público** (U2 sin to
   copia el de la ISO, asi que basta reconstruirla); en un sistema ya instalado hay que
   hacer `aurora-update bootloader` (o reinstalar). El `init` modificado no se ha probado
   arrancando (solo compila): `boot-check` se probo invocandolo por boot-tests. Portatil
-  sin probar; BIOS sin slots.
+  sin probar. BIOS: ver tests/installer/run_update_bios_test.sh.
 
 ## 9. Estado U2 + U3 (2026-12-15, misma rama, sin fusionar)
 **U2 — GitHub Releases.** `.github/workflows/update.yml` (push a main o manual): `make iso`,

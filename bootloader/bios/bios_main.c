@@ -2,6 +2,7 @@
 #include "bios.h"
 #include "fat16.h"
 #include "splash.h"
+#include "slots.h"
 
 /* ===========================================================================
  * Salida SOLO por pantalla VGA (0xB8000).
@@ -289,6 +290,9 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
       bios_log("[SPLASH] activa %ux%u bpp=%u\n", vbe_early.width,
                vbe_early.height, vbe_early.bpp);
   }
+
+  if (!is_cd)
+    bios_slot_select(&cfg);
 
   fat_file_t kernel_file;
   int kernel_found = 0;

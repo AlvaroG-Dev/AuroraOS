@@ -1622,4 +1622,5 @@ update-bundle:
 	scripts/mk-update-bundle.sh --sysroot sysroot --out build/update \
 		$(if $(wildcard $(KERNEL_ELF)),--kernel $(KERNEL_ELF)) \
 		$(if $(wildcard $(BOOT_INITRD)),--initrd $(BOOT_INITRD)) \
-		$(if $(wildcard $(BOOTX64_EFI)),--loader $(BOOTX64_EFI))
+		$(if $(wildcard $(BOOTX64_EFI)),--loader $(BOOTX64_EFI)) \
+		$(if $(wildcard bootloader/bios/stage2.bin),--loader-bios bootloader/bios/stage2.bin)

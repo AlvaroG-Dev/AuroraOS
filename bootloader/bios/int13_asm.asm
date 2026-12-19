@@ -3,6 +3,7 @@ BITS 32
 
 section .text
 global rm_int13_read
+global rm_int13_write
 
 extern gdt_desc   ; GDT definida en stage2.asm
 
@@ -18,9 +19,15 @@ dap_count    equ dap + 2
 dap_offset   equ dap + 4
 dap_segment  equ dap + 6
 dap_lba      equ dap + 8
+ah_byte      equ 0x0530      ; 0x42 lectura / 0x43 escritura
 ic_regs      equ 0x0540      ; eax ebx ecx edx esi edi flags (7 dwords)
 
+rm_int13_write:
+    mov byte [ah_byte], 0x43
+    jmp rm_int13_common
 rm_int13_read:
+    mov byte [ah_byte], 0x42
+rm_int13_common:
     push ebp
     mov  ebp, esp
     push ebx
@@ -96,7 +103,8 @@ rm_entry:
 
     ; 7. Ejecutar lectura INT 13h extensión (AH=0x42)
     sti
-    mov ah, 0x42
+    mov ah, [ah_byte]
+    xor al, al
     mov dl, [drive_byte]
     mov si, dap
     int 0x13

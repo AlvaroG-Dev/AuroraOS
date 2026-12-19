@@ -8,7 +8,7 @@
 #   scripts/mk-update-bundle.sh --embed --sysroot sysroot    (lo llama make: deja en el
 #        sysroot el manifiesto 'instalado' para que el primer update solo mande diferencias)
 #   scripts/mk-update-bundle.sh --sysroot sysroot --out build/update
-#        [--version V] [--key RUTA] [--kernel F --initrd F --loader F]
+#        [--version V] [--key RUTA] [--kernel F --initrd F --loader F --loader-bios F]
 #
 # Resultado en --out (se sirve tal cual por HTTP, p. ej. python3 -m http.server):
 #   channel.json   version, canal, fecha
@@ -20,7 +20,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 KEY=${AURORA_UPDATE_KEY:-$HOME/.aurora-update/dev.key}
-SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; GEN=0; EMBED=0; ARCHIVE=0; PREV_MAN=; PREV_VER=
+SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; LOADER_BIOS=; GEN=0; EMBED=0; ARCHIVE=0; PREV_MAN=; PREV_VER=
 while [ $# -gt 0 ]; do
   case $1 in
     --genkey) GEN=1; shift ;;
@@ -35,6 +35,7 @@ while [ $# -gt 0 ]; do
     --kernel) KERNEL=$2; shift 2 ;;
     --initrd) INITRD=$2; shift 2 ;;
     --loader) LOADER=$2; shift 2 ;;
+    --loader-bios) LOADER_BIOS=$2; shift 2 ;;
     -h|--help) sed -n 2,16p "$0"; exit 0 ;;
     *) echo "opcion desconocida: $1" >&2; exit 2 ;;
   esac
@@ -106,14 +107,15 @@ if [ -n "$PREV_MAN" ] && [ -f "$PREV_MAN" ]; then
 fi
 rm -f "$OUT/.files" "$OUT/.chunk" "$OUT/.delta"
 fi
-if [ -n "$KERNEL$INITRD$LOADER" ]; then
+if [ -n "$KERNEL$INITRD$LOADER$LOADER_BIOS" ]; then
   BD="$OUT/boot"; [ "$ARCHIVE" = 0 ] || BD="$OUT"; PFX=; [ "$ARCHIVE" = 0 ] || PFX=boot-
   mkdir -p "$OUT/boot"
   [ -z "$KERNEL" ] || cp "$KERNEL" "$BD/${PFX}kernel.elf"
   [ -z "$INITRD" ] || cp "$INITRD" "$BD/${PFX}initrd.tar"
   [ -z "$LOADER" ] || cp "$LOADER" "$BD/${PFX}BOOTX64.EFI"
+  [ -z "$LOADER_BIOS" ] || cp "$LOADER_BIOS" "$BD/${PFX}stage2.bin"
   # Lineas 'b' del MANIFEST (van firmadas): kernel/initrd/cargador para los slots A/B.
-  for f in kernel.elf initrd.tar BOOTX64.EFI; do
+  for f in kernel.elf initrd.tar BOOTX64.EFI stage2.bin; do
     [ -f "$BD/${PFX}$f" ] && printf 'b\t%s\t644\t0:0\tboot/%s\n' "$(sha256sum "$BD/${PFX}$f" | cut -d' ' -f1)" "$f" >> "$OUT/MANIFEST"
   done
   [ "$ARCHIVE" = 0 ] || rmdir "$OUT/boot" 2>/dev/null || true

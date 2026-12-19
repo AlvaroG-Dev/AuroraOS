@@ -38,6 +38,8 @@ En `/data/etc/aurora-update.conf` (todo opcional): `auto=off` (no mirar), `auto=
 defecto) o `auto=apply` (descargar e instalar solo y pedir reinicio); `interval=6` (horas).
 
 ## Qué no hace todavía
-Solo UEFI (no BIOS). Sin pruebas en el portátil real. El panel no se ha visto en pantalla. Si la
+Funciona con BIOS y con UEFI (el cargador de cada uno lleva los slots A/B; la primera vez que haces
+`Actualizar`, si el cargador es antiguo, `aurora-update` lo cambia solo y guarda copia: en BIOS
+`aurora/stage2.old` y `aurora/mbr-before-update.bin` dentro de la ESP). Sin pruebas en el portátil real. El panel no se ha visto en pantalla. Si la
 raíz se actualiza pero no reinicias, el userland nuevo corre sobre el kernel viejo hasta que reinicies.
 Detalle técnico: `docs/Plan_Actualizaciones_Dev.md`.
