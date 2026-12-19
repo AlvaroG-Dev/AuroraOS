@@ -66,3 +66,18 @@ Etiqueta, Montar/Desmontar, Tabla nueva (GPT o DOS), Actualizar.
   reducir, mover arriba y abajo comprobando el sha256, borrar, formatear, DOS...).
 * No incluido: instalar en particiones existentes sin borrar el disco (el instalador sigue
   usando el disco entero), extendidas/lógicas, NTFS/FAT redimensionar, cola de operaciones.
+
+## Instalar junto a otro sistema (BIOS y UEFI)
+
+- `aurora-install --region INICIO:FIN [--replace /dev/sdXN] [--boot bios|uefi|auto]`: usa solo ese rango
+  de sectores (hueco libre o una partición sin sistema de ficheros que se borra antes). El resto del disco no se toca.
+- Tabla DOS casi llena: se crea una extendida con 3 lógicas (ESP, raíz, datos). Con GPT o huecos primarios, 3 primarias.
+- BIOS: ESP FAT32 con 160 sectores reservados; `stage2` va en el sector 16 de esa partición y `stage1` en el MBR
+  (bloque `AURB` en 0x1A0: LBA de stage2 y de la partición). Se conservan la tabla y la firma del disco. El código
+  de arranque anterior (p. ej. GRUB de Kali) se guarda en `\aurora\oldmbr.bin` y se arranca desde el menú.
+- UEFI: el menú arranca otros `.efi` de cualquier volumen (`entry=Nombre|efi:\ruta`).
+- `aurora.conf`: `timeout=N`, `entry=Nombre|mbr:/aurora/oldmbr.bin` (BIOS), `entry=Nombre|pbr:LBA` (BIOS),
+  `entry=Nombre|efi:\ruta` (UEFI). El menú solo aparece si hay entradas.
+- Límites: un cargador UEFI no puede arrancar un Linux instalado en modo BIOS (y al revés): se instala en el
+  modo con el que se arrancó la ISO (`aur.fw=` en /proc/cmdline). El stage2 BIOS debe caber en 63 sectores (ISO híbrida).
+- Pruebas: `tests/bios/run_loader_test.sh`, `run_uefi_menu_test.sh`, `run_install_bios_test.sh`.

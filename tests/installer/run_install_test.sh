@@ -33,7 +33,7 @@ for i in $(seq 1 ${T1:-900}); do grep -aq "REPAIR_RC=" $L1 2>/dev/null && break;
 grep -a "aurora-install\|INSTALL_RC\|REPAIR_RC" $L1 | tail -15
 kill $QP 2>/dev/null || true; wait $QP 2>/dev/null || true
 grep -aq "INSTALL_RC=0" $L1 || { echo "FAIL: instalacion"; exit 1; }
-grep -aq "ok=1 disk=" $L1 || { echo "FAIL: --plan"; exit 1; }
+grep -aq "ok=1 fw=[a-z]* disk=" $L1 || { echo "FAIL: --plan"; exit 1; }
 grep -aq "aurora=1 parts=3" $L1 || { echo "FAIL: --probe tras instalar"; exit 1; }
 grep -aq "REPAIR_RC=0" $L1 || { echo "FAIL: --repair"; exit 1; }
 grep -aq "100 Arranque reparado" $L1 || { echo "FAIL: --repair no llego al 100%"; exit 1; }
