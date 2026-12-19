@@ -8,7 +8,7 @@ CFLAGS_32 = -m32 -march=i686 -mtune=generic \
             -ffreestanding -fno-stack-protector \
             -fno-pic -fno-pie -fno-asynchronous-unwind-tables \
             -fno-builtin -fno-omit-frame-pointer \
-            -Wall -Wextra -O2 -g -gdwarf-4 \
+            -Wall -Wextra -Os -g -gdwarf-4 \
             -I. -I../include \
             -fno-strict-aliasing -Wno-unused-parameter \
             -Wno-array-bounds -Wno-int-to-pointer-cast \
@@ -50,6 +50,10 @@ $(STAGE1_MBR): stage1_mbr.asm $(STAGE2)
 	 if [ $$SIZE -gt $$MAX ]; then \
 	     echo "  [bios] ERROR: stage2.bin ($$SIZE B) > STAGE2_SECTORS*512 ($$MAX B)"; \
 	     echo "  [bios]        sube STAGE2_SECTORS en bootloader/bios/Makefile"; \
+	     exit 1; \
+	 fi; \
+	 if [ $$SIZE -gt 32256 ]; then \
+	     echo "  [bios] ERROR: stage2.bin ($$SIZE B) > 32256 B: en la ISO hibrida pisaria el descriptor ISO9660 (sector 16)"; \
 	     exit 1; \
 	 fi; \
 	 echo "  [bios] stage1_mbr: stage2=$$SIZE B, capacidad=$$MAX B"

@@ -7,6 +7,7 @@
 #   aurora-disk mktable DISCO gpt|dos             tabla nueva (BORRA todo el disco)
 #   aurora-disk create DISCO INICIO FIN [fs [etiqueta]]
 #                                                 sectores absolutos; fs: ext4 ext3 ext2 fat32 none
+#                                                 (esp = particion de arranque sin formatear; extended = contenedor DOS)
 #   aurora-disk delete PART
 #   aurora-disk format PART fs [etiqueta]
 #   aurora-disk label PART etiqueta               (ext2/3/4)
@@ -214,8 +215,8 @@ fdisk_run() {    # lee comandos de stdin; registra la salida
 new_script() {   # TABLA PARTICIONES_EXISTENTES NUM INICIO FIN
   local tt=$1 cnt=$2 num=$3 s=$4 e=$5
   if [ "$tt" = gpt ]; then printf 'n\n%s\n%s\n%s\n' "$num" "$s" "$e"
-  elif [ "$cnt" -lt 3 ]; then printf 'n\np\n%s\n%s\n%s\n' "$num" "$s" "$e"
-  else printf 'n\np\n%s\n%s\n' "$s" "$e"; fi
+  elif [ "$cnt" -lt 3 ]; then printf 'n\n%s\n%s\n%s\n%s\n' "${NEWKIND:-p}" "$num" "$s" "$e"
+  else printf 'n\n%s\n%s\n%s\n' "${NEWKIND:-p}" "$s" "$e"; fi
 }
 type_script() {  # PARTICIONES_TRAS_N NUM TIPO ('t' no pregunta el numero si es la unica)
   if [ "$1" -gt 1 ]; then printf 't\n%s\n%s\n' "$2" "$3"; else printf 't\n%s\n' "$3"; fi
@@ -296,6 +297,11 @@ cmd_create() {
   [ -b "/dev/$d" ] || die "no existe /dev/$d"
   sector_size_ok "$d"
   local tt; tt=$(table_type "$d"); [ "$tt" != none ] || die "$d no tiene tabla de particiones: crea una antes"
+  NEWKIND=p
+  if [ "$fs" = extended ]; then
+    [ "$tt" = dos ] || die "la particion extendida solo existe en tablas DOS"
+    NEWKIND=e; fs=none
+  fi
   local logical="" ign=0 xs xe xn num dev er
   er=$(ext_range "$d")
   if [ -n "$er" ]; then
@@ -310,6 +316,10 @@ cmd_create() {
   dev=$(part_dev "$d" "$num")
   step 10 "Creando la particion $num en $d"
   { create_script "$d" "$num" "$s" "$e" "$(type_for_fs "$tt" "$fs")" $logical; echo w; } | fdisk_run "/dev/$d" || die "fdisk fallo"
+  if [ "$NEWKIND" = e ]; then
+    # El contenedor extendido no tiene datos: solo hace falta que la tabla quede escrita.
+    step 100 "Particion extendida $num creada"; return 0
+  fi
   wait_part "$dev" || die "el kernel no ve $dev tras crear la particion (relee la tabla o reinicia)"
   dd if=/dev/zero of="$dev" bs=1M count=1 >> "$LOG" 2>&1   # sin firmas viejas
   if [ "$fs" != none ] && [ "$fs" != esp ]; then step 50 "Formateando $dev ($fs)"; mkfs_on "$dev" "$fs" "$label"; fi

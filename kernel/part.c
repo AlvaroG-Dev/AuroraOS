@@ -385,7 +385,8 @@ static int part_scan_ebr(block_device_t *disk, uint64_t ext_start,
 
     // Partición lógica.
     if (e0->type != 0 && e0->num_sectors > 0) {
-      uint64_t lba = ext_start + e0->lba_first;
+      /* entry[0] es relativo al propio EBR; solo el enlace entry[1] lo es a la extendida. */
+      uint64_t lba = cur + e0->lba_first;
       uint64_t nsect = e0->num_sectors;
       if (validate_range(disk, lba, nsect) == 0 &&
           check_overlap(disk, lba, nsect) == 0) {

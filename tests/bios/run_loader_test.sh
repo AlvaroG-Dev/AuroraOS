@@ -1,5 +1,5 @@
 #!/bin/bash
-# Prueba del cargador BIOS (stage1 parcheado + stage2 en el area reservada FAT16 +
+# Prueba del cargador BIOS (stage1 parcheado + stage2 en el area reservada FAT32 +
 # menu + arranque en cadena de un "otro sistema" con codigo de MBR propio). No necesita
 # la ISO: monta el disco a mano igual que aurora-install. Requiere nasm, sfdisk, mtools.
 # Uso: tests/bios/run_loader_test.sh   (compila bootloader/bios; usa kernel/kernel.elf)
@@ -9,14 +9,14 @@ IMG=build/bios-loader-test.img; L=/tmp/bios-l; MON=/tmp/bios-mon.sock
 make -C bootloader/bios >/dev/null 2>&1 || make -C bootloader/bios 2>&1 | tail -5
 nasm -f bin tests/bios/fake-os-mbr.asm -o /tmp/fake-os-mbr.bin
 rm -f "$IMG"; truncate -s 1G "$IMG"
-# p1 = "otro sistema" (Linux, 256 MiB); p2 = particion de arranque de Aurora (FAT16, 300 MiB)
+# p1 = "otro sistema" (Linux, 256 MiB); p2 = particion de arranque de Aurora (FAT32, 300 MiB)
 printf 'label: dos\nstart=2048, size=262144, type=83\nstart=264192, size=614400, type=ef\n' | sfdisk -q "$IMG"
 dd if=/tmp/fake-os-mbr.bin of="$IMG" bs=446 count=1 conv=notrunc status=none   # codigo del otro sistema
 PSTART=264192
 cp "$IMG" /tmp/bios-mbr-before.img
 dd if="$IMG" bs=512 count=1 of=/tmp/bios-mbr-cur.bin status=none
-# --- instalar como aurora-install: FAT16 con area reservada, stage2 en +16, conf y MBR parcheado
-mkfs.fat -F 16 -s 32 -R 160 -n AURORAESP --offset $PSTART "$IMG" 307200 >/dev/null
+# --- instalar como aurora-install: FAT32 con area reservada, stage2 en +16, conf y MBR parcheado
+mkfs.fat -F 32 -s 8 -R 160 -n AURORAESP --offset $PSTART "$IMG" 307200 >/dev/null
 S2=bootloader/bios/stage2.bin; SZ=$(stat -c%s $S2); NS=$(( (SZ + 511) / 512 ))
 dd if=$S2 of="$IMG" bs=512 seek=$((PSTART + 16)) conv=notrunc status=none
 export MTOOLS_SKIP_CHECK=1

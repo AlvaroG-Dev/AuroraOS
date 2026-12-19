@@ -15,7 +15,7 @@
 #   --region INICIO:FIN    instala solo en ese rango de sectores libre (el resto queda intacto)
 #   --replace /dev/sdbN    antes borra esa particion (sin sistema de ficheros) y usa su sitio
 #   --boot uefi|bios|auto  modo de arranque (auto = el firmware con el que se arranco el instalador)
-# UEFI: ESP FAT32. BIOS: particion FAT16 con stage2 en su area reservada y stage1 en el MBR
+# UEFI: ESP FAT32. BIOS: particion FAT32 con stage2 en su area reservada y stage1 en el MBR
 # (se conserva la tabla de particiones y se guarda el codigo de arranque anterior para
 # arrancar el otro sistema desde el menu). aurora.conf lleva las lineas entry= de los otros
 # sistemas encontrados (Windows, GRUB de otra distro, MBR anterior).
@@ -102,7 +102,6 @@ case $BOOT in
   uefi|bios) ;;
   *) echo "--boot debe ser uefi, bios o auto" >&2; exit 2 ;;
 esac
-[ "$BOOT" = bios ] && [ "$ESP_MB" -gt 1000 ] && ESP_MB=1000   # FAT16: 65524 clusters de 16 KiB
 
 # ---------------------------------------------------------------- reparto
 # Disco en MiB; espacio que necesita el sistema (lo ya instalado en / + 30 % + 1 GiB).
@@ -221,7 +220,7 @@ part_node() {  # ETIQUETA -> /dev/.. de ESTE disco (vacio si no hay)
 part_start() { # /dev/.. -> sector de inicio (por aurora-disk list)
   aurora-disk list 2>/dev/null | awk -v d="$DNAME" -v n="${1#$PART}" '$1=="P" && $2==d && $3==n {print $4; exit}'
 }
-disk_sig_ours() { [ "$(dd if="$DISK" bs=1 skip=$((0x1A0)) count=4 2>/dev/null)" = "AURB" ]; }
+disk_sig_ours() { [ "$(od -An -tx1 -j $((0x1A0)) -N4 "$DISK" 2>/dev/null | tr -d ' \n')" = 41555242 ]; }
 keep_old_mbr() {   # guarda el codigo de arranque anterior en $OLDMBR (antes de borrar nada)
   rm -f "$OLDMBR"
   dd if="$DISK" bs=512 count=1 of=/run/aurora-mbr.cur 2>/dev/null
@@ -367,6 +366,7 @@ mk() {   # INICIO FIN [esp] : crea una particion sin sistema de ficheros; deja s
   local out dev
   out=$(aurora-disk create "$DISK" "$1" "$2" "${3:-none}" 2>&1) || {
     log "$out"; die "no se pudo crear la particion: $(echo "$out" | tail -1 | sed 's/^-1 //')"; }
+  if [ "${3:-}" = extended ]; then MK_DEV=extendida; return 0; fi
   dev=$(echo "$out" | sed -n 's/.*Particion \(\/dev\/[^ ]*\) creada.*/\1/p' | tail -1)
   [ -b "$dev" ] || die "no se encontro la particion recien creada ($out)"
   CREATED="$CREATED $dev"
@@ -393,19 +393,38 @@ else
   TT=gpt; [ "$BOOT" = bios ] && [ "$TOTAL_SECT" -lt 4294967295 ] && TT=dos
   aurora-disk mktable "$DISK" "$TT" >> "$LOG" 2>&1 || die "no se pudo crear la tabla de particiones $TT"
 fi
-ESP_S=$REG_S;  ESP_E=$((ESP_S + ESP_MB * 2048 - 1))
-ROOT_S=$((ESP_E + 1)); ROOT_E=$((ROOT_S + ROOT_MB * 2048 - 1))
-DATA_S=$((ROOT_E + 1)); DATA_E=$REG_E
+GAP=0
+if [ "$TT" = dos ]; then
+  # Aurora necesita 3 particiones y una tabla DOS solo tiene 4 primarias: si no quedan 3 huecos,
+  # el rango se convierte en una extendida con 3 logicas (cada una necesita 1 MiB antes para su EBR).
+  set -- $(aurora-disk list 2>/dev/null | awk -v d="$DNAME" '
+      $1=="P" && $2==d { if ($3 <= 4) prim++; if ($6 == "extended") { ext=1; xs=$4; xe=$4+$5-1 } }
+      END { print prim+0, ext+0, xs+0, xe+0 }')
+  NPRIM=$1; HAVEEXT=$2; XS=$3; XE=$4
+  if [ "$HAVEEXT" = 1 ] && [ "$REG_S" -ge "$XS" ] && [ "$REG_E" -le "$XE" ]; then
+    GAP=2048                      # el rango ya esta dentro de una extendida: logicas
+  elif [ "$NPRIM" -le 1 ]; then
+    :                             # 3 huecos primarios libres
+  elif [ "$NPRIM" -le 3 ] && [ "$HAVEEXT" = 0 ]; then
+    log "tabla DOS casi llena: se crea una extendida para las 3 particiones de AuroraOS"
+    mk "$REG_S" "$REG_E" extended
+    GAP=2048
+  else
+    die "la tabla MBR de $DISK no tiene huecos para las 3 particiones de AuroraOS (4 primarias como maximo): borra o fusiona alguna con Discos"
+  fi
+fi
+ESP_S=$((REG_S + GAP));  ESP_E=$((ESP_S + ESP_MB * 2048 - 1))
+ROOT_S=$((ESP_E + 1 + GAP)); ROOT_E=$((ROOT_S + ROOT_MB * 2048 - 1))
+DATA_S=$((ROOT_E + 1 + GAP)); DATA_E=$REG_E
 [ "$DATA_E" -gt "$DATA_S" ] || die "no queda sitio para /data en el rango elegido"
-# Con tabla DOS hacen falta tres huecos de particion (4 primarias o una extendida).
 mk "$ESP_S" "$ESP_E" esp;  P_ESP=$MK_DEV
 mk "$ROOT_S" "$ROOT_E";    P_ROOT=$MK_DEV
 mk "$DATA_S" "$DATA_E";    P_DATA=$MK_DEV
 case $P_ESP$P_ROOT$P_DATA in *" "*|"") die "particiones creadas incorrectamente" ;; esac
 
 if [ "$BOOT" = bios ]; then
-  step 8 "Formateando la particion de arranque (FAT16 + area reservada para stage2)"
-  mkfs.fat -F 16 -s 32 -R 160 -n AURORAESP "$P_ESP" $((ESP_MB * 1024 - 1024)) >> "$LOG" 2>&1 || die "mkfs.fat (FAT16) fallo"
+  step 8 "Formateando la particion de arranque (FAT32 + area reservada para stage2)"
+  mkfs.fat -F 32 -s 8 -R 160 -n AURORAESP "$P_ESP" $((ESP_MB * 1024 - 1024)) >> "$LOG" 2>&1 || die "mkfs.fat fallo"
 else
   step 8 "Formateando la ESP (FAT32)"
   mkfs.fat -F 32 -s 8 -n AURORAESP "$P_ESP" $((ESP_MB * 1024 - 1024)) >> "$LOG" 2>&1 || die "mkfs.fat fallo"
