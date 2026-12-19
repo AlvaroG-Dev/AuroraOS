@@ -144,6 +144,16 @@ wait_part() {    # $1 = /dev/part esperado (existe) o 0 = que ya no exista
   return 1
 }
 
+# Si la tabla tiene la particion pero el kernel aun no creo su nodo, se le hace releer la tabla
+# (fdisk la relee al escribir, aunque no haya cambios).
+rescan_disk() { echo w | fdisk_run "/dev/$1"; }
+ensure_node() {
+  [ -b "$1" ] && return 0
+  local n=${1#/dev/} d
+  case $n in nvme*p[0-9]*|mmcblk*p[0-9]*) d=${n%p[0-9]*} ;; *) d=${n%%[0-9]*} ;; esac
+  log "nodo $1 ausente: se pide releer la tabla de $d"
+  rescan_disk "$d"; wait_part "$1"
+}
 # --------------------------------------------------------------- list
 emit_gap() {     # DISCO desde hasta(exclusivo): huecos libres alineados, separados por la extendida
   local d=$1 gs=$(( ($2 + ALIGN - 1) / ALIGN * ALIGN )) ge=$3 a b
@@ -173,6 +183,7 @@ cmd_list() {
     while read -r n s sec ty; do
       [ -n "$n" ] || continue
       dev=$(part_dev "$d" "$n"); isext=0; fs=; label=; uuid=; used=-1; mp=
+      if [ ! -b "$dev" ] && [ "${resc:-}" != "$d" ]; then resc=$d; rescan_disk "$d"; sleep 1; fi
       if [ "$tt" = dos ] && [ "$n" -le 4 ] && is_ext_type "$ty"; then isext=1; fs=extended
       else
         fs=$(blkid -s TYPE -o value "$dev" 2>/dev/null); label=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr ' ' '_')
@@ -258,7 +269,12 @@ mkfs_on() {      # DEV FS ETIQUETA
     ext4) mke2fs -q -F -t ext4 -b 4096 -I 256 ${label:+-L "$label"} -m 1 -O none,has_journal,extent,flex_bg,huge_file,dir_nlink,extra_isize,metadata_csum,sparse_super,large_file,filetype,ext_attr,dir_index "$dev" >> "$LOG" 2>&1 ;;
     ext3) mke2fs -q -F -t ext3 -b 4096 ${label:+-L "$label"} -m 1 "$dev" >> "$LOG" 2>&1 ;;
     ext2) mke2fs -q -F -t ext2 -b 4096 ${label:+-L "$label"} -m 1 "$dev" >> "$LOG" 2>&1 ;;
-    fat32|vfat) mkfs.fat -F 32 ${label:+-n "$(echo "$label" | tr a-z A-Z | cut -c1-11)"} "$dev" >> "$LOG" 2>&1 ;;
+    fat32|vfat)
+      local kb cs; kb=$(awk -v d="${dev#/dev/}" '$4==d{print $3}' /proc/partitions)
+      [ -n "$kb" ] || die "no se conoce el tamaño de $dev"
+      # FAT32 necesita >= 65525 clusters: cluster mas pequeño si la particion es pequeña
+      if [ "$kb" -ge 1048576 ]; then cs=8; elif [ "$kb" -ge 131072 ]; then cs=4; elif [ "$kb" -ge 65536 ]; then cs=2; else cs=1; fi
+      mkfs.fat -F 32 -s $cs ${label:+-n "$(echo "$label" | tr a-z A-Z | cut -c1-11)"} "$dev" $((kb - 1024)) >> "$LOG" 2>&1 ;;
     none|"") return 0 ;;
     *) die "sistema de ficheros no admitido: $fs (ext4, ext3, ext2, fat32)" ;;
   esac || die "no se pudo crear el sistema de ficheros $fs en $dev"
@@ -299,7 +315,7 @@ cmd_create() {
 }
 cmd_delete() {
   split_part "$1"; local dev=/dev/$PNAME
-  [ -b "$dev" ] || die "no existe $dev"
+  ensure_node "$dev" || die "no existe $dev (el kernel no ve la particion: reinicia o pulsa Actualizar)"
   is_mounted "$dev" && die "$dev esta montada"
   sector_size_ok "$DNAME"
   step 20 "Borrando $dev"
@@ -309,7 +325,7 @@ cmd_delete() {
 }
 cmd_format() {
   split_part "$1"; local dev=/dev/$PNAME fs=$2 label=${3:-}
-  [ -b "$dev" ] || die "no existe $dev"
+  ensure_node "$dev" || die "no existe $dev (el kernel no ve la particion: reinicia o pulsa Actualizar)"
   is_mounted "$dev" && die "$dev esta montada"
   step 20 "Formateando $dev como $fs"
   dd if=/dev/zero of="$dev" bs=1M count=1 >> "$LOG" 2>&1
@@ -391,7 +407,7 @@ need_clean_ext() {   # DEV : e2fsck -fp antes de tocar nada
 cmd_resize() {
   split_part "$1"; local dev=/dev/$PNAME new=$2 fs
   [ "$PNUM" -le 4 ] || [ "$(table_type "$DNAME")" = gpt ] || die "redimensionar particiones logicas aun no esta soportado"
-  [ -b "$dev" ] || die "no existe $dev"
+  ensure_node "$dev" || die "no existe $dev (el kernel no ve la particion: reinicia o pulsa Actualizar)"
   is_mounted "$dev" && die "$dev esta montada"
   sector_size_ok "$DNAME"
   local d=$DNAME n=$PNUM; part_geometry "$1"
@@ -430,7 +446,7 @@ dd_sectors() {   # DISCO ORIGEN DESTINO CUENTA (sectores): 1 MiB por bloque si t
 cmd_move() {
   split_part "$1"; local dev=/dev/$PNAME ns=$2
   [ "$PNUM" -le 4 ] || [ "$(table_type "$DNAME")" = gpt ] || die "mover particiones logicas aun no esta soportado"
-  [ -b "$dev" ] || die "no existe $dev"
+  ensure_node "$dev" || die "no existe $dev (el kernel no ve la particion: reinicia o pulsa Actualizar)"
   is_mounted "$dev" && die "$dev esta montada"
   sector_size_ok "$DNAME"
   local d=$DNAME n=$PNUM; part_geometry "$1"
@@ -468,7 +484,7 @@ cmd_move() {
 }
 cmd_mount() {
   split_part "$1"; local dev=/dev/$PNAME mp=${2:-} fs lbl
-  [ -b "$dev" ] || die "no existe $dev"
+  ensure_node "$dev" || die "no existe $dev (el kernel no ve la particion: reinicia o pulsa Actualizar)"
   is_mounted "$dev" && die "$dev ya esta montada en $(mount_point "$dev")"
   fs=$(fs_of "$dev"); [ -n "$fs" ] || die "$dev no tiene sistema de ficheros"
   [ -n "$mp" ] || { lbl=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr -c 'A-Za-z0-9._-' '_'); mp=/mnt/${lbl:-$PNAME}; }
