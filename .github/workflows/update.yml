@@ -36,7 +36,14 @@ jobs:
         run: |
           [ -n "$AURORA_UPDATE_KEY" ] || { echo "::error::falta el secreto AURORA_UPDATE_KEY"; exit 1; }
           [ -f installer/update-dev.pub ] || { echo "::error::falta installer/update-dev.pub"; exit 1; }
-          umask 077; printf '%s\n' "$AURORA_UPDATE_KEY" > "$RUNNER_TEMP/dev.key"
+          # El secreto puede llegar con \r (Windows), con los saltos de linea convertidos en
+          # espacios o sin las lineas BEGIN/END: se limpia y se reconstruye el PEM.
+          umask 077
+          B64=$(printf '%s' "$AURORA_UPDATE_KEY" | tr -d '\r' | sed -e 's/-----[A-Z ]*-----//g' | tr -d ' \n\t"')
+          [ -n "$B64" ] || { echo "::error::el secreto AURORA_UPDATE_KEY esta vacio o no contiene una clave"; exit 1; }
+          { echo "-----BEGIN PRIVATE KEY-----"; printf '%s\n' "$B64" | fold -w 64; echo "-----END PRIVATE KEY-----"; } > "$RUNNER_TEMP/dev.key"
+          openssl pkey -in "$RUNNER_TEMP/dev.key" -noout 2>/dev/null \
+            || { echo "::error::AURORA_UPDATE_KEY no es una clave privada valida (copia TODO el contenido de ~/.aurora-update/dev.key, con las lineas BEGIN/END)"; exit 1; }
           openssl pkey -in "$RUNNER_TEMP/dev.key" -pubout | diff - installer/update-dev.pub \
             || { echo "::error::la clave privada no corresponde a installer/update-dev.pub"; exit 1; }
 
