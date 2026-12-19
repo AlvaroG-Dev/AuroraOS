@@ -343,10 +343,17 @@ cmd_minsize() {
   is_mounted "$dev" && die "$dev esta montada"
   case $fs in
     ext2|ext3|ext4)
-      e2fsck -fn "$dev" >> "$LOG" 2>&1 || die "el sistema de ficheros tiene errores: repara antes"
-      local blk; blk=$(resize2fs -P "$dev" 2>/dev/null | sed -n 's/.*: *//p' | tail -1)
-      local bs; bs=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block size/{print $2+0}')
-      [ -n "$blk" ] && [ -n "$bs" ] || die "no se pudo calcular el minimo"
+      # Rapido: sin recorrer todo el disco (cmd_resize comprueba el sistema antes de reducir).
+      local blk bs fb tb
+      bs=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block size/{print $2+0}')
+      [ -n "$bs" ] && [ "$bs" -gt 0 ] || die "no se pudo leer el sistema de ficheros"
+      blk=$(resize2fs -P "$dev" 2>/dev/null | sed -n 's/.*: *//p' | tail -1)
+      case $blk in ''|*[!0-9]*) blk=
+        tb=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block count/{print $2+0}')
+        fb=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Free blocks/{print $2+0}')
+        [ -n "$tb" ] && [ -n "$fb" ] || die "no se pudo calcular el minimo"
+        blk=$(( (tb - fb) * 105 / 100 + 65536 )) ;;   # estimacion: usado + 5 % + margen
+      esac
       echo "min_kb=$(( blk * bs / 1024 ))" ;;
     "") echo "min_kb=1024" ;;
     *) die "no se puede redimensionar $fs" ;;

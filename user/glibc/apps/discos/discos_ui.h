@@ -403,7 +403,7 @@ static void dm_do_resize(void) {
 }
 static void dm_ed_accept(void) {
   dm_ed_t *e = &dm_g_ed;
-  if (e->minbusy) return;
+  if (e->minbusy && e->kind == dm_E_RESIZE && e->z < e->z0) return;   // reducir exige conocer el minimo
   if (e->kind == dm_E_NEW) {
     long long s = e->s, en = e->s + e->z - 1;
     e->open = 0;
@@ -662,7 +662,7 @@ static void dm_draw_editor(void) {
   dm_g_ed_cancel = (dm_rc_t){x + fw - 28 - 200 - 12 - 120, y + fh - 56, 120, 40};
   dm_g_ed_ok = (dm_rc_t){x + fw - 28 - 200, y + fh - 56, 200, 40};
   dm_button(dm_g_ed_cancel, "Cancelar", 1, 0);
-  dm_button(dm_g_ed_ok, e->kind == dm_E_NEW ? "Crear" : "Aplicar", !e->minbusy, 1);
+  dm_button(dm_g_ed_ok, e->kind == dm_E_NEW ? "Crear" : "Aplicar", !(e->minbusy && e->z < e->z0), 1);
 }
 static void dm_draw_running(void) {
   int fw = 560, fh = dm_g_done_msg && dm_g_failed ? 260 : 220, x, y;
