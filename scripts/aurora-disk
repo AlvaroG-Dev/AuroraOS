@@ -258,6 +258,8 @@ type_for_fs() {  # tabla fs -> codigo de tipo para fdisk
   case $1:$2 in
     gpt:fat32) echo ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 ;;
     dos:fat32) echo c ;;
+    gpt:esp) echo c12a7328-f81f-11d2-ba4b-00a0c93ec93b ;;
+    dos:esp) echo ef ;;
     *) echo "" ;;       # Linux por omision
   esac
 }
@@ -310,7 +312,7 @@ cmd_create() {
   { create_script "$d" "$num" "$s" "$e" "$(type_for_fs "$tt" "$fs")" $logical; echo w; } | fdisk_run "/dev/$d" || die "fdisk fallo"
   wait_part "$dev" || die "el kernel no ve $dev tras crear la particion (relee la tabla o reinicia)"
   dd if=/dev/zero of="$dev" bs=1M count=1 >> "$LOG" 2>&1   # sin firmas viejas
-  if [ "$fs" != none ]; then step 50 "Formateando $dev ($fs)"; mkfs_on "$dev" "$fs" "$label"; fi
+  if [ "$fs" != none ] && [ "$fs" != esp ]; then step 50 "Formateando $dev ($fs)"; mkfs_on "$dev" "$fs" "$label"; fi
   step 100 "Particion $dev creada"
 }
 cmd_delete() {

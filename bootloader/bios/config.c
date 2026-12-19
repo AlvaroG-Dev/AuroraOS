@@ -99,6 +99,35 @@ static void cfg_apply(bios_config_t *cfg, const char *line, uint32_t len) {
       cfg->cmdline[vl] = 0;
       cfg->have_cmdline = 1;
     }
+  } else if (cfg_key_is(line, len, "entry")) {
+    /* entry=Nombre|mbr:/AURORA/OLDMBR.BIN   entry=Nombre|pbr:2048   (efi:... se ignora) */
+    const char *v;
+    uint32_t vl;
+    cfg_extract_value(line, len, &v, &vl);
+    uint32_t bar = 0;
+    while (bar < vl && v[bar] != '|')
+      bar++;
+    if (bar >= vl || cfg->nentries >= BIOS_MAX_ENTRIES)
+      return;
+    bios_entry_t *e = &cfg->entries[cfg->nentries];
+    zero_mem(e, sizeof(*e));
+    uint32_t nl = bar < sizeof(e->name) - 1 ? bar : sizeof(e->name) - 1;
+    copy_mem(e->name, v, nl);
+    const char *a = v + bar + 1;
+    uint32_t al = vl - bar - 1;
+    if (al > 4 && str_eq_ci_n(a, "mbr:", 4)) {
+      e->kind = BIOS_ENTRY_MBR;
+      cfg_normalize_path(a + 4, al - 4, e->path, sizeof(e->path));
+    } else if (al > 4 && str_eq_ci_n(a, "pbr:", 4)) {
+      e->kind = BIOS_ENTRY_PBR;
+      uint32_t n = 0;
+      for (uint32_t i = 4; i < al && a[i] >= '0' && a[i] <= '9'; i++)
+        n = n * 10 + (uint32_t)(a[i] - '0');
+      e->lba = n;
+    } else {
+      return;
+    }
+    cfg->nentries++;
   } else if (cfg_key_is(line, len, "timeout")) {
     const char *v;
     uint32_t vl;

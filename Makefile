@@ -614,10 +614,11 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # ---------------------------------------------------------------------------
 	@if [ "$(INSTALLER)" = "1" ]; then \
 		echo "[Makefile] INSTALLER: preparando /usr/share/aurora-installer..."; \
-		$(MAKE) -C bootloader/efi >/dev/null && $(MAKE) -C kernel >/dev/null || exit 1; \
+		$(MAKE) -C bootloader/efi >/dev/null && $(MAKE) -C bootloader/bios >/dev/null && $(MAKE) -C kernel >/dev/null || exit 1; \
 		mkdir -p sysroot/usr/share/aurora-installer sysroot/usr/sbin; \
 		install -m 755 scripts/aurora-install sysroot/usr/sbin/aurora-install; \
 		cp -f $(BOOTX64_EFI) $(KERNEL_ELF) sysroot/usr/share/aurora-installer/; \
+		cp -f bootloader/bios/stage1_mbr.bin bootloader/bios/stage2.bin sysroot/usr/share/aurora-installer/; \
 		cp -f $(AURORA_CONF) sysroot/usr/share/aurora-installer/aurora.conf; \
 		echo 1 > sysroot/etc/aurora-installer; \
 		mkdir -p sysroot/system/brand && cp -f assets/brand/aurora-emblem-192.argb sysroot/system/brand/; \
