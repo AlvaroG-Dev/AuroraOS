@@ -162,6 +162,102 @@ static void clear_nx_range(uint64_t start, uint64_t end) {
            (unsigned long)pages_found, (unsigned long)pages_cleared);
 }
 
+// ---------------------------------------------------------------------------
+// [SEC] W^X del kernel (Plan_Seguridad S3): .text RX, .rodata R-NX, datos RW-NX,
+// tanto en la imagen (KERNEL_VMA) como en su alias del mapa fisico directo.
+// ---------------------------------------------------------------------------
+// Puntero a la PTE hoja de `va` (parte la pagina de 2 MB si hace falta).
+// NULL si no esta mapeada o es de 1 GB.
+static uint64_t *kernel_pte_slot(uint64_t va, int split) {
+  uint64_t e = kernel_pml4[PML4_INDEX(va)];
+  if (!(e & PTE_PRESENT))
+    return NULL;
+  uint64_t *pdpt = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+  e = pdpt[PDPT_INDEX(va)];
+  if (!(e & PTE_PRESENT) || (e & PTE_HUGE))
+    return NULL;
+  uint64_t *pd = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+  e = pd[PD_INDEX(va)];
+  if (!(e & PTE_PRESENT))
+    return NULL;
+  uint64_t *pt;
+  if (e & PTE_HUGE) {
+    if (!split)
+      return NULL;
+    pt = split_huge_page(pd, PD_INDEX(va));
+    if (!pt)
+      return NULL;
+  } else {
+    pt = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+  }
+  if (!(pt[PT_INDEX(va)] & PTE_PRESENT))
+    return NULL;
+  return &pt[PT_INDEX(va)];
+}
+
+// Flags de la pagina hoja de `va` (0 si no esta mapeada). Para pruebas.
+uint64_t paging_kernel_leaf_flags(uint64_t va) {
+  uint64_t e = kernel_pml4[PML4_INDEX(va)];
+  if (!(e & PTE_PRESENT))
+    return 0;
+  uint64_t *pdpt = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+  e = pdpt[PDPT_INDEX(va)];
+  if (!(e & PTE_PRESENT))
+    return 0;
+  if (e & PTE_HUGE)
+    return e;
+  uint64_t *pd = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+  e = pd[PD_INDEX(va)];
+  if (!(e & PTE_PRESENT))
+    return 0;
+  if (e & PTE_HUGE)
+    return e;
+  uint64_t *pt = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+  return pt[PT_INDEX(va)];
+}
+
+static uint64_t wx_pages;
+static int wx_apply(uint64_t start, uint64_t end, uint64_t clear, uint64_t set) {
+  int bad = 0;
+  for (uint64_t va = start & ~0xFFFULL; va < end; va += PAGE_SIZE) {
+    uint64_t *slot = kernel_pte_slot(va, 1);
+    if (!slot) {
+      bad++;
+      continue;
+    }
+    *slot = (*slot & ~clear) | set;
+    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+    wx_pages++;
+  }
+  return bad;
+}
+
+void paging_protect_kernel_image(void) {
+  extern uint8_t __text_start, __text_end, __rodata_start, __data_start;
+  extern uint8_t _kernel_end;
+  uint64_t t0 = (uint64_t)&__text_start, t1 = (uint64_t)&__text_end;
+  uint64_t r0 = (uint64_t)&__rodata_start, r1 = (uint64_t)&__data_start;
+  uint64_t d1 = (uint64_t)&_kernel_end;
+  t1 = (t1 + 0xFFF) & ~0xFFFULL;
+  int bad = 0;
+  // Imagen: .text solo ejecutable; .rodata (y tablas) solo lectura y no
+  // ejecutable; datos/bss no ejecutables.
+  bad += wx_apply(t0, t1, PTE_WRITABLE | PTE_NX, 0);
+  bad += wx_apply(r0, r1, PTE_WRITABLE, PTE_NX);
+  bad += wx_apply(r1, d1, 0, PTE_NX);
+  // Alias en el mapa fisico directo: sin escritura ni ejecucion sobre codigo
+  // y constantes (si no, W^X se esquiva escribiendo por el alias).
+  uint64_t p0 = t0 - KERNEL_VMA, p1 = r1 - KERNEL_VMA;
+  bad += wx_apply(PHYS_MAP_BASE + p0, PHYS_MAP_BASE + p1, PTE_WRITABLE, PTE_NX);
+  uint64_t cr3;
+  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+  __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+  LOG_INFO("[SEC] W^X kernel: .text=%lu KB RX, rodata=%lu KB RO+NX, %lu paginas "
+           "ajustadas%s",
+           (unsigned long)((t1 - t0) >> 10), (unsigned long)((r1 - r0) >> 10),
+           (unsigned long)wx_pages, bad ? " (con paginas sin mapear)" : "");
+}
+
 static int paging_map_huge_page_early(uint64_t virt, uint64_t phys,
                                       uint64_t flags) {
   if ((virt & 0x1FFFFF) != 0 || (phys & 0x1FFFFF) != 0) {

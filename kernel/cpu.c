@@ -408,3 +408,69 @@ static void sec_cr4_selftest(void) {
               "SMAP: stac/clac parcheados si y solo si no hay SMAP");
 }
 REGISTER_TEST("security: CR4 SMEP/SMAP coherente con CPUID", sec_cr4_selftest);
+
+#include "paging.h"
+#include "memlayout.h"
+// [SEC] W^X del kernel: permisos reales de las paginas de la imagen.
+static void sec_wx_selftest(void) {
+  extern uint8_t __text_start, __text_end, __rodata_start, __data_start;
+  extern uint8_t _kernel_end;
+  char wv[8] = {0};
+  if (cmdline_get("sec.wx", wv, sizeof(wv)) == 1 && wv[0] == '0')
+    return; // desactivado a proposito
+  uint64_t t = (uint64_t)&__text_start + 0x1000;
+  uint64_t tl = ((uint64_t)&__text_end - 0x1000) & ~0xFFFULL;
+  uint64_t r = (uint64_t)&__rodata_start;
+  uint64_t d = (uint64_t)&__data_start;
+  uint64_t f;
+  f = paging_kernel_leaf_flags(t);
+  TEST_ASSERT((f & PTE_PRESENT) && !(f & PTE_WRITABLE) && !(f & PTE_NX),
+              ".text: RX (flags %lx)", (unsigned long)f);
+  f = paging_kernel_leaf_flags(tl);
+  TEST_ASSERT(!(f & PTE_WRITABLE) && !(f & PTE_NX), ".text final: RX (%lx)",
+              (unsigned long)f);
+  f = paging_kernel_leaf_flags(r);
+  TEST_ASSERT(!(f & PTE_WRITABLE) && (f & PTE_NX), ".rodata: RO+NX (%lx)",
+              (unsigned long)f);
+  f = paging_kernel_leaf_flags(d);
+  TEST_ASSERT((f & PTE_WRITABLE) && (f & PTE_NX), ".data: RW+NX (%lx)",
+              (unsigned long)f);
+  f = paging_kernel_leaf_flags((uint64_t)&_kernel_end - 0x1000);
+  TEST_ASSERT((f & PTE_NX), "bss: NX (%lx)", (unsigned long)f);
+  // Alias en el mapa fisico directo: ni escribible ni ejecutable.
+  f = paging_kernel_leaf_flags(PHYS_MAP_BASE + (t - KERNEL_VMA));
+  TEST_ASSERT(!(f & PTE_WRITABLE) && (f & PTE_NX), "alias de .text: RO+NX (%lx)",
+              (unsigned long)f);
+  // Ninguna pagina de la imagen es a la vez escribible y ejecutable.
+  int wx = 0;
+  for (uint64_t va = (uint64_t)&__text_start & ~0xFFFULL; va < (uint64_t)&_kernel_end;
+       va += 0x1000) {
+    f = paging_kernel_leaf_flags(va);
+    if ((f & PTE_PRESENT) && (f & PTE_WRITABLE) && !(f & PTE_NX))
+      wx++;
+  }
+  TEST_ASSERT(wx == 0, "paginas W+X en la imagen: %d", wx);
+}
+REGISTER_TEST("security: W^X de la imagen del kernel", sec_wx_selftest);
+
+#include "kur_loader.h"
+// [SEC] W^X en modulos .kur cargados: ninguna pagina escribible y ejecutable.
+static void sec_modwx_selftest(void) {
+  char wv[8] = {0};
+  if (cmdline_get("sec.modwx", wv, sizeof(wv)) == 1 && wv[0] == '0')
+    return;
+  int mods = 0, wx = 0;
+  for (int i = 0; i < KUR_MAX_MODULES; i++) {
+    struct kur_module *m = kur_loader_get(i);
+    if (!m || !m->base_va)
+      continue;
+    mods++;
+    for (uint64_t va = m->base_va; va < m->base_va + m->base_size; va += 0x1000) {
+      uint64_t f = paging_kernel_leaf_flags(va);
+      if ((f & PTE_PRESENT) && (f & PTE_WRITABLE) && !(f & PTE_NX))
+        wx++;
+    }
+  }
+  TEST_ASSERT(wx == 0, "%d paginas W+X en %d modulos .kur", wx, mods);
+}
+REGISTER_TEST("security: W^X de los modulos .kur", sec_modwx_selftest);

@@ -1413,6 +1413,15 @@ void kmain(struct kernel_boot_info *kinfo) {
     cr0 |= (1ULL << 16);
     __asm__ volatile("movq %0, %%cr0" : : "r"(cr0));
   }
+  {
+    // [SEC] W^X del kernel (despues de uaccess_init, que parchea .text, y con
+    // CR0.WP ya activo). sec.wx=0 lo desactiva.
+    char wv[8] = {0};
+    if (cmdline_get("sec.wx", wv, sizeof(wv)) == 1 && wv[0] == '0')
+      LOG_WARN("[SEC] W^X del kernel desactivado (sec.wx=0)");
+    else
+      paging_protect_kernel_image();
+  }
   heap_init();
   vmap_init(); // [LinuxKPI L4] antes del primer proceso
   klog_boot_ok();

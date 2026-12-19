@@ -48,7 +48,9 @@
 #define SHT_INIT_ARRAY    14
 #define SHT_FINI_ARRAY    15
 #define SHT_PREINIT_ARRAY 16
+#define SHF_WRITE    0x1u
 #define SHF_ALLOC    0x2u
+#define SHF_EXECINSTR 0x4u
 #define SHN_UNDEF    0
 #define SHN_LORESERVE 0xFF00
 #define SHN_ABS      0xFFF1
@@ -477,22 +479,51 @@ static int kur_load_internal(const void *data, size_t size, int slot,
   rc = -ENOEXEC;
 
   // -- 3. Layout: toda sección SHF_ALLOC, y la GOT al final ----------------
+  // [SEC] W^X: las secciones se agrupan por permisos y cada grupo empieza en
+  // pagina propia: 0 = codigo (RX), 1 = solo lectura (R NX), 2 = datos y GOT
+  // (RW NX), 3 = mixto (RWX: solo si una seccion es a la vez escribible y de
+  // codigo). Con sec.modwx=0 se mantiene el bloque unico RWX de antes.
+  char mwv[8] = {0};
+  int modwx = !(cmdline_get("sec.modwx", mwv, sizeof(mwv)) == 1 && mwv[0] == '0');
+  uint32_t this_sec = 0;
+  {
+    const Elf64_Sym *ts0 = sym_find(&e, KUR_SYM_THIS_MODULE);
+    if (ts0 && ts0->st_shndx != SHN_UNDEF && ts0->st_shndx < e.shnum)
+      this_sec = ts0->st_shndx; // su refcnt se escribe en caliente: debe ser RW
+  }
+  uint64_t cls_start[4] = {0, 0, 0, 0}, cls_end[4] = {0, 0, 0, 0};
   uint64_t total = 0;
-  for (uint32_t i = 0; i < e.shnum; i++) {
-    const Elf64_Shdr *s = &e.shdrs[i];
+  for (uint32_t i = 0; i < e.shnum; i++)
     sec_off[i] = KUR_NOT_LOADED;
-    if (i == 0 || !(s->sh_flags & SHF_ALLOC)) continue;
-    // Una sección vacía también tiene dirección (una relocación puede apuntar
-    // a su símbolo de sección, p. ej. el final de un array vacío): ocupa 0 bytes.
-    uint64_t align = s->sh_addralign ? s->sh_addralign : 1;
-    if (align & (align - 1)) align = 16;
-    if (align > KUR_MAX_ALIGN) {
-      LOG_ERR("[KUR] sección %u: alineación %lu > 2 MiB", i,
-              (unsigned long)align);
-      goto out_free;
+  for (int cls = 0; cls < 4; cls++) {
+    int started = 0;
+    for (uint32_t i = 0; i < e.shnum; i++) {
+      const Elf64_Shdr *s = &e.shdrs[i];
+      if (i == 0 || !(s->sh_flags & SHF_ALLOC)) continue;
+      int w = (s->sh_flags & SHF_WRITE) || i == this_sec;
+      int x = (s->sh_flags & SHF_EXECINSTR) != 0;
+      int c = !modwx ? 0 : (x ? (w ? 3 : 0) : (w ? 2 : 1));
+      if (c != cls) continue;
+      if (!started) {
+        started = 1;
+        if (modwx)
+          total = align_up(total, PAGE_SIZE);
+        cls_start[cls] = total;
+      }
+      // Una sección vacía también tiene dirección (una relocación puede
+      // apuntar a su símbolo de sección, p. ej. el final de un array vacío):
+      // ocupa 0 bytes.
+      uint64_t align = s->sh_addralign ? s->sh_addralign : 1;
+      if (align & (align - 1)) align = 16;
+      if (align > KUR_MAX_ALIGN) {
+        LOG_ERR("[KUR] sección %u: alineación %lu > 2 MiB", i,
+                (unsigned long)align);
+        goto out_free;
+      }
+      sec_off[i] = align_up(total, align);
+      total = sec_off[i] + s->sh_size;
+      cls_end[cls] = total;
     }
-    sec_off[i] = align_up(total, align);
-    total = sec_off[i] + s->sh_size;
   }
   if (total == 0) {
     LOG_ERR("[KUR] sin secciones allocables");
@@ -513,8 +544,15 @@ static int kur_load_internal(const void *data, size_t size, int slot,
         got_slot[si] = ++n_got;
     }
   }
-  uint64_t got_off = align_up(total, 8);
-  if (n_got) total = got_off + (uint64_t)n_got * 8;
+  uint64_t got_off = align_up(modwx && n_got ? align_up(total, PAGE_SIZE) : total, 8);
+  if (n_got) {
+    total = got_off + (uint64_t)n_got * 8;
+    if (modwx) {
+      // La GOT va con los datos (RW NX): pagina propia, tras el ultimo grupo.
+      cls_start[2] = cls_start[2] ? cls_start[2] : got_off;
+      cls_end[2] = total;
+    }
+  }
 
   // -- 4. Alloc VA --------------------------------------------------------
   base = next_module_base(total);
@@ -698,6 +736,37 @@ static int kur_load_internal(const void *data, size_t size, int slot,
         r->name[k] = mf->name[k];
       out->ref = r;
     }
+  }
+
+  // -- 7c. [SEC] W^X: permisos finales por grupo (tras relocaciones y GOT) ---
+  if (modwx) {
+    uint64_t *kp = paging_get_pml4();
+    uint64_t chg = 0;
+    for (int cls = 0; cls < 3; cls++) {
+      if (cls_end[cls] <= cls_start[cls])
+        continue;
+      uint64_t a = (base + cls_start[cls]) & ~(uint64_t)(PAGE_SIZE - 1);
+      uint64_t b = (base + cls_end[cls] + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+      for (uint64_t va = a; va < b; va += PAGE_SIZE) {
+        uint64_t pte;
+        if (!paging_get_pte_in(kp, va, &pte) || !(pte & PTE_PRESENT))
+          continue;
+        if (cls == 0)
+          pte &= ~(PTE_WRITABLE | PTE_NX);
+        else if (cls == 1)
+          pte = (pte & ~PTE_WRITABLE) | PTE_NX;
+        else
+          pte |= PTE_NX;
+        paging_set_pte_in(kp, va, pte);
+        paging_invalidate_tlb_global(va);
+        chg++;
+      }
+    }
+    LOG_DEBUG("[KUR] W^X: %lu paginas ajustadas (RX %lu KB, RO %lu KB, RW %lu KB)",
+              (unsigned long)chg,
+              (unsigned long)((cls_end[0] - cls_start[0]) >> 10),
+              (unsigned long)((cls_end[1] - cls_start[1]) >> 10),
+              (unsigned long)((cls_end[2] - cls_start[2]) >> 10));
   }
 
   // -- 8. Constructores y kur_init ----------------------------------------
