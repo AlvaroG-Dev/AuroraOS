@@ -629,24 +629,55 @@ static void ct_flush_locked(void) {
   g_ct_count = 0;
 }
 
+// Perfil por omision: se acepta todo salvo las conexiones NUEVAS de entrada a
+// servicios que suelen ser peligrosos si quedan expuestos (telnet, SMB, RDP,
+// VNC, bases de datos...). Las respuestas a tus propias conexiones siempre pasan.
 static void add_default_locked(void) {
-  static const char *D[][12] = {
-      {"drop", "state", "invalid"},
-      {"accept", "state", "established,related"},
-      {"accept", "proto", "icmp"},
-      {"accept", "proto", "udp", "sport", "67", "dport", "68"},
+  static const char *R[] = {
+      "accept state established,related",
+      "drop state invalid",
+      "drop proto tcp dport 21 state new",
+      "drop proto tcp dport 23 state new",
+      "drop proto tcp dport 111 state new",
+      "drop proto tcp dport 135-139 state new",
+      "drop proto tcp dport 445 state new",
+      "drop proto tcp dport 512-514 state new",
+      "drop proto tcp dport 1433 state new",
+      "drop proto tcp dport 2049 state new",
+      "drop proto tcp dport 3306 state new",
+      "drop proto tcp dport 3389 state new",
+      "drop proto tcp dport 5432 state new",
+      "drop proto tcp dport 5900-5901 state new",
+      "drop proto tcp dport 5985-5986 state new",
+      "drop proto tcp dport 6379 state new",
+      "drop proto tcp dport 9200 state new",
+      "drop proto tcp dport 11211 state new",
+      "drop proto tcp dport 27017 state new",
+      "drop proto udp dport 69 state new",
+      "drop proto udp dport 111 state new",
+      "drop proto udp dport 137-138 state new",
+      "drop proto udp dport 161 state new",
+      "drop proto udp dport 2049 state new",
+      "drop proto udp dport 11211 state new",
   };
-  static const int N[] = {3, 3, 3, 7};
   memset(g_rules, 0, sizeof(g_rules));
-  for (int i = 0; i < 4; i++) {
+  for (unsigned i = 0; i < sizeof(R) / sizeof(R[0]); i++) {
+    char line[96];
     char *t[12];
-    for (int k = 0; k < N[i]; k++)
-      t[k] = (char *)D[i][k];
+    int n = 0;
+    strcpy(line, R[i]);
+    for (char *p = line; *p;) {
+      t[n++] = p;
+      while (*p && *p != ' ')
+        p++;
+      if (*p)
+        *p++ = 0;
+    }
     fw_rule_t r;
-    if (parse_rule(&r, FW_IN, t, N[i]) == 0)
+    if (parse_rule(&r, FW_IN, t, n) == 0)
       rule_insert(FW_IN, rule_count(FW_IN) + 1, &r);
   }
-  g_policy[FW_IN] = FW_DROP;
+  g_policy[FW_IN] = FW_ACCEPT;
   g_policy[FW_OUT] = FW_ACCEPT;
 }
 

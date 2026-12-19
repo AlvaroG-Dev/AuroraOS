@@ -454,7 +454,8 @@ static void test_firewall(void) {
   // 2) Reglas por defecto y aurora-fw (CLI).
   CHECK(fw_write("enable\ndefault") == 0, "default");
   fw_read(buf, sizeof(buf));
-  CHECK(strstr(buf, "policy in drop") != NULL, "default deja policy in drop");
+  CHECK(strstr(buf, "policy in accept") != NULL, "default deja policy in accept");
+  CHECK(strstr(buf, "add in drop proto tcp dport 445 state new") != NULL, "default bloquea SMB entrante");
   CHECK(strstr(buf, "add in accept state established,related") != NULL, "default tiene established");
   if (up == 1)
     CHECK(fw_ping(3) == 1, "con las reglas por defecto, el ping de salida responde");

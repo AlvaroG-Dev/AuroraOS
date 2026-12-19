@@ -4,14 +4,14 @@
 //   aurora-fw conn                         conexiones seguidas (conntrack)
 //   aurora-fw enable | disable             enciende o apaga el filtrado
 //   aurora-fw policy in|out accept|drop    politica por omision de la cadena
-//   aurora-fw allow 22[/tcp|/udp]          deja entrar ese puerto (nuevas conexiones)
+//   aurora-fw allow 22[/tcp|/udp]          deja entrar ese puerto (se pone la primera)
 //   aurora-fw deny 22[/tcp|/udp]           descarta ese puerto (se pone la primera)
 //   aurora-fw add in|out accept|drop [proto tcp|udp|icmp|N] [src IP[/n]] [dst IP[/n]]
 //                [sport P[-Q]] [dport P[-Q]] [iface X] [state new,established,related,invalid] [log]
 //   aurora-fw insert in|out N accept|drop ...   (misma sintaxis, en la posicion N)
 //   aurora-fw del in|out N                 borra la regla N de la cadena
 //   aurora-fw flush [in|out]               borra reglas
-//   aurora-fw default                      reglas recomendadas: entra solo lo ya establecido
+//   aurora-fw default                      perfil recomendado: todo permitido salvo servicios peligrosos de entrada
 //   aurora-fw zero | ctflush               pone a cero contadores / vacia conntrack
 //   aurora-fw save | restore               guarda / carga /data/aurora-fw/rules
 //   aurora-fw apply                        (arranque) restore, o default si no hay fichero
@@ -287,7 +287,7 @@ int main(int argc, char **argv) {
     return r;
   }
   if (!strcmp(c, "allow") && argc == 3)
-    return port_rule(argv[2], "accept", 0);
+    return port_rule(argv[2], "accept", 1);
   if (!strcmp(c, "deny") && argc == 3)
     return port_rule(argv[2], "drop", 1);
   if (!strcmp(c, "policy") || !strcmp(c, "add") || !strcmp(c, "insert") || !strcmp(c, "del") ||

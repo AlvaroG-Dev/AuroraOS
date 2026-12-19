@@ -77,6 +77,11 @@ static size_t icmp_echo(uint8_t *b, uint8_t type, uint16_t id) {
 static void test_fw_stateful(void) {
   setup();
   TEST_ASSERT_EQ(FWC("default"), 0);
+  // Variante estricta para probar el estado: todo lo nuevo de entrada se bloquea,
+  // salvo ping y DHCP.
+  TEST_ASSERT_EQ(FWC("flush in\npolicy in drop\nadd in drop state invalid\n"
+                     "add in accept state established,related\nadd in accept proto icmp\n"
+                     "add in accept proto udp sport 67 dport 68"), 0);
   uint8_t p[64];
   size_t n;
 
@@ -186,3 +191,31 @@ static void test_fw_rules(void) {
 }
 REGISTER_TEST("net/fw: reglas, insertar/borrar, volcado reinyectable",
               test_fw_rules);
+
+static void test_fw_default_profile(void) {
+  setup();
+  TEST_ASSERT_EQ(FWC("default"), 0);
+  uint8_t p[32];
+  size_t n = tcp(p, 5000, 8080, 0x02); // puerto cualquiera: pasa
+  TEST_ASSERT_EQ(in_pkt(PEER, ME, IP_PROTO_TCP, p, n), 0);
+  n = tcp(p, 5000, 22, 0x02);
+  TEST_ASSERT_EQ(in_pkt(PEER, ME, IP_PROTO_TCP, p, n), 0);
+  n = tcp(p, 5000, 445, 0x02); // SMB entrante: bloqueado
+  TEST_ASSERT(in_pkt(PEER, ME, IP_PROTO_TCP, p, n) != 0, "smb");
+  n = tcp(p, 5000, 3389, 0x02);
+  TEST_ASSERT(in_pkt(PEER, ME, IP_PROTO_TCP, p, n) != 0, "rdp");
+  n = tcp(p, 5000, 138, 0x02); // dentro del rango 135-139
+  TEST_ASSERT(in_pkt(PEER, ME, IP_PROTO_TCP, p, n) != 0, "netbios");
+  n = udp(p, 5000, 161);
+  TEST_ASSERT(in_pkt(PEER, ME, IP_PROTO_UDP, p, n) != 0, "snmp");
+  n = udp(p, 5000, 5353);
+  TEST_ASSERT_EQ(in_pkt(PEER, ME, IP_PROTO_UDP, p, n), 0);
+  // Nuestra conexion saliente a un servicio "critico" funciona (la respuesta es ESTABLISHED).
+  n = tcp(p, 40001, 445, 0x02);
+  TEST_ASSERT_EQ(out_pkt(ME, PEER, IP_PROTO_TCP, p, n), 0);
+  n = tcp(p, 445, 40001, 0x12);
+  TEST_ASSERT_EQ(in_pkt(PEER, ME, IP_PROTO_TCP, p, n), 0);
+  fw_reset();
+}
+REGISTER_TEST("net/fw: perfil por omision permite todo salvo puertos criticos",
+              test_fw_default_profile);

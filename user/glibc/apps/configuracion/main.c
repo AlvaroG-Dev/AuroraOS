@@ -2048,7 +2048,7 @@ static int fw_tool(const char *a1, const char *a2) {
 static void fw_profile(int which) {
   if (which == 0) { // recomendado
     fw_cmd("enable\ndefault");
-    snprintf(g_msg, sizeof(g_msg), "Perfil recomendado: la entrada solo admite respuestas a tus conexiones.");
+    snprintf(g_msg, sizeof(g_msg), "Perfil recomendado: todo permitido salvo servicios peligrosos de entrada (SMB, RDP, telnet...).");
   } else { // permitir todo
     fw_cmd("enable\nflush\npolicy in accept\npolicy out accept\nct flush");
     snprintf(g_msg, sizeof(g_msg), "Todo el tráfico está permitido (cortafuegos sin reglas).");
@@ -2094,7 +2094,7 @@ static void draw_fw(void) {
   else if (!strcmp(g_fw_pol[0], "drop"))
     snprintf(sub, sizeof(sub), "Entrada: solo respuestas a tus conexiones y lo que permitas abajo.");
   else
-    snprintf(sub, sizeof(sub), "Entrada: se acepta todo salvo lo que bloquees abajo.");
+    snprintf(sub, sizeof(sub), "Entrada: se acepta todo salvo los servicios peligrosos y lo que bloquees abajo.");
   text_fit(CX + 42, BODY_Y + 14 + fh, sub, w - 42 - 130, P->dim);
   char st[160];
   snprintf(st, sizeof(st), "%lu conexiones seguidas  -  %lu paquetes de entrada bloqueados", g_fw_nconn, g_fw_in_drop);
