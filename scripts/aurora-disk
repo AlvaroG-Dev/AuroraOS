@@ -51,15 +51,66 @@ disk_sectors() { awk -v d="$1" '$4==d{print $3*2}' /proc/partitions; }   # 1 KiB
 disk_busy() {    # alguna particion del disco montada?
   awk -v d="/dev/$1" 'index($1,d)==1{f=1} END{exit !f}' /proc/mounts
 }
+# Lectura directa de la tabla (od), sin depender del formato de salida de fdisk:
+# GPT (cabecera en LBA 1) o MBR/DOS (con particiones extendidas y logicas).
+bytes_at() { od -An -tu1 -v -j "$2" -N "$3" "/dev/$1" 2>/dev/null | tr -s ' \n' ' '; }
+le() { local v=0 i; for (( i=$#; i>=1; i-- )); do v=$(( v * 256 + ${!i} )); done; echo "$v"; }
 table_type() {   # gpt | dos | none
-  local t; t=$(fdisk -l "/dev/$1" 2>/dev/null | sed -n 's/^Disklabel type: *//p' | head -1)
-  case $t in gpt) echo gpt ;; dos) echo dos ;; *) echo none ;; esac
+  local d=$1
+  set -- $(bytes_at "$d" 512 8)
+  if [ "$*" = "69 70 73 32 80 65 82 84" ]; then echo gpt; return; fi
+  set -- $(bytes_at "$d" 510 2)
+  if [ "$*" = "85 170" ]; then echo dos; else echo none; fi
 }
-# Particiones de la tabla: "num inicio sectores tipo" por linea
+gpt_parts() {    # num inicio sectores tipo-GUID
+  local d=$1 elba cnt esz i o k z g e
+  set -- $(bytes_at "$d" 512 92)
+  elba=$(le ${@:73:8}); cnt=$(le ${@:81:4}); esz=$(le ${@:85:4})
+  [ "$esz" -ge 128 ] 2>/dev/null && [ "$cnt" -ge 1 ] && [ "$cnt" -le 256 ] || return 0
+  local E=($(od -An -tu1 -v -j $((elba * 512)) -N $((cnt * esz)) "/dev/$d" 2>/dev/null | tr -s ' \n' ' '))
+  for (( i=0; i<cnt; i++ )); do
+    o=$((i * esz)); z=0
+    for k in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do z=$((z + ${E[o+k]:-0})); done
+    [ "$z" -eq 0 ] && continue
+    g=
+    for k in 3 2 1 0 - 5 4 - 7 6 - 8 9 - 10 11 12 13 14 15; do
+      if [ "$k" = - ]; then g="$g-"; else g="$g$(printf '%02X' "${E[o+k]}")"; fi
+    done
+    e=$(le "${E[@]:o+40:8}"); k=$(le "${E[@]:o+32:8}")
+    echo "$((i + 1)) $k $((e - k + 1)) $g"
+  done
+}
+dos_parts() {    # num inicio sectores tipo-hex (extendida = 5/f/85; logicas desde 5)
+  local d=$1 i o ty st sz ext_s=0 ebr ln=5 guard=0 nty nrel
+  local B=($(bytes_at "$d" 446 64))
+  for i in 0 1 2 3; do
+    o=$((i * 16)); ty=${B[o+4]:-0}; [ "$ty" -eq 0 ] && continue
+    st=$(le "${B[@]:o+8:4}"); sz=$(le "${B[@]:o+12:4}")
+    printf '%s %s %s %x\n' $((i + 1)) "$st" "$sz" "$ty"
+    case $ty in 5|15|133) ext_s=$st ;; esac
+  done
+  [ "$ext_s" -gt 0 ] || return 0
+  ebr=$ext_s
+  while [ $guard -lt 60 ]; do
+    guard=$((guard + 1))
+    local X=($(bytes_at "$d" $((ebr * 512 + 446)) 32))
+    ty=${X[4]:-0}
+    if [ "$ty" -ne 0 ]; then
+      st=$(le "${X[@]:8:4}"); sz=$(le "${X[@]:12:4}")
+      printf '%s %s %s %x\n' "$ln" $((ebr + st)) "$sz" "$ty"; ln=$((ln + 1))
+    fi
+    nty=${X[20]:-0}; nrel=$(le "${X[@]:24:4}")
+    case $nty in 5|15|133) ;; *) break ;; esac
+    [ "$nrel" -gt 0 ] || break
+    ebr=$((ext_s + nrel))
+  done
+}
 parts_of() {
-  local col=Type-UUID; [ "$(table_type "$1")" = dos ] && col=Id
-  fdisk -l -o Device,Start,Sectors,$col "/dev/$1" 2>/dev/null | awk -v d="/dev/$1" '
-    index($1,d)==1 { n=$1; sub(/^.*[^0-9]/,"",n); print n, $2, $3, $4 }'
+  case $(table_type "$1") in gpt) gpt_parts "$1" ;; dos) dos_parts "$1" ;; esac
+}
+is_ext_type() { case $1 in 5|f|85) return 0 ;; *) return 1 ;; esac; }
+ext_range() {    # DISCO -> "inicio fin(exclusivo) numero" de la extendida (nada si no hay)
+  parts_of "$1" | awk '$1<=4 && ($4=="5"||$4=="f"||$4=="85"){print $2, $2+$3, $1; exit}'
 }
 sector_size_ok() {
   fdisk -l "/dev/$1" 2>/dev/null | grep -q 'Sector size (logical/physical): 512 bytes' || die "solo se admiten discos de 512 bytes por sector"
@@ -67,46 +118,57 @@ sector_size_ok() {
 wait_part() {    # $1 = /dev/part esperado (existe) o 0 = que ya no exista
   local i
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    if [ "$2" = gone ]; then [ -b "$1" ] || return 0; else [ -b "$1" ] && return 0; fi
+    if [ "${2:-}" = gone ]; then [ -b "$1" ] || return 0; else [ -b "$1" ] && return 0; fi
     sleep 1
   done
   return 1
 }
 
 # --------------------------------------------------------------- list
+emit_gap() {     # DISCO desde hasta(exclusivo): huecos libres alineados, separados por la extendida
+  local d=$1 gs=$(( ($2 + ALIGN - 1) / ALIGN * ALIGN )) ge=$3 a b
+  [ $((ge - gs)) -ge $ALIGN ] || return 0
+  if [ -n "${EXT_S:-}" ] && [ "$gs" -lt "$EXT_E" ] && [ "$ge" -gt "$EXT_S" ]; then
+    a=$gs; b=$ge; [ "$b" -gt "$EXT_S" ] && b=$EXT_S                     # antes de la extendida
+    [ $(( (b - a) / ALIGN * ALIGN )) -ge $ALIGN ] && echo "F $d $a $(( (b - a) / ALIGN * ALIGN ))"
+    a=$gs; [ "$a" -lt $((EXT_S + ALIGN)) ] && a=$((EXT_S + ALIGN)); b=$ge; [ "$b" -gt "$EXT_E" ] && b=$EXT_E   # dentro
+    a=$(( (a + ALIGN - 1) / ALIGN * ALIGN ))
+    [ $(( (b - a) / ALIGN * ALIGN )) -ge $ALIGN ] && echo "F $d $a $(( (b - a) / ALIGN * ALIGN )) logica"
+    a=$gs; [ "$a" -lt "$EXT_E" ] && a=$EXT_E; b=$ge                     # despues
+    a=$(( (a + ALIGN - 1) / ALIGN * ALIGN ))
+    [ $(( (b - a) / ALIGN * ALIGN )) -ge $ALIGN ] && echo "F $d $a $(( (b - a) / ALIGN * ALIGN ))"
+  else
+    echo "F $d $gs $(( (ge - gs) / ALIGN * ALIGN ))"
+  fi
+}
 cmd_list() {
-  local d name bytes tt
+  local d tt total lastusable last_end n s sec ty dev fs label uuid used mp isext
   for d in $(awk '$4 ~ /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/ {print $4}' /proc/partitions); do
-    bytes=$(( $(disk_sectors "$d") * 512 ))
-    tt=$(table_type "$d")
-    echo "D $d $bytes $tt"
-    local total=$(disk_sectors "$d") last_end=$ALIGN n s sec ty
-    local lastusable=$(( total / ALIGN * ALIGN - ALIGN ))
+    total=$(disk_sectors "$d"); tt=$(table_type "$d")
+    echo "D $d $(( total * 512 )) $tt"
+    lastusable=$(( total / ALIGN * ALIGN - ALIGN )); last_end=$ALIGN
+    EXT_S=; EXT_E=; local er; er=$(ext_range "$d"); [ -n "$er" ] && { set -- $er; EXT_S=$1; EXT_E=$2; }
     while read -r n s sec ty; do
       [ -n "$n" ] || continue
-      local dev; dev=$(part_dev "$d" "$n")
-      local fs label uuid used mp
-      fs=$(blkid -s TYPE -o value "$dev" 2>/dev/null); label=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr ' ' '_')
-      uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null)
-      mp=$(mount_point "$dev"); used=-1
-      if [ -n "$mp" ]; then
-        used=$(df -k "$mp" 2>/dev/null | awk 'NR==2{print $3}')
+      dev=$(part_dev "$d" "$n"); isext=0; fs=; label=; uuid=; used=-1; mp=
+      if [ "$tt" = dos ] && [ "$n" -le 4 ] && is_ext_type "$ty"; then isext=1; fs=extended
       else
-        case $fs in
-          ext2|ext3|ext4) used=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '
-              /^Block count/{b=$2+0} /^Free blocks/{f=$2+0} /^Block size/{s=$2+0} END{if(s) print (b-f)*s/1024}') ;;
-        esac
+        fs=$(blkid -s TYPE -o value "$dev" 2>/dev/null); label=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr ' ' '_')
+        uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null); mp=$(mount_point "$dev")
+        if [ -n "$mp" ]; then used=$(df -k "$mp" 2>/dev/null | awk 'NR==2{print $3}')
+        else
+          case $fs in
+            ext2|ext3|ext4) used=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '
+                /^Block count/{b=$2+0} /^Free blocks/{f=$2+0} /^Block size/{s=$2+0} END{if(s) print (b-f)*s/1024}') ;;
+          esac
+        fi
+        case $ty in 82) [ -n "$fs" ] || fs=swap ;; esac
       fi
       echo "P $d $n $s $sec ${fs:--} ${label:--} ${uuid:--} ${used:--1} ${mp:--} ${ty:--}"
-      # hueco antes de esta particion
-      local gs=$(( (last_end + ALIGN - 1) / ALIGN * ALIGN ))
-      [ $(( s - gs )) -ge $ALIGN ] && echo "F $d $gs $(( (s - gs) / ALIGN * ALIGN ))"
-      last_end=$(( s + sec ))
+      emit_gap "$d" "$last_end" "$s"
+      if [ "$isext" = 1 ]; then last_end=$(( s + ALIGN )); else last_end=$(( s + sec )); fi
     done < <(parts_of "$d" | sort -n -k2)
-    if [ "$tt" != none ] || true; then
-      local gs=$(( (last_end + ALIGN - 1) / ALIGN * ALIGN ))
-      [ $(( lastusable - gs )) -ge $ALIGN ] && echo "F $d $gs $(( (lastusable - gs) / ALIGN * ALIGN ))"
-    fi
+    emit_gap "$d" "$last_end" "$lastusable"
   done
 }
 
@@ -125,10 +187,16 @@ new_script() {   # TABLA PARTICIONES_EXISTENTES NUM INICIO FIN
 type_script() {  # PARTICIONES_TRAS_N NUM TIPO ('t' no pregunta el numero si es la unica)
   if [ "$1" -gt 1 ]; then printf 't\n%s\n%s\n' "$2" "$3"; else printf 't\n%s\n' "$3"; fi
 }
-create_script() { # DISCO NUM INICIO FIN TIPO
-  local d=$1 num=$2 tt cnt
+create_script() { # DISCO NUM INICIO FIN TIPO [logica]
+  local d=$1 num=$2 tt cnt prim
   tt=$(table_type "$d"); cnt=$(parts_of "$d" | wc -l)
-  new_script "$tt" "$cnt" "$num" "$3" "$4"
+  if [ "${6:-}" = logica ]; then
+    # logica: fdisk pregunta p/l (si ya hay 4 primarias incl. la extendida, no pregunta y es 'l')
+    prim=$(parts_of "$d" | awk '$1<=4' | wc -l)
+    if [ "$prim" -lt 4 ]; then printf 'n\nl\n%s\n%s\n' "$3" "$4"; else printf 'n\n%s\n%s\n' "$3" "$4"; fi
+  else
+    new_script "$tt" "$(parts_of "$d" | awk '$1<=4' | wc -l)" "$num" "$3" "$4"
+  fi
   [ -n "$5" ] && type_script $((cnt + 1)) "$num" "$5"
 }
 delete_script() { # DISCO NUM
@@ -186,10 +254,20 @@ cmd_create() {
   [ -b "/dev/$d" ] || die "no existe /dev/$d"
   sector_size_ok "$d"
   local tt; tt=$(table_type "$d"); [ "$tt" != none ] || die "$d no tiene tabla de particiones: crea una antes"
-  check_range "$d" "$s" "$e" 0
-  local num; num=$(next_free_num "$d"); local dev; dev=$(part_dev "$d" "$num")
+  local logical="" ign=0 xs xe xn num dev er
+  er=$(ext_range "$d")
+  if [ -n "$er" ]; then
+    set -- $er; xs=$1; xe=$2; xn=$3
+    if [ "$s" -ge "$xs" ] && [ "$e" -lt "$xe" ]; then logical=logica; ign=$xn
+    elif [ "$e" -ge "$xs" ] && [ "$s" -lt "$xe" ]; then die "el rango cruza el borde de la particion extendida"
+    fi
+  fi
+  check_range "$d" "$s" "$e" "$ign"
+  if [ -n "$logical" ]; then num=$(parts_of "$d" | awk 'BEGIN{m=4} $1>m{m=$1} END{print m+1}')
+  else num=$(next_free_num "$d"); fi
+  dev=$(part_dev "$d" "$num")
   step 10 "Creando la particion $num en $d"
-  create_script "$d" "$num" "$s" "$e" "$(type_for_fs "$tt" "$fs")" | fdisk_run "/dev/$d" || die "fdisk fallo"
+  create_script "$d" "$num" "$s" "$e" "$(type_for_fs "$tt" "$fs")" $logical | fdisk_run "/dev/$d" || die "fdisk fallo"
   wait_part "$dev" || die "el kernel no ve $dev tras crear la particion (relee la tabla o reinicia)"
   dd if=/dev/zero of="$dev" bs=1M count=1 >> "$LOG" 2>&1   # sin firmas viejas
   if [ "$fs" != none ]; then step 50 "Formateando $dev ($fs)"; mkfs_on "$dev" "$fs" "$label"; fi
@@ -257,7 +335,7 @@ retable() {      # DISCO NUM INICIO FIN : mismo tipo, otro inicio/fin (datos int
   { delete_script "$d" "$num"
     # tras borrar, la tabla tiene una particion menos; tras 'n' vuelve a tener cnt
     local cnt; cnt=$(parts_of "$d" | wc -l); local tt; tt=$(table_type "$d")
-    new_script "$tt" $((cnt - 1)) "$num" "$s" "$e"
+    new_script "$tt" $(( $(parts_of "$d" | awk '$1<=4' | wc -l) - 1 )) "$num" "$s" "$e"
     [ -n "$ty" ] && type_script "$cnt" "$num" "$ty"
     echo w; } | fdisk_run "/dev/$d" || die "fdisk fallo al reescribir la tabla"
   wait_part "$(part_dev "$d" "$num")" || die "el kernel no ve la particion tras reescribir la tabla"
@@ -281,6 +359,7 @@ need_clean_ext() {   # DEV : e2fsck -fp antes de tocar nada
 }
 cmd_resize() {
   split_part "$1"; local dev=/dev/$PNAME new=$2 fs
+  [ "$PNUM" -le 4 ] || [ "$(table_type "$DNAME")" = gpt ] || die "redimensionar particiones logicas aun no esta soportado"
   [ -b "$dev" ] || die "no existe $dev"
   is_mounted "$dev" && die "$dev esta montada"
   sector_size_ok "$DNAME"
@@ -319,6 +398,7 @@ dd_sectors() {   # DISCO ORIGEN DESTINO CUENTA (sectores): 1 MiB por bloque si t
 }
 cmd_move() {
   split_part "$1"; local dev=/dev/$PNAME ns=$2
+  [ "$PNUM" -le 4 ] || [ "$(table_type "$DNAME")" = gpt ] || die "mover particiones logicas aun no esta soportado"
   [ -b "$dev" ] || die "no existe $dev"
   is_mounted "$dev" && die "$dev esta montada"
   sector_size_ok "$DNAME"

@@ -29,6 +29,12 @@
 #undef puts
 #undef printf
 
+#include <stdio.h>
+#include "../../../lib/font_system.h"
+#include "../../../lib/text_aa.h"
+#include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
+#include "../discos/discos_ui.h"
 #include "uitext.h"
 #include "fonts/interregular_13.h"
 #include "fonts/interregular_15.h"
@@ -65,7 +71,7 @@ static uint32_t *g_px;
 static int g_win = -1, g_dirty = 1;
 
 // ---- Pasos ----
-enum { S_WELCOME, S_DISK, S_ACCOUNT, S_SYSTEM, S_EXTRAS, S_INSTALL, S_DONE, S_N };
+enum { S_WELCOME, S_DISK, S_ACCOUNT, S_SYSTEM, S_EXTRAS, S_INSTALL, S_DONE, S_DISKMGR, S_N };
 #define N_DOTS 5 // pasos con puntos: Bienvenida, Disco, Cuenta, Sistema, Extras
 static int g_step = S_WELCOME;
 static int g_confirm; // hoja "borrar el disco e instalar"
@@ -79,6 +85,8 @@ static int g_root_custom;         // 0 = recomendado
 static int g_plan_ok, g_plan_root, g_plan_data, g_plan_esp = 512, g_plan_min, g_plan_max, g_plan_disk;
 static char g_plan_why[96];
 static uint64_t g_t_start, g_t_copy0;
+static uint32_t *g_dm_px; // lienzo del gestor de discos (dentro de la ventana)
+static int g_dm_from = S_WELCOME;
 
 // ---- Discos ----
 #define MAX_DISKS 8
@@ -596,6 +604,18 @@ static void draw(void) {
   int cw = 600, cx = cxm - cw / 2; // columna de contenido centrada
   int ty = WY + BAR_H + 44;         // y del titulo
 
+  if (g_step == S_DISKMGR) {
+    dm_draw();
+    int h = WH - BAR_H - 1;
+    for (int j = 0; j < h; j++) {
+      int yy = WY + BAR_H + 1 + j;
+      if (yy < 0 || yy >= H) continue;
+      for (int i = 0; i < WW; i++) { int xx = WX + i; if (xx >= 0 && xx < W) g_px[yy * W + xx] = g_dm_px[j * WW + i]; }
+    }
+    sys_win_blit(g_win, 0, 0, W, H, 0, 0, W, g_px);
+    g_dirty = 0;
+    return;
+  }
   switch (g_step) {
   case S_WELCOME:
     draw_emblem(cxm, ty + 4, 128);
@@ -637,6 +657,8 @@ static void draw(void) {
     if (g_sel_disk >= 0 && g_disks[g_sel_disk].aurora) g_a_lbl = "Reparar arranque";
     else g_a_lbl = "Buscar discos";
     g_a_on = 1;
+    g_btn_disks = (rect_t){WX + pad + 172, by, 150, BTN_H};
+    button(g_btn_disks, "Discos", 0, 0);
     break;
   }
   case S_ACCOUNT: {
@@ -846,6 +868,20 @@ static void start_repair(void) {
   g_repair = 1;
   start_install();
 }
+static void open_diskmgr(void) {
+  int w = WW, h = WH - BAR_H - 1;
+  if (!g_dm_px) g_dm_px = (uint32_t *)malloc((size_t)w * h * 4);
+  if (!g_dm_px) return;
+  g_dm_from = g_step == S_DISK ? S_DISK : S_WELCOME;
+  dm_open((aui_canvas_t){g_dm_px, w, h}, 1);
+  g_step = S_DISKMGR; g_dirty = 1;
+}
+static void close_diskmgr(void) {
+  if (dm_busy()) return;
+  g_step = g_dm_from;
+  if (g_step == S_DISK) scan_disks();
+  g_dirty = 1;
+}
 static void go_next(void) {
   switch (g_step) {
   case S_WELCOME: g_repair = 0; scan_disks(); g_step = S_DISK; break;
@@ -888,6 +924,11 @@ static void suggest_user(void) {
   g_user[n] = 0;
 }
 static void on_char(int c) {
+  if (g_step == S_DISKMGR) {
+    dm_on_char(c);
+    if (dm_g_close) { dm_g_close = 0; close_diskmgr(); }
+    g_dirty = 1; return;
+  }
   if (g_confirm) {
     if (c == 27) { g_confirm = 0; g_dirty = 1; }
     else if (c == 10 || c == 13) { g_confirm = 0; start_install(); g_dirty = 1; }
@@ -926,6 +967,13 @@ static void on_char(int c) {
   }
 }
 static void on_click(int x, int y) {
+  if (g_step == S_DISKMGR) {
+    int dx0 = x - (WX + 24), dy0 = y - (WY + BAR_H / 2);
+    if (dx0 * dx0 + dy0 * dy0 <= 100) { close_diskmgr(); return; }
+    dm_on_click(x - WX, y - (WY + BAR_H + 1));
+    if (dm_g_close) { dm_g_close = 0; close_diskmgr(); }
+    g_dirty = 1; return;
+  }
   if (g_confirm) {
     if (hit(g_btn_ok, x, y)) { g_confirm = 0; start_install(); }
     else if (hit(g_btn_cancel, x, y)) g_confirm = 0;
@@ -935,7 +983,7 @@ static void on_click(int x, int y) {
   // Boton rojo: apagar (no durante la instalacion)
   int dx = x - (WX + 24), dy = y - (WY + BAR_H / 2);
   if (g_close_on && dx * dx + dy * dy <= 100) { run_cmd("/usr/bin/poweroff", NULL); return; }
-  if (g_step == S_WELCOME && hit(g_btn_disks, x, y)) { run_cmd("/usr/bin/discos", NULL); return; }
+  if ((g_step == S_WELCOME || g_step == S_DISK) && hit(g_btn_disks, x, y)) { open_diskmgr(); return; }
   if (g_a_on && hit(g_btn_a, x, y)) {
     if (g_step == S_DISK) {
       if (g_sel_disk >= 0 && g_disks[g_sel_disk].aurora) start_repair();
@@ -1010,6 +1058,7 @@ int main(void) {
       last = t;
       if (g_step == S_INSTALL) poll_install();
       if (g_step == S_ACCOUNT) g_dirty = 1; // cursor parpadeante
+      if (g_step == S_DISKMGR) { dm_tick(); g_dirty = 1; }
     }
     if (g_dirty) draw();
     usleep(30000);
