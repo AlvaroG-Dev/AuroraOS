@@ -19,9 +19,9 @@ Ningún cambio de kernel incluido: este documento solo prioriza y especifica.
 - Los `.kur` llevan hash SHA-256 de manifiesto (`kur_loader.c`): protege contra corrupción, **no** contra un atacante (el hash va dentro del propio fichero).
 - IOMMU VT-d implementado pero apagado por omisión (`iommu=on`).
 
-## Estado de implementación (2026-12-15)
+## Estado de implementación (2026-12-19)
 
-Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` (acumulativas, sin fusionar a main).
+Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` -> `-s4` -> `-s5` -> `-s6` (acumulativas, sin fusionar a main).
 
 | Mejora | Estado |
 |---|---|
@@ -33,7 +33,19 @@ Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` (acumulativas, sin fusionar a main
 | M1 ASLR (pila, mmap, brk, PIE, intérprete) | hecho: `kernel.randomize_va_space`, `sec.aslr`, `personality(ADDR_NO_RANDOMIZE)` |
 | S6 parcial: `/tmp`, `/var`, `/run`, `/dev/shm` con nosuid+nodev (los bind tras pivot_root heredan las banderas) | hecho, probado (sec_test) |
 | M4 parcial (red): sin respuesta a ping de broadcast, límite de 200 respuestas/s, origen IP imposible descartado, tope de 64 conexiones a medio abrir por escuchador con caducidad de 30 s | hecho, probado (test de ICMP); falta firewall con reglas y SYN cookies |
-| Resto (S3 W^X del kernel, S6, M2-M6, L1-L4) | pendiente |
+| S3 W^X del kernel: `.text` RX, rodata RO+NX, datos NX, alias en el mapa directo, y módulos `.kur` con secciones por permisos (`sec.wx=0`, `sec.modwx=0`) | hecho, probado Haswell y max |
+| M4 firewall con estado (`kernel/net/filter.c`): cadenas IN/OUT, reglas por protocolo, red, puertos, interfaz y estado (NEW/ESTABLISHED/RELATED/INVALID), tabla de conexiones de 2048 entradas, `/proc/net/firewall`, herramienta `aurora-fw` y panel Cortafuegos en Configuración (`sec.fw=0` lo apaga) | hecho, ver abajo |
+| Resto (M2, M3, M5, M6, L1-L4, SYN cookies) | pendiente |
+
+### Cortafuegos (S6)
+
+- Se aplica en `ip_input` (entrada) e `ip_output` (salida). El tráfico por loopback o de la máquina hacia sí misma nunca se filtra. No hay reenvío, así que no existe cadena FORWARD.
+- Solo los paquetes **aceptados** crean o refrescan conexiones: lo que las reglas descartan no llena la tabla. Caducidades: TCP en handshake 30 s, establecido 2 h, tras FIN/RST 60 s, UDP 30 s (180 s con respuesta), ICMP 30 s.
+- Arranque: el kernel empieza con política ACCEPT (no rompe nada si falta userspace). `init` ejecuta `aurora-fw apply`: carga `/data/aurora-fw/rules` o `/etc/aurora-fw.rules`; si no hay ficheros aplica el perfil recomendado (entrada: descarta INVALID, acepta ESTABLISHED/RELATED, ping y respuestas DHCP; todo lo demás se bloquea. Salida: libre).
+- Efecto práctico: un servicio que escuche en un puerto del equipo no recibirá conexiones nuevas hasta `aurora-fw allow PUERTO` (o desde Configuración > Cortafuegos). Para desactivarlo del todo: `sec.fw=0`, `aurora-fw disable` o el interruptor del panel.
+- Requiere CAP_NET_ADMIN para cambiar reglas; cualquiera puede leerlas.
+- CPU: ninguna instrucción especial; funciona igual en Haswell y en CPU nuevas. Coste: una búsqueda hash de 4 entradas por paquete más recorrer las reglas.
+- Falta: SYN cookies, NAT, reglas con límite de tasa y registro persistente.
 
 Prueba: `user/glibc/apps/sec_test` (boot-test) y el test de kernel `security: CR4 ...`.
 

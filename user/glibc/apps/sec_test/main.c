@@ -15,7 +15,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/auxv.h>
+#include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
@@ -343,6 +347,144 @@ static int euid_after_exec(const char *path) {
   return n > 0 ? atoi(buf) : -1;
 }
 
+
+// ---------------------------------------------------------------------------
+// Cortafuegos con estado (S6). Se prueba con un ping (ICMP echo) al gateway de
+// QEMU (10.0.2.2): la respuesta solo entra si el conntrack la reconoce.
+// ---------------------------------------------------------------------------
+static int fw_write(const char *cmd) {
+  int fd = open("/proc/net/firewall", O_WRONLY);
+  if (fd < 0)
+    return -errno;
+  ssize_t w = write(fd, cmd, strlen(cmd));
+  int e = errno;
+  close(fd);
+  return w < 0 ? -e : 0;
+}
+
+static int fw_read(char *buf, size_t cap) {
+  int fd = open("/proc/net/firewall", O_RDONLY);
+  if (fd < 0)
+    return -1;
+  size_t n = 0;
+  for (;;) {
+    ssize_t r = read(fd, buf + n, cap - 1 - n);
+    if (r <= 0)
+      break;
+    n += (size_t)r;
+  }
+  close(fd);
+  buf[n] = 0;
+  return (int)n;
+}
+
+// 1 si llega la respuesta, 0 si no, -1 si no hay red.
+static int fw_ping(int secs) {
+  int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+  if (s < 0)
+    return -1;
+  struct sockaddr_in a = {.sin_family = AF_INET};
+  inet_pton(AF_INET, "10.0.2.2", &a.sin_addr);
+  uint8_t pkt[16] = {8, 0, 0, 0, 0x12, 0x34, 0, 1, 'a', 'u', 'r', 'o', 'r', 'a', 0, 0};
+  int res = -1;
+  for (int i = 0; i < secs; i++) {
+    if (sendto(s, pkt, sizeof(pkt), 0, (struct sockaddr *)&a, sizeof(a)) < 0) {
+      if (errno == ENETUNREACH || errno == EADDRNOTAVAIL || errno == ENETDOWN) {
+        sleep(1);
+        continue;
+      }
+      res = 0; // EPERM: lo descarto la cadena OUT
+      continue;
+    }
+    res = 0;
+    struct pollfd pf = {.fd = s, .events = POLLIN};
+    if (poll(&pf, 1, 1000) > 0) {
+      uint8_t rb[64];
+      if (recv(s, rb, sizeof(rb), 0) > 0) {
+        res = 1;
+        break;
+      }
+    }
+  }
+  close(s);
+  return res;
+}
+
+static void test_firewall(void) {
+  char buf[16384];
+  if (fw_read(buf, sizeof(buf)) < 0) {
+    printf("FW: /proc/net/firewall no existe (sec.fw=0): se omite\n");
+    return;
+  }
+  // 1) Esperar a que haya red (DHCP del driver e1000e).
+  int up = -1;
+  for (int t = 0; t < 6 && up != 1; t++) {
+    up = fw_ping(1);
+    if (up == 1)
+      break;
+    sleep(1);
+  }
+  if (up != 1) {
+    printf("FW: sin red en la maquina de pruebas: se omite la parte con trafico\n");
+  }
+  CHECK(fw_write("flush\npolicy in accept\npolicy out accept\nenable") == 0, "reiniciar reglas");
+  if (up == 1) {
+    CHECK(fw_ping(3) == 1, "sin reglas, el ping debe responder");
+    // Politica DROP sin reglas: la respuesta del ping ya no entra.
+    CHECK(fw_write("policy in drop") == 0, "policy in drop");
+    int r = fw_ping(3);
+    CHECK(r == 0, "con policy in drop y sin reglas, la respuesta debe descartarse (r=%d)", r);
+    // Con la regla de estado, la respuesta de nuestra consulta entra.
+    CHECK(fw_write("add in accept state established,related") == 0, "regla established");
+    CHECK(fw_ping(3) == 1, "con 'established', la respuesta del ping entra");
+    // El ping de fuera seguiria sin entrar (no hay regla NEW). Contadores > 0.
+    fw_read(buf, sizeof(buf));
+    char *l = strstr(buf, "add in accept state established,related # pkts=");
+    CHECK(l && atol(l + strlen("add in accept state established,related # pkts=")) > 0,
+          "el contador de la regla sube");
+    // Cadena OUT: bloquear ICMP de salida.
+    CHECK(fw_write("add out drop proto icmp") == 0, "regla out drop icmp");
+    CHECK(fw_ping(2) == 0, "con out drop icmp, el ping no sale");
+    CHECK(fw_write("flush out") == 0, "flush out");
+    CHECK(fw_ping(3) == 1, "tras borrar la regla out, vuelve a salir");
+    // disable abre todo aunque haya policy drop.
+    CHECK(fw_write("flush in\npolicy in drop\ndisable") == 0, "disable");
+    CHECK(fw_ping(3) == 1, "con el cortafuegos apagado, todo pasa");
+  }
+  // 2) Reglas por defecto y aurora-fw (CLI).
+  CHECK(fw_write("enable\ndefault") == 0, "default");
+  fw_read(buf, sizeof(buf));
+  CHECK(strstr(buf, "policy in drop") != NULL, "default deja policy in drop");
+  CHECK(strstr(buf, "add in accept state established,related") != NULL, "default tiene established");
+  if (up == 1)
+    CHECK(fw_ping(3) == 1, "con las reglas por defecto, el ping de salida responde");
+  CHECK(system("/usr/bin/aurora-fw allow 8080/tcp") == 0, "aurora-fw allow");
+  fw_read(buf, sizeof(buf));
+  CHECK(strstr(buf, "add in accept proto tcp dport 8080 state new") != NULL, "regla allow en el kernel");
+  CHECK(system("/usr/bin/aurora-fw deny 23") == 0, "aurora-fw deny");
+  fw_read(buf, sizeof(buf));
+  CHECK(strstr(buf, "add in drop proto tcp dport 23") != NULL, "regla deny en el kernel");
+  CHECK(system("/usr/bin/aurora-fw list > /tmp/fw-list.txt") == 0, "aurora-fw list");
+  CHECK(system("/usr/bin/aurora-fw add in accept proto icmp dport 5 2>/dev/null") != 0, "sintaxis invalida rechazada");
+  // Solo root toca las reglas.
+  pid_t pid = fork();
+  if (pid == 0) {
+    if (setuid(65534) != 0)
+      _exit(2);
+    {
+      int r = fw_write("disable");
+      _exit(r == -EPERM || r == -EACCES ? 0 : 1);
+    }
+  }
+  int st = 0;
+  waitpid(pid, &st, 0);
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "un usuario normal no puede cambiar el cortafuegos (st=%d)", st);
+  fw_read(buf, sizeof(buf));
+  CHECK(strncmp(buf, "enable", 6) == 0, "el cortafuegos sigue encendido tras el intento de un usuario normal");
+  CHECK(fw_write("flush\npolicy in accept\npolicy out accept") == 0, "dejar sin reglas");
+  printf("FW: ping=%s\n", up == 1 ? "probado" : "omitido");
+}
+
 static void test_mounts(const char *self) {
   // /tmp es nosuid: un binario setuid-root no eleva privilegios ahi.
   if (copy_file(self, "/tmp/sec_suid") == 0 && chmod("/tmp/sec_suid", 04755) == 0) {
@@ -436,6 +578,7 @@ int main(int argc, char **argv) {
   test_dmesg();
   test_umip();
   test_mounts(self);
+  test_firewall();
   printf("SEC-TEST: %d correctas, %d fallos\n", g_pass, g_fail);
   printf("SEC-TEST: %s\n", g_fail ? "FAIL" : "PASS");
   return g_fail ? 1 : 0;

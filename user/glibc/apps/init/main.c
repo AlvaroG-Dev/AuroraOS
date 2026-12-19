@@ -466,6 +466,18 @@ static void run_bluetooth(void) {
   }
 }
 
+// [SEC S6] Carga las reglas del cortafuegos (guardadas o recomendadas).
+static void run_firewall(void) {
+  if (access("/usr/bin/aurora-fw", X_OK) != 0)
+    return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-fw apply > /dev/kmsg 2>&1", NULL};
+    execve("/bin/bash", argv, default_envp);
+    _exit(127);
+  }
+}
+
 // Servicio Wi-Fi: reconecta solo a las redes guardadas (/data/aurora-wifi/known).
 static void run_wifi(void) {
   if (access("/usr/bin/aurora-wifi", X_OK) != 0)
@@ -649,6 +661,8 @@ int main(void) {
   if (lck < 0)
     syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
   run_fstab();
+  if (!testing)
+    run_firewall();
   run_bluetooth();
   run_wifi();
   if (!testing)

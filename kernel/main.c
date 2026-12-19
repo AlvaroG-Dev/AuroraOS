@@ -56,6 +56,7 @@
 #include "net/dhcp.h"
 #include "net/e1000e.h"
 #include "net/icmp.h"
+#include "net/filter.h"
 #include "net/ip.h"
 #include "net/loopback.h"
 #include "net/net_proxy.h"
@@ -517,6 +518,7 @@ static int net_init_task(void *arg) {
   net_init();
   loopback_init();
   ip_init();
+  fw_init();
   arp_init();
   icmp_init();
   udp_init();

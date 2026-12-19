@@ -18,6 +18,7 @@
 #include "kmod_sys.h"
 #include "klog.h"
 #include "net/netif.h"
+#include "net/filter.h"
 #include "net/tcp.h"
 #include "pf.h" // vma_t, VMA_ELF, VMA_STACK, VMA_FILE, VMA_ANON
 #include "pmm.h"
@@ -138,6 +139,10 @@ static int procfs_sysctl_open(vfs_node_t *node, int flags) {
   (void)node;
   (void)flags;
   return 0;
+}
+
+static int fw_write_cb(const char *buf, size_t len) {
+  return fw_command(buf, len);
 }
 
 static vfs_ops_t procfs_sysctl_rw_ops = {
@@ -2495,8 +2500,9 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
 
   // /proc/net
   if (strcmp(dir->name, "/proc/net") == 0) {
-    static const char *l[] = {"dev", "route", "tcp", "udp", "tcpstats"};
-    if (index >= 5) {
+    static const char *l[] = {"dev", "route", "tcp", "udp", "tcpstats",
+                              "firewall"};
+    if (index >= 6) {
       out->name[0] = '\0';
       out->type = 0;
       out->size = 0;
@@ -2759,6 +2765,36 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     size_t len = 0;
     char *b = gen_net_route(&len);
     return b ? make_file_node("route", b, len) : NULL;
+  }
+  if (strcmp(name, "net/firewall") == 0) {
+    // [SEC S6] Lectura: reglas + conntrack. Escritura: ordenes (aurora-fw).
+    size_t len = 0;
+    char *b = fw_dump(&len);
+    if (!b)
+      return NULL;
+    vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    procfs_sysctl_data_t *sd =
+        (procfs_sysctl_data_t *)kzalloc(sizeof(procfs_sysctl_data_t));
+    if (!n || !sd) {
+      kfree(b);
+      if (n)
+        kfree(n);
+      if (sd)
+        kfree(sd);
+      return NULL;
+    }
+    static const sysctl_entry_t fw_entry = {"net/firewall", 0644, NULL,
+                                            fw_write_cb};
+    strcpy(n->name, "firewall");
+    n->flags = VFS_FILE;
+    n->ops = &procfs_sysctl_rw_ops;
+    n->mode = S_IFREG | 0644;
+    sd->entry = &fw_entry;
+    sd->buf = b;
+    sd->len = len;
+    n->size = len;
+    n->priv = sd;
+    return n;
   }
   if (strcmp(name, "net/tcpstats") == 0) {
     char *b = (char *)kmalloc(1024);

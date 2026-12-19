@@ -18,6 +18,7 @@
 #include "arp.h"
 #include "byteorder.h"
 #include "checksum.h"
+#include "filter.h"
 #include "ip.h"
 #include "loopback.h"
 #include "netif.h"
@@ -406,6 +407,12 @@ int ip_input(skb_t *skb) {
     return -EINVAL;
   }
 
+  // [SEC] Cortafuegos con estado (cadena IN).
+  if (fw_filter_in(skb->netif, hdr, hdr_len, total_len) != 0) {
+    skb_free(skb);
+    return -EPERM;
+  }
+
   // Si el driver entregó más bytes que total_len (padding Ethernet),
   // recortamos antes de quitar el header.
   if (len > total_len)
@@ -497,6 +504,13 @@ int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto) {
 
   if (src_ip == 0)
     src_ip = route.netif->ip;
+
+  // [SEC] Cortafuegos con estado (cadena OUT).
+  if (fw_filter_out(route.netif, src_ip, dst_ip, proto, skb_data(skb),
+                    skb_len(skb)) != 0) {
+    skb_free(skb);
+    return -EPERM;
+  }
 
   size_t payload_len = skb_len(skb);
   if (payload_len > 0xFFFFu - IP_HDR_MIN_LEN) {
