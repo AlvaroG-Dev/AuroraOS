@@ -3,38 +3,70 @@
 # la app grafica `aurora-installer` lo llama y lee el progreso.
 #
 #   aurora-install --disk /dev/sdb [--root-label AURORAROOT] [--esp-mb 512]
-#                  [--data-mb 1024] [--user NOMBRE --hash-file F] [--packages "g1 g2"]
-#                  [--fs ext4|ext2] [--yes] [--no-reboot]
+#                  [--root-mb N | --data-mb N] [--user NOMBRE --hash-file F]
+#                  [--full-name "Nombre Apellido"] [--hostname EQUIPO]
+#                  [--no-autologin] [--packages "g1 g2"] [--fs ext4|ext2]
+#                  [--yes] [--no-reboot]
+#   aurora-install --plan   --disk /dev/sdb [--root-mb N]  # calcula el reparto (para la app)
+#   aurora-install --probe  --disk /dev/sdb                # que hay en el disco (para la app)
+#   aurora-install --repair --disk /dev/sdb [--yes]        # repone cargador+kernel+initrd en la ESP
 #
-# Hace: tabla GPT (ESP FAT32 + raiz ext4 con journal; --fs ext2 para ext2) -> mkfs -> copia del sistema -> ESP con
-# BOOTX64.EFI + kernel + initrd minimo + aurora.conf (root=UUID=...) -> comprueba.
-# Progreso: "<porcentaje> <mensaje>" por la salida y en /run/aurora-install.progress.
+# Instalacion: tabla GPT (ESP FAT32 + raiz ext4 con journal + datos /data, que se
+# lleva todo el espacio sobrante) -> mkfs -> copia del sistema con progreso real ->
+# cuenta y nombre del equipo -> ESP con BOOTX64.EFI + kernel + initrd minimo +
+# aurora.conf (root=UUID=...) -> comprobacion (e2fsck y ficheros de la ESP).
+# Progreso: "<porcentaje> <mensaje>" por la salida y en /run/aurora-install.progress
+# (porcentaje negativo = error). Registro completo: /run/aurora-install.log (se copia
+# a la ESP, aurora/install.log). Si algo falla se desmonta todo y se deja el motivo.
 # DESTRUYE el contenido del disco. Sin --yes pide confirmacion escribiendo el nombre.
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 ASSETS=${AURORA_INSTALL_ASSETS:-/usr/share/aurora-installer}
 PROG=/run/aurora-install.progress
-DISK=; LABEL=AURORAROOT; ESP_MB=512; DATA_MB=1024; YES=0; REBOOT=1; DRY=0
-UNAME=; HASHFILE=; PACKAGES=; FULLNAME=; FS=ext4
+LOG=/run/aurora-install.log
+T_ROOT=/run/aurora-target; T_DATA=/run/aurora-data; T_ESP=/run/aurora-esp
+MODE=install
+DISK=; LABEL=AURORAROOT; ESP_MB=512; ROOT_MB=; DATA_MB=; YES=0; REBOOT=1
+UNAME=; HASHFILE=; PACKAGES=; FULLNAME=; FS=ext4; HOSTNAME_=; AUTOLOGIN=1
 while [ $# -gt 0 ]; do
   case $1 in
     --disk) DISK=$2; shift 2 ;;
     --root-label) LABEL=$2; shift 2 ;;
     --esp-mb) ESP_MB=$2; shift 2 ;;
+    --root-mb) ROOT_MB=$2; shift 2 ;;
     --data-mb) DATA_MB=$2; shift 2 ;;
     --user) UNAME=$2; shift 2 ;;
     --full-name) FULLNAME=$2; shift 2 ;;
     --hash-file) HASHFILE=$2; shift 2 ;;
+    --hostname) HOSTNAME_=$2; shift 2 ;;
+    --no-autologin) AUTOLOGIN=0; shift ;;
     --packages) PACKAGES=$2; shift 2 ;;
     --fs) FS=$2; shift 2 ;;
+    --plan) MODE=plan; shift ;;
+    --probe) MODE=probe; shift ;;
+    --repair) MODE=repair; shift ;;
     --yes) YES=1; shift ;;
     --no-reboot) REBOOT=0; shift ;;
-    -h|--help) sed -n 2,14p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,23p "$0"; exit 0 ;;
     *) echo "opcion desconocida: $1" >&2; exit 2 ;;
   esac
 done
-step() { echo "$1 $2"; echo "$1 $2" > "$PROG" 2>/dev/null; echo "[aurora-install] $2" > /dev/kmsg 2>/dev/null; }
-die()  { echo "ERROR: $*" >&2; echo "-1 $*" > "$PROG" 2>/dev/null; echo "[aurora-install] ERROR: $*" > /dev/kmsg 2>/dev/null; exit 1; }
+
+log()  { echo "[$(date +%H:%M:%S 2>/dev/null)] $*" >> "$LOG" 2>/dev/null; }
+step() { echo "$1 $2"; echo "$1 $2" > "$PROG" 2>/dev/null; echo "[aurora-install] $2" > /dev/kmsg 2>/dev/null; log "$1% $2"; }
+MON=
+is_mounted() { grep -q " $1 " /proc/mounts 2>/dev/null; }
+cleanup() {
+  [ -n "$MON" ] && kill "$MON" 2>/dev/null
+  MON=
+  for m in "$T_ROOT" "$T_DATA" "$T_ESP"; do is_mounted "$m" && { sync; umount "$m" 2>/dev/null; }; done
+}
+die() {
+  echo "ERROR: $*" >&2; echo "-1 $*" > "$PROG" 2>/dev/null
+  echo "[aurora-install] ERROR: $*" > /dev/kmsg 2>/dev/null; log "ERROR: $*"
+  cleanup; exit 1
+}
+mb() { echo $(( ($1 + 1023) / 1024 )); }   # KiB -> MiB (redondeo hacia arriba)
 
 case $FS in
   ext4) FEATS=none,has_journal,extent,flex_bg,huge_file,dir_nlink,extra_isize,metadata_csum,sparse_super,large_file,filetype,ext_attr,dir_index ;;
@@ -42,34 +74,135 @@ case $FS in
   *) echo "--fs debe ser ext4 o ext2" >&2; exit 2 ;;
 esac
 [ -n "$DISK" ] && [ -b "$DISK" ] || die "indica --disk /dev/<disco> (bloque existente)"
-case $DISK in *[0-9]) PART=${DISK}p ;; *) PART=$DISK ;; esac
-# Sin 'p': en Aurora los discos son sda -> sda1; nvme0n1 -> nvme0n1p1.
+# En Aurora los discos son sda -> sda1; nvme0n1 -> nvme0n1p1.
 case $DISK in */nvme*|*/mmcblk*) PART=${DISK}p ;; *) PART=$DISK ;; esac
+DNAME=${DISK#/dev/}
+
+# ---------------------------------------------------------------- reparto
+# Disco en MiB; espacio que necesita el sistema (lo ya instalado en / + 30 % + 1 GiB).
+DISK_KB=$(awk -v d="$DNAME" '$4==d{print $3}' /proc/partitions)
+[ -n "$DISK_KB" ] || die "no se pudo leer el tamano de $DISK"
+DISK_MB=$((DISK_KB / 1024))
+USED_KB=$(df -k / 2>/dev/null | awk 'NR==2{print $3}')
+case $USED_KB in ''|*[!0-9]*) USED_KB=2097152 ;; esac
+NEED_MB=$(( ( $(mb "$USED_KB") * 13 / 10 + 1024 + 255) / 256 * 256 ))
+MIN_DATA_MB=1024
+AVAIL_MB=$((DISK_MB - ESP_MB - 4))          # lo que se reparte entre raiz y datos
+MAX_ROOT_MB=$((AVAIL_MB - MIN_DATA_MB))
+plan() {
+  PLAN_OK=1; PLAN_WHY=
+  if [ -n "$ROOT_MB" ]; then :
+  elif [ -n "$DATA_MB" ]; then ROOT_MB=$((AVAIL_MB - DATA_MB))
+  else
+    # Recomendado: el doble de lo necesario (holgura para paquetes), entre 16 y 48 GiB.
+    ROOT_MB=$((NEED_MB * 2)); [ "$ROOT_MB" -lt 16384 ] && ROOT_MB=16384; [ "$ROOT_MB" -gt 49152 ] && ROOT_MB=49152
+  fi
+  [ "$ROOT_MB" -gt "$MAX_ROOT_MB" ] && ROOT_MB=$MAX_ROOT_MB
+  if [ "$MAX_ROOT_MB" -lt "$NEED_MB" ]; then
+    PLAN_OK=0; PLAN_WHY="Disco demasiado pequeno: hacen falta $((NEED_MB + ESP_MB + MIN_DATA_MB + 4)) MiB y hay $DISK_MB"
+  elif [ "$ROOT_MB" -lt "$NEED_MB" ]; then
+    ROOT_MB=$NEED_MB
+  fi
+  DATA_MB=$((AVAIL_MB - ROOT_MB))
+}
+plan
+if [ "$MODE" = plan ]; then
+  echo "ok=$PLAN_OK disk=$DISK_MB esp=$ESP_MB root=$ROOT_MB data=$DATA_MB need=$NEED_MB max_root=$MAX_ROOT_MB min_root=$NEED_MB why=$PLAN_WHY"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- probe
+if [ "$MODE" = probe ]; then
+  N=0; AUR=0; LBLS=
+  for i in 1 2 3 4 5 6; do
+    [ -b "${PART}$i" ] || continue
+    N=$((N + 1))
+    L=$(blkid -s LABEL -o value "${PART}$i" 2>/dev/null)
+    LBLS="$LBLS ${L:-?}"
+    case $L in AURORAROOT|AURORADATA|AURORAESP) AUR=1 ;; esac
+  done
+  # Firma de imagen ISO 9660 (el medio de arranque) y de sistemas ajenos.
+  echo "aurora=$AUR parts=$N labels=$(echo $LBLS | tr ' ' ',')"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- comprobaciones previas
+: > "$LOG" 2>/dev/null
+log "aurora-install modo=$MODE disco=$DISK ($DISK_MB MiB) raiz=${ROOT_MB}M datos=${DATA_MB}M fs=$FS usado=${USED_KB}K"
 for f in kernel.elf BOOTX64.EFI boot-initrd.tar aurora.conf; do
   [ -f "$ASSETS/$f" ] || die "falta $ASSETS/$f (la ISO no es de instalador)"
 done
+# Nunca instalar sobre el disco del que se esta arrancando o que esta en uso.
+if awk -v d="$DISK" 'index($1, d)==1 {f=1} END{exit !f}' /proc/mounts 2>/dev/null; then
+  die "$DISK tiene particiones montadas (¿es el medio de instalacion?)"
+fi
+SIG=$(dd if="$DISK" bs=2048 skip=16 count=1 2>/dev/null | head -c 6 | tail -c 5)
+[ "$SIG" = "CD001" ] && die "$DISK es el medio de instalacion (imagen ISO), no se instala sobre el"
 if [ "$YES" != 1 ]; then
   echo "Se BORRARA todo el disco $DISK. Escribe su nombre para continuar:"
-  read -r ans; [ "$ans" = "${DISK#/dev/}" ] || die "cancelado"
+  read -r ans; [ "$ans" = "$DNAME" ] || die "cancelado"
 fi
 
-step 2 "Particionando $DISK (GPT: ESP ${ESP_MB} MiB + raiz $FS + datos)"
-DISK_KB=$(awk -v d="${DISK#/dev/}" '$4==d{print $3}' /proc/partitions)
-[ -n "$DISK_KB" ] || die "no se pudo leer el tamano de $DISK"
-DISK_MB=$((DISK_KB / 1024))
-[ "$DISK_MB" -ge 2048 ] || die "disco demasiado pequeno (${DISK_MB} MiB; minimo 2048)"
-# La particion de datos (/data: usuarios, homes) no puede comerse el disco entero.
-[ "$DATA_MB" -le $((DISK_MB / 4)) ] || DATA_MB=$((DISK_MB / 4))
-ROOT_MB=$((DISK_MB - ESP_MB - DATA_MB - 4))
-printf 'g\nn\n1\n\n+%sM\nt\n1\nn\n2\n\n+%sM\nn\n3\n\n\nw\n' "$ESP_MB" "$ROOT_MB" | fdisk "$DISK" > /run/aurora-fdisk.log 2>&1 || cat /run/aurora-fdisk.log > /dev/kmsg 2>/dev/null
-sleep 1
+# ---------------------------------------------------------------- reparar la ESP
+write_esp() {   # $1=UUID de la raiz; la ESP ya esta montada en $T_ESP
+  mkdir -p "$T_ESP/EFI/BOOT" "$T_ESP/aurora" || return 1
+  cp "$ASSETS/BOOTX64.EFI"      "$T_ESP/EFI/BOOT/BOOTX64.EFI" || return 1
+  cp "$ASSETS/kernel.elf"       "$T_ESP/aurora/kernel.elf" || return 1
+  cp "$ASSETS/boot-initrd.tar"  "$T_ESP/aurora/initrd.tar" || return 1
+  sed -e 's|^cmdline=.*||' -e 's|^kernel=.*||' "$ASSETS/aurora.conf" > "$T_ESP/aurora/aurora.conf"
+  local base sess=
+  base=$(sed -n 's/^cmdline=//p' "$ASSETS/aurora.conf" | head -1 | sed -E 's/(^| )aur\.(kiosk|mode)=[^ ]*//g')
+  if [ -n "$UNAME" ]; then
+    sess="aur.session=user:$UNAME"
+    [ "$AUTOLOGIN" = 1 ] && sess="$sess aur.login=auto:$UNAME"
+  fi
+  { echo; echo "kernel=\\aurora\\kernel.elf"
+    echo "cmdline=$base root=UUID=$1 rootwait=45 $sess"; } >> "$T_ESP/aurora/aurora.conf"
+  # Comprobacion: lo copiado coincide byte a byte con lo que hay en la ISO.
+  cmp -s "$ASSETS/kernel.elf" "$T_ESP/aurora/kernel.elf" && cmp -s "$ASSETS/BOOTX64.EFI" "$T_ESP/EFI/BOOT/BOOTX64.EFI" \
+    && cmp -s "$ASSETS/boot-initrd.tar" "$T_ESP/aurora/initrd.tar" || return 1
+}
+if [ "$MODE" = repair ]; then
+  [ -b "${PART}1" ] && [ -b "${PART}2" ] || die "$DISK no tiene la ESP y la raiz de AuroraOS (nada que reparar)"
+  step 10 "Leyendo la raiz instalada en ${PART}2"
+  UUID=$(blkid -s UUID -o value "${PART}2" 2>/dev/null)
+  [ -n "$UUID" ] || die "no se pudo leer el UUID de ${PART}2"
+  # Conserva usuario y sesion de la instalacion existente (aurora.conf anterior).
+  mkdir -p "$T_ESP"; mount -t vfat "${PART}1" "$T_ESP" || die "no se pudo montar la ESP ${PART}1"
+  OLD=$(sed -n 's/^cmdline=//p' "$T_ESP/aurora/aurora.conf" 2>/dev/null | head -1)
+  if [ -z "$UNAME" ]; then
+    UNAME=$(echo "$OLD" | sed -n 's/.*aur\.session=user:\([^ ]*\).*/\1/p')
+    echo "$OLD" | grep -q 'aur\.login=auto:' || AUTOLOGIN=0
+  fi
+  step 50 "Copiando cargador, kernel e initrd a la ESP"
+  write_esp "$UUID" || die "no se pudo reponer la ESP (¿llena o danada?)"
+  sync; cleanup
+  step 100 "Arranque reparado (root=UUID=$UUID)"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- instalacion
+[ "$PLAN_OK" = 1 ] || die "$PLAN_WHY"
+case $HOSTNAME_ in ''|*[!A-Za-z0-9.-]*) [ -z "$HOSTNAME_" ] || die "nombre de equipo no valido: $HOSTNAME_" ;; esac
+trap 'cleanup' EXIT
+
+step 2 "Particionando $DISK (GPT: ESP ${ESP_MB} MiB + sistema $((ROOT_MB / 1024)) GiB + datos $((DATA_MB / 1024)) GiB)"
+# Borra restos de tablas anteriores (GPT principal y copia del final) para que nada ajeno sobreviva.
+dd if=/dev/zero of="$DISK" bs=1M count=4 >> "$LOG" 2>&1
+dd if=/dev/zero of="$DISK" bs=1M seek=$((DISK_MB - 4)) count=4 >> "$LOG" 2>&1
+printf 'g\nn\n1\n\n+%sM\nt\n1\nn\n2\n\n+%sM\nn\n3\n\n\nw\n' "$ESP_MB" "$ROOT_MB" | fdisk "$DISK" > /run/aurora-fdisk.log 2>&1 \
+  || cat /run/aurora-fdisk.log >> "$LOG" 2>/dev/null
+for t in 1 2 3 4 5 6 7 8; do
+  [ -b "${PART}1" ] && [ -b "${PART}2" ] && [ -b "${PART}3" ] && break
+  sleep 1
+done
 [ -b "${PART}1" ] && [ -b "${PART}2" ] && [ -b "${PART}3" ] || die "el kernel no ve ${PART}1/2/3 tras particionar (relee la tabla o reinicia)"
 
 step 8 "Formateando la ESP (FAT32)"
-mkfs.fat -F 32 -s 8 -n AURORAESP "${PART}1" $((ESP_MB * 1024 - 1024)) >/dev/null || die "mkfs.fat fallo"
+mkfs.fat -F 32 -s 8 -n AURORAESP "${PART}1" $((ESP_MB * 1024 - 1024)) >> "$LOG" 2>&1 || die "mkfs.fat fallo"
 step 12 "Creando el sistema de ficheros raiz ($FS, 4 KiB)"
 mke2fs -q -F -t "$FS" -b 4096 -I 256 -i 32768 -L "$LABEL" -m 1 \
-  -O "$FEATS" -E root_owner=0:0 "${PART}2" \
+  -O "$FEATS" -E root_owner=0:0 "${PART}2" >> "$LOG" 2>&1 \
   || die "mke2fs fallo"
 UUID=$(blkid -s UUID -o value "${PART}2" 2>/dev/null)
 [ -n "$UUID" ] || UUID=$(dumpe2fs -h "${PART}2" 2>/dev/null | awk '/^Filesystem UUID/{print $3}')
@@ -77,80 +210,93 @@ UUID=$(blkid -s UUID -o value "${PART}2" 2>/dev/null)
 
 step 14 "Creando la particion de datos (/data)"
 mke2fs -q -F -t "$FS" -b 4096 -I 256 -L AURORADATA -m 0 \
-  -O "$FEATS" -E root_owner=0:0 "${PART}3" \
+  -O "$FEATS" -E root_owner=0:0 "${PART}3" >> "$LOG" 2>&1 \
   || die "mke2fs (datos) fallo"
 step 15 "Montando destino"
-mkdir -p /run/aurora-target
-mount -t "$FS" "${PART}2" /run/aurora-target || die "no se pudo montar ${PART}2"
+mkdir -p "$T_ROOT"
+mount -t "$FS" "${PART}2" "$T_ROOT" || die "no se pudo montar ${PART}2"
 
 step 20 "Copiando el sistema (puede tardar varios minutos)"
-mkdir -p /run/aurora-target/{proc,dev,sys,run,tmp,data,root,mnt,oldroot,newroot}
-chmod 1777 /run/aurora-target/tmp
+mkdir -p "$T_ROOT"/{proc,dev,sys,run,tmp,data,root,mnt,oldroot,newroot}
+chmod 1777 "$T_ROOT/tmp"
+# Progreso real: cada 2 s se compara lo escrito en el destino con lo que ocupa el origen.
+TOTAL_KB=$USED_KB; [ "$TOTAL_KB" -gt 0 ] || TOTAL_KB=1
+(
+  while sleep 2; do
+    u=$(df -k "$T_ROOT" 2>/dev/null | awk 'NR==2{print $3}')
+    case $u in ''|*[!0-9]*) continue ;; esac
+    p=$((20 + 58 * u / TOTAL_KB)); [ "$p" -gt 78 ] && p=78
+    echo "$p Copiando el sistema ($(mb "$u") de $(mb "$TOTAL_KB") MiB)" > "$PROG" 2>/dev/null
+  done
+) &
+MON=$!
 tar -C / --numeric-owner -cf - \
     --exclude=./proc --exclude=./dev --exclude=./sys --exclude=./run --exclude=./tmp \
     --exclude=./data --exclude=./mnt --exclude=./cdrom --exclude=./media --exclude=./oldroot --exclude=./newroot \
     --exclude=./system/boot-tests --exclude=./usr/share/aurora-installer --exclude=./etc/aurora-installer . \
-  | tar -C /run/aurora-target --numeric-owner -xpf - || die "la copia del sistema fallo"
-rm -f /run/aurora-target/usr/sbin/aurora-install
+  | tar -C "$T_ROOT" --numeric-owner -xpf - 2>> "$LOG" || die "la copia del sistema fallo"
+kill "$MON" 2>/dev/null; MON=
+rm -f "$T_ROOT/usr/sbin/aurora-install"
 
 step 80 "Escribiendo /etc/fstab"
 {
   echo "# /etc/fstab (generado por aurora-install)"
   echo "UUID=$UUID  /  $FS  defaults,noatime  0 1"
-} > /run/aurora-target/etc/fstab 2>/dev/null || true
+} > "$T_ROOT/etc/fstab" 2>/dev/null || true
 if [ -n "$PACKAGES" ]; then
   # Se instalan en el primer arranque con red (aurora-firstboot en el init).
-  mkdir -p /run/aurora-target/usr/lib/aurora-apt
-  echo "$PACKAGES" > /run/aurora-target/usr/lib/aurora-apt/firstboot-packages
+  mkdir -p "$T_ROOT/usr/lib/aurora-apt"
+  echo "$PACKAGES" > "$T_ROOT/usr/lib/aurora-apt/firstboot-packages"
 fi
+# Comprobacion rapida de que la copia es un sistema completo.
+for f in usr/bin/bash usr/bin/aurora-wayland etc/os-release; do
+  [ -e "$T_ROOT/$f" ] || [ -L "$T_ROOT/$f" ] || log "AVISO: falta $f en el destino"
+done
 sync
-umount /run/aurora-target || die "no se pudo desmontar el destino limpiamente"
+umount "$T_ROOT" || die "no se pudo desmontar el destino limpiamente"
 
 step 82 "Creando la cuenta y /data"
 # init puede haber montado la nueva particion AURORADATA en /data: soltarla
 grep -q " /data " /proc/mounts 2>/dev/null && umount /data 2>/dev/null
-mkdir -p /run/aurora-data
-mount -t "$FS" "${PART}3" /run/aurora-data || die "no se pudo montar ${PART}3"
-mkdir -p /run/aurora-data/etc /run/aurora-data/home
+mkdir -p "$T_DATA"
+mount -t "$FS" "${PART}3" "$T_DATA" || die "no se pudo montar ${PART}3"
+mkdir -p "$T_DATA/etc" "$T_DATA/home" "$T_DATA/log"
+[ -n "$HOSTNAME_" ] && echo "$HOSTNAME_" > "$T_DATA/aurora-hostname"
 if [ -n "$UNAME" ] && [ -f "$HASHFILE" ]; then
   HASH=$(head -1 "$HASHFILE")
   UIDN=1001
   while grep -q "^[^:]*:[^:]*:$UIDN:" /etc/passwd; do UIDN=$((UIDN + 1)); done
   # Cuentas del sistema (root bloqueada, nobody) + la nueva; se descarta la cuenta de desarrollo "alvaro".
-  grep -v '^alvaro:' /etc/passwd > /run/aurora-data/etc/passwd
-  echo "$UNAME:x:$UIDN:$UIDN:${FULLNAME:-$UNAME}:/data/home/$UNAME:/bin/bash" >> /run/aurora-data/etc/passwd
-  grep -v '^alvaro:' /etc/group | sed -E "s/^(wheel|video|input|render):x:([0-9]+):(.*)$/\1:x:\2:\3,$UNAME/; s/:,/:/" > /run/aurora-data/etc/group
-  echo "$UNAME:x:$UIDN:" >> /run/aurora-data/etc/group
-  grep -v '^alvaro:' /etc/shadow > /run/aurora-data/etc/shadow
-  echo "$UNAME:$HASH:19000:0:99999:7:::" >> /run/aurora-data/etc/shadow
-  chmod 600 /run/aurora-data/etc/shadow
-  mkdir -p "/run/aurora-data/home/$UNAME"
-  [ -d /etc/skel ] && cp -a /etc/skel/. "/run/aurora-data/home/$UNAME/" 2>/dev/null
-  chown -R "$UIDN:$UIDN" "/run/aurora-data/home/$UNAME" 2>/dev/null
-  chmod 700 "/run/aurora-data/home/$UNAME"
+  grep -v '^alvaro:' /etc/passwd > "$T_DATA/etc/passwd"
+  echo "$UNAME:x:$UIDN:$UIDN:${FULLNAME:-$UNAME}:/data/home/$UNAME:/bin/bash" >> "$T_DATA/etc/passwd"
+  grep -v '^alvaro:' /etc/group | sed -E "s/^(wheel|video|input|render):x:([0-9]+):(.*)$/\1:x:\2:\3,$UNAME/; s/:,/:/" > "$T_DATA/etc/group"
+  echo "$UNAME:x:$UIDN:" >> "$T_DATA/etc/group"
+  grep -v '^alvaro:' /etc/shadow > "$T_DATA/etc/shadow"
+  echo "$UNAME:$HASH:19000:0:99999:7:::" >> "$T_DATA/etc/shadow"
+  chmod 600 "$T_DATA/etc/shadow"
+  mkdir -p "$T_DATA/home/$UNAME"
+  [ -d /etc/skel ] && cp -a /etc/skel/. "$T_DATA/home/$UNAME/" 2>/dev/null
+  chown -R "$UIDN:$UIDN" "$T_DATA/home/$UNAME" 2>/dev/null
+  chmod 700 "$T_DATA/home/$UNAME"
+  grep -q "^$UNAME:" "$T_DATA/etc/passwd" && [ -s "$T_DATA/etc/shadow" ] || die "no se pudo crear la cuenta $UNAME"
 fi
 sync
-umount /run/aurora-data || die "no se pudo desmontar /data limpiamente"
+umount "$T_DATA" || die "no se pudo desmontar /data limpiamente"
 
 step 86 "Instalando el cargador de arranque (ESP)"
-mkdir -p /run/aurora-esp
-mount -t vfat "${PART}1" /run/aurora-esp || die "no se pudo montar la ESP"
-mkdir -p /run/aurora-esp/EFI/BOOT /run/aurora-esp/aurora
-cp "$ASSETS/BOOTX64.EFI"      /run/aurora-esp/EFI/BOOT/BOOTX64.EFI
-cp "$ASSETS/kernel.elf"       /run/aurora-esp/aurora/kernel.elf
-cp "$ASSETS/boot-initrd.tar"  /run/aurora-esp/aurora/initrd.tar
-sed -e 's|^cmdline=.*||' -e 's|^kernel=.*||' "$ASSETS/aurora.conf" > /run/aurora-esp/aurora/aurora.conf
-BASECMD=$(sed -n 's/^cmdline=//p' "$ASSETS/aurora.conf" | head -1 | sed -E 's/(^| )aur\.(kiosk|mode)=[^ ]*//g')
-SESSCMD=
-[ -n "$UNAME" ] && SESSCMD="aur.session=user:$UNAME aur.login=auto:$UNAME"
-{ echo; echo "kernel=\\aurora\\kernel.elf"
-  echo "cmdline=$BASECMD root=UUID=$UUID rootwait=45 $SESSCMD"; } >> /run/aurora-esp/aurora/aurora.conf
+mkdir -p "$T_ESP"
+mount -t vfat "${PART}1" "$T_ESP" || die "no se pudo montar la ESP"
+write_esp "$UUID" || die "no se pudo escribir la ESP (los ficheros copiados no coinciden con la ISO)"
 sync
-umount /run/aurora-esp
 
 step 94 "Comprobando el sistema de ficheros"
-e2fsck -fn "${PART}2" >/dev/null 2>&1 || die "e2fsck -fn encontro errores en ${PART}2"
-e2fsck -fn "${PART}3" >/dev/null 2>&1 || die "e2fsck -fn encontro errores en ${PART}3"
+e2fsck -fn "${PART}2" >> "$LOG" 2>&1 || die "e2fsck -fn encontro errores en ${PART}2"
+e2fsck -fn "${PART}3" >> "$LOG" 2>&1 || die "e2fsck -fn encontro errores en ${PART}3"
+log "instalacion completada root=UUID=$UUID"
+cp "$LOG" "$T_ESP/aurora/install.log" 2>/dev/null
+sync
+cleanup
+trap - EXIT
 step 100 "Instalacion completada (root=UUID=$UUID)"
 [ "$REBOOT" = 1 ] && echo "Retira el medio de instalacion y reinicia."
 exit 0

@@ -1,0 +1,45 @@
+# Instalador de AuroraOS (ISO instaladora)
+
+Dos piezas: el motor `scripts/aurora-install` (bash, `/usr/sbin/aurora-install`) y la
+app gráfica `user/glibc/apps/aurora-installer`, que lo llama y lee su progreso.
+Prueba E2E en QEMU: `tests/installer/run_install_test.sh`.
+
+## Pasos de la app
+Bienvenida → Disco → Cuenta → Tu equipo → Extras → (resumen y confirmación) → Instalando → Listo.
+
+* **Disco:** lista hasta 5 discos con tamaño y contenido (vacío, N particiones, «ya tiene
+  AuroraOS»); el medio de instalación y los discos < 2 GiB salen apagados. «Buscar discos»
+  recarga la lista. En un disco con AuroraOS aparece **Reparar arranque** (no borra nada).
+* **Cuenta:** nombre, usuario, contraseña con medidor de fuerza y «Mostrar/Ocultar».
+* **Tu equipo:** nombre del equipo (`/data/aurora-hostname`, que ya lee el compositor),
+  inicio de sesión automático sí/no (`aur.login=auto:` en la línea del kernel) y **reparto
+  del disco** con barra y botones −/+ (pasos de 4 GiB) o «Recomendado».
+* **Instalando:** porcentaje real de la copia, cinco etapas con marca, tiempo transcurrido y
+  estimación de lo que queda. Si falla: el motivo y las últimas líneas del registro.
+
+## Motor
+`aurora-install --disk /dev/X [--root-mb N] [--hostname H] [--no-autologin] [--user U --hash-file F ...]`
+
+* **Reparto:** ESP 512 MiB + raíz + `/data`. La raíz necesita lo que ocupa el sistema live
+  (+30 % + 1 GiB); por omisión el doble de eso, entre 16 y 48 GiB. **`/data` (homes) se lleva
+  todo el sobrante** (antes se quedaba en 1 GiB aunque el disco fuera de 1 TB). Mínimo de
+  `/data`: 1 GiB.
+* `--plan --disk D [--root-mb N]`: imprime `ok= disk= esp= root= data= need= min_root= max_root= why=`
+  (la app lo usa para dibujar la barra). `--probe --disk D`: `aurora=0|1 parts=N labels=...`.
+* `--repair --disk D`: monta la ESP, relee el UUID de la raíz, conserva usuario/sesión del
+  `aurora.conf` anterior y repone `BOOTX64.EFI`, kernel e initrd de la ISO (comparados con `cmp`).
+* **Seguridad:** se niega a instalar sobre un disco con particiones montadas o con firma ISO 9660;
+  borra 4 MiB al principio y al final antes de crear la GPT (sin restos de tablas viejas);
+  espera a que aparezcan `p1..p3`.
+* **Fallos:** `die` desmonta destino, `/data` y ESP y deja `-1 <motivo>` en
+  `/run/aurora-install.progress`. Registro en `/run/aurora-install.log`, copiado a
+  `<ESP>/aurora/install.log` al terminar.
+* **Verificación final:** la cuenta existe en passwd/shadow, kernel/cargador/initrd de la ESP
+  coinciden byte a byte con la ISO, `e2fsck -fn` de raíz y datos.
+
+## Pendiente
+* Distribución de teclado: el kernel solo tiene tablas US para su TTY (ps2/usb_hid); el
+  instalador no puede ofrecerla hasta que el kernel soporte capas.
+* Zona horaria: `/etc` es tmpfs con seeds fijos; falta un sitio persistente que alguien lea.
+* Instalar junto a otro sistema (redimensionar) y BIOS: solo UEFI y disco entero.
+* Probado solo en QEMU; PC real y Portégé sin probar.
