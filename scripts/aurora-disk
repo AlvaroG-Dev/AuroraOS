@@ -70,6 +70,7 @@ disk_busy() {    # alguna particion del disco montada?
   done
   return 1
 }
+disk_sectors() { awk -v d="$1" '$4==d{print $3*2; f=1} END{if(!f)print 0}' /proc/partitions; }
 # Lectura directa de la tabla (od), sin depender del formato de salida de fdisk:
 # GPT (cabecera en LBA 1) o MBR/DOS (con particiones extendidas y logicas).
 bytes_at() { od -An -tu1 -v -j "$2" -N "$3" "/dev/$1" 2>/dev/null | tr -s ' \n' ' '; }
