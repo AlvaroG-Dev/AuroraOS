@@ -6,6 +6,10 @@
 OUT=/tmp/aurora-diskbench.txt
 : > $OUT
 say() { echo "$@" | tee -a $OUT; }
+dm() { # dmesg a fichero con tope de 5 s (un pipe con dmesg se colgaba en el PC real)
+  [ -s /tmp/.dm.txt ] || timeout 5 dmesg > /tmp/.dm.txt 2>/dev/null
+  grep -a "$1" /tmp/.dm.txt | tail -${2:-8} | cut -c1-160 | tee -a $OUT
+}
 now() { awk '{print int($1*1000)}' /proc/uptime; }
 mbs() { # bytes ms
   [ "$2" -le 0 ] && { echo "?"; return; }
@@ -29,7 +33,7 @@ for d in /dev/sd? /dev/nvme?n?; do
 done
 say "-- ficheros en /data"
 grep -a " /data \| /data/" /proc/mounts | tee -a $OUT
-dmesg 2>/dev/null | grep -a "\[EXT2\]\|\[aurora-boot\].*data\|AURORADATA" | tail -8 | cut -c1-160 | tee -a $OUT
+dm "\[EXT2\]\|\[aurora-boot\].*data\|AURORADATA" 8
 if touch /data/.dbtest 2>/dev/null; then
   rm -f /data/.dbtest
   D=/data/.diskbench; mkdir -p $D
@@ -47,6 +51,6 @@ else
 fi
 say "-- contadores del kernel"
 grep -a "aurora_bcache" /proc/vmstat 2>/dev/null | tee -a $OUT
-dmesg 2>/dev/null | grep -a "\[NVMe\|\[ahci.aur\] stat\|\[AHCI\]\|\[XHCI\] .*usb-storage\|htree" | tail -30 | tee -a $OUT
+rm -f /tmp/.dm.txt; dm "\[NVMe\|\[ahci.aur\] stat\|\[AHCI\]\|htree" 30
 cp $OUT /data/aurora-diskbench.txt 2>/dev/null
 say "== fin: envia /tmp/aurora-diskbench.txt (o una foto de la pantalla) =="
