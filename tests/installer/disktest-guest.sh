@@ -4,7 +4,7 @@
 D=sdb; AD=/usr/sbin/aurora-disk
 t() { echo "DT: $*" > /dev/kmsg; }
 run() { local n=$1; shift; "$@" > /run/dt.out 2>&1; local rc=$?
-  if [ $rc -eq 0 ]; then t "PASS $n"; else t "FAIL $n (rc=$rc) $(tail -1 /run/dt.out)"; fi; return $rc; }
+  if [ $rc -eq 0 ]; then t "PASS $n"; else t "FAIL $n (rc=$rc) $(tail -1 /run/dt.out)"; tail -6 /run/aurora-disk.log 2>/dev/null | while read -r l; do t "  log: $l"; done; fi; return $rc; }
 chk() {   # los datos de sdb1 siguen intactos
   mkdir -p /mnt/a
   mount /dev/${D}1 /mnt/a >/dev/null 2>&1 && [ "$(sha256sum /mnt/a/data | cut -d' ' -f1)" = "$SHA" ] && [ "$(cat /mnt/a/d/f2)" = hello2 ]

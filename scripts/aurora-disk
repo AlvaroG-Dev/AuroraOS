@@ -45,11 +45,30 @@ split_part() {   # $1 = /dev/xxx o xxx ; define PNAME DNAME PNUM
 part_dev() {     # $1 = disco(nombre) $2 = numero -> /dev/..
   case $1 in nvme*|mmcblk*) echo "/dev/${1}p$2" ;; *) echo "/dev/$1$2" ;; esac
 }
-is_mounted() { awk -v d="$1" '$1==d{f=1} END{exit !f}' /proc/mounts; }
-mount_point() { awk -v d="$1" '$1==d{print $2; exit}' /proc/mounts; }
-disk_sectors() { awk -v d="$1" '$4==d{print $3*2}' /proc/partitions; }   # 1 KiB bloques -> sectores
+# El kernel no guarda el dispositivo de origen: /proc/mounts da "none <ruta> <fs>".
+# Por eso aurora-disk apunta lo que monta (dev ruta) y comprueba que la ruta siga montada;
+# ademas prueba las rutas habituales /mnt/<particion> y /mnt/<etiqueta>.
+MNTDB=/run/aurora-disk.mounts
+path_mounted() { awk -v p="$1" '$2==p{f=1} END{exit !f}' /proc/mounts 2>/dev/null; }
+mount_point() {
+  local dev=$1 mp lbl n=${1#/dev/}
+  if [ -f "$MNTDB" ]; then
+    mp=$(awk -v d="$dev" '$1==d{m=$2} END{print m}' "$MNTDB")
+    [ -n "$mp" ] && path_mounted "$mp" && { echo "$mp"; return 0; }
+  fi
+  lbl=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr -c 'A-Za-z0-9._-' '_')
+  for mp in "/mnt/$n" ${lbl:+"/mnt/$lbl"} "/media/$n" ${lbl:+"/media/$lbl"}; do
+    path_mounted "$mp" && { echo "$mp"; return 0; }
+  done
+  return 1
+}
+is_mounted() { [ -n "$(mount_point "$1")" ]; }
 disk_busy() {    # alguna particion del disco montada?
-  awk -v d="/dev/$1" 'index($1,d)==1{f=1} END{exit !f}' /proc/mounts
+  local p
+  for p in /dev/$1[0-9]* /dev/$1p[0-9]*; do
+    [ -b "$p" ] && is_mounted "$p" && return 0
+  done
+  return 1
 }
 # Lectura directa de la tabla (od), sin depender del formato de salida de fdisk:
 # GPT (cabecera en LBA 1) o MBR/DOS (con particiones extendidas y logicas).
@@ -148,13 +167,15 @@ cmd_list() {
     echo "D $d $(( total * 512 )) $tt"
     lastusable=$(( total / ALIGN * ALIGN - ALIGN )); last_end=$ALIGN
     EXT_S=; EXT_E=; local er; er=$(ext_range "$d"); [ -n "$er" ] && { set -- $er; EXT_S=$1; EXT_E=$2; }
+    local PT=/run/aurora-disk.$$.parts
+    parts_of "$d" | sort -n -k2 > "$PT"
     while read -r n s sec ty; do
       [ -n "$n" ] || continue
       dev=$(part_dev "$d" "$n"); isext=0; fs=; label=; uuid=; used=-1; mp=
       if [ "$tt" = dos ] && [ "$n" -le 4 ] && is_ext_type "$ty"; then isext=1; fs=extended
       else
         fs=$(blkid -s TYPE -o value "$dev" 2>/dev/null); label=$(blkid -s LABEL -o value "$dev" 2>/dev/null | tr ' ' '_')
-        uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null); mp=$(mount_point "$dev")
+        uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null); mp=$(mount_point "$dev" || true)
         if [ -n "$mp" ]; then used=$(df -k "$mp" 2>/dev/null | awk 'NR==2{print $3}')
         else
           case $fs in
@@ -167,8 +188,8 @@ cmd_list() {
       echo "P $d $n $s $sec ${fs:--} ${label:--} ${uuid:--} ${used:--1} ${mp:--} ${ty:--}"
       emit_gap "$d" "$last_end" "$s"
       if [ "$isext" = 1 ]; then last_end=$(( s + ALIGN )); else last_end=$(( s + sec )); fi
-    done < <(parts_of "$d" | sort -n -k2)
-    emit_gap "$d" "$last_end" "$lastusable"
+    done < "$PT"
+    emit_gap "$d" "$last_end" "$lastusable"; rm -f "$PT"
   done
 }
 
@@ -207,10 +228,12 @@ check_range() {  # DISCO INICIO FIN IGNORAR_NUM : cabe en el disco y no pisa a o
   local d=$1 s=$2 e=$3 ign=$4 total n ps pz ty
   total=$(disk_sectors "$d")
   [ "$s" -ge "$ALIGN" ] && [ "$e" -lt $(( total - ALIGN / 2 )) ] && [ "$e" -gt "$s" ] || die "rango fuera del disco"
+  parts_of "$d" > /run/aurora-disk.$$.range
   while read -r n ps pz ty; do
     [ -n "$n" ] && [ "$n" != "$ign" ] || continue
     [ "$s" -le $(( ps + pz - 1 )) ] && [ "$e" -ge "$ps" ] && die "el rango pisa la particion $n"
-  done < <(parts_of "$d")
+  done < /run/aurora-disk.$$.range
+  rm -f /run/aurora-disk.$$.range
   return 0
 }
 next_free_num() { # DISCO -> primer numero libre
@@ -267,7 +290,7 @@ cmd_create() {
   else num=$(next_free_num "$d"); fi
   dev=$(part_dev "$d" "$num")
   step 10 "Creando la particion $num en $d"
-  create_script "$d" "$num" "$s" "$e" "$(type_for_fs "$tt" "$fs")" $logical | fdisk_run "/dev/$d" || die "fdisk fallo"
+  { create_script "$d" "$num" "$s" "$e" "$(type_for_fs "$tt" "$fs")" $logical; echo w; } | fdisk_run "/dev/$d" || die "fdisk fallo"
   wait_part "$dev" || die "el kernel no ve $dev tras crear la particion (relee la tabla o reinicia)"
   dd if=/dev/zero of="$dev" bs=1M count=1 >> "$LOG" 2>&1   # sin firmas viejas
   if [ "$fs" != none ]; then step 50 "Formateando $dev ($fs)"; mkfs_on "$dev" "$fs" "$label"; fi
@@ -444,12 +467,14 @@ cmd_mount() {
   mkdir -p "$mp"
   case $fs in fat32|vfat) fs=vfat ;; esac
   mount -t "$fs" "$dev" "$mp" >> "$LOG" 2>&1 || die "no se pudo montar $dev ($fs)"
+  grep -v "^$dev " "$MNTDB" > "$MNTDB.t" 2>/dev/null; echo "$dev $mp" >> "$MNTDB.t"; mv "$MNTDB.t" "$MNTDB"
   step 100 "Montada en $mp"
 }
 cmd_umount() {
   split_part "$1"; local dev=/dev/$PNAME
-  is_mounted "$dev" || die "$dev no esta montada"
-  sync; umount "$dev" >> "$LOG" 2>&1 || die "no se pudo desmontar $dev (en uso)"
+  local mp; mp=$(mount_point "$dev" || true); [ -n "$mp" ] || die "$dev no esta montada"
+  sync; umount "$mp" >> "$LOG" 2>&1 || umount "$dev" >> "$LOG" 2>&1 || die "no se pudo desmontar $dev (en uso)"
+  grep -v "^$dev " "$MNTDB" > "$MNTDB.t" 2>/dev/null; mv "$MNTDB.t" "$MNTDB"
   step 100 "Desmontada"
 }
 

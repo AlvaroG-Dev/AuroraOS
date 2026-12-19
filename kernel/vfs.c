@@ -2792,7 +2792,7 @@ static int64_t devfs_block_ioctl(vfs_node_t *node, unsigned long req,
     // sobre un disco entero; part_scan no vuelve a registrar lo ya escaneado.
     if (bdev->is_partition)
       return -EINVAL;
-    part_scan(bdev);
+    part_rescan(bdev);
     return 0;
   }
   if (req == BLKSSZGET) {

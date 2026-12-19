@@ -194,6 +194,10 @@ static int check_overlap(block_device_t *disk, uint64_t start, uint64_t count) {
   return 0;
 }
 
+#define PART_STASH_MAX 128
+static block_device_t *g_stash[PART_STASH_MAX];
+static int g_stash_n;
+
 // Registra una partición. Devuelve 0 si OK.
 static int register_partition(block_device_t *disk, uint64_t start,
                               uint64_t count, int idx) {
@@ -221,6 +225,18 @@ static int register_partition(block_device_t *disk, uint64_t start,
   while (nn > 0 && n < (int)sizeof(p->name) - 1)
     p->name[n++] = num[--nn];
   p->name[n] = '\0';
+
+  // Relectura de la tabla: si la particion no ha cambiado se reinscribe el
+  // mismo objeto (un FS montado o la cache de bloques lo siguen usando).
+  for (int i = 0; i < g_stash_n; i++) {
+    block_device_t *o = g_stash[i];
+    if (o && o->start_lba == start && o->num_sectors == count &&
+        strcmp(o->name, p->name) == 0) {
+      g_stash[i] = NULL;
+      kfree(p);
+      return blk_register(o);
+    }
+  }
 
   p->num_sectors = count;
   p->sector_size = disk->sector_size;
@@ -673,6 +689,31 @@ int part_scan(block_device_t *disk) {
 
   rc = part_scan_mbr(disk, mbr);
   kfree(buf);
+  return rc;
+}
+
+// Relee la tabla de un disco (BLKRRPART): las particiones que ya no existen se
+// dan de baja (el objeto NO se libera: un FS montado podria seguir apuntando a
+// el), las iguales se conservan y las nuevas se registran.
+int part_rescan(block_device_t *disk) {
+  if (!disk || disk->is_partition)
+    return -EINVAL;
+  g_stash_n = 0;
+  for (int i = 0; i < blk_count() && g_stash_n < PART_STASH_MAX;) {
+    block_device_t *b = blk_get_by_index(i);
+    if (b && b->is_partition && b->parent == disk) {
+      g_stash[g_stash_n++] = b;
+      blk_unregister(b);
+      continue; // la lista se acorta: no avanzar
+    }
+    i++;
+  }
+  int rc = part_scan(disk);
+  // Las que no se reutilizaron quedan dadas de baja.
+  for (int i = 0; i < g_stash_n; i++)
+    if (g_stash[i])
+      LOG_INFO("[PART] %s: particion eliminada", g_stash[i]->name);
+  g_stash_n = 0;
   return rc;
 }
 
