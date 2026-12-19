@@ -27,7 +27,7 @@ Bienvenida → Disco → Cuenta → Tu equipo → Extras → (resumen y confirma
 * `--plan --disk D [--root-mb N]`: imprime `ok= disk= esp= root= data= need= min_root= max_root= why=`
   (la app lo usa para dibujar la barra). `--probe --disk D`: `aurora=0|1 parts=N labels=...`.
 * `--repair --disk D`: monta la ESP, relee el UUID de la raíz, conserva usuario/sesión del
-  `aurora.conf` anterior y repone `BOOTX64.EFI`, kernel e initrd de la ISO (comparados con `cmp`).
+  `aurora.conf` anterior y repone `BOOTX64.EFI`, kernel e initrd de la ISO.
 * **Seguridad:** se niega a instalar sobre un disco con particiones montadas o con firma ISO 9660;
   borra 4 MiB al principio y al final antes de crear la GPT (sin restos de tablas viejas);
   espera a que aparezcan `p1..p3`.
@@ -35,7 +35,7 @@ Bienvenida → Disco → Cuenta → Tu equipo → Extras → (resumen y confirma
   `/run/aurora-install.progress`. Registro en `/run/aurora-install.log`, copiado a
   `<ESP>/aurora/install.log` al terminar.
 * **Verificación final:** la cuenta existe en passwd/shadow, kernel/cargador/initrd de la ESP
-  coinciden byte a byte con la ISO, `e2fsck -fn` de raíz y datos.
+  tienen el mismo tamaño que los de la ISO, `e2fsck -fn` de raíz y datos.
 
 ## Pendiente
 * Distribución de teclado: el kernel solo tiene tablas US para su TTY (ps2/usb_hid); el

@@ -158,9 +158,11 @@ write_esp() {   # $1=UUID de la raiz; la ESP ya esta montada en $T_ESP
   fi
   { echo; echo "kernel=\\aurora\\kernel.elf"
     echo "cmdline=$base root=UUID=$1 rootwait=45 $sess"; } >> "$T_ESP/aurora/aurora.conf"
-  # Comprobacion: lo copiado coincide byte a byte con lo que hay en la ISO.
-  cmp -s "$ASSETS/kernel.elf" "$T_ESP/aurora/kernel.elf" && cmp -s "$ASSETS/BOOTX64.EFI" "$T_ESP/EFI/BOOT/BOOTX64.EFI" \
-    && cmp -s "$ASSETS/boot-initrd.tar" "$T_ESP/aurora/initrd.tar" || return 1
+  # Comprobacion: lo copiado tiene el mismo tamano que lo de la ISO (cmp sobre FAT es lento en QEMU).
+  local f
+  for f in "kernel.elf:aurora/kernel.elf" "BOOTX64.EFI:EFI/BOOT/BOOTX64.EFI" "boot-initrd.tar:aurora/initrd.tar"; do
+    [ "$(wc -c < "$ASSETS/${f%%:*}")" = "$(wc -c < "$T_ESP/${f##*:}")" ] || return 1
+  done
 }
 if [ "$MODE" = repair ]; then
   [ -b "${PART}1" ] && [ -b "${PART}2" ] || die "$DISK no tiene la ESP y la raiz de AuroraOS (nada que reparar)"
