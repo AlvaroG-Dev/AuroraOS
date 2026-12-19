@@ -304,7 +304,14 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
   }
 
   /* --- 6. Mapear y copiar cada PT_LOAD --- */
-  uint8_t *tmp = (uint8_t *)kmalloc(PAGE_SIZE);
+  // Buffer de 64 KiB: los segmentos con datos (.data.rel.ro de Electron: 6 MB)
+  // se leian de 4 en 4 KiB con el cerrojo global de execve tomado.
+  size_t tmp_sz = 16 * PAGE_SIZE;
+  uint8_t *tmp = (uint8_t *)kmalloc(tmp_sz);
+  if (!tmp) {
+    tmp_sz = PAGE_SIZE;
+    tmp = (uint8_t *)kmalloc(tmp_sz);
+  }
   if (!tmp) {
     rc = -ENOMEM;
     goto out;
@@ -402,29 +409,32 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
     }
 
     for (uint64_t off = 0; off < filesz;) {
-      uint64_t page_vaddr = (vaddr + off) & ~0xFFFULL;
-      uint64_t page_offset = (vaddr + off) & 0xFFFULL;
-      uint64_t chunk = PAGE_SIZE - page_offset;
-      if (chunk > filesz - off)
-        chunk = filesz - off;
-
-      uint64_t phys = paging_get_phys_in(pml4, page_vaddr);
-      if (!phys) {
-        LOG_ERR("[ELF] Física no encontrada: va=%p", (void *)page_vaddr);
-        kfree(tmp);
-        goto out;
-      }
-
-      if (read(ctx, offset + off, chunk, tmp) != (int64_t)chunk) {
+      uint64_t first_po = (vaddr + off) & 0xFFFULL;
+      uint64_t span = tmp_sz - first_po; // el primer trozo acaba en limite de pagina
+      if (span > filesz - off)
+        span = filesz - off;
+      if (read(ctx, offset + off, span, tmp) != (int64_t)span) {
         LOG_ERR("[ELF] Short read copiando segmento");
         kfree(tmp);
         rc = -EIO;
         goto out;
       }
-
-      uint8_t *dest = (uint8_t *)phys_to_virt(phys) + page_offset;
-      memcpy(dest, tmp, chunk);
-      off += chunk;
+      for (uint64_t done = 0; done < span;) {
+        uint64_t page_vaddr = (vaddr + off + done) & ~0xFFFULL;
+        uint64_t page_offset = (vaddr + off + done) & 0xFFFULL;
+        uint64_t chunk = PAGE_SIZE - page_offset;
+        if (chunk > span - done)
+          chunk = span - done;
+        uint64_t phys = paging_get_phys_in(pml4, page_vaddr);
+        if (!phys) {
+          LOG_ERR("[ELF] Física no encontrada: va=%p", (void *)page_vaddr);
+          kfree(tmp);
+          goto out;
+        }
+        memcpy((uint8_t *)phys_to_virt(phys) + page_offset, tmp + done, chunk);
+        done += chunk;
+      }
+      off += span;
     }
 
     if (memsz > filesz) {

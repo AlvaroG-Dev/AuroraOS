@@ -3726,6 +3726,68 @@ int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out) {
 }
 
 
+// Fault-around con creacion: para las paginas [pgoff, pgoff+n) del fichero
+// devuelve la fisica de cada una (0 si no existe o no se pudo), CREANDO las que
+// falten con una sola toma del cerrojo. get_page ya trajo al bcache la ventana
+// de 256 KiB, asi que las lecturas son aciertos de cache. Antes solo se mapeaban
+// las ya creadas y cada pagina de 4 KiB del binario (Electron: 224 MB) costaba
+// su propio fallo (350 mil en un arranque de VS Code).
+int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
+                          uint64_t *phys_out, int create) {
+  ext2_node_t *en = node ? node->priv : NULL;
+  if (!en || !phys_out || n == 0 || node->ops != &ext2_node_ops)
+    return -ENOENT;
+  ext2_fs_t *fs = en->fs;
+  ext2_ino_t *ip = en->ip;
+  if (EXT2_PG % fs->bs)
+    return -ENODEV;
+  {
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&fs->lock.locked, &expected, 1, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+      return -EAGAIN;
+    fs->lock.owner_id = sched_current_id();
+  }
+  int rc = 0;
+  if ((ip->di.i_mode & S_IFMT) != S_IFREG)
+    rc = -ENODEV;
+  for (uint32_t i = 0; rc == 0 && i < n; i++) {
+    uint64_t po = pgoff + i;
+    phys_out[i] = 0;
+    if (po * EXT2_PG >= ip->size)
+      break;
+    ext2_pg_t *pg = ext2_pg_find(ip, po);
+    if (!pg && create) {
+      if (!ip->pg_hash) {
+        ip->pg_hash = kzalloc(EXT2_PG_HASH * sizeof(ext2_pg_t *));
+        if (!ip->pg_hash)
+          break;
+      }
+      pg = kzalloc(sizeof(*pg));
+      uint64_t ph = pg ? pmm_alloc_page() : 0;
+      if (!pg || !ph) {
+        kfree(pg);
+        break;
+      }
+      uint8_t *mem = phys_to_virt(ph);
+      memset(mem, 0, EXT2_PG);
+      ext2_read_data_x(fs, &ip->di, ip->size, po * EXT2_PG, EXT2_PG, mem, 0);
+      pg->pgoff = po;
+      pg->phys = ph;
+      pg->next = ip->pages;
+      ip->pages = pg;
+      pg->hnext = ip->pg_hash[po % EXT2_PG_HASH];
+      ip->pg_hash[po % EXT2_PG_HASH] = pg;
+      ip->npages++;
+      __atomic_fetch_add(&g_ext2_pg_count, 1, __ATOMIC_RELAXED);
+    }
+    if (pg)
+      phys_out[i] = pg->phys;
+  }
+  mutex_unlock(&fs->lock);
+  return rc;
+}
+
 // ---------------------------------------------------------------------------
 // Precarga de binarios grandes al mapearlos (Electron: 224 MB de `code`).
 // Sin ella el arranque son miles de fallos de pagina con lecturas cortas y
