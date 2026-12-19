@@ -590,6 +590,20 @@ static void svc_tick(void) {
 static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
 static void run_wifi(void) { svc_start(&g_svcs[1]); }
 
+// aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
+// volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
+static void run_update_bootcheck(void) {
+  if (access("/usr/sbin/aurora-update", X_OK) != 0)
+    return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    setsid();
+    char *argv[] = {"sh", "-c", "exec /usr/sbin/aurora-update daemon > /dev/kmsg 2>&1", NULL};
+    execve("/bin/bash", argv, default_envp);
+    _exit(127);
+  }
+}
+
 // E7.4: repara AURORADATA si el kernel la monto en solo lectura por estar sucia.
 static void run_autofsck(void) {
   if (access("/usr/sbin/aurora-fsck", X_OK) != 0)
@@ -768,6 +782,8 @@ int main(void) {
     run_firstboot_packages();
   if (!testing)
     run_autofsck();
+  if (!testing)
+    run_update_bootcheck();
   run_boot_tests();
   if (!testing)
     spawn_preload();

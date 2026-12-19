@@ -626,7 +626,12 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		rm -rf sysroot/usr/share/aurora-installer sysroot/usr/sbin/aurora-install sysroot/etc/aurora-installer sysroot/system/brand; \
 	fi
 
+	@# aurora-update (canal dev): cliente + clave publica (installer/update-dev.pub, ver docs/Plan_Actualizaciones_Dev.md)
+	@install -D -m 755 scripts/aurora-update sysroot/usr/sbin/aurora-update
+	@mkdir -p sysroot/usr/share/aurora-update
+	@if [ -f installer/update-dev.pub ]; then install -m 644 installer/update-dev.pub sysroot/usr/share/aurora-update/dev.pub; else echo "[Makefile] AVISO: falta installer/update-dev.pub: aurora-update no podra verificar nada (scripts/mk-update-bundle.sh --genkey)"; fi
 	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
+	@scripts/mk-update-bundle.sh --embed --sysroot sysroot
 ifeq ($(ROOT_ON_MEDIA),1)
 	@mkdir -p build
 	scripts/mk-boot-initrd.sh sysroot $(BOOT_INITRD)
@@ -1606,3 +1611,13 @@ clean:
 	rm -f aurora.iso
 	rm -f serial.log debug.log qemu_debug.log 
 	rm -f tools/aurbuild
+
+# Paquete de actualizacion para aurora-update (canal dev). Tras `make iso`:
+#   make update-bundle && cd build/update && python3 -m http.server 8000
+# La primera vez: scripts/mk-update-bundle.sh --genkey (y commit de installer/update-dev.pub).
+.PHONY: update-bundle
+update-bundle:
+	scripts/mk-update-bundle.sh --sysroot sysroot --out build/update \
+		$(if $(wildcard $(KERNEL_ELF)),--kernel $(KERNEL_ELF)) \
+		$(if $(wildcard $(BOOT_INITRD)),--initrd $(BOOT_INITRD)) \
+		$(if $(wildcard $(BOOTX64_EFI)),--loader $(BOOTX64_EFI))

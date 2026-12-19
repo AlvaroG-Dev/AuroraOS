@@ -1,0 +1,26 @@
+# Rutas del sysroot que NO forman parte de las actualizaciones (prefijos sin '/'
+# inicial). Todo lo demas se versiona en el manifiesto de aurora-update. Lo que
+# instala apt/aurora-pkg nunca esta en el manifiesto, asi que no se toca.
+etc
+data
+home
+root
+proc
+dev
+sys
+run
+tmp
+mnt
+media
+cdrom
+oldroot
+newroot
+var
+lost+found
+usr/lib/aurora-apt
+usr/share/aurora-installer
+usr/share/aurora-update/installed.manifest
+usr/share/aurora-update/version
+usr/sbin/aurora-install
+system/boot-tests
+system/brand

@@ -1,0 +1,84 @@
+name: update-dev
+
+# Publica el canal de actualizaciones de desarrollo (aurora-update) como pre-release
+# 'dev-latest' de GitHub. El cliente usa:
+#   url=https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest
+# Requiere el secreto AURORA_UPDATE_KEY (clave privada ed25519 en PEM; la publica es
+# installer/update-dev.pub, creada con scripts/mk-update-bundle.sh --genkey).
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: update-dev
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Construir y publicar dev-latest
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Liberar disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Comprobar la clave de firma
+        env:
+          AURORA_UPDATE_KEY: ${{ secrets.AURORA_UPDATE_KEY }}
+        run: |
+          [ -n "$AURORA_UPDATE_KEY" ] || { echo "::error::falta el secreto AURORA_UPDATE_KEY"; exit 1; }
+          [ -f installer/update-dev.pub ] || { echo "::error::falta installer/update-dev.pub"; exit 1; }
+          umask 077; printf '%s\n' "$AURORA_UPDATE_KEY" > "$RUNNER_TEMP/dev.key"
+          openssl pkey -in "$RUNNER_TEMP/dev.key" -pubout | diff - installer/update-dev.pub \
+            || { echo "::error::la clave privada no corresponde a installer/update-dev.pub"; exit 1; }
+
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang-18 lld-18 llvm-18 nasm xorriso mtools zstd xz-utils
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+      - name: Compilar sistema (sysroot, kernel, initrd de arranque)
+        run: make iso
+
+      - name: Version anterior (para el delta)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prev
+          gh release download dev-latest -p MANIFEST -p channel.json -D prev || echo "no hay version anterior"
+          if [ -f prev/channel.json ]; then
+            sed -n 's/.*"version":"\([^"]*\)".*/\1/p' prev/channel.json > prev/version
+          fi
+
+      - name: Generar paquete firmado
+        run: |
+          VER="dev-$(date -u +%Y%m%d-%H%M)-$(git rev-parse --short HEAD)"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          ARGS=()
+          if [ -f prev/MANIFEST ] && [ -s prev/version ]; then
+            ARGS=(--prev-manifest prev/MANIFEST --prev-version "$(cat prev/version)")
+          fi
+          scripts/mk-update-bundle.sh --archive --sysroot sysroot --out build/update \
+            --version "$VER" --key "$RUNNER_TEMP/dev.key" \
+            --kernel kernel/kernel.elf --initrd build/boot-initrd.tar \
+            --loader bootloader/efi/BOOTX64.EFI "${ARGS[@]}"
+          ls -la build/update
+
+      - name: Publicar dev-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete dev-latest --cleanup-tag --yes || true
+          gh release create dev-latest --prerelease --target "$GITHUB_SHA" \
+            --title "Canal dev ($VER)" \
+            --notes "Actualizaciones solo para desarrollo (aurora-update). Version $VER, commit $GITHUB_SHA." \
+            build/update/*

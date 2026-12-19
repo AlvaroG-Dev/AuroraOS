@@ -78,12 +78,12 @@ static int g_dirty = 1;
 static uint32_t g_theme_seen;
 static char g_msg[128];
 
-enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_WIFI, S_BT, S_DISP, S_ALMAC, S_ACERCA, S_COUNT };
+enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_WIFI, S_BT, S_DISP, S_ALMAC, S_ACTUAL, S_ACERCA, S_COUNT };
 static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Pantalla", "Red", "Wi-Fi",
-                                          "Bluetooth", "Dispositivos", "Almacenamiento", "Acerca de"};
+                                          "Bluetooth", "Dispositivos", "Almacenamiento", "Actualizaciones", "Acerca de"};
 // Cada sección con su color (el verde aurora es solo de la identidad).
 static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF6366F1, 0xFF0EA5E9, 0xFF3B82F6,
-                                            0xFF2563EB, 0xFFF59E0B, 0xFF64748B, 0xFF475569};
+                                            0xFF2563EB, 0xFFF59E0B, 0xFF64748B, 0xFF14B8A6, 0xFF475569};
 #define G_ETH S_COUNT
 #define G_LO (S_COUNT + 1)
 #define HEAD_Y 22 // título de la sección
@@ -686,6 +686,80 @@ static void load_pci(void) {
 static int g_walls_loaded;     // (definidos con los fondos, más abajo)
 static char g_wall_cur[192];
 
+// ---- Actualizaciones (aurora-update; el servicio vive en init: aurora-update daemon) ----
+#define UPD_RUN "/run/aurora-update"
+typedef struct {
+  char ver[64], url[200], state[16], text[160], slot[48], auto_mode[16];
+  char log[6][120];
+  int nlog, daemon, trial, can_rollback;
+} upd_t;
+static upd_t g_upd;
+
+static void load_upd(void) {
+  upd_t *u = &g_upd;
+  char b[1024], line[256];
+  memset(u, 0, sizeof(*u));
+  if (read_small("/usr/share/aurora-update/version", b, sizeof(b)) > 0) {
+    snprintf(u->ver, sizeof(u->ver), "%s", b);
+    u->ver[strcspn(u->ver, "\r\n")] = 0;
+  }
+  snprintf(u->url, sizeof(u->url), "%s",
+           "https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest");
+  snprintf(u->auto_mode, sizeof(u->auto_mode), "check");
+  if (read_small("/data/etc/aurora-update.conf", b, sizeof(b)) > 0) {
+    for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) {
+      if (!strncmp(l, "url=", 4))
+        snprintf(u->url, sizeof(u->url), "%s", l + 4);
+      else if (!strncmp(l, "auto=", 5))
+        snprintf(u->auto_mode, sizeof(u->auto_mode), "%s", l + 5);
+    }
+  }
+  if (read_small("/proc/cmdline", b, sizeof(b)) > 0) {
+    char *q = strstr(b, "aur.slot=");
+    if (q) {
+      q += 9;
+      snprintf(u->slot, sizeof(u->slot), "%.*s", (int)strcspn(q, " \r\n"), q);
+    }
+    u->trial = strstr(b, "aur.trial=1") != NULL;
+  }
+  if (read_small(UPD_RUN "/status", line, sizeof(line)) > 0) {
+    line[strcspn(line, "\r\n")] = 0;
+    char *bar = strchr(line, '|');
+    if (bar) {
+      *bar = 0;
+      snprintf(u->state, sizeof(u->state), "%s", line);
+      snprintf(u->text, sizeof(u->text), "%s", bar + 1);
+    }
+    u->daemon = 1;
+  }
+  if (read_small(UPD_RUN "/log", b, sizeof(b)) > 0) {
+    size_t n = strlen(b);
+    while (n && (b[n - 1] == '\n' || b[n - 1] == '\r'))
+      b[--n] = 0;
+    // últimas 6 líneas
+    char *ls[64];
+    int nl = 0;
+    for (char *l = strtok(b, "\n"); l && nl < 64; l = strtok(NULL, "\n"))
+      ls[nl++] = l;
+    for (int i = nl > 6 ? nl - 6 : 0; i < nl; i++)
+      snprintf(u->log[u->nlog++], sizeof(u->log[0]), "%s", ls[i]);
+  }
+  FILE *bf = fopen("/data/update/backup/files.tar", "r");
+  if (bf) {
+    u->can_rollback = 1;
+    fclose(bf);
+  }
+}
+
+static void upd_request(const char *cmd) {
+  FILE *f = fopen(UPD_RUN "/cmd", "w");
+  if (f) {
+    fputs(cmd, f);
+    fputc('\n', f);
+    fclose(f);
+  }
+}
+
 static void refresh_live(void) {
   memset(&g_si, 0, sizeof(g_si));
   sys_sysinfo(&g_si);
@@ -706,6 +780,8 @@ static void refresh_live(void) {
     load_bt();
   if (g_sec == S_ALMAC)
     load_mounts();
+  if (g_sec == S_ACTUAL)
+    load_upd();
   if (g_sec == S_FONDO && g_walls_loaded) { // lo puede cambiar Imágenes
     char cur[sizeof(g_wall_cur)];
     if (sys_wallpaper_get(cur, sizeof(cur)) >= 0)
@@ -1156,7 +1232,7 @@ static void draw_pantalla(void) {
 
 // ---- Zonas pulsables (se rellenan al dibujar cada página) ----
 enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE,
-       H_GOTO, H_DISP_FILT, H_DISP_PAGE };
+       H_GOTO, H_DISP_FILT, H_DISP_PAGE, H_UPD_CHECK, H_UPD_APPLY, H_UPD_ROLLBACK };
 typedef struct {
   int x, y, w, h, id, arg;
 } hit_t;
@@ -1283,7 +1359,7 @@ static void tile(int kind, int x, int y, int s, uint32_t col) {
   static const char *const n[S_COUNT + 2] = {
       "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-video-display",
       "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
-      "sim-computer", "sim-drive-harddisk", "sim-help-about", "sim-network-wired", "sim-network-workgroup"};
+      "sim-computer", "sim-drive-harddisk", "sim-view-refresh", "sim-help-about", "sim-network-wired", "sim-network-workgroup"};
   (void)col;
   int is = s * 5 / 8;
   aui_canvas_t cv = {g_px, WIN_W, WIN_H};
@@ -1822,6 +1898,54 @@ static void draw_almac(void) {
   (void)fh;
 }
 
+static void draw_actual(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  upd_t *u = &g_upd;
+  page_title("Actualizaciones", "canal de desarrollo");
+  int busy = !strcmp(u->state, "busy");
+  uint32_t C = k_sec_col[S_ACTUAL];
+  // Estado + botones
+  card(CX, BODY_Y, w, 76);
+  const char *st = !u->daemon ? "Servicio de actualizaciones no activo"
+                 : u->text[0] ? u->text : "Sin comprobar todavía";
+  uint32_t sc = !strcmp(u->state, "error") ? P->warn : !strcmp(u->state, "available") ? C : P->text;
+  text_fit(CX + 16, BODY_Y + 14, st, w - 16 - 330, sc);
+  char sub[160];
+  snprintf(sub, sizeof(sub), "Instalada: %s", u->ver[0] ? u->ver : "(sin versión)");
+  text_fit(CX + 16, BODY_Y + 14 + fh + 4, sub, w - 16 - 330, P->dim);
+  int bx = CX + w - 16 - 104, by = BODY_Y + 24;
+  int can = u->daemon && !busy;
+  btn(bx, by, 104, 28, busy ? "Ocupado..." : "Comprobar", can ? C : P->line, can ? 0xFFFFFFFF : P->dim);
+  if (can)
+    hit(bx, by, 104, 28, H_UPD_CHECK, 0);
+  int av = can && !strcmp(u->state, "available");
+  btn(bx - 112, by, 104, 28, "Actualizar", av ? C : P->line, av ? 0xFFFFFFFF : P->dim);
+  if (av)
+    hit(bx - 112, by, 104, 28, H_UPD_APPLY, 0);
+  int rb = can && u->can_rollback;
+  btn(bx - 224, by, 104, 28, "Revertir", P->line, rb ? P->text : P->dim);
+  if (rb)
+    hit(bx - 224, by, 104, 28, H_UPD_ROLLBACK, 0);
+
+  int y = BODY_Y + 88;
+  card(CX, y, w, 36 * 4);
+  int ry = row_kv(CX, y, w, "Servidor", u->url);
+  card_sep(CX, ry, w);
+  ry = row_kv(CX, ry, w, "Kernel en uso", u->slot[0] ? u->slot : "base");
+  card_sep(CX, ry, w);
+  ry = row_kv(CX, ry, w, "Arranque de prueba", u->trial ? "sí (se confirma al llegar al escritorio)" : "no");
+  card_sep(CX, ry, w);
+  row_kv(CX, ry, w, "Comprobación automática", !strcmp(u->auto_mode, "off") ? "desactivada"
+         : !strcmp(u->auto_mode, "apply") ? "cada 6 h, aplica y avisa" : "cada 6 h, avisa");
+  y += 36 * 4 + 14;
+  if (u->nlog) {
+    text(CX, y, "Último resultado", P->dim);
+    y += fh + 8;
+    for (int i = 0; i < u->nlog && y + fh < WIN_H - 8; i++, y += fh + 4)
+      text_fit(CX, y, u->log[i], w, P->text);
+  }
+}
+
 static void draw_acerca(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   // Identidad: el verde aurora solo aquí.
@@ -1917,6 +2041,7 @@ static void redraw(void) {
   case S_DISP: draw_disp(); break;
   case S_BT: draw_bt(); break;
   case S_ALMAC: draw_almac(); break;
+  case S_ACTUAL: draw_actual(); break;
   case S_ACERCA: draw_acerca(); break;
   }
   if (g_msg[0])
@@ -1955,6 +2080,18 @@ static int on_hit(int id, int arg) {
   switch (id) {
   case H_GOTO:
     set_section(arg);
+    return 1;
+  case H_UPD_CHECK:
+    upd_request("check");
+    snprintf(g_upd.state, sizeof(g_upd.state), "busy");
+    return 1;
+  case H_UPD_APPLY:
+    upd_request("apply");
+    snprintf(g_upd.state, sizeof(g_upd.state), "busy");
+    return 1;
+  case H_UPD_ROLLBACK:
+    upd_request("rollback");
+    snprintf(g_upd.state, sizeof(g_upd.state), "busy");
     return 1;
   case H_WF_SCAN:
     if (!wf_busy()) {
