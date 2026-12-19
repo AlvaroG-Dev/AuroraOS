@@ -10,6 +10,7 @@
 // Tipos de evento
 #define INPUT_EV_KEY 1 // Teclado: code=scancode, value=1 (press) / 0 (release)
 #define INPUT_EV_MOUSE 2 // Ratón: code=botones, value=dx, value2=dy
+#define INPUT_EV_WHEEL 3 // Rueda: value = muescas (+ = hacia arriba)
 
 typedef struct input_event {
   uint8_t type;
