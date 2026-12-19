@@ -863,7 +863,22 @@ static void launch(const app_t *a) {
     targv[tc] = NULL;
     pid = spawn_args("/usr/bin/terminal", targv, tc);
   } else {
-    if (!file_exists(WAYLAND_SOCK)) {
+    // El socket vive en $XDG_RUNTIME_DIR (con cuenta de usuario es
+    // /run/user/<uid>; como root, /run/user/0).
+    char sock[160];
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    int have = 0;
+    if (rt && rt[0]) {
+      snprintf(sock, sizeof(sock), "%s/wayland-0", rt);
+      have = file_exists(sock);
+    }
+    if (!have) {
+      snprintf(sock, sizeof(sock), "/run/user/%u/wayland-0", (unsigned)getuid());
+      have = file_exists(sock);
+    }
+    if (!have)
+      have = file_exists(WAYLAND_SOCK);
+    if (!have) {
       char h[96];
       snprintf(h, sizeof(h), "No se pudo abrir %s", a->name);
       fail(h, "Las apps de Linux necesitan el escritorio Wayland (aurora-wayland), que aún no está en marcha.");
@@ -884,7 +899,8 @@ static void launch(const app_t *a) {
     }
     const char *xdg = getenv("XDG_RUNTIME_DIR");
     static char xdg_env[128];
-    snprintf(xdg_env, sizeof(xdg_env), "XDG_RUNTIME_DIR=%s", xdg && xdg[0] ? xdg : "/run/user/0");
+    char xdg_def[48];
+    snprintf(xdg_env, sizeof(xdg_env), "XDG_RUNTIME_DIR=%s", xdg && xdg[0] ? xdg : (snprintf(xdg_def, sizeof(xdg_def), "/run/user/%u", (unsigned)getuid()), xdg_def));
     env[ne++] = xdg_env;
     env[ne++] = "WAYLAND_DISPLAY=wayland-0";
     env[ne++] = "DISPLAY=:0";
