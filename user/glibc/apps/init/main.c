@@ -276,10 +276,11 @@ static void run_firstboot_packages(void) {
   pid_t pid = fork();
   if (pid == 0) {
     char *argv[] = {"bash", "-c",
-                    "for i in $(seq 1 60); do "
-                    "aurora-pkg check >/dev/null 2>&1 && "
+                    "f=0; for i in $(seq 1 60); do "
+                    "if aurora-pkg check >/dev/null 2>&1; then "
                     "aurora-pkg install $(cat /usr/lib/aurora-apt/firstboot-packages) "
                     "&& rm -f /usr/lib/aurora-apt/firstboot-packages && exit 0; "
+                    "f=$((f+1)); [ $f -ge 3 ] && exit 1; fi; "  /* con red pero apt falla: no es cuestion de esperar */
                     "sleep 20; done",
                     NULL};
     int fd = open("/dev/kmsg", O_WRONLY);
