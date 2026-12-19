@@ -14,19 +14,20 @@ IMG=build/bios-install-test.img; L1=/tmp/bi1.log; L2=/tmp/bi2.log; L3=/tmp/bi3.l
 P3S=2623488; P3Z=16777216; P3E=$((P3S + P3Z - 1))
 nasm -f bin tests/bios/fake-os-mbr.asm -o /tmp/fake-os-mbr.bin
 rm -f "$IMG"; truncate -s 12G "$IMG"
-printf 'label: dos\nstart=2048, size=2097152, type=83\nstart=2099200, size=524288, type=82\nstart=%s, size=%s, type=83\nstart=%s, size=262144, type=b\n' \
+# p2 = extendida (como la de Kali) con una logica "swap" dentro; p3 = vacia justo despues
+printf 'label: dos\nstart=2048, size=2097152, type=83\nstart=2099200, size=524288, type=5\nstart=%s, size=%s, type=83\nstart=%s, size=262144, type=b\nstart=2101248, size=520192, type=82\n' \
   $P3S $P3Z $((P3S + P3Z)) | sfdisk -q "$IMG"
 dd if=/tmp/fake-os-mbr.bin of="$IMG" bs=446 count=1 conv=notrunc status=none
 # datos de los "otros sistemas"
 head -c 200M /dev/urandom > /tmp/bi-p1.dat
 mke2fs -q -F -t ext4 -L FAKEKALI -E offset=$((2048*512)) "$IMG" 1000000 >/dev/null 2>&1 || mke2fs -q -F -t ext4 -L FAKEKALI -E offset=$((2048*512)) "$IMG" 1000M
 e2cp=$(command -v e2cp || true)
-dd if=/dev/urandom of="$IMG" bs=512 seek=2099200 count=2048 conv=notrunc status=none          # swap: basura
+dd if=/dev/urandom of="$IMG" bs=512 seek=2101248 count=2048 conv=notrunc status=none          # swap: basura
 mkfs.fat -F 32 -n FAKEWIN --offset $((P3S + P3Z)) "$IMG" 130000 >/dev/null 2>&1
 export MTOOLS_SKIP_CHECK=1
 echo "datos-windows-falsos" > /tmp/bi-w.txt; mcopy -i "$IMG@@$(( (P3S + P3Z) * 512 ))" /tmp/bi-w.txt ::/W.TXT
 sum_part() { dd if="$IMG" bs=512 skip=$1 count=$2 status=none | sha1sum | cut -d' ' -f1; }
-H1=$(sum_part 2048 2097152); H2=$(sum_part 2099200 524288); H4=$(sum_part $((P3S + P3Z)) 262144)
+H1=$(sum_part 2048 2097152); H2=$(sum_part 2101248 520192); H4=$(sum_part $((P3S + P3Z)) 262144)
 if [ -z "${SKIP_BUILD:-}" ]; then
   cat > sysroot/system/boot-tests <<EOT
 echo '\$6\$aurorasalt\$0000000000000000000000000000000000000000000000000000000000000000000000000000000000000' > /run/h.txt
@@ -60,10 +61,10 @@ grep -aq "MBR: stage2 en LBA" $L1 || { echo "FAIL: no instalo el cargador BIOS";
 grep -aq "entradas del menu: entry=Linux (GRUB)|mbr:/aurora/oldmbr.bin" $L1 || { echo "FAIL: sin entrada del otro sistema"; exit 1; }
 echo "== fase 1b: las otras particiones siguen intactas"
 [ "$(sum_part 2048 2097152)" = "$H1" ] || { echo "FAIL: p1 (Linux) modificada"; exit 1; }
-[ "$(sum_part 2099200 524288)" = "$H2" ] || { echo "FAIL: p2 (swap) modificada"; exit 1; }
+[ "$(sum_part 2101248 520192)" = "$H2" ] || { echo "FAIL: p2 (swap) modificada"; exit 1; }
 [ "$(sum_part $((P3S + P3Z)) 262144)" = "$H4" ] || { echo "FAIL: p4 (otro SO) modificada"; exit 1; }
 sfdisk -d "$IMG" | tee /tmp/bi-table.txt
-R=$(awk '/bios-install-test.img6/{for(i=1;i<=NF;i++) if($i=="start=") print $(i+1)}' /tmp/bi-table.txt | tr -d ,)
+R=$(awk '/bios-install-test.img7/{for(i=1;i<=NF;i++) if($i=="start=") print $(i+1)}' /tmp/bi-table.txt | tr -d ,)
 e2fsck -fn "$IMG?offset=$((R * 512))" || { echo "FAIL: e2fsck raiz"; exit 1; }
 run() {
   local log=$1; shift

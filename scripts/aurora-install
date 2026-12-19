@@ -393,14 +393,17 @@ else
   TT=gpt; [ "$BOOT" = bios ] && [ "$TOTAL_SECT" -lt 4294967295 ] && TT=dos
   aurora-disk mktable "$DISK" "$TT" >> "$LOG" 2>&1 || die "no se pudo crear la tabla de particiones $TT"
 fi
-GAP=0
+GAP=0; NODATA=0
 if [ "$TT" = dos ]; then
   # Aurora necesita 3 particiones y una tabla DOS solo tiene 4 primarias: si no quedan 3 huecos,
   # el rango se convierte en una extendida con 3 logicas (cada una necesita 1 MiB antes para su EBR).
   set -- $(aurora-disk list 2>/dev/null | awk -v d="$DNAME" '
-      $1=="P" && $2==d { if ($3 <= 4) prim++; if ($6 == "extended") { ext=1; xs=$4; xe=$4+$5-1 } }
-      END { print prim+0, ext+0, xs+0, xe+0 }')
-  NPRIM=$1; HAVEEXT=$2; XS=$3; XE=$4
+      $1=="P" && $2==d { if ($3 <= 4) prim++; if ($6 == "extended") { ext=1; xs=$4; xe=$4+$5-1; xn=$3 } }
+      END { print prim+0, ext+0, xs+0, xe+0, xn+0 }')
+  NPRIM=$1; HAVEEXT=$2; XS=$3; XE=$4; XN=$5
+  log "tabla DOS: $NPRIM primarias (extendida: $HAVEEXT $XS-$XE n=$XN), rango $REG_S-$REG_E"
+  BETWEEN=0
+  [ "$HAVEEXT" = 1 ] && BETWEEN=$(aurora-disk list 2>/dev/null | awk -v d="$DNAME" -v a="$XE" -v b="$REG_S" '$1=="P" && $2==d && $4>a && $4<b {n++} END{print n+0}')
   if [ "$HAVEEXT" = 1 ] && [ "$REG_S" -ge "$XS" ] && [ "$REG_E" -le "$XE" ]; then
     GAP=2048                      # el rango ya esta dentro de una extendida: logicas
   elif [ "$NPRIM" -le 1 ]; then
@@ -409,17 +412,32 @@ if [ "$TT" = dos ]; then
     log "tabla DOS casi llena: se crea una extendida para las 3 particiones de AuroraOS"
     mk "$REG_S" "$REG_E" extended
     GAP=2048
+  elif [ "$HAVEEXT" = 1 ] && [ "$REG_S" -gt "$XE" ] && [ "$BETWEEN" = 0 ] && [ "$XN" -ge 1 ]; then
+    # La extendida existente termina justo antes del rango: se alarga hasta cubrirlo (solo cambia
+    # el tamano en su entrada del MBR; las logicas existentes no se tocan) y se crean 3 logicas.
+    log "se alarga la extendida $XN hasta el sector $REG_E"
+    NEWSZ=$((REG_E - XS + 1)); OFF=$((446 + 16 * (XN - 1) + 12))
+    emit_le "$NEWSZ" 4 | dd of="$DISK" bs=1 seek=$OFF conv=notrunc >> "$LOG" 2>&1 || die "no se pudo alargar la extendida"
+    echo w | fdisk -w never -W never "$DISK" >> "$LOG" 2>&1
+    sleep 1
+    GAP=2048
+  elif [ "$NPRIM" -le 2 ]; then
+    # Dos huecos primarios: ESP + raiz; /data queda como carpeta dentro de la raiz.
+    log "solo caben 2 particiones primarias: /data ira dentro de la raiz"
+    NODATA=1
   else
-    die "la tabla MBR de $DISK no tiene huecos para las 3 particiones de AuroraOS (4 primarias como maximo): borra o fusiona alguna con Discos"
+    die "la tabla MBR de $DISK no tiene huecos para las particiones de AuroraOS (primarias usadas: $NPRIM, extendida: $HAVEEXT): borra o fusiona alguna con Discos"
   fi
 fi
 ESP_S=$((REG_S + GAP));  ESP_E=$((ESP_S + ESP_MB * 2048 - 1))
 ROOT_S=$((ESP_E + 1 + GAP)); ROOT_E=$((ROOT_S + ROOT_MB * 2048 - 1))
 DATA_S=$((ROOT_E + 1 + GAP)); DATA_E=$REG_E
+if [ "$NODATA" = 1 ]; then ROOT_E=$REG_E; else
 [ "$DATA_E" -gt "$DATA_S" ] || die "no queda sitio para /data en el rango elegido"
+fi
 mk "$ESP_S" "$ESP_E" esp;  P_ESP=$MK_DEV
 mk "$ROOT_S" "$ROOT_E";    P_ROOT=$MK_DEV
-mk "$DATA_S" "$DATA_E";    P_DATA=$MK_DEV
+if [ "$NODATA" = 1 ]; then P_DATA=; else mk "$DATA_S" "$DATA_E"; P_DATA=$MK_DEV; fi
 case $P_ESP$P_ROOT$P_DATA in *" "*|"") die "particiones creadas incorrectamente" ;; esac
 
 if [ "$BOOT" = bios ]; then
@@ -437,10 +455,12 @@ UUID=$(blkid -s UUID -o value "$P_ROOT" 2>/dev/null)
 [ -n "$UUID" ] || UUID=$(dumpe2fs -h "$P_ROOT" 2>/dev/null | awk '/^Filesystem UUID/{print $3}')
 [ -n "$UUID" ] || die "no se pudo leer el UUID de $P_ROOT"
 
+if [ "$NODATA" != 1 ]; then
 step 14 "Creando la particion de datos (/data)"
 mke2fs -q -F -t "$FS" -b 4096 -I 256 -L AURORADATA -m 0 \
   -O "$FEATS" -E root_owner=0:0 "$P_DATA" >> "$LOG" 2>&1 \
   || die "mke2fs (datos) fallo"
+fi
 step 15 "Montando destino"
 mkdir -p "$T_ROOT"
 mount -t "$FS" "$P_ROOT" "$T_ROOT" || die "no se pudo montar $P_ROOT"
@@ -488,26 +508,31 @@ step 82 "Creando la cuenta y /data"
 # init puede haber montado la nueva particion AURORADATA en /data: soltarla
 grep -q " /data " /proc/mounts 2>/dev/null && umount /data 2>/dev/null
 mkdir -p "$T_DATA"
-mount -t "$FS" "$P_DATA" "$T_DATA" || die "no se pudo montar $P_DATA"
-mkdir -p "$T_DATA/etc" "$T_DATA/home" "$T_DATA/log"
-[ -n "$HOSTNAME_" ] && echo "$HOSTNAME_" > "$T_DATA/aurora-hostname"
+if [ "$NODATA" = 1 ]; then
+  mount -t "$FS" "$P_ROOT" "$T_DATA" || die "no se pudo montar $P_ROOT"
+  mkdir -p "$T_DATA/data"; DROOT="$T_DATA/data"
+else
+  mount -t "$FS" "$P_DATA" "$T_DATA" || die "no se pudo montar $P_DATA"; DROOT=$T_DATA
+fi
+mkdir -p "$DROOT/etc" "$DROOT/home" "$DROOT/log"
+[ -n "$HOSTNAME_" ] && echo "$HOSTNAME_" > "$DROOT/aurora-hostname"
 if [ -n "$UNAME" ] && [ -f "$HASHFILE" ]; then
   HASH=$(head -1 "$HASHFILE")
   UIDN=1001
   while grep -q "^[^:]*:[^:]*:$UIDN:" /etc/passwd; do UIDN=$((UIDN + 1)); done
   # Cuentas del sistema (root bloqueada, nobody) + la nueva; se descarta la cuenta de desarrollo "alvaro".
-  grep -v '^alvaro:' /etc/passwd > "$T_DATA/etc/passwd"
-  echo "$UNAME:x:$UIDN:$UIDN:${FULLNAME:-$UNAME}:/data/home/$UNAME:/bin/bash" >> "$T_DATA/etc/passwd"
-  grep -v '^alvaro:' /etc/group | sed -E "s/^(wheel|video|input|render):x:([0-9]+):(.*)$/\1:x:\2:\3,$UNAME/; s/:,/:/" > "$T_DATA/etc/group"
-  echo "$UNAME:x:$UIDN:" >> "$T_DATA/etc/group"
-  grep -v '^alvaro:' /etc/shadow > "$T_DATA/etc/shadow"
-  echo "$UNAME:$HASH:19000:0:99999:7:::" >> "$T_DATA/etc/shadow"
-  chmod 600 "$T_DATA/etc/shadow"
-  mkdir -p "$T_DATA/home/$UNAME"
-  [ -d /etc/skel ] && cp -a /etc/skel/. "$T_DATA/home/$UNAME/" 2>/dev/null
-  chown -R "$UIDN:$UIDN" "$T_DATA/home/$UNAME" 2>/dev/null
-  chmod 700 "$T_DATA/home/$UNAME"
-  grep -q "^$UNAME:" "$T_DATA/etc/passwd" && [ -s "$T_DATA/etc/shadow" ] || die "no se pudo crear la cuenta $UNAME"
+  grep -v '^alvaro:' /etc/passwd > "$DROOT/etc/passwd"
+  echo "$UNAME:x:$UIDN:$UIDN:${FULLNAME:-$UNAME}:/data/home/$UNAME:/bin/bash" >> "$DROOT/etc/passwd"
+  grep -v '^alvaro:' /etc/group | sed -E "s/^(wheel|video|input|render):x:([0-9]+):(.*)$/\1:x:\2:\3,$UNAME/; s/:,/:/" > "$DROOT/etc/group"
+  echo "$UNAME:x:$UIDN:" >> "$DROOT/etc/group"
+  grep -v '^alvaro:' /etc/shadow > "$DROOT/etc/shadow"
+  echo "$UNAME:$HASH:19000:0:99999:7:::" >> "$DROOT/etc/shadow"
+  chmod 600 "$DROOT/etc/shadow"
+  mkdir -p "$DROOT/home/$UNAME"
+  [ -d /etc/skel ] && cp -a /etc/skel/. "$DROOT/home/$UNAME/" 2>/dev/null
+  chown -R "$UIDN:$UIDN" "$DROOT/home/$UNAME" 2>/dev/null
+  chmod 700 "$DROOT/home/$UNAME"
+  grep -q "^$UNAME:" "$DROOT/etc/passwd" && [ -s "$DROOT/etc/shadow" ] || die "no se pudo crear la cuenta $UNAME"
 fi
 sync
 umount "$T_DATA" || die "no se pudo desmontar /data limpiamente"
@@ -520,7 +545,7 @@ sync
 
 step 94 "Comprobando el sistema de ficheros"
 e2fsck -fn "$P_ROOT" >> "$LOG" 2>&1 || die "e2fsck -fn encontro errores en $P_ROOT"
-e2fsck -fn "$P_DATA" >> "$LOG" 2>&1 || die "e2fsck -fn encontro errores en $P_DATA"
+[ "$NODATA" = 1 ] || e2fsck -fn "$P_DATA" >> "$LOG" 2>&1 || die "e2fsck -fn encontro errores en $P_DATA"
 log "instalacion completada root=UUID=$UUID"
 cp "$LOG" "$T_ESP/aurora/install.log" 2>/dev/null
 sync
