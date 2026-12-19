@@ -194,6 +194,10 @@ static int check_overlap(block_device_t *disk, uint64_t start, uint64_t count) {
   return 0;
 }
 
+#define PART_STASH_MAX 128
+static block_device_t *g_stash[PART_STASH_MAX];
+static int g_stash_n;
+
 // Registra una partición. Devuelve 0 si OK.
 static int register_partition(block_device_t *disk, uint64_t start,
                               uint64_t count, int idx) {
@@ -221,6 +225,18 @@ static int register_partition(block_device_t *disk, uint64_t start,
   while (nn > 0 && n < (int)sizeof(p->name) - 1)
     p->name[n++] = num[--nn];
   p->name[n] = '\0';
+
+  // Relectura de la tabla: si la particion no ha cambiado se reinscribe el
+  // mismo objeto (un FS montado o la cache de bloques lo siguen usando).
+  for (int i = 0; i < g_stash_n; i++) {
+    block_device_t *o = g_stash[i];
+    if (o && o->start_lba == start && o->num_sectors == count &&
+        strcmp(o->name, p->name) == 0) {
+      g_stash[i] = NULL;
+      kfree(p);
+      return blk_register(o);
+    }
+  }
 
   p->num_sectors = count;
   p->sector_size = disk->sector_size;
@@ -369,7 +385,8 @@ static int part_scan_ebr(block_device_t *disk, uint64_t ext_start,
 
     // Partición lógica.
     if (e0->type != 0 && e0->num_sectors > 0) {
-      uint64_t lba = ext_start + e0->lba_first;
+      /* entry[0] es relativo al propio EBR; solo el enlace entry[1] lo es a la extendida. */
+      uint64_t lba = cur + e0->lba_first;
       uint64_t nsect = e0->num_sectors;
       if (validate_range(disk, lba, nsect) == 0 &&
           check_overlap(disk, lba, nsect) == 0) {
@@ -464,11 +481,11 @@ static int part_scan_mbr(block_device_t *disk, struct mbr_sector *mbr) {
       continue;
     }
 
-    log_partition(disk, next_idx, start, nsect, mbr_type_name(e->type));
-    if (register_partition(disk, start, nsect, next_idx) == 0) {
+    // Como Linux: el numero es el de la ranura de la tabla (sda1, sda3 aunque la 2
+    // este vacia), no un contador; asi coincide con fdisk y aurora-disk.
+    log_partition(disk, i + 1, start, nsect, mbr_type_name(e->type));
+    if (register_partition(disk, start, nsect, i + 1) == 0)
       registered++;
-      next_idx++;
-    }
   }
 
   if (registered > 0)
@@ -673,6 +690,31 @@ int part_scan(block_device_t *disk) {
 
   rc = part_scan_mbr(disk, mbr);
   kfree(buf);
+  return rc;
+}
+
+// Relee la tabla de un disco (BLKRRPART): las particiones que ya no existen se
+// dan de baja (el objeto NO se libera: un FS montado podria seguir apuntando a
+// el), las iguales se conservan y las nuevas se registran.
+int part_rescan(block_device_t *disk) {
+  if (!disk || disk->is_partition)
+    return -EINVAL;
+  g_stash_n = 0;
+  for (int i = 0; i < blk_count() && g_stash_n < PART_STASH_MAX;) {
+    block_device_t *b = blk_get_by_index(i);
+    if (b && b->is_partition && b->parent == disk) {
+      g_stash[g_stash_n++] = b;
+      blk_unregister(b);
+      continue; // la lista se acorta: no avanzar
+    }
+    i++;
+  }
+  int rc = part_scan(disk);
+  // Las que no se reutilizaron quedan dadas de baja.
+  for (int i = 0; i < g_stash_n; i++)
+    if (g_stash[i])
+      LOG_INFO("[PART] %s: particion eliminada", g_stash[i]->name);
+  g_stash_n = 0;
   return rc;
 }
 

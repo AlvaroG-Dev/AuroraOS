@@ -62,6 +62,7 @@
 // ABI de winsrv (ver kernel/gfx/winsrv.h y user/syscall.h)
 // ---------------------------------------------------------------------------
 #define ASYS_BASE 0x1000
+#define ASYS_SCREEN_SIZE (ASYS_BASE + 0x73)
 #define ASYS_WIN_CREATE (ASYS_BASE + 0x10)
 #define ASYS_WIN_DESTROY (ASYS_BASE + 0x11)
 #define ASYS_WIN_BLIT (ASYS_BASE + 0x12)
@@ -238,8 +239,14 @@ static int win_blit(int id, int dx, int dy, int sx, int sy, int w, int h,
 // ---------------------------------------------------------------------------
 // Estado global
 // ---------------------------------------------------------------------------
-#define OUT_W 1280
-#define OUT_H 800
+// Tamano real de la pantalla (ASYS_SCREEN_SIZE); 1280x800 si no se puede leer.
+// Las ventanas nuevas se encajan en el: una que se sale de la pantalla deja
+// botones (sobre todo los de la barra inferior) fuera del alcance del raton.
+static int g_out_w = 1280, g_out_h = 800;
+#define OUT_W g_out_w
+#define OUT_H g_out_h
+#define BAR_TOP 28    /* barra de menus de Aurora */
+#define DOCK_RESERVE 96 /* Dock: no se colocan ventanas debajo */
 
 struct surface;
 struct toplevel;
@@ -1090,7 +1097,7 @@ static void xs_unmap(struct xsurf *xs) {
 // Crea la ventana de Aurora de un toplevel (ventana normal con barra de
 // titulo) o de un popup (sin decoracion, sin Dock, sin foco).
 static void xs_map(struct xsurf *xs, int w, int h) {
-  int id;
+  int id, shrunk = 0;
   if (xs->is_popup) {
     if (w < 8) w = 8;
     if (h < 8) h = 8;
@@ -1119,11 +1126,27 @@ static void xs_map(struct xsurf *xs, int w, int h) {
       fprintf(stderr, "[aurora-wayland] ventana demasiado grande (%dx%d)\n", w, h);
       return;
     }
+    // Mas grande que la zona util (pantalla menos barra de menus y Dock): se
+    // reduce y, tras crearla, se le manda un configure para que se redibuje.
+    int max_w = OUT_W, max_h = OUT_H - BAR_TOP - DOCK_RESERVE - TITLEBAR_H;
+    if (!g_mock && !(xs->tl && xs->tl->is_x)) {
+      if (max_w < WIN_MIN) max_w = WIN_MIN;
+      if (max_h < WIN_MIN) max_h = WIN_MIN;
+      if (w > max_w) { w = max_w; shrunk = 1; }
+      if (h > max_h) { h = max_h; shrunk = 1; }
+    }
     // Cascada ancha: las barras de titulo de las ventanas que se van abriendo
     // quedan a la vista (y se distingue cada app).
     int n = g_win_count % 5;
     xs->wx = 80 + 260 * n;
     xs->wy = 60 + 50 * n + TITLEBAR_H;
+    if (!g_mock && !(xs->tl && xs->tl->is_x)) {
+      // Entera dentro de la pantalla y por encima del Dock.
+      if (xs->wx + w > OUT_W) xs->wx = OUT_W - w;
+      if (xs->wx < 0) xs->wx = 0;
+      if (xs->wy + h > OUT_H - DOCK_RESERVE) xs->wy = OUT_H - DOCK_RESERVE - h;
+      if (xs->wy < BAR_TOP + TITLEBAR_H) xs->wy = BAR_TOP + TITLEBAR_H;
+    }
     const char *title = xs->tl && xs->tl->title[0] ? xs->tl->title : "Wayland";
     struct toplevel *t = xs->tl;
     // min == max: el cliente no admite redimensionar (dialogos, calculadoras).
@@ -1182,6 +1205,8 @@ static void xs_map(struct xsurf *xs, int w, int h) {
   xs->cw = w;
   xs->ch = h;
   wl_list_insert(&g_wins, &xs->wlink);
+  if (shrunk && xs->tl)
+    toplevel_send_configure(xs->tl, w, h);
   if (xs->tl && xs->tl->is_x)
     xwm_sync_pos(xs);
   wl_event_source_timer_update(g_pump_timer, 4);
@@ -5538,6 +5563,13 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   g_debug = getenv("AW_DEBUG") != NULL;
   g_mock = getenv("AW_MOCK") != NULL;
+  if (!g_mock) {
+    uint32_t sz = (uint32_t)syscall(ASYS_SCREEN_SIZE, 0, 0, 0, 0, 0);
+    if ((sz >> 16) >= 640 && (sz & 0xFFFF) >= 480) {
+      g_out_w = (int)(sz >> 16);
+      g_out_h = (int)(sz & 0xFFFF);
+    }
+  }
 
   g_display = wl_display_create();
   if (!g_display) {

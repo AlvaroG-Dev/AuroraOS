@@ -2352,6 +2352,31 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   cursor_moved();
 }
 
+/* Rueda del ratón -> botón 64 (arriba) / 65 (abajo) del evento MOUSE de la
+ * ventana bajo el cursor, una vez por muesca. Los clientes con
+ * WIN_FLAGS_RAW_INPUT (Wayland) leen la rueda de /dev/input por su cuenta. */
+static void compositor_handle_wheel(int v) {
+  if (!v || g_curtain)
+    return;
+  window_t *target = NULL;
+  if (g_lock_win) {
+    target = g_lock_win;
+  } else if (!menubar_is_open() && !drag_window && !resize_window) {
+    win_hit_t h;
+    window_t *w = window_at_cursor(&h);
+    if (w && h == WIN_HIT_CLIENT && !(w->flags & WIN_FLAGS_RAW_INPUT))
+      target = w;
+  }
+  if (!target)
+    return;
+  int n = v < 0 ? -v : v;
+  if (n > 8)
+    n = 8;
+  uint32_t data = v > 0 ? 64u : 65u;
+  for (int i = 0; i < n; i++)
+    post_client_mouse(target, data);
+}
+
 /* Procesa hasta EVENT_BUDGET eventos por iteración y funde el movimiento
  * consecutivo del ratón (misma pulsación) en uno solo. Un cambio de botones
  * nunca se funde: se procesa por separado y en orden. Con un ratón USB a
@@ -2379,6 +2404,12 @@ static void compositor_process_events(void) {
         mdy += ev.value2;
         have_m = 1;
       }
+    } else if (ev.type == INPUT_EV_WHEEL) {
+      if (have_m) {
+        compositor_handle_mouse(mdx, mdy, (uint8_t)last_mouse_buttons);
+        mdx = mdy = have_m = 0;
+      }
+      compositor_handle_wheel(ev.value);
     } else if (ev.type == INPUT_EV_KEY) {
       if (have_m) {
         compositor_handle_mouse(mdx, mdy, (uint8_t)last_mouse_buttons);

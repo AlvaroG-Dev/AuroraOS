@@ -34,6 +34,7 @@
 // de I/O. Idempotente: llamarla dos veces sobre el mismo disco no
 // duplica particiones.
 int part_scan(block_device_t *disk);
+int part_rescan(block_device_t *disk);
 
 // Escanea todos los discos registrados que no sean particiones y no
 // sean read-only. Idempotente.

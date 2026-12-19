@@ -188,6 +188,8 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
   /* Medio de arranque para kernel_boot_info (kernel/bootdev.c lo casa con sus
    * block devices): unidad INT 13h + particion MBR de la que se carga. */
   uint32_t bd_part_no = 0, bd_part_lba = 0, bd_part_sectors = 0, bd_mbr_sig = 0;
+  static uint8_t g_mbr[512];
+  copy_mem(g_mbr, (void *)0x7C00, 512); /* nuestro stage1 (con tabla actual) */
 
   /* Detectar medio: CD o USB */
   int is_cd = 0;
@@ -225,7 +227,15 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
     copy_mem(mbr, (void *)0x7C00, 512);
 
     uint32_t part_lba = 0, part_sectors = 0;
-    for (int i = 0; i < 4; i++) {
+    /* Instalado por aurora-install: el stage1 lleva la particion de arranque
+     * (funciona con GPT y con tablas llenas de otros sistemas). */
+    if (str_eq_n((const char *)(mbr + 0x1A0), "AURB", 4) &&
+        *(uint32_t *)(mbr + 0x1AA) != 0) {
+      part_lba = *(uint32_t *)(mbr + 0x1AA);
+      part_sectors = *(uint32_t *)(mbr + 0x1AE);
+      bd_part_no = mbr[0x1B2];
+    }
+    for (int i = 0; part_lba == 0 && i < 4; i++) {
       uint8_t *p = mbr + 446 + i * 16;
       /* Aceptamos 0xEF (EFI System Partition) o 0x0C (FAT32 LBA) */
       if (p[4] == 0xEF || p[4] == 0x0C) {
@@ -251,6 +261,19 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
   }
   bios_log("[FAT] mount OK\n");
 
+  bios_config_t cfg;
+  bios_config_load(drive, NULL, &cfg);
+  if (!is_cd && cfg.nentries > 0) {
+    int pick = bios_menu(&cfg);
+    if (pick > 0) {
+      bios_log("\n[BOOT] arrancando %s\n", cfg.entries[pick - 1].name);
+      bios_chain((uint8_t)drive, &cfg.entries[pick - 1], g_mbr);
+      bios_log("[BOOT] no se pudo arrancar esa entrada; sigo con AuroraOS\n");
+    }
+    for (int i = 0; i < 25 * 80; i++)
+      ((uint16_t *)0xB8000)[i] = 0x0F00 | ' ';
+  }
+
   /* Fijar VBE temprano: sin esto, el LFB no está disponible hasta
    * el final del boot. rm_vbe_set_mode preserva el estado y se puede
    * llamar varias veces sin problema. */
@@ -266,9 +289,6 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
       bios_log("[SPLASH] activa %ux%u bpp=%u\n", vbe_early.width,
                vbe_early.height, vbe_early.bpp);
   }
-
-  bios_config_t cfg;
-  bios_config_load(drive, NULL, &cfg);
 
   fat_file_t kernel_file;
   int kernel_found = 0;
@@ -370,18 +390,7 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
           }
         }
       } else {
-        uint32_t part_lba = 0;
-        {
-          uint8_t mbr[512];
-          int13_read_512(drive, 0, 1, mbr);
-          for (int i = 0; i < 4; i++) {
-            uint8_t *p = mbr + 446 + i * 16;
-            if (p[4] == 0xEF || p[4] == 0x0C) {
-              part_lba = *(uint32_t *)(p + 8);
-              break;
-            }
-          }
-        }
+        uint32_t part_lba = bd_part_lba;
         uint32_t lba = part_lba + (byte_off_in_fs / 512u);
         while (remaining > 0) {
           uint32_t nsec = (remaining + 511u) / 512u;
@@ -485,6 +494,12 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
   if (cfg.have_cmdline)
     copy_mem(kinfo.cmdline, cfg.cmdline, sizeof(kinfo.cmdline) - 1);
   kinfo.cmdline[sizeof(kinfo.cmdline) - 1] = 0;
+  {
+    /* El instalador elige UEFI o BIOS segun como se arranco. */
+    uint32_t n = str_len(kinfo.cmdline);
+    if (n + 14 < sizeof(kinfo.cmdline))
+      str_copy(kinfo.cmdline + n, " aur.fw=bios", 13);
+  }
 
   struct kernel_boot_info *kinfo_final =
       (struct kernel_boot_info *)(BOOT_PARAMS_ADDR + 0x100);
