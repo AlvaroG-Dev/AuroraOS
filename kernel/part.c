@@ -480,11 +480,11 @@ static int part_scan_mbr(block_device_t *disk, struct mbr_sector *mbr) {
       continue;
     }
 
-    log_partition(disk, next_idx, start, nsect, mbr_type_name(e->type));
-    if (register_partition(disk, start, nsect, next_idx) == 0) {
+    // Como Linux: el numero es el de la ranura de la tabla (sda1, sda3 aunque la 2
+    // este vacia), no un contador; asi coincide con fdisk y aurora-disk.
+    log_partition(disk, i + 1, start, nsect, mbr_type_name(e->type));
+    if (register_partition(disk, start, nsect, i + 1) == 0)
       registered++;
-      next_idx++;
-    }
   }
 
   if (registered > 0)
