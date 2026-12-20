@@ -26,7 +26,7 @@ OBJS = stage2.o int13_asm.o \
 #                     el instalador la copia a la ESP, hasta 60 KB).
 #  - stage2-iso.bin : sin menu grafico (la ISO no muestra menu); debe caber en
 #                     31,5 KB para no pisar el descriptor ISO9660 del sector 16.
-OBJS_ISO    = $(patsubst menu.o,menu_iso.o,$(OBJS))
+OBJS_ISO    = $(patsubst slots.o,slots_iso.o,$(patsubst menu.o,menu_iso.o,$(OBJS)))
 TARGET      = bios.img
 STAGE1      = stage1.bin
 STAGE1_MBR  = stage1_mbr.bin
@@ -90,6 +90,9 @@ $(STAGE2_ISO): $(STAGE2_ISO_ELF)
 menu_iso.o: menu.c $(wildcard ../common/*.h) bios.h
 	$(CC) $(CFLAGS_32) -DBIOS_NO_GFXMENU -c $< -o $@
 
+slots_iso.o: slots.c slots.h bios.h
+	$(CC) $(CFLAGS_32) -DBIOS_NO_GFXMENU -c $< -o $@
+
 %.o: %.asm
 	$(AS) -f elf32 -g -F dwarf $< -o $@
 
@@ -100,4 +103,4 @@ menu.o: menu.c $(wildcard ../common/*.h) bios.h
 	$(CC) $(CFLAGS_32) -c $< -o $@
 
 clean:
-	rm -f $(OBJS) menu_iso.o $(STAGE2_ISO) $(STAGE2_ISO_ELF) $(STAGE1) $(STAGE1_MBR) $(STAGE2) $(STAGE2_ELF) $(TARGET)
+	rm -f $(OBJS) menu_iso.o slots_iso.o $(STAGE2_ISO) $(STAGE2_ISO_ELF) $(STAGE1) $(STAGE1_MBR) $(STAGE2) $(STAGE2_ELF) $(TARGET)

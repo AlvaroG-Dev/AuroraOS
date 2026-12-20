@@ -9,6 +9,12 @@
 #include "slots.h"
 #include "fat16.h"
 
+#ifdef BIOS_NO_GFXMENU
+/* Variante de la ISO (stage2-iso.bin): sin ranuras A/B (solo existen en discos
+ * instalados); ahorra espacio en los 31,5 KB de la ISO hibrida. */
+void bios_slot_select(bios_config_t *cfg) { (void)cfg; }
+#else
+
 #define STATE_PATH "/aurora/boot.state"
 #define STATE_SIZE 256
 #define SLOT_TRIES_MAX 3
@@ -217,3 +223,5 @@ void bios_slot_select(bios_config_t *cfg) {
   if (st.failed[0])
     cmd_add(cfg, " aur.slotfailed=1", 0);
 }
+
+#endif /* BIOS_NO_GFXMENU */
