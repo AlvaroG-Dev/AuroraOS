@@ -20,3 +20,21 @@ pref("extensions.pocket.enabled", false);
 pref("browser.aboutwelcome.enabled", false);
 pref("general.useragent.locale", "es-ES");
 pref("intl.locale.requested", "es-ES,en-US");
+// Arranque mas rapido: sin esqueleto de ventana ni restauracion pesada de sesion,
+// sin comprobaciones de red en segundo plano durante los primeros segundos.
+pref("browser.startup.preXulSkeletonUI", false);
+pref("browser.sessionstore.restore_on_demand", true);
+pref("browser.sessionstore.restore_tabs_lazily", true);
+pref("browser.safebrowsing.malware.enabled", false);
+pref("browser.safebrowsing.phishing.enabled", false);
+pref("browser.safebrowsing.downloads.enabled", false);
+pref("app.normandy.enabled", false);
+pref("extensions.update.enabled", false);
+pref("browser.newtabpage.activity-stream.feeds.telemetry", false);
+pref("browser.newtabpage.activity-stream.telemetry", false);
+pref("browser.newtabpage.activity-stream.feeds.section.topstories", false);
+pref("browser.newtabpage.activity-stream.showSponsored", false);
+pref("browser.newtabpage.activity-stream.showSponsoredTopSites", false);
+pref("network.captive-portal-service.enabled", false);
+pref("network.connectivity-service.enabled", false);
+pref("browser.search.update", false);

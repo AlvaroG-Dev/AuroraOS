@@ -521,11 +521,11 @@ if [ -n "$UNAME" ] && [ -f "$HASHFILE" ]; then
   UIDN=1001
   while grep -q "^[^:]*:[^:]*:$UIDN:" /etc/passwd; do UIDN=$((UIDN + 1)); done
   # Cuentas del sistema (root bloqueada, nobody) + la nueva; se descarta la cuenta de desarrollo "alvaro".
-  grep -v '^alvaro:' /etc/passwd > "$DROOT/etc/passwd"
+  grep -v -e '^alvaro:' -e '^aurora:' /etc/passwd > "$DROOT/etc/passwd"
   echo "$UNAME:x:$UIDN:$UIDN:${FULLNAME:-$UNAME}:/data/home/$UNAME:/bin/bash" >> "$DROOT/etc/passwd"
-  grep -v '^alvaro:' /etc/group | sed -E "s/^(wheel|video|input|render):x:([0-9]+):(.*)$/\1:x:\2:\3,$UNAME/; s/:,/:/" > "$DROOT/etc/group"
+  grep -v -e '^alvaro:' -e '^aurora:' /etc/group | sed -E 's/(:|,)(alvaro|aurora)(,|$)/\1\3/g; s/,,/,/g; s/,$//' | sed -E "s/^(wheel|video|input|render):x:([0-9]+):(.*)$/\1:x:\2:\3,$UNAME/; s/:,/:/" > "$DROOT/etc/group"
   echo "$UNAME:x:$UIDN:" >> "$DROOT/etc/group"
-  grep -v '^alvaro:' /etc/shadow > "$DROOT/etc/shadow"
+  grep -v -e '^alvaro:' -e '^aurora:' /etc/shadow > "$DROOT/etc/shadow"
   echo "$UNAME:$HASH:19000:0:99999:7:::" >> "$DROOT/etc/shadow"
   chmod 600 "$DROOT/etc/shadow"
   mkdir -p "$DROOT/home/$UNAME"
