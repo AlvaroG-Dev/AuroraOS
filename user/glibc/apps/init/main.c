@@ -589,6 +589,8 @@ static struct svc g_svcs[] = {
     {"/usr/bin/aurora-bt", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Servicio Wi-Fi: reconecta a las redes guardadas (/data/aurora-wifi/known).
     {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    // Iconos del escritorio (~/Escritorio): capa bajo las ventanas.
+    {"/usr/bin/escritorio", "exec /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
 };
 #define SVC_N ((int)(sizeof(g_svcs) / sizeof(g_svcs[0])))
 
@@ -652,6 +654,7 @@ static void svc_tick(void) {
 
 static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
 static void run_wifi(void) { svc_start(&g_svcs[1]); }
+static void run_escritorio(void) { svc_start(&g_svcs[2]); }
 
 // aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
 // volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
@@ -844,6 +847,7 @@ int main(void) {
     run_firewall();
   run_bluetooth();
   run_wifi();
+  run_escritorio();
   if (!testing)
     run_firstboot_packages();
   if (!testing)

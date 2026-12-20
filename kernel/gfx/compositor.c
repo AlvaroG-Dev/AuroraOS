@@ -486,6 +486,93 @@ static void launch_request(uint32_t id) {
   spin_unlock_irqrestore(&launch_lock, fl);
 }
 
+/* Capa del escritorio (iconos): la dibuja un proceso de usuario y el
+ * compositor la funde sobre el fondo, bajo las ventanas. Los clics sobre el
+ * fondo vacio se le devuelven por una cola. */
+static uint32_t *desk_px;
+static spinlock_t desk_lock;
+#define DESKQ_SIZE 16
+static uint32_t deskq[DESKQ_SIZE];
+static int dq_head, dq_count;
+
+static uint64_t desk_last_tsc;
+static int desk_last_x, desk_last_y;
+
+static void desk_event(int kind, int x, int y) {
+  if (!desk_px)
+    return;
+  if (kind == 1) { /* dos pulsaciones seguidas en el mismo sitio: kind 2 (doble clic) */
+    uint64_t now = sched_get_ticks(); /* ms de actividad */
+    uint64_t dbl = WIN_DOUBLE_CLICK_MS;
+    char dv[12];
+    if (cmdline_get("aur.dblclick", dv, sizeof(dv))) { /* p. ej. para QEMU sin KVM */
+      uint64_t v = 0;
+      for (const char *c = dv; *c >= '0' && *c <= '9'; c++)
+        v = v * 10 + (uint64_t)(*c - '0');
+      if (v)
+        dbl = v;
+    }
+    int dx = x - desk_last_x, dy = y - desk_last_y;
+    if (desk_last_tsc && now - desk_last_tsc < dbl && dx > -8 && dx < 8 && dy > -8 && dy < 8) {
+      kind = 2;
+      desk_last_tsc = 0;
+    } else {
+      desk_last_tsc = now;
+      desk_last_x = x;
+      desk_last_y = y;
+    }
+  }
+  unsigned long fl = spin_lock_irqsave(&desk_lock);
+  if (dq_count < DESKQ_SIZE) {
+    deskq[(dq_head + dq_count) % DESKQ_SIZE] =
+        ((uint32_t)kind << 28) | ((uint32_t)(x & 0x3FFF) << 14) | (uint32_t)(y & 0x3FFF);
+    dq_count++;
+  }
+  spin_unlock_irqrestore(&desk_lock, fl);
+}
+
+uint32_t compositor_desktop_poll(void) {
+  uint32_t v = 0;
+  unsigned long fl = spin_lock_irqsave(&desk_lock);
+  if (dq_count > 0) {
+    v = deskq[dq_head];
+    dq_head = (dq_head + 1) % DESKQ_SIZE;
+    dq_count--;
+  }
+  spin_unlock_irqrestore(&desk_lock, fl);
+  return v;
+}
+
+/* `src`: ARGB (alfa recto) de ancho `sw` ya en memoria del kernel; se copia el
+ * rectangulo (rx, ry, rw, rh) y se repinta. */
+int compositor_desktop_update(const uint32_t *src, int sw, int sh, int rx, int ry, int rw,
+                              int rh) {
+  /* src: puntero de usuario a la capa completa (sw x sh) */
+  if (!src || sw != (int)fb_width || sh != (int)fb_height)
+    return -1;
+  if (!desk_px) {
+    desk_px = (uint32_t *)kmalloc((size_t)fb_width * fb_height * 4);
+    if (!desk_px)
+      return -1;
+    for (size_t i = 0; i < (size_t)fb_width * fb_height; i++)
+      desk_px[i] = 0;
+  }
+  if (rx < 0) { rw += rx; rx = 0; }
+  if (ry < 0) { rh += ry; ry = 0; }
+  if (rx + rw > sw) rw = sw - rx;
+  if (ry + rh > sh) rh = sh - ry;
+  if (rw <= 0 || rh <= 0)
+    return 0;
+  for (int y = ry; y < ry + rh; y++) {
+    size_t off = (size_t)y * sw + rx;
+    if (!access_ok((const void *)(src + off), (size_t)rw * 4) ||
+        copy_from_user(&desk_px[off], (const void *)(src + off), (size_t)rw * 4) < 0)
+      return -2;
+  }
+  compositor_invalidate_rect((rect_t){rx, ry, rw, rh});
+  return 0;
+}
+
 uint32_t compositor_pop_launch(void) {
   uint32_t id = 0;
   unsigned long fl = spin_lock_irqsave(&launch_lock);
@@ -2169,9 +2256,10 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
       } else {
         win_hit_t h;
         window_t *win = window_at_cursor(&h);
-        if (!win)
+        if (!win) {
           do_unfocus_all();
-        else if (win_hit_is_resize(h)) {
+          desk_event(1, cursor_x, cursor_y);
+        } else if (win_hit_is_resize(h)) {
           resize_window = win;
           resize_edge = edges_for_hit(h);
           resize_origin_x = cursor_x;
@@ -2478,6 +2566,15 @@ static void compose_scene(rect_t e) {
     } else {
       for (int y = e.y; y < e.y + e.h; y++)
         simd_fill_row(&backbuffer[y * fb_width + e.x], 0xFF1E1E2E, e.w);
+    }
+    if (desk_px && !g_curtain && !g_lock_win) {
+      for (int y = e.y; y < e.y + e.h; y++) {
+        uint32_t *dst = &backbuffer[y * fb_width + e.x];
+        const uint32_t *sp = &desk_px[y * fb_width + e.x];
+        for (int x = 0; x < e.w; x++)
+          if (sp[x] >> 24)
+            dst[x] = blend_pixel_fast(sp[x], dst[x]);
+      }
     }
     curr = window_stack;
     while (curr && curr->next)

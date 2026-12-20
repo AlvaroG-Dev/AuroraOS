@@ -48,6 +48,10 @@ void compositor_begin_grab(window_t *win, int edges);
 void compositor_request_resize(window_t *win, int w, int h);
 // Siguiente peticion de lanzamiento pendiente, o 0 si no hay.
 uint32_t compositor_pop_launch(void);
+/* Iconos del escritorio: capa ARGB a pantalla completa + cola de clics sobre el
+ * fondo (kind<<28 | x<<14 | y; kind 1 = clic izquierdo). */
+uint32_t compositor_desktop_poll(void);
+int compositor_desktop_update(const uint32_t *src, int sw, int sh, int rx, int ry, int rw, int rh);
 
 void compositor_thread(void);
 void compositor_notify_event(void);

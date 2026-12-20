@@ -427,6 +427,8 @@ typedef struct {
 #define ASYS_WALLPAPER_GET (ASYS_BASE + 0x76)
 #define ASYS_WIN_SET_MENU (ASYS_BASE + 0x77)
 #define ASYS_CLIP_SET (ASYS_BASE + 0x78)
+#define ASYS_DESKTOP_SET (ASYS_BASE + 0x7C)  /* capa ARGB de iconos del escritorio */
+#define ASYS_DESKTOP_POLL (ASYS_BASE + 0x7D) /* clic sobre el fondo: kind<<28|x<<14|y */
 #define ASYS_CLIP_GET (ASYS_BASE + 0x79)
 /* Forma del cursor sobre la ventana: 0 flecha, 5 mano, 7 texto (I-beam). */
 #define ASYS_WIN_SET_CURSOR (ASYS_BASE + 0x1F)

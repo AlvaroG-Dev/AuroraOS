@@ -868,6 +868,63 @@ static int path_lookup(const char *name, char *out, size_t n) {
 
 #define RUNNER "/usr/bin/aurora-run"
 
+// Clic derecho en una app: deja su lanzador en ~/Escritorio (icono del escritorio).
+static void add_to_desktop(const app_t *a) {
+  char name[48] = "";
+  unsigned uid = 0;
+  char home[200] = "";
+  if (session_user(name, sizeof(name), &uid)) {
+    FILE *f = fopen("/etc/passwd", "r");
+    char ln[320];
+    size_t l = strlen(name);
+    while (f && fgets(ln, sizeof(ln), f)) {
+      if (strncmp(ln, name, l) != 0 || ln[l] != ':')
+        continue;
+      char *fld = ln;
+      for (int i = 0; i < 5 && fld; i++) {
+        fld = strchr(fld, ':');
+        if (fld)
+          fld++;
+      }
+      char *e = fld ? strchr(fld, ':') : NULL;
+      if (e) {
+        *e = 0;
+        snprintf(home, sizeof(home), "%s", fld);
+      }
+      break;
+    }
+    if (f)
+      fclose(f);
+  }
+  if (!home[0])
+    snprintf(home, sizeof(home), "/root");
+  char dir[260], path[400];
+  snprintf(dir, sizeof(dir), "%s/Escritorio", home);
+  mkdir(dir);
+  if (uid)
+    syscall(92, (uint64_t)dir, uid, uid, 0, 0);
+  char fn[64];
+  snprintf(fn, sizeof(fn), "%s", a->name);
+  for (char *c = fn; *c; c++)
+    if (*c == '/' || *c == '\\')
+      *c = '_';
+  snprintf(path, sizeof(path), "%s/%s.desktop", dir, fn);
+  FILE *o = fopen(path, "w");
+  if (!o) {
+    fail("No se pudo añadir al escritorio", "No se puede escribir en la carpeta Escritorio.");
+    return;
+  }
+  fprintf(o, "[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nIcon=%s\n%s%s",
+          a->name, a->exec, a->icon, a->terminal ? "Terminal=true\n" : "",
+          a->linux_app ? "" : "X-Aurora-Native=true\n");
+  fclose(o);
+  if (uid)
+    syscall(92, (uint64_t)path, uid, uid, 0, 0);
+  char body[160];
+  snprintf(body, sizeof(body), "%s está ahora en el escritorio.", a->name);
+  sys_notify("Añadido al escritorio", body, NULL, "Aplicaciones");
+}
+
 static void launch(const app_t *a) {
   char buf[256];
   snprintf(buf, sizeof(buf), "%s", a->exec);
@@ -1617,6 +1674,18 @@ int main(int argc, char **argv) {
   if (!g_font)
     return 1;
   g_fp_loaded = fingerprint();
+  // aplicaciones --abrir FICHERO.desktop: lanza un lanzador suelto (iconos del
+  // escritorio) con las mismas reglas que desde esta pantalla, y sale.
+  if (argc > 2 && !strcmp(argv[1], "--abrir")) {
+    g_napps = 0;
+    g_parsing_native = 1; // sin filtrar por ids ya vistos
+    add_desktop(argv[2], "escritorio-lanzador");
+    if (g_napps > 0)
+      launch(&g_apps[0]);
+    else
+      fail("No se pudo abrir el lanzador", "El archivo no es un lanzador válido (.desktop).");
+    return 0;
+  }
   load_apps();
   // aplicaciones --lista: escribe las apps encontradas y sale (pruebas).
   if (argc > 1 && !strcmp(argv[1], "--lista")) {
@@ -1685,6 +1754,10 @@ int main(int argc, char **argv) {
           if (g_pressed >= 0)
             g_sel = g_pressed;
           g_dirty = 1;
+        } else if (btn == 2 && !motion && !released) {
+          int k = cell_at(ev.x, ev.y);
+          if (k >= 0)
+            add_to_desktop(&g_apps[g_vis[k]]);
         } else if (btn == 0 && !motion && released) {
           // El soltar del clic que abrio el panel (en el Dock) llega aqui sin su pulsacion:
           // no es "clic en el vacio" y no debe cerrarlo.

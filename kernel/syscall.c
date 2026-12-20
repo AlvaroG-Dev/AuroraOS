@@ -9374,6 +9374,21 @@ static int64_t a_dock_pin(uint64_t req, uint64_t a2, uint64_t a3, uint64_t a4,
   return 0;
 }
 
+// Capa de iconos del escritorio: a1 = ARGB pantalla completa, a2 = (ancho<<16)|alto,
+// a3 = (x<<16)|y y a4 = (ancho<<16)|alto del rectangulo cambiado.
+static int64_t a_desktop_set(uint64_t buf, uint64_t wh, uint64_t xy, uint64_t rwh, uint64_t a5) {
+  (void)a5;
+  return compositor_desktop_update((const uint32_t *)buf, (int)(wh >> 16), (int)(wh & 0xFFFF),
+                                   (int)(xy >> 16), (int)(xy & 0xFFFF), (int)(rwh >> 16),
+                                   (int)(rwh & 0xFFFF));
+}
+
+// Siguiente clic sobre el fondo vacio (0 = ninguno): kind<<28 | x<<14 | y.
+static int64_t a_desktop_poll(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return (int64_t)compositor_desktop_poll();
+}
+
 // Siguiente peticion de lanzamiento del Dock (0 = ninguna).
 static int64_t a_dock_poll_launch(uint64_t a1, uint64_t a2, uint64_t a3,
                                   uint64_t a4, uint64_t a5) {
@@ -10441,6 +10456,8 @@ static const syscall_entry_t aurora_table[] = {
     [ASYS_LOCK_RELEASE - ASYS_BASE] = {a_lock_release, "asys_lock_release"},
     [ASYS_WIN_SET_MENU - ASYS_BASE] = {a_win_set_menu, "asys_win_set_menu"},
     [ASYS_CLIP_SET - ASYS_BASE] = {a_clip_set, "asys_clip_set"},
+    [ASYS_DESKTOP_SET - ASYS_BASE] = {a_desktop_set, "asys_desktop_set"},
+    [ASYS_DESKTOP_POLL - ASYS_BASE] = {a_desktop_poll, "asys_desktop_poll"},
     [ASYS_CLIP_GET - ASYS_BASE] = {a_clip_get, "asys_clip_get"},
     [ASYS_NOTIFY - ASYS_BASE] = {a_notify, "asys_notify"},
     [ASYS_SYSINFO - ASYS_BASE] = {a_sysinfo, "asys_sysinfo"},
