@@ -49,6 +49,9 @@ typedef struct memfd_ctx {
   int allow_sealing;
   char name[MFD_NAME_MAX + 1];
   wait_queue_t wq;
+  // Nodos extra que comparten este ctx (reapertura por /proc/self/fd/N): el
+  // ctx se libera al cerrarse el ultimo nodo.
+  int extra;
 } memfd_ctx_t;
 
 #define MFD_MAX_PAGES (1u << 20) // 4 GiB de espacio de direcciones por memfd
@@ -256,6 +259,10 @@ static int memfd_close_op(vfs_node_t *node) {
   memfd_ctx_t *ctx = (memfd_ctx_t *)node->priv;
   if (!ctx)
     return 0;
+  if (__atomic_fetch_sub(&ctx->extra, 1, __ATOMIC_ACQ_REL) > 0) {
+    node->priv = NULL; // queda otro nodo con el mismo ctx
+    return 0;
+  }
   if (ctx->pages) {
     for (size_t i = 0; i < ctx->pages_cap; i++)
       if (ctx->pages[i])
@@ -292,6 +299,33 @@ static vfs_ops_t memfd_node_ops = {
     .poll = memfd_poll_op,
     .poll_wq = memfd_poll_wq_op,
 };
+
+// open("/proc/self/fd/N") de un memfd: Linux reabre el MISMO fichero (Firefox lo
+// reabre de solo lectura y lo mapea). Nodo nuevo que comparte el ctx.
+struct vfs_node *memfd_reopen_node(struct vfs_node *src) {
+  memfd_ctx_t *ctx = src ? (memfd_ctx_t *)src->priv : NULL;
+  if (!ctx || src->ops != &memfd_node_ops)
+    return NULL;
+  vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+  if (!n)
+    return NULL;
+  memcpy(n, src, sizeof(*n));
+  n->ref_count = 0;
+  __atomic_fetch_add(&ctx->extra, 1, __ATOMIC_ACQ_REL);
+  return n;
+}
+
+// Tamano actual del memfd (el nodo reabierto por /proc/self/fd/N guarda una
+// copia de node->size que se queda vieja cuando otro nodo hace ftruncate).
+int64_t memfd_node_size(struct vfs_node *node) {
+  memfd_ctx_t *ctx = node ? (memfd_ctx_t *)node->priv : NULL;
+  if (!ctx)
+    return -1;
+  unsigned long fl = spin_lock_irqsave(&ctx->lock);
+  int64_t sz = (int64_t)ctx->size;
+  spin_unlock_irqrestore(&ctx->lock, fl);
+  return sz;
+}
 
 int memfd_is_node(struct vfs_node *node) {
   return node && node->ops == &memfd_node_ops;
@@ -420,9 +454,9 @@ int64_t k_memfd_create(uint64_t name_uptr, uint64_t flags, uint64_t a3,
   wait_queue_init(&fd->read_wq);
   wait_queue_init(&fd->write_wq);
 
-  proc->fds[free_fd] = fd;
-  if (flags & MFD_CLOEXEC)
-    fd_cloexec_set(proc, free_fd);
+  free_fd = vfs_fd_install_ref(proc, fd, (flags & MFD_CLOEXEC) ? 1 : 0);
+  if (free_fd < 0)
+    return free_fd;
 
   LOG_TRACE("[MEMFD] fd=%d name='%s' flags=0x%lx", free_fd, ctx->name,
             (unsigned long)flags);

@@ -29,5 +29,8 @@ int ext2_read_label(block_device_t *bdev, char out[17]);
 int ext2_mount(block_device_t *bdev, void **fs_priv_out);
 void ext2_umount(void *fs_priv); // vuelca/invalida la caché y libera
 vfs_fs_ops_t *ext2_get_vfs_ops(void);
+// mmap(MAP_SHARED) sobre `node`: sus páginas pueden escribirse en sitio.
+void ext2_mmap_shared_note(vfs_node_t *node);
+void ext2_warm_mapping(vfs_node_t *node, uint64_t off, uint64_t len);
 
 #endif

@@ -43,7 +43,7 @@ enum {
 enum { CUR_BLOCK = 0, CUR_UNDERLINE = 1, CUR_BAR = 2 };
 
 // Capacidad del ring buffer de scrollback (líneas).
-#define TERM_HISTORY_LINES 500
+#define TERM_HISTORY_LINES 5000
 
 typedef struct {
   int cx, cy;

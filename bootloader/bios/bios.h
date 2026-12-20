@@ -101,6 +101,15 @@ typedef struct {
 } __attribute__((packed)) boot_params_t;
 
 /* Config */
+#define BIOS_MAX_ENTRIES 8
+#define BIOS_ENTRY_MBR 1 /* codigo de arranque guardado en un fichero (+ tabla actual) */
+#define BIOS_ENTRY_PBR 2 /* sector de arranque de una particion (LBA absoluto) */
+typedef struct {
+  char name[40];
+  int kind;
+  char path[96]; /* BIOS_ENTRY_MBR: fichero en la particion de arranque */
+  uint32_t lba;  /* BIOS_ENTRY_PBR */
+} bios_entry_t;
 typedef struct {
   char kernel_path[128];
   char initrd_path[128];
@@ -109,7 +118,14 @@ typedef struct {
   int have_initrd;
   int have_cmdline;
   int timeout;
+  int nentries; /* otros sistemas: entry=Nombre|mbr:/RUTA  o  entry=Nombre|pbr:LBA */
+  bios_entry_t entries[BIOS_MAX_ENTRIES];
 } bios_config_t;
+
+/* Menu de arranque (menu.c). Devuelve 0 = AuroraOS, n = entrada n-1 de cfg. */
+int bios_menu(const bios_config_t *cfg);
+/* No vuelve si arranca el otro sistema; devuelve -1 si no pudo. */
+int bios_chain(uint8_t drive, const bios_entry_t *e, const uint8_t cur_mbr[512]);
 
 int bios_config_load(uint8_t drive, const void *unused, bios_config_t *out);
 
@@ -134,6 +150,8 @@ void str_copy(char *dst, const char *src, uint32_t max);
 /* int 13h */
 int int13_read(uint8_t drive, uint32_t lba, uint16_t count, void *buf);
 int int13_read_512(uint8_t drive, uint32_t lba, uint16_t count, void *buf);
+int int13_write_512(uint8_t drive, uint32_t lba, uint16_t count,
+                    const void *buf);
 int int13_reset(uint8_t drive);
 int int13_get_params(uint8_t drive, uint16_t *sector_size_out,
                      uint32_t *total_sectors_out);

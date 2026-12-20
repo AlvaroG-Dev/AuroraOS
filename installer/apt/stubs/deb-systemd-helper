@@ -1,0 +1,6 @@
+#!/bin/sh
+# AuroraOS no usa systemd: los postinst que lo llaman no deben fallar.
+case "$1" in
+  is-enabled|debian-installed|was-enabled) exit 1 ;;
+esac
+exit 0

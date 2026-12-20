@@ -8,6 +8,7 @@
 #include "random.h"
 #include "power.h"
 #include "syscall.h"
+#include "flight.h"
 #include "vdso.h"
 #include "gfx/theme.h"
 #include "rseq.h"
@@ -16,6 +17,7 @@
 #include "epoll.h"
 #include "kmod_sys.h"
 #include "ext2.h"
+#include "blkcow.h"
 #include "fat32.h"
 #include "iso9660.h"
 #include "tmpfs.h"
@@ -330,7 +332,7 @@ static int resolve_user_path(process_t *proc, const char *uptr, char *out,
 // mismo FS comparten el mismo ops, así que todos comparten el device.
 // El primer slot es 32 (antes de 32 reservamos para el FS "desconocido").
 // ---------------------------------------------------------------------------
-#define FS_DEV_MAX 16
+#define FS_DEV_MAX 64
 static const void *g_fs_dev_tab[FS_DEV_MAX];
 
 uint64_t fs_dev_id(const void *fs) {
@@ -353,7 +355,7 @@ uint64_t fs_dev_id(const void *fs) {
 
 // Traduce un vfs_stat_t de Aurora al struct stat de Linux.
 //
-// `dev` debe ser el device id del FS (fs_dev_id(node->fs)), no un valor
+// `dev` debe ser el device id del FS (fs_dev_id(vfs_node_sb(node))), no un valor
 // fijo, o df confunde todos los mounts con el mismo FS.
 static void vfs_to_linux_stat(const vfs_stat_t *vs, uint64_t size, uint64_t dev,
                               linux_stat_t *out) {
@@ -727,10 +729,23 @@ static int64_t k_fstat(uint64_t fd, uint64_t statbuf, uint64_t a3, uint64_t a4,
   uint64_t dev = 31;
   if ((int)fd >= 0 && (int)fd < MAX_PROCESS_FDS && proc->fds[fd] &&
       proc->fds[fd]->node)
-    dev = fs_dev_id(proc->fds[fd]->node->fs);
+    dev = fs_dev_id(vfs_node_sb(proc->fds[fd]->node));
 
   linux_stat_t ls;
   vfs_to_linux_stat(&vs, vs.size, dev, &ls);
+  // Un memfd es un fichero sin nombre: Linux da st_nlink = 0, y su tamano es el
+  // actual del objeto compartido (un nodo reabierto por /proc/self/fd/N guarda
+  // una copia vieja; Firefox compara st_size con lo que va a mapear y, si es
+  // menor, rechaza la memoria compartida: "PlatformHandle is not safe to map").
+  if ((int)fd >= 0 && (int)fd < MAX_PROCESS_FDS && proc->fds[fd] &&
+      memfd_is_node(proc->fds[fd]->node)) {
+    ls.st_nlink = 0;
+    int64_t msz = memfd_node_size(proc->fds[fd]->node);
+    if (msz >= 0) {
+      ls.st_size = msz;
+      ls.st_blocks = (msz + 511) / 512;
+    }
+  }
   if (copy_to_user((void *)statbuf, &ls, sizeof(ls)) < 0)
     return -EFAULT;
   return 0;
@@ -766,7 +781,7 @@ static int64_t do_stat_path(process_t *proc, const char *upath,
       .blocks = node->blocks,
   };
   // [df] Capturar el device ANTES de liberar el nodo.
-  uint64_t dev = fs_dev_id(node->fs);
+  uint64_t dev = fs_dev_id(vfs_node_sb(node));
   vfs_node_free(node);
 
   linux_stat_t ls;
@@ -875,7 +890,7 @@ static int64_t k_fstatat(uint64_t dfd, uint64_t path, uint64_t statbuf,
       .blocks = node->blocks,
   };
   // [df] Capturar el device ANTES de liberar el nodo.
-  uint64_t dev = fs_dev_id(node->fs);
+  uint64_t dev = fs_dev_id(vfs_node_sb(node));
   vfs_node_free(node);
 
   linux_stat_t ls;
@@ -2084,21 +2099,6 @@ static int64_t k_pipe_impl(uint64_t fds_ptr, int *out_rd, int *out_wr) {
   }
 
   int rd = -1, wr = -1;
-  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
-    if (!proc->fds[i]) {
-      if (rd < 0)
-        rd = i;
-      else {
-        wr = i;
-        break;
-      }
-    }
-  }
-  if (rd < 0 || wr < 0) {
-    LOG_ERR("[PIPE] return -EMFILE (rd=%d wr=%d)", rd, wr);
-    return -EMFILE;
-  }
-
   vfs_node_t *re = NULL, *we = NULL;
   int rc = vfs_pipe_create(&re, &we);
   if (rc != 0) {
@@ -2128,10 +2128,20 @@ static int64_t k_pipe_impl(uint64_t fds_ptr, int *out_rd, int *out_wr) {
   wait_queue_init(&wfd->read_wq);
   wait_queue_init(&wfd->write_wq);
 
-  proc->fds[rd] = rfd;
-  proc->fds[wr] = wfd;
-  fd_cloexec_clr(proc, rd);
-  fd_cloexec_clr(proc, wr);
+  // Instalacion bajo fd_lock: elegir los numeros sin cerrojo daba el mismo fd
+  // a dos hilos que creaban pipes/abrian ficheros a la vez.
+  rd = vfs_fd_install_ref(proc, rfd, 0);
+  if (rd < 0) {
+    vfs_fd_put_ref(rfd);
+    vfs_fd_put_ref(wfd);
+    return rd;
+  }
+  wr = vfs_fd_install_ref(proc, wfd, 0);
+  if (wr < 0) {
+    vfs_close_for_proc(proc, rd);
+    vfs_fd_put_ref(wfd);
+    return wr;
+  }
 
   int user_fds[2] = {rd, wr};
   if (copy_to_user((void *)fds_ptr, user_fds, sizeof(user_fds)) < 0) {
@@ -2761,6 +2771,7 @@ static int64_t k_arch_prctl(uint64_t code, uint64_t addr, uint64_t a3,
 // asignación de campos) funciona en CPUs sin SMAP, pero en CPUs con
 // SMAP (Haswell+, o QEMU con -cpu host) dispara un #PF en modo kernel
 // porque el kernel no puede tocar páginas de userland sin stac().
+extern char g_strace_comm[32];
 static int64_t k_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
                             uint64_t a4, uint64_t a5) {
   (void)a4;
@@ -2832,6 +2843,26 @@ static int64_t k_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
 
     pos += reclen;
     index++;
+  }
+
+  if (g_strace_comm[0] && pos > 0 && (f->node->name[0] == '/' || strlen(f->node->name) <= 3)) {
+    // Diagnostico: nombres que vera el usuario (Chromium sandbox).
+    char nm[96];
+    size_t o = 0;
+    for (size_t q = 0; q + 19 < pos && o + 8 < sizeof(nm) && q < 160;) {
+      uint8_t tmp[32];
+      uint16_t rl;
+      if (copy_from_user(tmp, (uint8_t *)dirp + q, 24) < 0) break;
+      rl = *(uint16_t *)(tmp + 16);
+      if (rl < 24) break;
+      for (int z = 19; z < 24 && tmp[z] && o + 2 < sizeof(nm); z++)
+        nm[o++] = (char)tmp[z];
+      nm[o++] = ',';
+      q += rl;
+    }
+    nm[o] = 0;
+    LOG_INFO("[GETDENTS-FD] %s names=%s type0 pos=%lu", f->node->name, nm,
+             (unsigned long)pos);
   }
 
   uint64_t dt = sched_get_ticks() - t0;
@@ -3348,6 +3379,8 @@ struct k_ifconf {
 #define SIOCSIFNETMASK 0x891C
 #define SIOCGIFMTU 0x8921
 #define SIOCGIFHWADDR 0x8927
+#define SIOCGIFNAME 0x8910
+#define SIOCGIFINDEX 0x8933
 
 // Flags de ifconfig (linux/if.h)
 #define IFF_UP 0x1
@@ -3405,8 +3438,10 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   process_t *proc = process_current();
   if (!proc)
     return -ENOTTY;
+  // Como en Linux, los ioctls de interfaz valen en cualquier socket: glibc
+  // (if_nametoindex, __opensock) abre un AF_UNIX antes que un AF_INET.
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
-  if (!s)
+  if (!s && !unix_fd_is_socket(proc, (int)fd) && !nl_fd_is_socket(proc, (int)fd))
     return -ENOTTY;
 
   // ---------------------------------------------------------------------
@@ -3463,6 +3498,31 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   int rc = k_ifreq_read(arg, &r);
   if (rc != 0)
     return rc;
+
+  // SIOCGIFNAME: indice -> nombre. Los indices son la posicion en la lista
+  // de interfaces + 1 (los mismos que da NETLINK_ROUTE).
+  if (req == SIOCGIFNAME) {
+    int32_t idx = r.ifr_ifru.ifr_ifindex;
+    netif_t *p = idx > 0 ? netif_get_by_index(idx - 1) : NULL;
+    if (!p)
+      return -ENODEV;
+    memset(r.ifr_name, 0, sizeof(r.ifr_name));
+    size_t nl = strlen(p->name);
+    memcpy(r.ifr_name, p->name, nl > 15 ? 15 : nl);
+    return k_ifreq_write(arg, &r);
+  }
+  if (req == SIOCGIFINDEX) {
+    for (int i = 0; i < 64; i++) {
+      netif_t *p = netif_get_by_index(i);
+      if (!p)
+        break;
+      if (strcmp(p->name, r.ifr_name) == 0) {
+        r.ifr_ifru.ifr_ifindex = i + 1;
+        return k_ifreq_write(arg, &r);
+      }
+    }
+    return -ENODEV;
+  }
 
   // Si el nombre está vacío, usar el primero. Linux devuelve el nombre
   // en ifr_name para el caso "sin argumento".
@@ -3657,7 +3717,7 @@ static int64_t k_clock_gettime(uint64_t clockid, uint64_t tp, uint64_t a3,
     ts.nsec = (now_ms % 1000) * 1000000;
   } else if (clockid == 2) { // CLOCK_PROCESS_CPUTIME_ID: CPU del proceso (ticks de 1 ms)
     process_t *cp = process_current();
-    uint64_t t = cp ? cp->cpu_ticks_user : 0;
+    uint64_t t = cp ? cp->cpu_ticks_user + cp->cpu_ticks_sys : 0;
     ts.sec = (int64_t)(t / 1000);
     ts.nsec = (int64_t)((t % 1000) * 1000000);
   } else {
@@ -4248,7 +4308,7 @@ static int64_t k_fcntl_lock(process_t *proc, file_descriptor_t *f, uint64_t cmd,
   if (e <= s && e != UINT64_MAX)
     return -EINVAL;
 
-  void *fs = (void *)f->node->fs;
+  void *fs = (void *)vfs_node_sb(f->node);
   uint64_t ino = (uint64_t)f->node->inode;
   uint64_t owner = ofd ? (uint64_t)(uintptr_t)f : (uint64_t)proc->pid;
   uint32_t pid = ofd ? 0 : proc->pid;
@@ -4324,16 +4384,20 @@ static int64_t k_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a4,
     if (minfd < 0 || minfd >= MAX_PROCESS_FDS)
       return -EINVAL;
     int free_fd = -1;
+    mutex_lock(&proc->fd_lock);
     for (int i = minfd; i < MAX_PROCESS_FDS; i++) {
       if (!proc->fds[i]) {
         free_fd = i;
         break;
       }
     }
-    if (free_fd < 0)
+    if (free_fd < 0) {
+      mutex_unlock(&proc->fd_lock);
       return -EMFILE;
+    }
     __atomic_fetch_add(&f->ref_count, 1, __ATOMIC_ACQ_REL);
     proc->fds[free_fd] = f;
+    mutex_unlock(&proc->fd_lock);
     // [FD_CLOEXEC] POSIX: F_DUPFD limpia CLOEXEC en el nuevo fd.
     // F_DUPFD_CLOEXEC lo pone.
     if (cmd == F_DUPFD_CLOEXEC)
@@ -4887,7 +4951,7 @@ static int64_t k_statx(uint64_t dfd, uint64_t path_uptr, uint64_t flags,
     int rc = vfs_fstat_for_proc(proc, kdfd, &vs);
     if (rc != 0)
       return rc;
-    uint64_t dev = fs_dev_id(proc->fds[kdfd]->node->fs);
+    uint64_t dev = fs_dev_id(vfs_node_sb(proc->fds[kdfd]->node));
     struct k_statx sx;
     vfs_to_statx(&vs, vs.size, dev, &sx);
     if (copy_to_user((void *)statxbuf, &sx, sizeof(sx)) < 0)
@@ -4961,7 +5025,7 @@ static int64_t k_statx(uint64_t dfd, uint64_t path_uptr, uint64_t flags,
       .ctime_sec = node->ctime_sec,
       .blocks = node->blocks,
   };
-  uint64_t dev = fs_dev_id(node->fs);
+  uint64_t dev = fs_dev_id(vfs_node_sb(node));
   vfs_node_free(node);
 
   struct k_statx sx;
@@ -5287,6 +5351,11 @@ static int64_t k_wait4(uint64_t pid, uint64_t status_ptr, uint64_t options,
 // interrupciones y el que dormia con el cerrojo nunca despertaba: cuelgue total
 // (visto en `./configure`, que lanza muchos procesos).
 static mutex_t g_execve_lock = {0};
+// Diagnostico: quien tiene el cerrojo de execve y desde cuando (ticks). Lo
+// vigila execve_hold_watchdog() desde el tick de 5 s.
+extern volatile uint64_t tick_count;
+volatile uint64_t g_execve_since = 0;
+volatile uint32_t g_execve_holder = 0;
 
 static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
                         uint64_t a4, uint64_t a5) {
@@ -5297,6 +5366,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     return -EFAULT;
 
   mutex_lock(&g_execve_lock);
+  g_execve_holder = proc->pid;
+  g_execve_since = tick_count;
   int64_t ret = -EFAULT;
 
   char path[VFS_PATH_MAX];
@@ -5304,6 +5375,21 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   if (rc != 0) {
     ret = rc;
     goto out;
+  }
+  // execve("/proc/self/exe") (Chromium/Electron relanzan asi sus procesos
+  // hijo): hay que resolverlo ANTES de guardar exe_path, o el enlace
+  // /proc/self/exe pasa a apuntarse a si mismo y el exec da ENOENT.
+  {
+    char pidpath[40];
+    snprintf(pidpath, sizeof(pidpath), "/proc/%u/exe", (unsigned)proc->pid);
+    if ((strcmp(path, "/proc/self/exe") == 0 || strcmp(path, pidpath) == 0) &&
+        proc->exe_path[0]) {
+      size_t el = strlen(proc->exe_path);
+      if (el >= sizeof(path))
+        el = sizeof(path) - 1;
+      memcpy(path, proc->exe_path, el);
+      path[el] = '\0';
+    }
   }
   process_set_exe_path(proc, path); // ← NUEVO
   LOG_INFO("[EXECVE] pid=%u path=%s", proc->pid, path);
@@ -5569,6 +5655,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   ret = 0;
 
 out:
+  g_execve_since = 0;
+  g_execve_holder = 0;
   mutex_unlock(&g_execve_lock);
   return ret;
 }
@@ -6434,6 +6522,20 @@ static int64_t k_getrusage(uint64_t who, uint64_t usage_ptr, uint64_t a3,
     uint64_t ticks = proc->cpu_ticks_user;
     ru.ru_utime.tv_sec = (int64_t)(ticks / 1000);
     ru.ru_utime.tv_usec = (int64_t)((ticks % 1000) * 1000);
+    uint64_t st = proc->cpu_ticks_sys;
+    ru.ru_stime.tv_sec = (int64_t)(st / 1000);
+    ru.ru_stime.tv_usec = (int64_t)((st % 1000) * 1000);
+    ru.ru_minflt = (int64_t)proc->ru_minflt;
+    ru.ru_majflt = (int64_t)proc->ru_majflt;
+    ru.ru_nvcsw = (int64_t)proc->ru_nvcsw;
+    ru.ru_nivcsw = (int64_t)proc->ru_nivcsw;
+    if (who == 0 && proc->pml4_phys) { // ru_maxrss (KB): RSS actual
+      uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+      uint64_t pages = 0;
+      for (vma_t *v = proc->vma_list; v; v = v->next)
+        pages += paging_count_present_in(pml4, v->start, v->end);
+      ru.ru_maxrss = (int64_t)(pages * (PAGE_SIZE / 1024));
+    }
   }
   if (copy_to_user((void *)usage_ptr, &ru, sizeof(ru)) < 0)
     return -EFAULT;
@@ -6461,6 +6563,7 @@ static int64_t k_times(uint64_t buf_uptr, uint64_t a2, uint64_t a3, uint64_t a4,
       return -EFAULT;
     struct k_tms t = {0};
     t.tms_utime = (int64_t)proc->cpu_ticks_user;
+    t.tms_stime = (int64_t)proc->cpu_ticks_sys;
     if (copy_to_user((void *)buf_uptr, &t, sizeof(t)) < 0)
       return -EFAULT;
   }
@@ -6749,7 +6852,7 @@ static int flock_scan_cb(process_t *p, void *arg) {
       continue;
     if (f->node->inode != ctx->node->inode)
       continue;
-    if (f->node->fs != ctx->node->fs)
+    if (vfs_node_sb(f->node) != vfs_node_sb(ctx->node))
       continue;
     // Mismo inodo, otro fd con lock.
     if (f->flock_mode == 2) { // EX ajeno
@@ -6899,8 +7002,27 @@ static int64_t k_connect(uint64_t fd, uint64_t addr, uint64_t addrlen,
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  if (unix_fd_is_socket(proc, (int)fd))
-    return unix_sys_connect(proc, (int)fd, addr, addrlen);
+  if (unix_fd_is_socket(proc, (int)fd)) {
+    int64_t r = unix_sys_connect(proc, (int)fd, addr, addrlen);
+    if (r < 0 && r != -EINPROGRESS && addrlen > 2 && addrlen <= 110) {
+      // Diagnostico: a que socket Unix no se pudo conectar (D-Bus, X11...).
+      char sa[112];
+      memset(sa, 0, sizeof(sa));
+      if (copy_from_user(sa, (const void *)addr, addrlen) == 0) {
+        const char *pth = sa + 2;
+        char shown[110];
+        size_t k = 0;
+        if (!*pth)
+          shown[k++] = '@', pth++;
+        for (; k < sizeof(shown) - 1 && *pth; k++, pth++)
+          shown[k] = *pth;
+        shown[k] = 0;
+        LOG_INFO("[CONNECT-ERR] pid=%u path=%s ret=%ld", proc->pid, shown,
+                 (long)r);
+      }
+    }
+    return r;
+  }
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
@@ -6924,7 +7046,7 @@ static int64_t k_sendto(uint64_t fd, uint64_t buf, uint64_t len, uint64_t flags,
   if (unix_fd_is_socket(proc, (int)fd))
     return unix_sys_sendto(proc, (int)fd, buf, len, flags, addr, addrlen);
   if (nl_fd_is_socket(proc, (int)fd))
-    return nl_sys_sendto(proc, (int)fd, len);
+    return nl_sys_sendto(proc, (int)fd, buf, len);
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
@@ -7771,12 +7893,19 @@ static int64_t k_sync(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 // Tipos: vfat/msdos (FAT32), iso9660, tmpfs; MS_BIND; MS_REMOUNT (solo flags).
 static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
                        uint64_t mflags, uint64_t data_ptr) {
-  (void)data_ptr;
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
   if (proc->euid != 0)
     return -EPERM;
+  // data "cow": ext2 en lectura-escritura con las escrituras desviadas a RAM.
+  int want_cow = 0;
+  if (data_ptr) {
+    char dat[32];
+    long dn = strncpy_from_user(dat, (const char *)data_ptr, sizeof(dat));
+    if (dn > 0 && (size_t)dn < sizeof(dat))
+      want_cow = strcmp(dat, "cow") == 0;
+  }
 
   char target[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, (const char *)tgt_ptr, target, sizeof(target));
@@ -7868,6 +7997,16 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
   if (!*bn)
     return -EINVAL;
 
+  char cowname[16];
+  if (want_cow && is_ext2 && !(keep & VFS_MS_RDONLY)) {
+    block_device_t *sb = blk_lookup(bn);
+    block_device_t *cb = sb ? blkcow_create(sb) : NULL;
+    if (!cb)
+      return -ENOMEM;
+    strncpy(cowname, cb->name, sizeof(cowname) - 1);
+    cowname[sizeof(cowname) - 1] = '\0';
+    bn = cowname;
+  }
   rc = is_vfat  ? fat32_mount_bdev(bn, target)
        : is_ext2 ? ext2_mount_bdev_rw(bn, target, !(keep & VFS_MS_RDONLY))
                  : iso9660_mount_bdev(bn, target);
@@ -8081,20 +8220,41 @@ static int64_t k_sched_getscheduler(uint64_t pid, uint64_t a2, uint64_t a3,
 // ---------- getpriority (140) / setpriority (141) ----------
 static int64_t k_getpriority(uint64_t which, uint64_t who, uint64_t a3,
                              uint64_t a4, uint64_t a5) {
-  (void)which;
-  (void)who;
   (void)a3;
   (void)a4;
   (void)a5;
-  return 20; // nice(0) == priority 20 (Linux)
+  process_t *me = process_current();
+  process_t *t = me;
+  if (which == 0 && who && me && who != me->pid) { // PRIO_PROCESS
+    t = process_find_by_pid((uint32_t)who);
+    if (!t)
+      return -ESRCH;
+  }
+  // Se devuelve 20 - nice (nice 0 => 20, como Linux).
+  return t ? 20 - (int64_t)t->nice_val : 20;
 }
 static int64_t k_setpriority(uint64_t which, uint64_t who, uint64_t prio,
                              uint64_t a4, uint64_t a5) {
-  (void)which;
-  (void)who;
-  (void)prio;
   (void)a4;
   (void)a5;
+  process_t *me = process_current();
+  process_t *t = me;
+  if (which == 0 && who && me && who != me->pid) { // PRIO_PROCESS
+    t = process_find_by_pid((uint32_t)who);
+    if (!t)
+      return -ESRCH;
+  }
+  int64_t n = (int64_t)prio;
+  if (n < -20) n = -20;
+  if (n > 19) n = 19;
+  if (t) {
+    // Como Linux: subir prioridad (bajar el nice) o tocar un proceso de otro
+    // usuario exige CAP_SYS_NICE.
+    if (me && ((n < t->nice_val) || (t != me && me->euid != t->uid && me->euid != t->euid)) &&
+        !capable(CAP_SYS_NICE))
+      return (n < t->nice_val) ? -EACCES : -EPERM;
+    t->nice_val = (int8_t)n; // el planificador lo usa como quantum (sched_quantum)
+  }
   return 0;
 }
 
@@ -8688,7 +8848,7 @@ static int proclist_cb(process_t *p, void *arg) {
   else
     e->state = 'R';
   strncpy(e->name, p->name, sizeof(e->name) - 1);
-  e->cpu_ticks = p->cpu_ticks_user;
+  e->cpu_ticks = p->cpu_ticks_user + p->cpu_ticks_sys;
   uint64_t vs = 0;
   for (vma_t *v = p->vma_list; v; v = v->next)
     vs += v->end - v->start;
@@ -9087,11 +9247,477 @@ static int64_t a_fs_check(uint64_t path_ptr, uint64_t result_ptr, uint64_t a3,
   return 0;
 }
 
+// ---------- getdents (78): formato antiguo linux_dirent ----------
+// glibc usa getdents64, pero binarios estaticos antiguos, Go y algunos
+// sandboxes llaman a getdents. linux_dirent = {ino u64, off u64, reclen u16,
+// name[], d_type en el ultimo byte del registro}: igual de largo que
+// linux_dirent64 (el nombre empieza un byte antes), asi que se convierte en
+// su sitio lo que ha escrito k_getdents64.
+static int64_t k_getdents_old(uint64_t fd, uint64_t dirp, uint64_t count,
+                              uint64_t a4, uint64_t a5) {
+  if (count > 65536)
+    count = 65536;
+  int64_t n = k_getdents64(fd, dirp, count, a4, a5);
+  if (n <= 0)
+    return n;
+  uint8_t *kb = (uint8_t *)kmalloc((size_t)n);
+  if (!kb)
+    return -ENOMEM;
+  if (copy_from_user(kb, (void *)dirp, (size_t)n) < 0) {
+    kfree(kb);
+    return -EFAULT;
+  }
+  int64_t pos = 0;
+  while (pos + 19 <= n) {
+    uint8_t *r = kb + pos;
+    uint16_t reclen = *(uint16_t *)(r + 16);
+    if (reclen < 20 || pos + reclen > n)
+      break;
+    uint8_t type = r[18];
+    size_t namelen = 0;
+    while (namelen < (size_t)reclen - 19 && r[19 + namelen])
+      namelen++;
+    memmove(r + 18, r + 19, namelen);
+    r[18 + namelen] = '\0';
+    r[reclen - 1] = type;
+    pos += reclen;
+  }
+  int rc = copy_to_user((void *)dirp, kb, (size_t)n);
+  kfree(kb);
+  return rc < 0 ? -EFAULT : n;
+}
+
+// ---------- sched_getattr (315) / sched_setattr (314) ----------
+// Mismo modelo que sched_setscheduler: todo SCHED_OTHER; las politicas de
+// tiempo real se aceptan sin efecto (como k_sched_setscheduler).
+static int64_t sched_attr_check_pid(uint64_t pid) {
+  if ((int64_t)pid < 0)
+    return -EINVAL;
+  if (pid && !process_find_by_pid((uint32_t)pid)) {
+    task_t *t = sched_find_tid_get((uint32_t)pid);
+    if (!t)
+      return -ESRCH;
+    task_put(t);
+  }
+  return 0;
+}
+static int64_t k_sched_getattr(uint64_t pid, uint64_t attr, uint64_t size,
+                               uint64_t flags, uint64_t a5) {
+  (void)a5;
+  if (flags || size < 48 || size > 4096)
+    return -EINVAL;
+  int64_t r = sched_attr_check_pid(pid);
+  if (r < 0)
+    return r;
+  uint8_t a[56];
+  memset(a, 0, sizeof(a));
+  *(uint32_t *)(a + 0) = 56; // size
+  // policy = SCHED_OTHER (0), nice 0, prioridad 0: todo a cero
+  size_t n = size < sizeof(a) ? (size_t)size : sizeof(a);
+  if (!access_ok((void *)attr, n) || copy_to_user((void *)attr, a, n) < 0)
+    return -EFAULT;
+  return 0;
+}
+static int64_t k_sched_setattr(uint64_t pid, uint64_t attr, uint64_t flags,
+                               uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  if (flags || !attr)
+    return -EINVAL;
+  int64_t r = sched_attr_check_pid(pid);
+  if (r < 0)
+    return r;
+  uint8_t a[24];
+  if (copy_from_user(a, (void *)attr, sizeof(a)) < 0)
+    return -EFAULT;
+  uint32_t sz = *(uint32_t *)(a + 0);
+  uint32_t pol = *(uint32_t *)(a + 4) & ~0x40000000u;
+  uint32_t prio = *(uint32_t *)(a + 20);
+  if (sz < 48)
+    return -EINVAL;
+  if (pol == K_SCHED_FIFO || pol == K_SCHED_RR)
+    return (prio >= 1 && prio <= 99) ? 0 : -EINVAL;
+  if (pol == K_SCHED_OTHER || pol == K_SCHED_BATCH || pol == K_SCHED_IDLE)
+    return prio == 0 ? 0 : -EINVAL;
+  return -EINVAL; // SCHED_DEADLINE y desconocidas
+}
+
+// ---------- get_robust_list (274) ----------
+// set_robust_list es un no-op, asi que no hay lista que devolver: cabeza NULL
+// y longitud 24 (sizeof(struct robust_list_head)).
+static int64_t k_get_robust_list(uint64_t pid, uint64_t head_pp, uint64_t len_p,
+                                 uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  int64_t r = sched_attr_check_pid(pid);
+  if (r < 0)
+    return r;
+  uint64_t head = 0;
+  uint64_t len = 24;
+  if (copy_to_user((void *)head_pp, &head, sizeof(head)) < 0 ||
+      copy_to_user((void *)len_p, &len, sizeof(len)) < 0)
+    return -EFAULT;
+  return 0;
+}
+
+// ---------- process_vm_readv (310) / process_vm_writev (311) ----------
+// Copia entre el espacio del proceso actual y el de otro (gdb, strace,
+// Chromium crashpad, perf). Conservador: solo paginas presentes (si no, EFAULT
+// con lo copiado hasta ahi), y al escribir solo en paginas ya privadas y
+// escribibles (nunca en un frame compartido por COW). Permiso: mismo uid o
+// CAP_SYS_PTRACE. Limite del proceso destino: no se retiene una referencia, asi
+// que un destino que muera justo durante la llamada es una carrera residual.
+static int64_t pvm_copy(process_t *tp, uint64_t rva, uint8_t *kbuf, size_t len,
+                        int write) {
+  size_t done = 0;
+  mm_lock(tp);
+  uint64_t *pml4 = tp->pml4_phys ? (uint64_t *)phys_to_virt(tp->pml4_phys) : NULL;
+  while (pml4 && done < len) {
+    uint64_t va = rva + done;
+    if (va >= 0x0000800000000000ULL)
+      break;
+    uint64_t pte = 0;
+    if (!paging_get_pte_in(pml4, va & ~0xFFFULL, &pte) || !(pte & PTE_PRESENT) ||
+        !(pte & PTE_USER))
+      break;
+    if (write && (!(pte & PTE_WRITABLE) || (pte & PTE_COW) ||
+                  pmm_page_is_shared(pte & 0x000FFFFFFFFFF000ULL)))
+      break;
+    size_t off = (size_t)(va & 0xFFF);
+    size_t n = 4096 - off;
+    if (n > len - done)
+      n = len - done;
+    uint8_t *src = (uint8_t *)phys_to_virt(pte & 0x000FFFFFFFFFF000ULL) + off;
+    if (write)
+      memcpy(src, kbuf + done, n);
+    else
+      memcpy(kbuf + done, src, n);
+    done += n;
+  }
+  mm_unlock(tp);
+  return (int64_t)done;
+}
+static int64_t do_process_vm(uint64_t pid, uint64_t lvec, uint64_t liovcnt,
+                             uint64_t rvec, uint64_t riovcnt, uint64_t flags,
+                             int write) {
+  process_t *me = process_current();
+  if (!me)
+    return -EFAULT;
+  if (flags || liovcnt > 1024 || riovcnt > 1024)
+    return -EINVAL;
+  if (liovcnt == 0 || riovcnt == 0)
+    return 0;
+  process_t *tp = process_find_by_pid((uint32_t)pid);
+  if (!tp || tp->is_zombie)
+    return -ESRCH;
+  if (tp != me && me->euid != tp->uid && me->euid != tp->euid &&
+      !capable(CAP_SYS_PTRACE))
+    return -EPERM;
+  if (!access_ok((void *)lvec, liovcnt * sizeof(struct k_iovec)) ||
+      !access_ok((void *)rvec, riovcnt * sizeof(struct k_iovec)))
+    return -EFAULT;
+  uint8_t *kb = (uint8_t *)kmalloc(4096);
+  if (!kb)
+    return -ENOMEM;
+  int64_t total = 0;
+  int64_t rc = 0;
+  uint64_t li = 0, lo = 0; // indice y desplazamiento dentro del iovec local
+  struct k_iovec lv = {0, 0};
+  int have_l = 0;
+  for (uint64_t ri = 0; ri < riovcnt && rc == 0; ri++) {
+    struct k_iovec rv;
+    if (copy_from_user(&rv, (void *)(rvec + ri * sizeof(rv)), sizeof(rv)) < 0) {
+      rc = -EFAULT;
+      break;
+    }
+    uint64_t roff = 0;
+    while (roff < rv.iov_len && rc == 0) {
+      while (!have_l || lo >= lv.iov_len) {
+        if (li >= liovcnt) {
+          have_l = -1;
+          break;
+        }
+        if (copy_from_user(&lv, (void *)(lvec + li * sizeof(lv)), sizeof(lv)) < 0) {
+          rc = -EFAULT;
+          break;
+        }
+        li++;
+        lo = 0;
+        have_l = 1;
+      }
+      if (have_l < 0 || rc)
+        goto out;
+      size_t n = 4096;
+      if (n > lv.iov_len - lo) n = (size_t)(lv.iov_len - lo);
+      if (n > rv.iov_len - roff) n = (size_t)(rv.iov_len - roff);
+      if (!access_ok((void *)(lv.iov_base + lo), n)) {
+        rc = -EFAULT;
+        break;
+      }
+      if (write) {
+        if (copy_from_user(kb, (void *)(lv.iov_base + lo), n) < 0) { rc = -EFAULT; break; }
+        int64_t d = pvm_copy(tp, rv.iov_base + roff, kb, n, 1);
+        total += d;
+        if ((size_t)d < n) { rc = -EFAULT; break; }
+      } else {
+        int64_t d = pvm_copy(tp, rv.iov_base + roff, kb, n, 0);
+        if (d > 0 && copy_to_user((void *)(lv.iov_base + lo), kb, (size_t)d) < 0) {
+          rc = -EFAULT;
+          break;
+        }
+        total += d;
+        if ((size_t)d < n) { rc = -EFAULT; break; }
+      }
+      lo += n;
+      roff += n;
+    }
+  }
+out:
+  kfree(kb);
+  return total > 0 ? total : rc;
+}
+// process_vm_*(pid, lvec, liovcnt, rvec, riovcnt, flags): flags viaja en r9.
+static int64_t k_process_vm_readv(uint64_t pid, uint64_t lv, uint64_t lc,
+                                  uint64_t rv, uint64_t rc_) {
+  registers_t *regs = syscall_current_regs();
+  return do_process_vm(pid, lv, lc, rv, rc_, regs ? regs->r9 : 0, 0);
+}
+static int64_t k_process_vm_writev(uint64_t pid, uint64_t lv, uint64_t lc,
+                                   uint64_t rv, uint64_t rc_) {
+  registers_t *regs = syscall_current_regs();
+  return do_process_vm(pid, lv, lc, rv, rc_, regs ? regs->r9 : 0, 1);
+}
+
+// ---------- AIO del kernel de Linux: io_setup/destroy/submit/getevents/cancel ----------
+// Implementacion SINCRONA: io_submit ejecuta cada operacion en el momento
+// (pread/pwrite/preadv/pwritev/fsync/fdsync/noop) y deja el resultado en la
+// cola de eventos del contexto; io_getevents los entrega sin bloquear. Es
+// suficiente para libaio (SQLite, QEMU, MariaDB, fio en modo basico).
+struct k_iocb {
+  uint64_t aio_data;
+  uint32_t aio_key;
+  uint32_t aio_rw_flags;
+  uint16_t aio_lio_opcode;
+  int16_t aio_reqprio;
+  uint32_t aio_fildes;
+  uint64_t aio_buf;
+  uint64_t aio_nbytes;
+  int64_t aio_offset;
+  uint64_t aio_reserved2;
+  uint32_t aio_flags;
+  uint32_t aio_resfd;
+};
+struct k_io_event {
+  uint64_t data, obj;
+  int64_t res, res2;
+};
+_Static_assert(sizeof(struct k_iocb) == 64, "iocb");
+_Static_assert(sizeof(struct k_io_event) == 32, "io_event");
+
+#define AIO_MAX_CTX 32
+#define AIO_MAX_NR 4096
+typedef struct {
+  uint32_t pid;      // 0 = libre
+  uint64_t id;
+  uint32_t cap;      // eventos maximos
+  uint32_t head, count;
+  struct k_io_event *ev;
+} aio_ctx_t;
+static aio_ctx_t g_aio[AIO_MAX_CTX];
+static spinlock_t g_aio_lock;
+static uint64_t g_aio_next_id = 0x4155520000ULL;
+
+// Libera los contextos de procesos que ya no existen (sin io_destroy).
+static void aio_reap_dead_locked(void) {
+  for (int i = 0; i < AIO_MAX_CTX; i++)
+    if (g_aio[i].pid && !process_find_by_pid(g_aio[i].pid)) {
+      kfree(g_aio[i].ev);
+      memset(&g_aio[i], 0, sizeof(g_aio[i]));
+    }
+}
+static aio_ctx_t *aio_find_locked(uint32_t pid, uint64_t id) {
+  for (int i = 0; i < AIO_MAX_CTX; i++)
+    if (g_aio[i].pid == pid && g_aio[i].id == id)
+      return &g_aio[i];
+  return NULL;
+}
+static int64_t k_io_setup(uint64_t nr, uint64_t ctxp, uint64_t a3, uint64_t a4,
+                          uint64_t a5) {
+  (void)a3; (void)a4; (void)a5;
+  process_t *p = process_current();
+  if (!p)
+    return -EFAULT;
+  if (nr == 0 || nr > AIO_MAX_NR)
+    return -EINVAL;
+  uint64_t cur = 0;
+  if (copy_from_user(&cur, (void *)ctxp, sizeof(cur)) < 0)
+    return -EFAULT;
+  if (cur != 0)
+    return -EINVAL;
+  struct k_io_event *ev = (struct k_io_event *)kzalloc(nr * sizeof(*ev));
+  if (!ev)
+    return -ENOMEM;
+  unsigned long fl = spin_lock_irqsave(&g_aio_lock);
+  aio_reap_dead_locked();
+  int slot = -1;
+  for (int i = 0; i < AIO_MAX_CTX; i++)
+    if (!g_aio[i].pid) { slot = i; break; }
+  if (slot < 0) {
+    spin_unlock_irqrestore(&g_aio_lock, fl);
+    kfree(ev);
+    return -EAGAIN;
+  }
+  uint64_t id = g_aio_next_id += 0x1000;
+  g_aio[slot].pid = p->pid;
+  g_aio[slot].id = id;
+  g_aio[slot].cap = (uint32_t)nr;
+  g_aio[slot].head = g_aio[slot].count = 0;
+  g_aio[slot].ev = ev;
+  spin_unlock_irqrestore(&g_aio_lock, fl);
+  if (copy_to_user((void *)ctxp, &id, sizeof(id)) < 0) {
+    fl = spin_lock_irqsave(&g_aio_lock);
+    aio_ctx_t *c = aio_find_locked(p->pid, id);
+    if (c) { kfree(c->ev); memset(c, 0, sizeof(*c)); }
+    spin_unlock_irqrestore(&g_aio_lock, fl);
+    return -EFAULT;
+  }
+  return 0;
+}
+static int64_t k_io_destroy(uint64_t id, uint64_t a2, uint64_t a3, uint64_t a4,
+                            uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  process_t *p = process_current();
+  if (!p)
+    return -EFAULT;
+  unsigned long fl = spin_lock_irqsave(&g_aio_lock);
+  aio_ctx_t *c = aio_find_locked(p->pid, id);
+  if (!c) {
+    spin_unlock_irqrestore(&g_aio_lock, fl);
+    return -EINVAL;
+  }
+  struct k_io_event *ev = c->ev;
+  memset(c, 0, sizeof(*c));
+  spin_unlock_irqrestore(&g_aio_lock, fl);
+  kfree(ev);
+  return 0;
+}
+static int64_t k_io_submit(uint64_t id, uint64_t nr, uint64_t iocbpp,
+                           uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  process_t *p = process_current();
+  if (!p)
+    return -EFAULT;
+  if ((int64_t)nr < 0)
+    return -EINVAL;
+  unsigned long fl = spin_lock_irqsave(&g_aio_lock);
+  aio_ctx_t *c = aio_find_locked(p->pid, id);
+  uint32_t room = c ? c->cap - c->count : 0;
+  spin_unlock_irqrestore(&g_aio_lock, fl);
+  if (!c)
+    return -EINVAL;
+  if (nr == 0)
+    return 0;
+  int64_t done = 0;
+  for (uint64_t i = 0; i < nr; i++) {
+    if ((uint32_t)done >= room)
+      return done > 0 ? done : -EAGAIN;
+    uint64_t ptr;
+    struct k_iocb cb;
+    if (copy_from_user(&ptr, (void *)(iocbpp + i * 8), 8) < 0 ||
+        copy_from_user(&cb, (void *)ptr, sizeof(cb)) < 0)
+      return done > 0 ? done : -EFAULT;
+    int64_t res;
+    switch (cb.aio_lio_opcode) {
+    case 0: // PREAD
+      res = k_pread64(cb.aio_fildes, cb.aio_buf, cb.aio_nbytes, (uint64_t)cb.aio_offset, 0);
+      break;
+    case 1: // PWRITE
+      res = k_pwrite64(cb.aio_fildes, cb.aio_buf, cb.aio_nbytes, (uint64_t)cb.aio_offset, 0);
+      break;
+    case 2: // FSYNC
+    case 3: // FDSYNC
+      res = k_fsync(cb.aio_fildes, 0, 0, 0, 0);
+      break;
+    case 6: // NOOP
+      res = 0;
+      break;
+    case 7: // PREADV
+      res = do_prwv(cb.aio_fildes, cb.aio_buf, cb.aio_nbytes, (uint64_t)cb.aio_offset, 0);
+      break;
+    case 8: // PWRITEV
+      res = do_prwv(cb.aio_fildes, cb.aio_buf, cb.aio_nbytes, (uint64_t)cb.aio_offset, 1);
+      break;
+    default:
+      return done > 0 ? done : -EINVAL;
+    }
+    fl = spin_lock_irqsave(&g_aio_lock);
+    c = aio_find_locked(p->pid, id);
+    if (!c) { // destruido por otro hilo durante la operacion
+      spin_unlock_irqrestore(&g_aio_lock, fl);
+      return done > 0 ? done : -EINVAL;
+    }
+    struct k_io_event *e = &c->ev[(c->head + c->count) % c->cap];
+    e->data = cb.aio_data;
+    e->obj = ptr;
+    e->res = res;
+    e->res2 = 0;
+    c->count++;
+    spin_unlock_irqrestore(&g_aio_lock, fl);
+    done++;
+  }
+  return done;
+}
+static int64_t k_io_getevents(uint64_t id, uint64_t min_nr, uint64_t nr,
+                              uint64_t events, uint64_t timeout) {
+  (void)timeout; // todo esta ya completado: nunca hay nada que esperar
+  process_t *p = process_current();
+  if (!p)
+    return -EFAULT;
+  if ((int64_t)nr < 0 || (int64_t)min_nr < 0 || min_nr > nr)
+    return -EINVAL;
+  uint64_t got = 0;
+  while (got < nr) {
+    struct k_io_event e;
+    unsigned long fl = spin_lock_irqsave(&g_aio_lock);
+    aio_ctx_t *c = aio_find_locked(p->pid, id);
+    if (!c) {
+      spin_unlock_irqrestore(&g_aio_lock, fl);
+      return got ? (int64_t)got : -EINVAL;
+    }
+    if (c->count == 0) {
+      spin_unlock_irqrestore(&g_aio_lock, fl);
+      break;
+    }
+    e = c->ev[c->head];
+    c->head = (c->head + 1) % c->cap;
+    c->count--;
+    spin_unlock_irqrestore(&g_aio_lock, fl);
+    if (copy_to_user((void *)(events + got * sizeof(e)), &e, sizeof(e)) < 0)
+      return got ? (int64_t)got : -EFAULT;
+    got++;
+  }
+  return (int64_t)got;
+}
+static int64_t k_io_cancel(uint64_t id, uint64_t iocb, uint64_t result,
+                           uint64_t a4, uint64_t a5) {
+  (void)id; (void)iocb; (void)result; (void)a4; (void)a5;
+  return -EINVAL; // las operaciones ya terminaron (EAGAIN/EINVAL segun Linux)
+}
+
 // ===========================================================================
 // Tablas y dispatcher
 // ===========================================================================
 static const syscall_entry_t linux_table[] = {
     [SYS_READ] = {k_read, "read"},
+    [78] = {k_getdents_old, "getdents"},
+    [206] = {k_io_setup, "io_setup"},
+    [207] = {k_io_destroy, "io_destroy"},
+    [208] = {k_io_getevents, "io_getevents"},
+    [209] = {k_io_submit, "io_submit"},
+    [210] = {k_io_cancel, "io_cancel"},
+    [310] = {k_process_vm_readv, "process_vm_readv"},
+    [311] = {k_process_vm_writev, "process_vm_writev"},
+    [274] = {k_get_robust_list, "get_robust_list"},
+    [314] = {k_sched_setattr, "sched_setattr"},
+    [315] = {k_sched_getattr, "sched_getattr"},
     [SYS_WRITE] = {k_write, "write"},
     [SYS_PREAD64] = {k_pread64, "pread64"},
     [SYS_PWRITE64] = {k_pwrite64, "pwrite64"},
@@ -9431,6 +10057,22 @@ static const syscall_entry_t aurora_table[] = {
 // "strace=NOMBRE" en /dev/kmsg y se desactiva con "strace=".
 char g_strace_comm[32];
 
+// Anillo de las ultimas syscalls por proceso (indexado por pid, 64
+// anillos; sin ruido: epoll/futex/gettid/reloj): diagnostico de caidas, se vuelca con [LASTSYS].
+#define SYSRING_N 160
+typedef struct {
+  uint32_t owner; // pid
+  uint32_t pos;
+  struct {
+    uint16_t num;
+    uint16_t tid;
+    uint64_t a1, a2, a3;
+    int64_t ret;
+    char path[40];
+  } e[SYSRING_N];
+} sysring_t;
+static sysring_t g_sysring[64];
+
 static void strace_path(uint64_t num, uint64_t a1, uint64_t a2, char *out,
                         size_t n) {
   out[0] = 0;
@@ -9449,6 +10091,40 @@ static void strace_path(uint64_t num, uint64_t a1, uint64_t a2, char *out,
   if (p && p < USER_LIMIT)
     (void)strncpy_from_user(out, (const char *)p, n);
   out[n - 1] = 0;
+}
+
+// Vuelca las ultimas syscalls del hilo actual y la linea de comandos de su
+// proceso (se llama desde el fallo de pagina fatal).
+void sysring_dump_current(void) {
+  task_t *t = sched_current();
+  process_t *p = process_current();
+  if (!t || !p)
+    return;
+  char cl[200];
+  size_t o = 0;
+  for (int i = 0; i < p->argc && i < PROCESS_ARGV_MAX && p->argv[i]; i++) {
+    size_t n = strlen(p->argv[i]);
+    if (o + n + 2 >= sizeof(cl))
+      break;
+    memcpy(cl + o, p->argv[i], n);
+    o += n;
+    cl[o++] = ' ';
+  }
+  cl[o] = 0;
+  LOG_ERR("[LASTSYS] pid=%u tid=%u cmd: %s", p->pid, t->id, cl);
+  sysring_t *r = &g_sysring[p->pid & 63];
+  if (r->owner != p->pid)
+    return;
+  for (uint32_t k = 0; k < SYSRING_N; k++) {
+    uint32_t i = (r->pos + k) % SYSRING_N;
+    if (r->pos < SYSRING_N && i >= r->pos)
+      continue;
+    uint16_t n = r->e[i].num;
+    LOG_ERR("[LASTSYS] t%u %s(%u) a=%lx,%lx,%lx -> %ld %s", r->e[i].tid,
+            n < (uint64_t)LINUX_TABLE_N && linux_table[n].name ? linux_table[n].name : "?",
+            n, (unsigned long)r->e[i].a1, (unsigned long)r->e[i].a2,
+            (unsigned long)r->e[i].a3, (long)r->e[i].ret, r->e[i].path);
+  }
 }
 
 // Volcado de los primeros bytes de un sendmsg/recvmsg trazado: con Wayland son
@@ -9488,6 +10164,43 @@ static inline uint64_t prof_rdtsc(void) {
   return ((uint64_t)hi << 32) | lo;
 }
 
+// [flight] Anota en el registrador de vuelo las syscalls que importan al
+// diagnosticar la GPU: ioctls DRM, y en procesos que ya usaron la GPU, su
+// mmap/munmap/mprotect/close, ademas de fork/exec/exit de cualquiera.
+// Devuelve 1 si hay que anotar tambien el retorno.
+static int flight_sys_enter(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3) {
+  process_t *p = process_current();
+  int pid = p ? (int)p->pid : 0;
+  switch ((int)num) {
+  case SYS_IOCTL:
+    if (((a2 >> 8) & 0xff) == 'd') {
+      flight_mark_gpu_pid(pid);
+      flight_rec("ioctl-drm", a1, a2, a3);
+      return 1;
+    }
+    return 0;
+  case SYS_MMAP:
+  case SYS_MUNMAP:
+  case SYS_MPROTECT:
+  case SYS_CLOSE:
+    if (flight_is_gpu_pid(pid)) {
+      flight_rec(num == SYS_MMAP ? "mmap" : num == SYS_MUNMAP ? "munmap" : num == SYS_CLOSE ? "close" : "mprotect", a1, a2, a3);
+      return num == SYS_MMAP;
+    }
+    return 0;
+  case SYS_FORK:
+  case SYS_VFORK:
+  case SYS_CLONE:
+  case SYS_EXECVE:
+  case SYS_EXIT:
+  case SYS_EXIT_GROUP:
+    flight_rec(num == SYS_EXECVE ? "execve" : num == SYS_EXIT || num == SYS_EXIT_GROUP ? "exit" : "fork/clone", a1, a2, a3);
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 uint64_t syscall_handler_c(registers_t *regs) {
   uint64_t num = regs->rax;
   uint64_t arg1 = regs->rdi;
@@ -9524,17 +10237,33 @@ uint64_t syscall_handler_c(registers_t *regs) {
   if (cur)
     cur->syscall_regs = regs;
 
-  char tr_path[96];
+  char tr_path[160];
   int tracing = 0;
   if (g_strace_comm[0] && process_current() &&
       strcmp(process_current()->name, g_strace_comm) == 0) {
     tracing = 1;
     strace_path(num, arg1, arg2, tr_path, sizeof(tr_path));
+    if (num == 1 && (arg1 == 1 || arg1 == 2) && arg2 && arg2 < USER_LIMIT) {
+      // write a stdout/stderr: texto (para ver los mensajes de error antes
+      // de que el proceso aborte).
+      size_t wn = arg3 < sizeof(tr_path) - 1 ? (size_t)arg3 : sizeof(tr_path) - 1;
+      if (copy_from_user(tr_path, (const void *)arg2, wn) == 0) {
+        for (size_t i = 0; i < wn; i++)
+          if (tr_path[i] < 32 || tr_path[i] > 126)
+            tr_path[i] = ' ';
+        tr_path[wn] = 0;
+      } else {
+        tr_path[0] = 0;
+      }
+    }
   }
 
   int pc_entry = cur ? cur->preempt_count : 0;
   uint64_t prof_t0 = prof_rdtsc();
+  int fl = flight_sys_enter(num, arg1, arg2, arg3);
   uint64_t ret = (uint64_t)fn(arg1, arg2, arg3, arg4, arg5);
+  if (fl)
+    flight_rec("sys-ret", num, ret, 0);
   if (num < PROF_NSYS) {
     __atomic_fetch_add(&g_prof_sys_cyc[num], prof_rdtsc() - prof_t0, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_prof_sys_cnt[num], 1, __ATOMIC_RELAXED);
@@ -9549,6 +10278,44 @@ uint64_t syscall_handler_c(registers_t *regs) {
                (unsigned long)num, pc_entry, cur->preempt_count);
     }
     sched_preempt_fix(pc_entry, "syscall");
+  }
+
+  if (cur && cur->proc && num != 232 && num != 186 && num != 202 &&
+      num != 228 && num != 230 && num != 7 && num != 23 && num != 35) {
+    // Anillo de las ultimas syscalls (se vuelca si el proceso muere con SIGSEGV).
+    uint32_t rpid = ((process_t *)cur->proc)->pid;
+    sysring_t *r = &g_sysring[rpid & 63];
+    if (r->owner != rpid) {
+      r->owner = rpid;
+      r->pos = 0;
+    }
+    uint32_t sp = r->pos++ % SYSRING_N;
+    r->e[sp].num = (uint16_t)num;
+    r->e[sp].tid = (uint16_t)cur->id;
+    r->e[sp].a1 = arg1;
+    r->e[sp].a2 = arg2;
+    r->e[sp].a3 = arg3;
+    r->e[sp].ret = (int64_t)ret;
+    r->e[sp].path[0] = 0;
+    switch (num) {
+    case 2: case 4: case 6: case 21: case 89: case 59: case 257: case 262:
+    case 267: case 332: {
+      uint64_t pp = (num == 257 || num == 262 || num == 267 || num == 332)
+                        ? arg2
+                        : arg1;
+      char tmp[128];
+      if (pp && pp < USER_LIMIT &&
+          strncpy_from_user(tmp, (const char *)pp, sizeof(tmp)) >= 0) {
+        tmp[sizeof(tmp) - 1] = 0;
+        size_t l = strlen(tmp);
+        size_t off = l > 39 ? l - 39 : 0;
+        memcpy(r->e[sp].path, tmp + off, l - off + 1);
+      }
+      break;
+    }
+    default:
+      break;
+    }
   }
 
   if (tracing && (num == 46 || num == 47))

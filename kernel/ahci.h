@@ -17,11 +17,11 @@
 #define AHCI_CMD_HEADER_SIZE 32
 #define AHCI_CMD_TABLE_SIZE (0x80 + 16 * AHCI_PRDT_ENTRIES)
 #define AHCI_RX_FIS_SIZE 256
-#define AHCI_PRDT_ENTRIES 32
+#define AHCI_PRDT_ENTRIES 240 // 0x80 + 16*240 <= 4096 (una página)
 
 #define AHCI_PRDT_IOC (1u << 31)
 #define AHCI_PRD_MAX_BYTES (4u * 1024 * 1024)
-#define AHCI_MAX_XFER_BYTES (64u * 1024)
+#define AHCI_MAX_XFER_BYTES (512u * 1024) // peor caso 128 PRD de 4 KiB
 
 #define AHCI_CMD_WRITE (1u << 6)
 

@@ -117,6 +117,20 @@ typedef struct {
   VOID *VendorTable;
 } EFI_CONFIGURATION_TABLE;
 
+/* ---- Simple Text Input Protocol ---- */
+typedef struct {
+  UINT16 ScanCode;
+  CHAR16 UnicodeChar;
+} EFI_INPUT_KEY;
+typedef struct _EFI_SIMPLE_TEXT_INPUT_PROTOCOL EFI_SIMPLE_TEXT_INPUT_PROTOCOL;
+struct _EFI_SIMPLE_TEXT_INPUT_PROTOCOL {
+  EFI_STATUS (*Reset)(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
+                      BOOLEAN ExtendedVerification);
+  EFI_STATUS (*ReadKeyStroke)(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *This,
+                              EFI_INPUT_KEY *Key);
+  VOID *WaitForKey;
+};
+
 /* ---- Simple Text Output Protocol ---- */
 typedef struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL;
 
@@ -131,10 +145,13 @@ struct _EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL {
   VOID *TestString;
   VOID *QueryMode;
   VOID *SetMode;
-  VOID *SetAttribute;
-  VOID *ClearScreen;
-  VOID *SetCursorPosition;
-  VOID *EnableCursor;
+  EFI_STATUS (*SetAttribute)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This,
+                             UINTN Attribute);
+  EFI_STATUS (*ClearScreen)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This);
+  EFI_STATUS (*SetCursorPosition)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This,
+                                  UINTN Column, UINTN Row);
+  EFI_STATUS (*EnableCursor)(EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *This,
+                             BOOLEAN Visible);
   VOID *Mode;
 };
 
@@ -320,8 +337,11 @@ typedef struct {
   VOID *LocateHandle;
   VOID *LocateDevicePath;
   VOID *InstallConfigurationTable;
-  VOID *LoadImage;
-  VOID *StartImage;
+  EFI_STATUS (*LoadImage)(BOOLEAN BootPolicy, EFI_HANDLE ParentImageHandle,
+                          VOID *DevicePath, VOID *SourceBuffer,
+                          UINTN SourceSize, EFI_HANDLE *ImageHandle);
+  EFI_STATUS (*StartImage)(EFI_HANDLE ImageHandle, UINTN *ExitDataSize,
+                           CHAR16 **ExitData);
   VOID *Exit;
   VOID *UnloadImage;
   EFI_EXIT_BOOT_SERVICES_FN ExitBootServices;
@@ -350,7 +370,7 @@ typedef struct {
   CHAR16 *FirmwareVendor;
   UINT32 FirmwareRevision;
   EFI_HANDLE ConsoleInHandle;
-  VOID *ConIn;
+  EFI_SIMPLE_TEXT_INPUT_PROTOCOL *ConIn;
   EFI_HANDLE ConsoleOutHandle;
   EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
   EFI_HANDLE StandardErrorHandle;

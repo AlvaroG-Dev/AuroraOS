@@ -1,0 +1,22 @@
+#!/bin/sh
+# Mini systemd-tmpfiles: crea directorios (d/D) de /usr/lib/tmpfiles.d y /etc/tmpfiles.d con --create.
+create=0; files=
+for a; do case "$a" in --create) create=1 ;; --*|-*) ;; *) files="$files $a" ;; esac; done
+[ "$create" = 1 ] || exit 0
+[ -n "$files" ] || files=$(ls /usr/lib/tmpfiles.d/*.conf /etc/tmpfiles.d/*.conf 2>/dev/null)
+set -f
+for f in $files; do
+  [ -f "$f" ] || continue
+  while IFS= read -r l; do
+    case "$l" in ''|'#'*) continue ;; esac
+    eval "set -- $l" 2>/dev/null || continue
+    t=${1%%[!a-zA-Z]*}; p=$2; m=$3; u=$4; g=$5
+    case "$t" in d|D) ;; *) continue ;; esac
+    case "$p" in /run/*|/var/*|/tmp/*|/etc/*|/usr/*) ;; *) continue ;; esac
+    mkdir -p "$p" 2>/dev/null || continue
+    case "$m" in -|'') ;; *) chmod "$m" "$p" 2>/dev/null ;; esac
+    [ "$u" = - ] && u=; [ "$g" = - ] && g=
+    [ -n "$u$g" ] && chown "${u:-}:${g:-}" "$p" 2>/dev/null
+  done < "$f"
+done
+exit 0

@@ -2,6 +2,7 @@
 // Scheduler preemptivo Round-Robin con soporte SMP
 
 #include "sched.h"
+#include "ksyms.h"
 #include "cpu.h"
 #include "gdt.h"
 #include "heap.h"
@@ -29,6 +30,20 @@ _Static_assert(offsetof(cpu_local_t, cpu_id) == CPU_LOCAL_CPU_ID_OFFSET,
 
 #define TASK_STACK_SIZE (32 * 1024)
 #define SCHED_INTERVAL 10
+
+// Quantum (ticks de 1 ms) de la tarea que corre, segun su nice (setpriority):
+// nice 0 = 10 ms (como siempre); -20 = 30 ms; +19 = 2 ms. Con round-robin el
+// reparto de CPU entre tareas listas es proporcional al quantum.
+static inline uint32_t sched_quantum(const task_t *t) {
+  if (!t || !t->proc)
+    return SCHED_INTERVAL;
+  int n = t->proc->nice_val;
+  if (n == 0)
+    return SCHED_INTERVAL;
+  if (n > 0)
+    return SCHED_INTERVAL - (uint32_t)((n * 8) / 19);
+  return SCHED_INTERVAL + (uint32_t)(-n);
+}
 
 static spinlock_t sched_lock;
 static task_t *task_list_head = NULL;
@@ -510,6 +525,35 @@ void sched_spin_check(registers_t *regs) {
 }
 
 uint64_t g_prof_sys_ticks[512];
+
+// Histograma de RIP del kernel en cada tick (solo CPUs que no estan en idle):
+// /proc/aurora-prof lo muestra como "kr <ticks> <funcion+off>".
+struct prof_rip { uint64_t key; uint64_t cnt; };
+struct prof_rip g_prof_rip[1024];
+void sched_prof_rip(const registers_t *regs) {
+  if (!regs || (regs->cs & 3) != 0)
+    return; // modo usuario
+  task_t *curr = (task_t *)this_cpu_current_task();
+  if (!curr || curr->is_idle)
+    return;
+  uint64_t key = regs->rip >> 6;
+  uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> 54) & 1023;
+  for (int n = 0; n < 1024; n++, h = (h + 1) & 1023) {
+    uint64_t k = __atomic_load_n(&g_prof_rip[h].key, __ATOMIC_ACQUIRE);
+    if (k == 0) {
+      uint64_t exp = 0;
+      if (!__atomic_compare_exchange_n(&g_prof_rip[h].key, &exp, key, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        k = exp;
+      else
+        k = key;
+    }
+    if (k == key) {
+      __atomic_fetch_add(&g_prof_rip[h].cnt, 1, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+}
 uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle, g_prof_ticks_kthread;
 
 // Perfil (/proc/aurora-prof): solo desde el tick del temporizador (no desde
@@ -579,7 +623,7 @@ void sched_tick(void) {
   int force =
       __atomic_exchange_n((int *)&curr->need_resched, 0, __ATOMIC_ACQ_REL);
 
-  if (!force && this_cpu(ticks_since_resched) < SCHED_INTERVAL)
+  if (!force && this_cpu(ticks_since_resched) < sched_quantum(curr))
     return;
   this_cpu(ticks_since_resched) = 0;
 
@@ -658,6 +702,13 @@ void sched_tick(void) {
     this_cpu(kernel_stack) = kstack;
   }
 
+  // [RUSAGE] voluntario = la tarea se bloquea/duerme; involuntario = expulsada.
+  if (old->proc && !old->is_idle) {
+    if (old->state == TASK_READY)
+      __atomic_fetch_add(&old->proc->ru_nivcsw, 1, __ATOMIC_RELAXED);
+    else
+      __atomic_fetch_add(&old->proc->ru_nvcsw, 1, __ATOMIC_RELAXED);
+  }
   old->rseq_sw++; // rseq: la tarea sale de la CPU (preemption/migracion)
   gdt_load_tls(next); // TLS de 32 bits (set_thread_area) de next en esta GDT
   task_switch(old, next, &sched_lock);
@@ -1370,6 +1421,138 @@ void __sched_canary_check(void) {
     if (base[i] != 0xAA) {
       LOG_PANIC("[CANARY] stack task %u roto en byte %d (0x%02x)", me->id, i,
                 base[i]);
+    }
+  }
+}
+
+// Diagnostico: `tasks` en /dev/kmsg vuelca las tareas no ejecutandose con una
+// cadena de direcciones de codigo del kernel hallada en su pila (donde duermen).
+void sched_dump_tasks(void) {
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  task_t *t = task_list_head;
+  int n = 0;
+  if (t) {
+    do {
+      if (t->state != TASK_DEAD) { /* incluye RUNNING: el que tiene un cerrojo suele estar ahi */
+        uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
+        int k = 0;
+        uint64_t sp = t->rsp;
+        if (sp >= 0xffff800000000000ULL && !(sp & 7)) {
+          for (int i = 0; i < 160 && k < 6; i++) {
+            uint64_t w = ((uint64_t *)sp)[i];
+            if (w >= 0xffffffff81000000ULL && w < 0xffffffff81250000ULL)
+              ra[k++] = w;
+          }
+        }
+        LOG_INFO("[TASKS] id=%u tid=%u pid=%u '%s' st=%d wq=%lx : %lx %lx %lx %lx %lx %lx",
+                 t->id, t->tid, t->proc ? t->proc->pid : 0u,
+                 t->proc ? t->proc->name : "(kthread)", (int)t->state,
+                 (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3],
+                 ra[4], ra[5]);
+        if (t->proc) { // nombres de funcion de las 4 primeras direcciones (sin ELF)
+          char s0[48] = "", s1[48] = "", s2[48] = "", s3[48] = "";
+          if (ra[0]) kernel_symbolize(ra[0], s0, sizeof(s0));
+          if (ra[1]) kernel_symbolize(ra[1], s1, sizeof(s1));
+          if (ra[2]) kernel_symbolize(ra[2], s2, sizeof(s2));
+          if (ra[3]) kernel_symbolize(ra[3], s3, sizeof(s3));
+          LOG_INFO("[TASKS]   pid=%u tid=%u: %s < %s < %s < %s", t->proc->pid,
+                   t->tid, s0, s1, s2, s3);
+        }
+        n++;
+      }
+      t = t->next;
+    } while (t && t != task_list_head);
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  LOG_INFO("[TASKS] fin (%d tareas)", n);
+}
+
+
+// --- Diagnostico de cerrojos colgados (mutex_lock espera > 10 s) ---
+uint32_t sched_current_id(void) {
+  task_t *t = sched_current();
+  return t ? t->id : 0;
+}
+
+static void dump_task_chain(task_t *t, const char *tag) {
+  uint64_t ra[6] = {0, 0, 0, 0, 0, 0};
+  int k = 0;
+  uint64_t sp = t->rsp;
+  if (t->state != TASK_RUNNING && sp >= 0xffff800000000000ULL && !(sp & 7)) {
+    for (int i = 0; i < 160 && k < 6; i++) {
+      uint64_t w = ((uint64_t *)sp)[i];
+      if (w >= 0xffffffff81000000ULL && w < 0xffffffff81250000ULL)
+        ra[k++] = w;
+    }
+  }
+  LOG_WARN("[MUTEX-STALL] %s id=%u pid=%u '%s' st=%d wq=%lx : %lx %lx %lx %lx %lx %lx",
+           tag, t->id, t->proc ? t->proc->pid : 0u,
+           t->proc ? t->proc->name : "(kthread)", (int)t->state,
+           (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3], ra[4], ra[5]);
+}
+
+void mutex_stall_report(mutex_t *m) {
+  static volatile int reports;
+  if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) >= 6)
+    return;
+  uint32_t oid = m->owner_id;
+  task_t *me = sched_current();
+  LOG_WARN("[MUTEX-STALL] m=%lx espera id=%u > 10 s; dueno id=%u tomado desde %lx",
+           (unsigned long)m, me ? me->id : 0u, oid, (unsigned long)m->owner_ra);
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  int found = 0;
+  task_t *t = task_list_head;
+  if (t) {
+    do {
+      if (oid && t->id == oid && t->state != TASK_DEAD) {
+        dump_task_chain(t, "DUENO");
+        found = 1;
+      }
+      t = t->next;
+    } while (t && t != task_list_head);
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  if (!found)
+    LOG_WARN("[MUTEX-STALL] el dueno id=%u ya no existe (cerrojo perdido) o es 0", oid);
+}
+
+/* Volcado de todas las tareas para hangdump.c (aur.hangdump=1): estado, cola de
+ * espera, plazo y las direcciones de codigo del kernel halladas al principio de
+ * su pila (no hay lock: es un diagnostico de un sistema que ya no avanza). */
+void sched_hang_dump(void) {
+  extern int kernel_symbolize(uint64_t, char *, size_t);
+  static const char *st[] = {"READY", "RUN", "BLOCK", "STOP", "DEAD"};
+  int n = 0;
+  for (task_t *t = task_list_head; t && n < 400; t = t->next, n++) {
+    if (n && t == task_list_head)
+      break;
+    if (t->is_idle)
+      continue;
+    int s = (int)t->state;
+    if (s == TASK_DEAD)
+      continue;
+    const char *nm = t->proc ? t->proc->name : "(kthread)";
+    LOG_PANIC("[HANG] t%u pid%d %s %s wq=%lx dl=%lu pre=%d cpu%d on=%d", t->id,
+              t->proc ? (int)t->proc->pid : 0, nm,
+              (s >= 0 && s <= 4) ? st[s] : "?", (unsigned long)t->waiting_on,
+              (unsigned long)t->wake_deadline, (int)t->preempt_count,
+              (int)t->cpu_affinity, (int)t->on_cpu);
+    if (s == TASK_RUNNING && t->on_cpu)
+      continue; /* su pila esta en uso: la ve el vigilante NMI */
+    uint64_t *sp = (uint64_t *)t->rsp;
+    uint64_t lo = (uint64_t)t->stack;
+    if (!sp || (uint64_t)sp < lo || (uint64_t)sp >= lo + TASK_STACK_SIZE ||
+        ((uint64_t)sp & 7))
+      continue;
+    int shown = 0;
+    char sym[96];
+    for (int i = 0; i < 160 && (uint64_t)(sp + i) < lo + TASK_STACK_SIZE &&
+                    shown < 6;
+         i++) {
+      if (sp[i] >= 0xffffffff80000000ULL && kernel_symbolize(sp[i], sym, sizeof(sym))) {
+        LOG_PANIC("[HANG]    %s", sym);
+        shown++;
+      }
     }
   }
 }

@@ -1,6 +1,7 @@
 // kernel/main.c
 // Punto de entrada del kernel Aurora OS.
 
+#include "flight.h"
 #include "power.h"
 #include "../bootloader/include/kernel_boot_info.h"
 #include "cmdline.h"
@@ -111,6 +112,7 @@ static uint8_t syscall_kernel_stack[8192] __attribute__((aligned(16)));
 extern struct driver ata_pio_driver;
 extern struct driver atapi_driver;
 extern struct driver ahci_driver;
+extern struct driver nvme_driver;
 extern struct driver xhci_driver;
 
 extern uint8_t __text_start;
@@ -462,6 +464,7 @@ static int drivers_init_task(void *arg) {
   driver_register(&aur_bus_driver); // <-- AÑADIR ESTA LÍNEA
 
   driver_register(&ahci_driver); // NEW: va por bus_add_driver
+  driver_register(&nvme_driver);
   driver_register(&xhci_driver); // NEW
 
   LOG_INFO("[INIT] Drivers legacy...");
@@ -977,6 +980,30 @@ static void mount_boot_media(void) {
 // ---------------------------------------------------------------------------
 static char g_klog_file_path[128];
 
+// El desmontaje de /data (aurora-boot lo repara tras un apagado brusco) liberaba el
+// superbloque mientras este hilo tenia un inodo de aurora.log en la mano: el siguiente
+// write caia en memoria liberada (pánico #GP en los tests de arranque). El desmontaje
+// pide aqui pausa y espera a que acabe la escritura en curso.
+static mutex_t g_klog_io;
+static int g_klog_io_init, g_klog_paused;
+static void klog_io_init(void) {
+  if (!g_klog_io_init) {
+    mutex_init(&g_klog_io);
+    g_klog_io_init = 1;
+  }
+}
+void klog_file_quiesce(const char *mnt) {
+  klog_io_init();
+  size_t l = strlen(mnt);
+  if (!g_klog_file_path[0] || strncmp(g_klog_file_path, mnt, l) != 0 ||
+      (g_klog_file_path[l] != '/' && g_klog_file_path[l] != '\0'))
+    return;
+  mutex_lock(&g_klog_io);
+  g_klog_paused = 1;
+  mutex_unlock(&g_klog_io);
+}
+void klog_file_resume(void) { g_klog_paused = 0; }
+
 static void klog_file_sleep(uint64_t ms) {
   static completion_t never;
   static int init;
@@ -985,6 +1012,17 @@ static void klog_file_sleep(uint64_t ms) {
     init = 1;
   }
   wait_for_completion_timeout(&never, ms);
+}
+
+// aur.panic_test=1: provoca un #GP en el kernel a los 5 s para comprobar como
+// sale el panic (simbolos, registros, registrador de vuelo) sin tener la GPU.
+static int panic_test_task(void *arg) {
+  (void)arg;
+  klog_file_sleep(5000);
+  flight_rec("panic_test", 1, 2, 3);
+  LOG_WARN("[PANIC-TEST] desreferenciando un puntero no canonico");
+  volatile uint64_t *bad = (volatile uint64_t *)0x8000000000001000ULL;
+  return (int)*bad;
 }
 
 static int klog_file_task(void *arg) {
@@ -1061,7 +1099,9 @@ static int klog_file_task(void *arg) {
   for (;;) {
     size_t n;
     int wrote = 0;
-    while ((n = plog_cur_read(&pos, chunk, sizeof(chunk))) > 0) {
+    klog_io_init();
+    mutex_lock(&g_klog_io);
+    while (!g_klog_paused && (n = plog_cur_read(&pos, chunk, sizeof(chunk))) > 0) {
       vfs_node_t *node = vfs_lookup(g_klog_file_path);
       if (!node)
         break;
@@ -1073,6 +1113,7 @@ static int klog_file_task(void *arg) {
         node->ops->fsync(node);
       vfs_node_free(node);
     }
+    mutex_unlock(&g_klog_io);
     (void)wrote;
     klog_file_sleep(100);
   }
@@ -1082,6 +1123,11 @@ static int klog_file_task(void *arg) {
 static void klog_file_start(void) {
   // Sin `klog.file=` el log va a /data/aurora.log; `klog.file=off` (o una
   // ruta no absoluta) lo desactiva.
+  {
+    char pt[8];
+    if (cmdline_get("aur.panic_test", pt, sizeof(pt)) && pt[0] == '1')
+      kthread_run(panic_test_task, NULL, "panic-test");
+  }
   if (!cmdline_get("klog.file", g_klog_file_path, sizeof(g_klog_file_path)))
     strcpy(g_klog_file_path, "/data/aurora.log");
   if (g_klog_file_path[0] != '/')
@@ -1150,6 +1196,10 @@ static void system_init_task(void) {
 
   // 5. Servicios permanentes del kernel.
   sched_create_task(ipc_echo_service);
+  {
+    extern void zombie_reaper_main(void);
+    sched_create_task(zombie_reaper_main); // zombis sin padre que espere
+  }
 
   // 6. Spawn workers en paralelo.
   klog_boot_step("[INIT] Arrancando subsistemas en paralelo...");

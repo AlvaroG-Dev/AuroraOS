@@ -149,6 +149,49 @@ static int file_exists(const char *p) {
   return syscall(SYS_FSTATAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)p, (uint64_t)&st, 0, 0) == 0;
 }
 
+// Usuario de la sesion grafica (/run/aurora-session, lo escribe init). El
+// kernel lanza esta app como root; las apps de Linux deben correr con el
+// usuario de la sesion: Xwayland solo acepta clientes X11 de ese usuario y el
+// socket Wayland esta en /run/user/<uid>. Devuelve 1 y rellena nombre/uid.
+static int session_user(char *name, size_t cap, unsigned *uid) {
+  FILE *f = fopen("/run/aurora-session", "r");
+  if (!f)
+    return 0;
+  char b[64] = "";
+  if (!fgets(b, sizeof(b), f)) {
+    fclose(f);
+    return 0;
+  }
+  fclose(f);
+  size_t l = 0;
+  while (b[l] && b[l] != '\n' && b[l] != ' ')
+    l++;
+  b[l] = 0;
+  if (!l || l >= cap || !strcmp(b, "root"))
+    return 0;
+  f = fopen("/etc/passwd", "r");
+  if (!f)
+    return 0;
+  char ln[256];
+  int ok = 0;
+  while (fgets(ln, sizeof(ln), f)) {
+    if (strncmp(ln, b, l) != 0 || ln[l] != ':')
+      continue;
+    char *p = strchr(ln + l + 1, ':'); // tras la contrasena
+    if (!p)
+      break;
+    unsigned u = (unsigned)strtoul(p + 1, NULL, 10);
+    if (u) {
+      *uid = u;
+      memcpy(name, b, l + 1);
+      ok = 1;
+    }
+    break;
+  }
+  fclose(f);
+  return ok;
+}
+
 static uint8_t *read_all(const char *path, size_t *out_n) {
   int fd = (int)syscall(SYS_OPENAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)path,
                         (uint64_t)O_RDONLY, 0, 0);
@@ -863,7 +906,30 @@ static void launch(const app_t *a) {
     targv[tc] = NULL;
     pid = spawn_args("/usr/bin/terminal", targv, tc);
   } else {
-    if (!file_exists(WAYLAND_SOCK)) {
+    // El socket vive en $XDG_RUNTIME_DIR (con cuenta de usuario es
+    // /run/user/<uid>; como root, /run/user/0).
+    char sock[160];
+    char su_name[48] = "";
+    unsigned su_uid = 0;
+    int as_user = getuid() == 0 && session_user(su_name, sizeof(su_name), &su_uid) &&
+                  file_exists("/usr/bin/sudo");
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    int have = 0;
+    if (as_user) {
+      snprintf(sock, sizeof(sock), "/run/user/%u/wayland-0", su_uid);
+      have = file_exists(sock);
+    }
+    if (!have && rt && rt[0]) {
+      snprintf(sock, sizeof(sock), "%s/wayland-0", rt);
+      have = file_exists(sock);
+    }
+    if (!have) {
+      snprintf(sock, sizeof(sock), "/run/user/%u/wayland-0", (unsigned)getuid());
+      have = file_exists(sock);
+    }
+    if (!have)
+      have = file_exists(WAYLAND_SOCK);
+    if (!have) {
       char h[96];
       snprintf(h, sizeof(h), "No se pudo abrir %s", a->name);
       fail(h, "Las apps de Linux necesitan el escritorio Wayland (aurora-wayland), que aún no está en marcha.");
@@ -884,7 +950,10 @@ static void launch(const app_t *a) {
     }
     const char *xdg = getenv("XDG_RUNTIME_DIR");
     static char xdg_env[128];
-    snprintf(xdg_env, sizeof(xdg_env), "XDG_RUNTIME_DIR=%s", xdg && xdg[0] ? xdg : "/run/user/0");
+    char xdg_def[48];
+    snprintf(xdg_env, sizeof(xdg_env), "XDG_RUNTIME_DIR=%s", as_user ? (snprintf(xdg_def, sizeof(xdg_def), "/run/user/%u", su_uid), xdg_def)
+                                      : xdg && xdg[0] ? xdg
+                                      : (snprintf(xdg_def, sizeof(xdg_def), "/run/user/%u", (unsigned)getuid()), xdg_def));
     env[ne++] = xdg_env;
     env[ne++] = "WAYLAND_DISPLAY=wayland-0";
     env[ne++] = "DISPLAY=:0";
@@ -903,6 +972,12 @@ static void launch(const app_t *a) {
     char *rargv[20];
     int rc = 0;
     const char *prog = path;
+    if (as_user) { // root -> usuario de la sesion (sudo -u: initgroups+setgid+setuid)
+      rargv[rc++] = "/usr/bin/sudo";
+      rargv[rc++] = "-u";
+      rargv[rc++] = su_name;
+      prog = "/usr/bin/sudo";
+    }
     if (file_exists(RUNNER)) {
       rargv[rc++] = RUNNER;
       rargv[rc++] = "--";
@@ -910,11 +985,14 @@ static void launch(const app_t *a) {
       for (int i = 1; i < ac && rc < 19; i++)
         rargv[rc++] = argv[i];
       rargv[rc] = NULL;
-      prog = RUNNER;
+      if (!as_user)
+        prog = RUNNER;
     } else {
       for (int i = 0; i < ac && rc < 19; i++)
         rargv[rc++] = argv[i];
       rargv[rc] = NULL;
+      if (as_user && ac > 0)
+        rargv[3] = (char *)path;
     }
     if (nul >= 0) {
       spawn_fds_t fds = {nul, nul, nul};
@@ -1476,6 +1554,8 @@ static int resize_buffer(int w, int h) {
   return 0;
 }
 
+static int g_press_seen; // este panel recibio la pulsacion del clic (no solo el soltar)
+
 static void close_panel(void) {
   if (g_win >= 0)
     sys_win_destroy(g_win);
@@ -1557,11 +1637,17 @@ int main(int argc, char **argv) {
           clamp_scroll();
           g_dirty = 1;
         } else if (btn == 0 && !motion && !released) {
+          g_press_seen = 1;
           g_pressed = cell_at(ev.x, ev.y);
           if (g_pressed >= 0)
             g_sel = g_pressed;
           g_dirty = 1;
         } else if (btn == 0 && !motion && released) {
+          // El soltar del clic que abrio el panel (en el Dock) llega aqui sin su pulsacion:
+          // no es "clic en el vacio" y no debe cerrarlo.
+          if (!g_press_seen)
+            continue;
+          g_press_seen = 0;
           int k = cell_at(ev.x, ev.y);
           if (k >= 0 && k == g_pressed)
             launch(&g_apps[g_vis[k]]);

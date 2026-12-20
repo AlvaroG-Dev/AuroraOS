@@ -1,0 +1,52 @@
+#!/bin/bash
+# aurora-diskbench: mide los discos en un solo comando (sin argumentos).
+# Lectura cruda de cada /dev/sdX y /dev/nvmeXnY (solo lee), escritura+lectura de
+# ficheros en /data si hay espacio, y vuelca contadores del kernel (bcache, NVMe,
+# ahci.aur). Resultado en pantalla y en /tmp/aurora-diskbench.txt (y /data si se puede).
+OUT=/tmp/aurora-diskbench.txt
+: > $OUT
+say() { echo "$@" | tee -a $OUT; }
+now() { awk '{print int($1*1000)}' /proc/uptime; }
+mbs() { # bytes ms
+  [ "$2" -le 0 ] && { echo "?"; return; }
+  echo $(( $1 * 1000 / $2 / 1048576 )) MB/s
+}
+say "== aurora-diskbench $(date) =="
+uname -a | tee -a $OUT
+say "-- discos"
+say "$(cat /proc/partitions 2>/dev/null)"
+cat /proc/bootdev 2>/dev/null | tee -a $OUT
+say "-- lectura cruda (256 MiB desde 1 GiB; bloques de 4K / 128K / 1M)"
+for d in /dev/sd? /dev/nvme?n?; do
+  [ -e "$d" ] || continue
+  for bs in 4096 131072 1048576; do
+    kb=$(awk -v n="${d#/dev/}" '$4==n{print $3}' /proc/partitions); : ${kb:=0}
+    off=1073741824; [ "$kb" -lt 2097152 ] && off=0   # discos pequeños: desde el principio
+    n=$(( 268435456 / bs )); sk=$(( off / bs ))
+    t0=$(now); dd if=$d of=/dev/null bs=$bs skip=$sk count=$n 2>/dev/null; t1=$(now)
+    say "$d bs=$bs: $(mbs 268435456 $((t1-t0)))"
+  done
+done
+say "-- ficheros en /data"
+grep -a " /data \| /data/" /proc/mounts | tee -a $OUT
+dmesg 2>/dev/null | grep -a "\[EXT2\]\|\[aurora-boot\].*data\|AURORADATA" | tail -8 | cut -c1-160 | tee -a $OUT
+if touch /data/.dbtest 2>/dev/null; then
+  rm -f /data/.dbtest
+  D=/data/.diskbench; mkdir -p $D
+  t0=$(now); dd if=/dev/zero of=$D/big bs=1M count=256 2>/dev/null; sync; t1=$(now)
+  say "escritura 256 MiB + sync: $(mbs 268435456 $((t1-t0)))"
+  t0=$(now); dd if=$D/big of=/dev/null bs=1M 2>/dev/null; t1=$(now)
+  say "lectura 256 MiB (caliente): $(mbs 268435456 $((t1-t0)))"
+  mkdir -p $D/s; t0=$(now); i=0; while [ $i -lt 500 ]; do echo $i > $D/s/f$i; i=$((i+1)); done; sync; t1=$(now)
+  say "500 ficheros pequeños + sync: $((t1-t0)) ms"
+  t0=$(now); i=0; while [ $i -lt 500 ]; do [ -e $D/s/f$i ]; i=$((i+1)); done; t1=$(now)
+  say "500 stat: $((t1-t0)) ms"
+  rm -rf $D
+else
+  say "(/data no montado en escritura: se omite)"
+fi
+say "-- contadores del kernel"
+grep -a "aurora_bcache" /proc/vmstat 2>/dev/null | tee -a $OUT
+dmesg 2>/dev/null | grep -a "\[NVMe\|\[ahci.aur\] stat\|\[AHCI\]\|\[XHCI\] .*usb-storage\|htree" | tail -30 | tee -a $OUT
+cp $OUT /data/aurora-diskbench.txt 2>/dev/null
+say "== fin: envia /tmp/aurora-diskbench.txt (o una foto de la pantalla) =="

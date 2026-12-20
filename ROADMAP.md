@@ -33,7 +33,7 @@ Aurora OS ya dispone de una base de kernel x86_64 bare-metal bastante completa:
 - [x] rlimits por proceso
 - [x] IPC por mailboxes
 - [x] Framebuffer compositor + window server + terminal gráfico
-- [x] Framework de tests del kernel + regresiones userland (141 tests)
+- [x] Framework de tests del kernel + regresiones userland (218 tests de kernel registrados el 2026-12-09, más las pruebas de userland de `tests/`; medido, no estimado)
 - [x] CI de build y boot con QEMU, incluyendo 1/2/4 CPU
 - [x] Syscalls Linux: `futex`, `clone(CLONE_THREAD)`, `flock`, `klogctl`, `waitid`, `setdomainname`
 - [x] `pthread_create` / `pthread_join` funcional (stress 50 iteraciones, 60 clone events sin PF)

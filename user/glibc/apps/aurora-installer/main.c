@@ -7,7 +7,9 @@
 // recoge disco, cuenta y extras opcionales, lanza el motor y muestra su progreso
 // (/run/aurora-install.progress). Colores solidos, verde aurora solo como acento.
 //
-// Pasos: Bienvenida -> Disco -> Cuenta -> Extras -> (confirmacion) -> Instalando -> Listo.
+// Pasos: Bienvenida -> Disco -> Cuenta -> Sistema (equipo, inicio de sesion, reparto del disco)
+// -> Extras -> (confirmacion con resumen) -> Instalando -> Listo. En un disco que ya tiene
+// AuroraOS ofrece tambien "Reparar arranque" (repone cargador, kernel e initrd sin borrar nada).
 // Teclado: Tab/Intro cambian de campo, Intro continua y confirma, Esc cancela.
 
 #define syscall aurora_syscall
@@ -27,6 +29,12 @@
 #undef puts
 #undef printf
 
+#include <stdio.h>
+#include "../../../lib/font_system.h"
+#include "../../../lib/text_aa.h"
+#include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
+#include "../discos/discos_ui.h"
 #include "uitext.h"
 #include "fonts/interregular_13.h"
 #include "fonts/interregular_15.h"
@@ -63,11 +71,22 @@ static uint32_t *g_px;
 static int g_win = -1, g_dirty = 1;
 
 // ---- Pasos ----
-enum { S_WELCOME, S_DISK, S_ACCOUNT, S_EXTRAS, S_INSTALL, S_DONE, S_N };
-#define N_DOTS 4 // pasos con puntos: Bienvenida, Disco, Cuenta, Extras
+enum { S_WELCOME, S_DISK, S_ACCOUNT, S_SYSTEM, S_EXTRAS, S_INSTALL, S_DONE, S_DISKMGR, S_N };
+#define N_DOTS 5 // pasos con puntos: Bienvenida, Disco, Cuenta, Sistema, Extras
 static int g_step = S_WELCOME;
 static int g_confirm; // hoja "borrar el disco e instalar"
 static int g_user_touched;
+static int g_repair;              // reparar el arranque en vez de instalar
+static int g_autologin = 1;       // iniciar sesion sin pedir la contrasena
+static int g_show_pass;           // mostrar las contrasenas al escribirlas
+static char g_host[40] = "aurora"; // nombre del equipo
+// Reparto del disco (lo calcula el motor: aurora-install --plan). Tamanos en MiB.
+static int g_root_custom;         // 0 = recomendado
+static int g_plan_ok, g_plan_root, g_plan_data, g_plan_esp = 512, g_plan_min, g_plan_max, g_plan_disk;
+static char g_plan_why[96];
+static uint64_t g_t_start, g_t_copy0;
+static uint32_t *g_dm_px; // lienzo del gestor de discos (dentro de la ventana)
+static int g_dm_from = S_WELCOME;
 
 // ---- Discos ----
 #define MAX_DISKS 8
@@ -75,9 +94,22 @@ typedef struct {
   char name[24];
   unsigned long long mb;
   int is_boot, too_small;
+  int parts, aurora; // particiones y si ya hay un AuroraOS instalado
+  char os[40];       // sistemas detectados (Windows, Linux...)
 } disk_t;
 static disk_t g_disks[MAX_DISKS];
 static int g_ndisks, g_sel_disk = -1;
+
+// Destinos dentro de un disco ocupado: hueco libre o particion sin sistema de ficheros.
+#define MAX_TG 12
+typedef struct {
+  int disk, kind;               // kind 1 = hueco libre, 2 = particion vacia (se borra)
+  unsigned long long s, e, mb;  // sectores inicio/fin (inclusive) y tamano en MiB
+  char part[24];                // kind 2: nombre de la particion (sda3)
+} tgt_t;
+static tgt_t g_tg[MAX_TG];
+static int g_ntg, g_sel_tg = -1;
+static char g_fw[8] = "uefi";   // como se arranco el instalador: "bios" o "uefi"
 
 // ---- Cuenta ----
 static char g_user[33], g_pass[65], g_pass2[65], g_full[49];
@@ -227,6 +259,138 @@ static int has_iso(const char *name) {
   sys_close(fd);
   return r;
 }
+static int starts(const char *s, const char *pre) {
+  while (*pre && *s == *pre) { s++; pre++; }
+  return *pre == 0;
+}
+static char *find_str(char *s, const char *needle) {
+  for (; *s; s++) if (starts(s, needle)) return s;
+  return NULL;
+}
+// Ejecuta un programa y deja su salida en `out` (espera a que termine).
+static int run_capture(char *const argv[], const char *out) {
+  int pid = fork();
+  if (pid == 0) {
+    int fd = openat(-100, out, O_WRONLY_ | O_CREAT_ | O_TRUNC_, 0644);
+    if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); close(fd); }
+    execv(argv[0], argv);
+    _exit(127);
+  }
+  int st = 0;
+  if (pid > 0) c_waitpid(pid, &st, 0);
+  return st;
+}
+// Valor numerico de "clave=N" en una linea "clave=N clave=N ...".
+static long kv_num(const char *buf, const char *key) {
+  int kl = slen(key);
+  for (const char *p = buf; *p; p++) {
+    if ((p == buf || p[-1] == ' ' || p[-1] == '\n') && starts(p, key) && p[kl] == '=') {
+      long v = 0;
+      for (const char *q = p + kl + 1; *q >= '0' && *q <= '9'; q++) v = v * 10 + (*q - '0');
+      return v;
+    }
+  }
+  return -1;
+}
+static void probe_disk(disk_t *d) {
+  char dev[40] = "/dev/"; sappend(dev, d->name, sizeof(dev));
+  char *argv[] = {"/usr/sbin/aurora-install", "--probe", "--disk", dev, NULL};
+  char b[256];
+  run_capture(argv, "/run/aurora-probe.txt");
+  if (read_file("/run/aurora-probe.txt", b, sizeof(b)) > 0) {
+    long a = kv_num(b, "aurora"), n = kv_num(b, "parts");
+    d->aurora = a > 0; d->parts = n > 0 ? (int)n : 0;
+    char *o = find_str(b, "os=");
+    if (o) { scopy(d->os, o + 3, sizeof(d->os)); int l = slen(d->os); while (l > 0 && (d->os[l - 1] == '\n' || d->os[l - 1] == ' ')) d->os[--l] = 0; }
+  }
+}
+// Pide al motor el reparto del disco elegido (con el tamano de sistema a medida si lo hay).
+static void load_plan(void) {
+  g_plan_ok = 0; g_plan_why[0] = 0;
+  if (g_sel_disk < 0) return;
+  char dev[40] = "/dev/", rm[24];
+  sappend(dev, g_disks[g_sel_disk].name, sizeof(dev));
+  char *argv[10]; int a = 0;
+  argv[a++] = "/usr/sbin/aurora-install"; argv[a++] = "--plan"; argv[a++] = "--disk"; argv[a++] = dev;
+  if (g_root_custom > 0) { utoa_((unsigned long long)g_root_custom, rm); argv[a++] = "--root-mb"; argv[a++] = rm; }
+  static char reg[48];
+  if (g_sel_tg >= 0) {
+    char t[24]; reg[0] = 0;
+    utoa_(g_tg[g_sel_tg].s, t); sappend(reg, t, sizeof(reg)); sappend(reg, ":", sizeof(reg));
+    utoa_(g_tg[g_sel_tg].e, t); sappend(reg, t, sizeof(reg));
+    argv[a++] = "--region"; argv[a++] = reg;
+  }
+  argv[a] = NULL;
+  char b[400];
+  run_capture(argv, "/run/aurora-plan.txt");
+  if (read_file("/run/aurora-plan.txt", b, sizeof(b)) <= 0) { scopy(g_plan_why, "No se pudo calcular el reparto del disco", sizeof(g_plan_why)); return; }
+  g_plan_ok = kv_num(b, "ok") == 1;
+  g_plan_disk = (int)kv_num(b, "disk"); g_plan_esp = (int)kv_num(b, "esp");
+  g_plan_root = (int)kv_num(b, "root"); g_plan_data = (int)kv_num(b, "data");
+  g_plan_min = (int)kv_num(b, "min_root"); g_plan_max = (int)kv_num(b, "max_root");
+  char *w = find_str(b, "why=");
+  if (w) { scopy(g_plan_why, w + 4, sizeof(g_plan_why)); int l = slen(g_plan_why); while (l > 0 && (g_plan_why[l - 1] == '\n' || g_plan_why[l - 1] == ' ')) g_plan_why[--l] = 0; }
+}
+static unsigned long long ull_(const char *s) {
+  unsigned long long v = 0;
+  for (; *s >= '0' && *s <= '9'; s++) v = v * 10 + (unsigned long long)(*s - '0');
+  return v;
+}
+static int split_fields(char *line, char **f, int max) {
+  int n = 0;
+  while (*line && n < max) {
+    while (*line == ' ') line++;
+    if (!*line) break;
+    f[n++] = line;
+    while (*line && *line != ' ') line++;
+    if (*line) *line++ = 0;
+  }
+  return n;
+}
+#define MIN_TG_MB 4096
+// Huecos y particiones vacias de los discos ocupados (de `aurora-disk list`).
+static void scan_targets(void) {
+  static char buf[24576];
+  g_ntg = 0; g_sel_tg = -1;
+  static char cmd[256];
+  if (read_file("/proc/cmdline", cmd, sizeof(cmd)) > 0 && find_str(cmd, "aur.fw=bios")) scopy(g_fw, "bios", sizeof(g_fw));
+  else scopy(g_fw, "uefi", sizeof(g_fw));
+  char *argv[] = {"/usr/sbin/aurora-disk", "list", NULL};
+  run_capture(argv, "/run/aurora-tg.txt");
+  if (read_file("/run/aurora-tg.txt", buf, sizeof(buf)) <= 0) return;
+  char *p = buf;
+  while (*p && g_ntg < MAX_TG) {
+    char *e = p;
+    while (*e && *e != '\n') e++;
+    char sv = *e; *e = 0;
+    char *f[14];
+    int n = split_fields(p, f, 14), di = -1;
+    if (n >= 4 && (f[0][0] == 'F' || f[0][0] == 'P'))
+      for (int i = 0; i < g_ndisks; i++) if (sequal(g_disks[i].name, f[1])) di = i;
+    if (di >= 0 && !g_disks[di].is_boot && !g_disks[di].too_small && g_disks[di].parts) {
+      if (f[0][0] == 'F') {
+        unsigned long long st = ull_(f[2]), sec = ull_(f[3]);
+        if (sec / 2048 >= MIN_TG_MB) {
+          tgt_t *t = &g_tg[g_ntg++];
+          t->disk = di; t->kind = 1; t->s = st; t->e = st + sec - 1; t->mb = sec / 2048; t->part[0] = 0;
+        }
+      } else if (n >= 11 && sequal(f[5], "-") && sequal(f[9], "-") && !sequal(f[10], "82") &&
+                 !sequal(f[10], "5") && !sequal(f[10], "f") && !sequal(f[10], "85")) {
+        unsigned long long st = ull_(f[3]), sec = ull_(f[4]);
+        if (sec / 2048 >= MIN_TG_MB) {
+          tgt_t *t = &g_tg[g_ntg++];
+          t->disk = di; t->kind = 2; t->s = st; t->e = st + sec - 1; t->mb = sec / 2048;
+          scopy(t->part, f[1], sizeof(t->part));
+          char l = t->part[slen(t->part) - 1];
+          if (l >= '0' && l <= '9') sappend(t->part, "p", sizeof(t->part));
+          sappend(t->part, f[2], sizeof(t->part));
+        }
+      }
+    }
+    *e = sv;
+    p = *e ? e + 1 : e;
+  }
+}
 static void scan_disks(void) {
   static char buf[8192];
   g_ndisks = 0;
@@ -256,13 +420,19 @@ static void scan_disks(void) {
       d->mb = blocks / 1024;
       d->is_boot = has_iso(name);
       d->too_small = d->mb < 2048;
+      d->parts = d->aurora = 0; d->os[0] = 0;
+      if (!d->is_boot) probe_disk(d);
     }
     *e = save;
     p = *e ? e + 1 : e;
   }
   g_sel_disk = -1;
-  for (int i = 0; i < g_ndisks; i++)
-    if (!g_disks[i].is_boot && !g_disks[i].too_small) { g_sel_disk = i; break; }
+  for (int i = 0; i < g_ndisks && g_sel_disk < 0; i++)
+    if (!g_disks[i].is_boot && !g_disks[i].too_small && !g_disks[i].parts) g_sel_disk = i;
+  for (int i = 0; i < g_ndisks && g_sel_disk < 0; i++)
+    if (!g_disks[i].is_boot && !g_disks[i].too_small) g_sel_disk = i;
+  scan_targets();
+  if (g_sel_disk >= 0 && g_disks[g_sel_disk].parts && g_ntg > 0) { g_sel_tg = 0; g_sel_disk = g_tg[0].disk; load_plan(); }
 }
 
 // ---- Cuenta ----
@@ -301,23 +471,43 @@ static void write_hash_file(void) {
   }
 }
 static void start_install(void) {
-  write_hash_file();
+  if (!g_repair) write_hash_file();
   static char disk[40], pk[160];
   disk[0] = 0; scopy(disk, "/dev/", sizeof(disk)); sappend(disk, g_disks[g_sel_disk].name, sizeof(disk));
   pk[0] = 0;
   for (int i = 0; i < N_PKG; i++)
     if (g_pkg_on[i]) { if (pk[0]) sappend(pk, " ", sizeof(pk)); sappend(pk, k_pkg_id[i], sizeof(pk)); }
-  g_pct = 1; g_failed = 0; scopy(g_msg, "Iniciando la instalación...", sizeof(g_msg));
+  g_pct = 1; g_failed = 0; g_t_start = now_ms(); g_t_copy0 = 0;
+  scopy(g_msg, g_repair ? "Reparando el arranque..." : "Iniciando la instalación...", sizeof(g_msg));
   unlink("/run/aurora-install.progress");
+  static char rootmb[16];
+  utoa_((unsigned long long)g_root_custom, rootmb);
   int pid = fork();
   if (pid == 0) {
     int fd = open("/dev/kmsg", O_WRONLY_);
     if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
-    char *argv[16]; int a = 0;
+    char *argv[28]; int a = 0;
     argv[a++] = "aurora-install"; argv[a++] = "--disk"; argv[a++] = disk; argv[a++] = "--yes"; argv[a++] = "--no-reboot";
-    argv[a++] = "--user"; argv[a++] = g_user; argv[a++] = "--hash-file"; argv[a++] = "/run/aurora-install.hash";
-    if (g_full[0]) { argv[a++] = "--full-name"; argv[a++] = g_full; }
-    if (pk[0]) { argv[a++] = "--packages"; argv[a++] = pk; }
+    char reg[48], rdev[40];
+    if (g_sel_tg >= 0 && !g_repair) {
+      char t[24]; reg[0] = 0;
+      utoa_(g_tg[g_sel_tg].s, t); sappend(reg, t, sizeof(reg)); sappend(reg, ":", sizeof(reg));
+      utoa_(g_tg[g_sel_tg].e, t); sappend(reg, t, sizeof(reg));
+      argv[a++] = "--region"; argv[a++] = reg;
+      if (g_tg[g_sel_tg].kind == 2) {
+        rdev[0] = 0; scopy(rdev, "/dev/", sizeof(rdev)); sappend(rdev, g_tg[g_sel_tg].part, sizeof(rdev));
+        argv[a++] = "--replace"; argv[a++] = rdev;
+      }
+    }
+    if (g_repair) argv[a++] = "--repair";
+    else {
+      argv[a++] = "--user"; argv[a++] = g_user; argv[a++] = "--hash-file"; argv[a++] = "/run/aurora-install.hash";
+      if (g_full[0]) { argv[a++] = "--full-name"; argv[a++] = g_full; }
+      if (g_host[0]) { argv[a++] = "--hostname"; argv[a++] = g_host; }
+      if (!g_autologin) argv[a++] = "--no-autologin";
+      if (g_root_custom > 0) { argv[a++] = "--root-mb"; argv[a++] = rootmb; }
+      if (pk[0]) { argv[a++] = "--packages"; argv[a++] = pk; }
+    }
     argv[a] = NULL;
     execv("/usr/sbin/aurora-install", argv);
     {
@@ -338,7 +528,7 @@ static void poll_install(void) {
     while (b[i] == ' ') i++;
     int l = slen(b + i); while (l > 0 && (b[i + l - 1] == '\n' || b[i + l - 1] == '\r')) b[i + --l] = 0;
     if (neg) { g_failed = 1; scopy(g_msg, b + i, sizeof(g_msg)); }
-    else { g_pct = v; scopy(g_msg, b + i, sizeof(g_msg)); }
+    else { g_pct = v; scopy(g_msg, b + i, sizeof(g_msg)); if (v >= 20 && !g_t_copy0) g_t_copy0 = now_ms(); }
   }
   if (g_pid > 0) {
     int st = 0;
@@ -413,7 +603,10 @@ static int WX, WY, WW, WH; // ventana (posicion y tamano fijo)
 static rect_t g_btn_next, g_btn_back, g_btn_a, g_btn_ok, g_btn_cancel;
 static int g_next_on, g_back_on, g_a_on;
 static const char *g_next_lbl, *g_a_lbl;
-static rect_t g_disk_rect[MAX_DISKS], g_pkg_rect[N_PKG], g_field_rect[4];
+static rect_t g_disk_rect[MAX_DISKS], g_tg_rect[MAX_TG], g_pkg_rect[N_PKG], g_field_rect[5];
+static rect_t g_btn_disks;
+static rect_t g_show_rect, g_auto_rect, g_root_minus, g_root_plus, g_root_auto;
+#define MAX_VIS_DISKS 5
 static int g_close_on;
 
 static int hit(rect_t r, int x, int y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
@@ -426,6 +619,18 @@ static void button(rect_t r, const char *lbl, int primary, uint32_t bg_override)
   else fill_round(r.x, r.y, r.w, r.h, 9, P->card), ring(r.x, r.y, r.w, r.h, 9, P->line, P->card);
   uint32_t fg = (primary || bg_override) ? P->accent_text : P->text;
   textf(r.x + (r.w - text_wf(lbl, F_BTN)) / 2, r.y + (r.h - 19) / 2, lbl, fg, F_BTN);
+}
+// Fuerza de la contrasena: 0 vacia, 1 debil ... 4 fuerte (longitud y variedad de caracteres).
+static int pass_score(const char *p) {
+  int n = slen(p), lo = 0, up = 0, di = 0, ot = 0;
+  if (!n) return 0;
+  for (; *p; p++) {
+    if (*p >= 'a' && *p <= 'z') lo = 1; else if (*p >= 'A' && *p <= 'Z') up = 1;
+    else if (*p >= '0' && *p <= '9') di = 1; else ot = 1;
+  }
+  int sc = lo + up + di + ot + (n >= 8) + (n >= 12) - 1;
+  if (n < 6 && sc > 1) sc = 1;
+  return sc < 1 ? 1 : sc > 4 ? 4 : sc;
 }
 static void draw_field(int idx, int x, int y, int w, const char *label, const char *val, int secret) {
   text(x, y, label, P->dim);
@@ -448,6 +653,26 @@ static void switch_ctl(int x, int y, int on) {
   circle(on ? x + 33 : x + 13, y + 13, 10, 0xFFFFFFFF);
 }
 
+static int valid_host(const char *h);
+// Ultimas lineas del registro del motor (para ver por que falla una instalacion).
+static void draw_log_tail(int cxm, int y) {
+  static char b[4096];
+  int n = read_file("/run/aurora-install.log", b, sizeof(b));
+  if (n <= 0) return;
+  char *ln[5]; int cnt = 0;
+  for (int i = 0; i < n; ) {
+    char *e = b + i; while (b[i] && b[i] != '\n') i++;
+    if (b[i]) b[i++] = 0;
+    if (!*e) continue;
+    if (cnt == 5) { for (int k = 1; k < 5; k++) ln[k - 1] = ln[k]; cnt = 4; }
+    ln[cnt++] = e;
+  }
+  fill_round(cxm - 300, y - 8, 600, 24 * cnt + 16, 10, P->field);
+  for (int k = 0; k < cnt; k++) {
+    char t[100]; scopy(t, ln[k], sizeof(t));
+    ctext(cxm, y + k * 24, t, P->dim, F_SMALL);
+  }
+}
 static void draw(void) {
   int cxm = WX + WW / 2; // centro horizontal de la ventana
   fill(0, 0, W, H, P->bg);
@@ -475,6 +700,12 @@ static void draw(void) {
   int cw = 600, cx = cxm - cw / 2; // columna de contenido centrada
   int ty = WY + BAR_H + 44;         // y del titulo
 
+  if (g_step == S_DISKMGR) {
+    dm_draw();   // el gestor dibuja en su propio lienzo y solo se envia ese rectangulo
+    sys_win_blit(g_win, WX, WY + BAR_H + 1, WW, WH - BAR_H - 1, 0, 0, WW, g_dm_px);
+    g_dirty = 0;
+    return;
+  }
   switch (g_step) {
   case S_WELCOME:
     draw_emblem(cxm, ty + 4, 128);
@@ -483,39 +714,147 @@ static void draw(void) {
     ctext(cxm, ty + 246, "Solo te harán falta unos minutos.", P->dim, F_BODY);
     g_next_lbl = "Empezar"; g_next_on = 1;
     g_a_lbl = "Abrir terminal"; g_a_on = 1;
+    g_btn_disks = (rect_t){WX + pad + 172, by, 150, BTN_H};
+    button(g_btn_disks, "Discos", 0, 0);
     break;
-  case S_DISK:
+  case S_DISK: {
     ctext(cxm, ty, "Elige dónde instalar", P->text, F_TITLE);
-    ctext(cxm, ty + 48, "Se borrará todo el contenido del disco elegido.", P->dim, F_BODY);
+    {
+      char fw[80] = "Arranque: ";
+      sappend(fw, sequal(g_fw, "bios") ? "BIOS (heredado)" : "UEFI", sizeof(fw));
+      ctext(cxm, ty + 40, "Elige un disco libre, o un hueco o una partición vacía junto a otro sistema.", P->dim, F_BODY);
+      ctext(cxm, ty + 62, fw, P->dim, F_SMALL);
+    }
     if (!g_ndisks) ctext(cxm, ty + 140, "No se ha encontrado ningún disco.", P->dim, F_BODY);
-    for (int i = 0; i < g_ndisks; i++) {
-      rect_t r = {cx, ty + 96 + i * 74, cw, 62};
+    int yy = ty + 84, limit = WY + WH - 150;
+    for (int i = 0; i < MAX_DISKS && i < g_ndisks; i++) g_disk_rect[i] = (rect_t){0, 0, 0, 0};
+    for (int i = 0; i < MAX_TG; i++) g_tg_rect[i] = (rect_t){0, 0, 0, 0};
+    for (int i = 0; i < g_ndisks && yy + 62 <= limit; i++) {
+      rect_t r = {cx, yy, cw, 62};
       g_disk_rect[i] = r;
-      int dis = g_disks[i].is_boot || g_disks[i].too_small;
-      ring(r.x, r.y, r.w, r.h, 12, i == g_sel_disk ? P->accent : P->line, P->card);
-      circle(r.x + 32, r.y + 31, 10, i == g_sel_disk ? P->accent : P->off);
-      if (i != g_sel_disk) circle(r.x + 32, r.y + 31, 7, P->card);
+      int dis = g_disks[i].is_boot || g_disks[i].too_small || g_disks[i].parts;
+      int sel = g_sel_tg < 0 && i == g_sel_disk && !dis;
+      ring(r.x, r.y, r.w, r.h, 12, sel ? P->accent : P->line, P->card);
+      circle(r.x + 32, r.y + 31, 10, sel ? P->accent : P->off);
+      if (!sel) circle(r.x + 32, r.y + 31, 7, P->card);
       else circle(r.x + 32, r.y + 31, 4, P->accent_text);
       char l[96] = "Disco ("; sappend(l, g_disks[i].name, sizeof(l)); sappend(l, ")", sizeof(l));
       text(r.x + 62, r.y + 11, l, dis ? P->dim : P->text);
-      char sz[48];
+      char sz[110];
       if (g_disks[i].mb >= 1024) { utoa_(g_disks[i].mb / 1024, sz); sappend(sz, " GB", sizeof(sz)); }
       else { utoa_(g_disks[i].mb, sz); sappend(sz, " MB", sizeof(sz)); }
-      if (g_disks[i].is_boot) sappend(sz, "  -  medio de instalacion", sizeof(sz));
-      else if (g_disks[i].too_small) sappend(sz, "  -  demasiado pequeno", sizeof(sz));
-      text(r.x + 62, r.y + 34, sz, P->dim);
+      if (g_disks[i].is_boot) sappend(sz, "  -  medio de instalación", sizeof(sz));
+      else if (g_disks[i].too_small) sappend(sz, "  -  demasiado pequeño", sizeof(sz));
+      else if (g_disks[i].parts) {
+        char n[12]; utoa_((unsigned long long)g_disks[i].parts, n);
+        sappend(sz, "  -  Ocupado", sizeof(sz));
+        if (g_disks[i].os[0]) { sappend(sz, " por ", sizeof(sz)); sappend(sz, g_disks[i].os, sizeof(sz)); }
+        sappend(sz, " (", sizeof(sz)); sappend(sz, n, sizeof(sz)); sappend(sz, g_disks[i].parts == 1 ? " partición)" : " particiones)", sizeof(sz));
+      }
+      else sappend(sz, "  -  libre", sizeof(sz));
+      text(r.x + 62, r.y + 34, sz, (!g_disks[i].is_boot && !g_disks[i].too_small && g_disks[i].parts) ? P->danger : P->dim);
+      yy += 70;
+      // destinos junto a los otros sistemas de este disco
+      int any = 0;
+      for (int k = 0; k < g_ntg; k++) {
+        if (g_tg[k].disk != i) continue;
+        any = 1;
+        if (yy + 44 > limit) break;
+        rect_t t = {cx + 28, yy, cw - 28, 44};
+        g_tg_rect[k] = t;
+        int ts = k == g_sel_tg;
+        ring(t.x, t.y, t.w, t.h, 10, ts ? P->accent : P->line, P->card);
+        circle(t.x + 24, t.y + 22, 8, ts ? P->accent : P->off);
+        if (!ts) circle(t.x + 24, t.y + 22, 5, P->card); else circle(t.x + 24, t.y + 22, 3, P->accent_text);
+        char d[120], n2[24];
+        d[0] = 0;
+        utoa_(g_tg[k].mb / 1024, n2);
+        if (g_tg[k].kind == 1) { sappend(d, "Espacio libre de ", sizeof(d)); sappend(d, n2, sizeof(d)); sappend(d, " GB (sin tocar nada más)", sizeof(d)); }
+        else { sappend(d, "Partición ", sizeof(d)); sappend(d, g_tg[k].part, sizeof(d)); sappend(d, " de ", sizeof(d)); sappend(d, n2, sizeof(d)); sappend(d, " GB sin datos (se borra y se usa)", sizeof(d)); }
+        text(t.x + 46, t.y + 13, d, P->text);
+        yy += 52;
+      }
+      if (g_disks[i].parts && !any && !g_disks[i].is_boot && !g_disks[i].too_small && yy + 22 <= limit) {
+        text(cx + 28, yy, "Sin huecos ni particiones vacías de 4 GB o más: reduce o borra una en «Discos».", P->dim);
+        yy += 28;
+      }
     }
-    g_next_lbl = "Continuar"; g_next_on = g_sel_disk >= 0; g_back_on = 1;
+    g_next_lbl = "Continuar"; g_back_on = 1;
+    {
+      int ok = g_sel_tg >= 0 ? g_plan_ok : (g_sel_disk >= 0 && !g_disks[g_sel_disk].parts);
+      g_next_on = ok;
+      if (g_sel_tg >= 0 && !g_plan_ok && g_plan_why[0]) ctext(cxm, WY + WH - 118, g_plan_why, P->danger, F_SMALL);
+    }
+    if (g_sel_disk >= 0 && g_disks[g_sel_disk].aurora) g_a_lbl = "Reparar arranque";
+    else g_a_lbl = "Buscar discos";
+    g_a_on = 1;
+    g_btn_disks = (rect_t){WX + pad + 172, by, 150, BTN_H};
+    button(g_btn_disks, "Discos", 0, 0);
     break;
+  }
   case S_ACCOUNT: {
     ctext(cxm, ty - 8, "Crea tu cuenta", P->text, F_TITLE);
     int fy = ty + 44;
     draw_field(0, cx, fy, cw, "Nombre completo", g_full, 0);
     draw_field(1, cx, fy + 84, cw, "Nombre de usuario", g_user, 0);
-    draw_field(2, cx, fy + 168, cw, "Contraseña", g_pass, 1);
-    draw_field(3, cx, fy + 252, cw, "Repetir contraseña", g_pass2, 1);
+    draw_field(2, cx, fy + 168, cw, "Contraseña", g_pass, !g_show_pass);
+    draw_field(3, cx, fy + 252, cw, "Repetir contraseña", g_pass2, !g_show_pass);
+    {
+      const char *sl = g_show_pass ? "Ocultar" : "Mostrar";
+      g_show_rect = (rect_t){cx + cw - text_wf(sl, F_SMALL) - 8, fy + 164, text_wf(sl, F_SMALL) + 16, 22};
+      textf(g_show_rect.x + 8, fy + 168, sl, P->accent, F_SMALL);
+      int sc = pass_score(g_pass);
+      static const char *k_sn[] = {"", "Débil", "Aceptable", "Buena", "Fuerte"};
+      uint32_t scol = sc <= 1 ? P->danger : sc == 2 ? 0xFFFFB84D : P->accent;
+      for (int i = 0; i < 4; i++) fill_round(cx + i * 54, fy + 238, 50, 4, 2, i < sc ? scol : P->line);
+      if (sc) textf(cx + 4 * 54 + 6, fy + 233, k_sn[sc], P->dim, F_SMALL);
+    }
     if (g_err[0]) ctext(cxm, fy + 336, g_err, P->danger, F_BODY);
     g_next_lbl = "Continuar"; g_next_on = 1; g_back_on = 1;
+    break;
+  }
+  case S_SYSTEM: {
+    ctext(cxm, ty - 8, "Tu equipo", P->text, F_TITLE);
+    int fy = ty + 40;
+    draw_field(4, cx, fy, cw, "Nombre del equipo", g_host, 0);
+    if (!valid_host(g_host)) textf(cx, fy + 68, "Usa minúsculas, números y guiones (no al principio ni al final)", P->danger, F_SMALL);
+    // Inicio de sesion automatico
+    rect_t a = {cx, fy + 84, cw, 54};
+    g_auto_rect = a;
+    ring(a.x, a.y, a.w, a.h, 12, P->line, P->card);
+    text(a.x + 20, a.y + 8, "Iniciar sesión automáticamente", P->text);
+    text(a.x + 20, a.y + 29, g_autologin ? "Entras al escritorio sin escribir la contraseña" : "Se pedirá la contraseña al arrancar", P->dim);
+    switch_ctl(a.x + a.w - 46 - 18, a.y + 14, g_autologin);
+    // Reparto del disco
+    int ly = fy + 156;
+    text(cx, ly, "Reparto del disco", P->dim);
+    if (!g_plan_ok) {
+      ctext(cxm, ly + 40, g_plan_why[0] ? g_plan_why : "No se puede instalar en este disco", P->danger, F_BODY);
+    } else {
+      int total = g_plan_esp + g_plan_root + g_plan_data;
+      rect_t br = {cx, ly + 26, cw, 18};
+      int w1 = br.w * g_plan_esp / total; if (w1 < 6) w1 = 6;
+      int w2 = br.w * g_plan_root / total;
+      fill_round(br.x, br.y, w1 - 2, br.h, 5, P->dim);
+      fill_round(br.x + w1, br.y, w2 - 2, br.h, 5, P->accent);
+      fill_round(br.x + w1 + w2, br.y, br.w - w1 - w2, br.h, 5, P->off);
+      char l[64];
+      #define SZSTR(mb) do { if ((mb) >= 1024) { utoa_((unsigned long long)(mb) / 1024, l); sappend(l, " GB", sizeof(l)); } else { utoa_((unsigned long long)(mb), l); sappend(l, " MB", sizeof(l)); } } while (0)
+      l[0] = 0; sappend(l, "Arranque ", sizeof(l)); { char t[24]; if (g_plan_esp >= 1024) { utoa_((unsigned long long)g_plan_esp / 1024, t); sappend(t, " GB", sizeof(t)); } else { utoa_((unsigned long long)g_plan_esp, t); sappend(t, " MB", sizeof(t)); } sappend(l, t, sizeof(l)); }
+      textf(cx, ly + 52, l, P->dim, F_SMALL);
+      l[0] = 0; SZSTR(g_plan_root); { char t[64] = "Sistema "; sappend(t, l, sizeof(t)); textf(cx + 150, ly + 52, t, P->text, F_SMALL); }
+      l[0] = 0; SZSTR(g_plan_data); { char t[64] = "Datos y archivos personales "; sappend(t, l, sizeof(t)); textf(cx + 290, ly + 52, t, P->text, F_SMALL); }
+      #undef SZSTR
+      // Ajuste del tamano del sistema (el resto es para tus datos)
+      int by2 = ly + 82;
+      g_root_minus = (rect_t){cx, by2, 40, 34};
+      g_root_plus = (rect_t){cx + 48, by2, 40, 34};
+      g_root_auto = (rect_t){cx + cw - 150, by2, 150, 34};
+      button(g_root_minus, "-", 0, 0); button(g_root_plus, "+", 0, 0);
+      button(g_root_auto, "Recomendado", g_root_custom == 0, 0);
+      textf(cx + 100, by2 + 8, "Tamaño del sistema; el resto es para /data", P->dim, F_SMALL);
+    }
+    g_next_lbl = "Instalar"; g_next_on = g_plan_ok; g_back_on = 1;
     break;
   }
   case S_EXTRAS:
@@ -534,15 +873,40 @@ static void draw(void) {
     g_next_lbl = "Instalar"; g_next_on = 1; g_back_on = 1;
     break;
   case S_INSTALL: {
-    ctext(cxm, ty + 40, "Instalando AuroraOS", P->text, F_TITLE);
+    ctext(cxm, ty + 10, g_repair ? "Reparando el arranque" : "Instalando AuroraOS", P->text, F_TITLE);
     char pc[16]; utoa_((unsigned long long)g_pct, pc); sappend(pc, " %", sizeof(pc));
-    ctext(cxm, ty + 100, pc, P->accent, F_BIG);
-    rect_t r = {cxm - 240, ty + 170, 480, 10};
+    ctext(cxm, ty + 62, pc, P->accent, F_BIG);
+    rect_t r = {cxm - 240, ty + 132, 480, 10};
     fill_round(r.x, r.y, r.w, r.h, 5, P->line);
     int fw = r.w * g_pct / 100;
     if (fw > 10) fill_round(r.x, r.y, fw, r.h, 5, P->accent);
-    ctext(cxm, ty + 204, g_msg, P->dim, F_BODY);
-    ctext(cxm, ty + 270, "No apagues el equipo. Puede tardar varios minutos.", P->dim, F_BODY);
+    ctext(cxm, ty + 156, g_msg, P->dim, F_BODY);
+    if (!g_repair) {
+      static const char *k_st[] = {"Preparar el disco", "Copiar el sistema", "Crear tu cuenta", "Instalar el arranque", "Comprobar la instalación"};
+      int cur = g_pct < 20 ? 0 : g_pct < 80 ? 1 : g_pct < 86 ? 2 : g_pct < 94 ? 3 : 4;
+      for (int i = 0; i < 5; i++) {
+        int y = ty + 206 + i * 30, x = cxm - 150;
+        if (i < cur) {
+          circle(x + 9, y + 10, 9, P->accent);
+          thick_line(x + 4, y + 10, x + 8, y + 14, 1, P->accent_text);
+          thick_line(x + 8, y + 14, x + 15, y + 6, 1, P->accent_text);
+        } else if (i == cur) { circle(x + 9, y + 10, 9, P->accent); circle(x + 9, y + 10, 4, P->accent_text); }
+        else { circle(x + 9, y + 10, 9, P->off); circle(x + 9, y + 10, 6, P->win); }
+        text(x + 30, y, k_st[i], i <= cur ? P->text : P->dim);
+      }
+    }
+    // Tiempo transcurrido y, durante la copia, el que queda
+    char tm[96] = "Han pasado ";
+    uint64_t el = (now_ms() - g_t_start) / 1000;
+    { char t[16]; utoa_(el / 60, t); sappend(tm, t, sizeof(tm)); sappend(tm, " min ", sizeof(tm)); utoa_(el % 60, t); sappend(tm, t, sizeof(tm)); sappend(tm, " s", sizeof(tm)); }
+    if (g_t_copy0 && g_pct > 24 && g_pct < 80) {
+      uint64_t ce = (now_ms() - g_t_copy0) / 1000;
+      uint64_t left = ce * (uint64_t)(80 - g_pct) / (uint64_t)(g_pct - 20);
+      char t[16]; utoa_(left / 60 + 1, t);
+      sappend(tm, "  -  quedan unos ", sizeof(tm)); sappend(tm, t, sizeof(tm)); sappend(tm, " min", sizeof(tm));
+    }
+    ctext(cxm, ty + 372, tm, P->dim, F_SMALL);
+    ctext(cxm, ty + 394, "No apagues el equipo.", P->dim, F_SMALL);
     break;
   }
   case S_DONE:
@@ -550,17 +914,23 @@ static void draw(void) {
       circle(cxm, ty + 52, 40, P->danger);
       ctext(cxm, ty + 30, "!", P->accent_text, F_BIG);
       ctext(cxm, ty + 120, "No se ha podido instalar", P->text, F_TITLE);
-      ctext(cxm, ty + 172, g_msg, P->dim, F_BODY);
-      ctext(cxm, ty + 204, "Puedes volver atrás y reintentarlo, o abrir un terminal.", P->dim, F_BODY);
-      g_next_lbl = "Volver"; g_next_on = 1;
+      ctext(cxm, ty + 164, g_msg, P->text, F_BODY);
+      draw_log_tail(cxm, ty + 202);
+      ctext(cxm, ty + 316, "Puedes reintentarlo o abrir un terminal. El registro está en /run/aurora-install.log.", P->dim, F_SMALL);
+      g_next_lbl = "Reintentar"; g_next_on = 1;
       g_a_lbl = "Abrir terminal"; g_a_on = 1;
     } else {
       circle(cxm, ty + 52, 40, P->accent);
       thick_line(cxm - 16, ty + 54, cxm - 5, ty + 66, 3, P->accent_text);
       thick_line(cxm - 5, ty + 66, cxm + 18, ty + 38, 3, P->accent_text);
-      ctext(cxm, ty + 120, "AuroraOS está instalado", P->text, F_TITLE);
-      char l[96] = "Tu usuario es "; sappend(l, g_user, sizeof(l));
-      ctext(cxm, ty + 172, l, P->text, F_BODY);
+      if (g_repair) {
+        ctext(cxm, ty + 120, "Arranque reparado", P->text, F_TITLE);
+        ctext(cxm, ty + 172, "Se han repuesto el cargador, el kernel y el initrd. No se ha borrado nada.", P->text, F_BODY);
+      } else {
+        ctext(cxm, ty + 120, "AuroraOS está instalado", P->text, F_TITLE);
+        char l[96] = "Tu usuario es "; sappend(l, g_user, sizeof(l));
+        ctext(cxm, ty + 172, l, P->text, F_BODY);
+      }
       ctext(cxm, ty + 204, "Retira el medio de instalación y reinicia para empezar.", P->dim, F_BODY);
       g_next_lbl = "Reiniciar"; g_next_on = 1;
       g_a_lbl = "Apagar"; g_a_on = 1;
@@ -591,16 +961,28 @@ static void draw(void) {
         uint32_t c = g_px[j * W + i];
         g_px[j * W + i] = 0xFF000000u | (((c >> 16 & 0xFF) * 45 / 100) << 16) | (((c >> 8 & 0xFF) * 45 / 100) << 8) | ((c & 0xFF) * 45 / 100);
       }
-    rect_t sh = {cxm - 270, WY + WH / 2 - 130, 540, 260};
+    rect_t sh = {cxm - 290, WY + WH / 2 - 170, 580, 340};
     fill_round(sh.x - 1, sh.y - 1, sh.w + 2, sh.h + 2, 17, P->line);
     fill_round(sh.x, sh.y, sh.w, sh.h, 16, P->bar);
-    ctext(cxm, sh.y + 32, "¿Borrar el disco e instalar?", P->text, F_TITLE);
-    char l[120] = "Se borrará todo el contenido de ";
-    sappend(l, g_disks[g_sel_disk].name, sizeof(l)); sappend(l, ".", sizeof(l));
-    ctext(cxm, sh.y + 96, l, P->dim, F_BODY);
-    ctext(cxm, sh.y + 122, "Esta acción no se puede deshacer.", P->dim, F_BODY);
-    g_btn_cancel = (rect_t){sh.x + 36, sh.y + sh.h - 76, 200, BTN_H};
-    g_btn_ok = (rect_t){sh.x + sh.w - 36 - 240, sh.y + sh.h - 76, 240, BTN_H};
+    ctext(cxm, sh.y + 28, g_sel_tg >= 0 ? "¿Instalar junto a otros sistemas?" : "¿Borrar el disco e instalar?", P->text, F_TITLE);
+    {
+      char l[120];
+      int ly = sh.y + 92, lx = sh.x + 44;
+      l[0] = 0; sappend(l, "Disco: ", sizeof(l)); sappend(l, g_disks[g_sel_disk].name, sizeof(l));
+      if (g_sel_tg < 0) sappend(l, "  (se borra todo su contenido)", sizeof(l));
+      else if (g_tg[g_sel_tg].kind == 2) { sappend(l, "  (se borra solo ", sizeof(l)); sappend(l, g_tg[g_sel_tg].part, sizeof(l)); sappend(l, ")", sizeof(l)); }
+      else sappend(l, "  (solo el espacio libre elegido)", sizeof(l));
+      text(lx, ly, l, P->danger);
+      l[0] = 0; sappend(l, "Usuario: ", sizeof(l)); sappend(l, g_user, sizeof(l)); sappend(l, g_autologin ? "  (entra sin contraseña)" : "  (pide contraseña)", sizeof(l));
+      text(lx, ly + 28, l, P->text);
+      l[0] = 0; sappend(l, "Equipo: ", sizeof(l)); sappend(l, g_host, sizeof(l));
+      text(lx, ly + 56, l, P->text);
+      { char t[24]; l[0] = 0; sappend(l, "Sistema: ", sizeof(l)); utoa_((unsigned long long)g_plan_root / 1024, t); sappend(l, t, sizeof(l)); sappend(l, " GB   Datos: ", sizeof(l)); utoa_((unsigned long long)g_plan_data / 1024, t); sappend(l, t, sizeof(l)); sappend(l, " GB", sizeof(l)); text(lx, ly + 84, l, P->text); }
+      text(lx, ly + 112, "Aplicaciones: todas (los extras se descargan con red)", P->text);
+      ctext(cxm, ly + 150, "Esta acción no se puede deshacer.", P->dim, F_SMALL);
+    }
+    g_btn_cancel = (rect_t){sh.x + 36, sh.y + sh.h - 64, 200, BTN_H};
+    g_btn_ok = (rect_t){sh.x + sh.w - 36 - 240, sh.y + sh.h - 64, 240, BTN_H};
     button(g_btn_cancel, "Cancelar", 0, 0);
     button(g_btn_ok, "Borrar e instalar", 0, P->danger);
   }
@@ -608,14 +990,49 @@ static void draw(void) {
   g_dirty = 0;
 }
 
+static int valid_host(const char *h) {
+  int l = slen(h);
+  if (l < 1 || l > 32 || h[0] == '-' || h[l - 1] == '-') return 0;
+  for (; *h; h++)
+    if (!((*h >= 'a' && *h <= 'z') || (*h >= '0' && *h <= '9') || *h == '-')) return 0;
+  return 1;
+}
+static void start_repair(void) {
+  g_repair = 1;
+  start_install();
+}
+static void open_diskmgr(void) {
+  int w = WW, h = WH - BAR_H - 1;
+  if (!g_dm_px) g_dm_px = (uint32_t *)malloc((size_t)w * h * 4);
+  if (!g_dm_px) return;
+  g_dm_from = g_step == S_DISK ? S_DISK : S_WELCOME;
+  dm_open((aui_canvas_t){g_dm_px, w, h}, 1);
+  g_step = S_DISKMGR; g_dirty = 1;
+}
+static void close_diskmgr(void) {
+  if (dm_busy()) return;
+  g_step = g_dm_from;
+  scan_disks();   // el usuario pudo borrar o crear particiones
+  if (g_step == S_DISK) scan_disks();
+  g_dirty = 1;
+}
 static void go_next(void) {
   switch (g_step) {
-  case S_WELCOME: scan_disks(); g_step = S_DISK; break;
-  case S_DISK: if (g_sel_disk >= 0) g_step = S_ACCOUNT; break;
-  case S_ACCOUNT: if (validate_account()) g_step = S_EXTRAS; break;
+  case S_WELCOME: g_repair = 0; scan_disks(); g_step = S_DISK; break;
+  case S_DISK:
+    if (g_sel_tg >= 0) { load_plan(); if (!g_plan_ok) break; g_err[0] = 0; g_step = S_ACCOUNT; }
+    else if (g_sel_disk >= 0 && !g_disks[g_sel_disk].parts) { load_plan(); g_err[0] = 0; g_step = S_ACCOUNT; }
+    break;
+  case S_ACCOUNT: if (validate_account()) { g_field = 4; g_err[0] = 0; g_step = S_SYSTEM; } break;
+  case S_SYSTEM:
+    if (!g_plan_ok) break;
+    if (!valid_host(g_host)) break;
+    // Sin pregunta de extras: se instalan todos (se descargan con red al primer arranque).
+    for (int i = 0; i < N_PKG; i++) g_pkg_on[i] = 1;
+    g_confirm = 1; break;
   case S_EXTRAS: g_confirm = 1; break;
   case S_DONE:
-    if (g_failed) { g_step = S_EXTRAS; g_failed = 0; }
+    if (g_failed) { g_step = g_repair ? S_DISK : S_SYSTEM; if (g_repair) g_repair = 0; g_failed = 0; }
     else run_cmd("/usr/bin/reboot", NULL);
     break;
   }
@@ -623,6 +1040,7 @@ static void go_next(void) {
 }
 static void go_back(void) {
   if (g_step > S_WELCOME && g_step < S_INSTALL) g_step--;
+  if (g_step == S_ACCOUNT) g_field = 0;
   g_err[0] = 0;
   g_dirty = 1;
 }
@@ -645,9 +1063,25 @@ static void suggest_user(void) {
   g_user[n] = 0;
 }
 static void on_char(int c) {
+  if (g_step == S_DISKMGR) {
+    dm_on_char(c);
+    if (dm_g_close) { dm_g_close = 0; close_diskmgr(); }
+    g_dirty = 1; return;
+  }
   if (g_confirm) {
     if (c == 27) { g_confirm = 0; g_dirty = 1; }
     else if (c == 10 || c == 13) { g_confirm = 0; start_install(); g_dirty = 1; }
+    return;
+  }
+  if (g_step == S_SYSTEM) {
+    int n = slen(g_host);
+    if (c == 10 || c == 13) go_next();
+    else if (c == 8 || c == 127) { if (n) g_host[n - 1] = 0; }
+    else if (c >= 32 && c < 127 && n < 32) {
+      if (c >= 'A' && c <= 'Z') c += 32;
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { g_host[n] = (char)c; g_host[n + 1] = 0; }
+    }
+    g_dirty = 1;
     return;
   }
   if (g_step == S_ACCOUNT) {
@@ -672,6 +1106,13 @@ static void on_char(int c) {
   }
 }
 static void on_click(int x, int y) {
+  if (g_step == S_DISKMGR) {
+    int dx0 = x - (WX + 24), dy0 = y - (WY + BAR_H / 2);
+    if (dx0 * dx0 + dy0 * dy0 <= 100) { close_diskmgr(); return; }
+    dm_on_click(x - WX, y - (WY + BAR_H + 1));
+    if (dm_g_close) { dm_g_close = 0; close_diskmgr(); }
+    g_dirty = 1; return;
+  }
   if (g_confirm) {
     if (hit(g_btn_ok, x, y)) { g_confirm = 0; start_install(); }
     else if (hit(g_btn_cancel, x, y)) g_confirm = 0;
@@ -681,7 +1122,14 @@ static void on_click(int x, int y) {
   // Boton rojo: apagar (no durante la instalacion)
   int dx = x - (WX + 24), dy = y - (WY + BAR_H / 2);
   if (g_close_on && dx * dx + dy * dy <= 100) { run_cmd("/usr/bin/poweroff", NULL); return; }
+  if ((g_step == S_WELCOME || g_step == S_DISK) && hit(g_btn_disks, x, y)) { open_diskmgr(); return; }
   if (g_a_on && hit(g_btn_a, x, y)) {
+    if (g_step == S_DISK) {
+      if (g_sel_disk >= 0 && g_disks[g_sel_disk].aurora) start_repair();
+      else scan_disks();
+      g_dirty = 1;
+      return;
+    }
     if (g_step == S_DONE && !g_failed) run_cmd("/usr/bin/poweroff", NULL);
     else run_cmd("/usr/bin/terminal", NULL);
     return;
@@ -689,14 +1137,31 @@ static void on_click(int x, int y) {
   if (g_next_on && hit(g_btn_next, x, y)) { go_next(); return; }
   if (g_back_on && hit(g_btn_back, x, y)) { go_back(); return; }
   if (g_step == S_DISK)
-    for (int i = 0; i < g_ndisks; i++)
-      if (hit(g_disk_rect[i], x, y) && !g_disks[i].is_boot && !g_disks[i].too_small) { g_sel_disk = i; g_dirty = 1; }
+    {
+      for (int i = 0; i < g_ndisks; i++)
+        if (hit(g_disk_rect[i], x, y) && !g_disks[i].is_boot && !g_disks[i].too_small && !g_disks[i].parts) { g_sel_disk = i; g_sel_tg = -1; g_dirty = 1; }
+      for (int k = 0; k < g_ntg; k++)
+        if (hit(g_tg_rect[k], x, y)) { g_sel_tg = k; g_sel_disk = g_tg[k].disk; load_plan(); g_dirty = 1; }
+    }
   if (g_step == S_EXTRAS)
     for (int i = 0; i < N_PKG; i++)
       if (hit(g_pkg_rect[i], x, y)) { g_pkg_on[i] ^= 1; g_dirty = 1; }
-  if (g_step == S_ACCOUNT)
+  if (g_step == S_ACCOUNT) {
     for (int i = 0; i < 4; i++)
       if (hit(g_field_rect[i], x, y)) { g_field = i; g_dirty = 1; }
+    if (hit(g_show_rect, x, y)) { g_show_pass ^= 1; g_dirty = 1; }
+  }
+  if (g_step == S_SYSTEM) {
+    if (hit(g_auto_rect, x, y)) { g_autologin ^= 1; g_dirty = 1; }
+    if (g_plan_ok) {
+      if (hit(g_root_minus, x, y) || hit(g_root_plus, x, y)) {
+        int cur = g_plan_root, nv = cur + (hit(g_root_plus, x, y) ? 4096 : -4096);
+        if (nv < g_plan_min) nv = g_plan_min;
+        if (nv > g_plan_max) nv = g_plan_max;
+        g_root_custom = nv; load_plan(); g_dirty = 1;
+      } else if (hit(g_root_auto, x, y)) { g_root_custom = 0; load_plan(); g_dirty = 1; }
+    }
+  }
 }
 
 int main(void) {
@@ -724,7 +1189,12 @@ int main(void) {
         int btn = (int)(ev.data & 0xFF);
         int pressed = ((ev.data >> 8) & 1) == 0;
         int motion = (int)((ev.data >> 9) & 1);
-        if (btn == 0 && pressed && !motion) on_click(ev.x, ev.y);
+        if (g_step == S_DISKMGR && btn == 0) {
+          int dx0 = ev.x - WX, dy0 = ev.y - (WY + BAR_H + 1);
+          if (pressed && !motion) on_click(ev.x, ev.y);
+          else if (motion) { dm_on_mouse(dx0, dy0, 1); if (dm_g_dirty) g_dirty = 1; }
+          else if (!pressed) { dm_on_mouse(dx0, dy0, 2); if (dm_g_dirty) g_dirty = 1; }
+        } else if (btn == 0 && pressed && !motion) on_click(ev.x, ev.y);
       } else if (ev.type == WINSRV_EV_TTY_INPUT) {
         on_char(ev.x);
       } else if (ev.type == WINSRV_EV_FOCUS) {
@@ -736,6 +1206,7 @@ int main(void) {
       last = t;
       if (g_step == S_INSTALL) poll_install();
       if (g_step == S_ACCOUNT) g_dirty = 1; // cursor parpadeante
+      if (g_step == S_DISKMGR) { dm_tick(); if (dm_g_dirty) g_dirty = 1; }
     }
     if (g_dirty) draw();
     usleep(30000);

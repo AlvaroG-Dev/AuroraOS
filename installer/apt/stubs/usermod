@@ -1,0 +1,44 @@
+#!/bin/sh
+prog=usermod
+. /usr/lib/aurora-apt/aurora-useradd-lib.sh 2>/dev/null || . "$(dirname "$0")/aurora-useradd-lib.sh"
+app=0; groups=; gid=; home=; shell=; comment=; uid=
+while [ $# -gt 1 ]; do
+  case "$1" in
+    -a|--append) app=1; shift ;;
+    -aG|-Ga) app=1; groups=$2; shift 2 ;;
+    -G|--groups) groups=$2; shift 2 ;;
+    -g|--gid) gid=$2; shift 2 ;;
+    -d|--home) home=$2; shift 2 ;;
+    -s|--shell) shell=$2; shift 2 ;;
+    -c|--comment) comment=$2; shift 2 ;;
+    -u|--uid) uid=$2; shift 2 ;;
+    -L|-U|-m|-o|--lock|--unlock|--move-home|--non-unique) shift ;;
+    -l|-e|-f|-p|--login|--expiredate|--inactive|--password) shift 2 ;;
+    *) shift ;;
+  esac
+done
+name=$1
+has_name $P/passwd "$name" || die "el usuario '$name' no existe" 6
+chg() { # linea -> linea con campos cambiados
+  oldifs=$IFS; IFS=:; set -- $1; IFS=$oldifs
+  u=$1; x=$2; ui=$3; gi=$4; co=$5; ho=$6; sh=$7
+  [ -n "$uid" ] && ui=$uid; [ -n "$gid" ] && gi=$gid; [ -n "$comment" ] && co=$comment
+  [ -n "$home" ] && ho=$home; [ -n "$shell" ] && sh=$shell
+  printf '%s:%s:%s:%s:%s:%s:%s\n' "$u" "$x" "$ui" "$gi" "$co" "$ho" "$sh"
+}
+if [ -n "$gid" ]; then case "$gid" in *[!0-9]*) g=$(get_field $P/group "$gid" 3) || die "el grupo '$gid' no existe" 6; gid=$g ;; esac; fi
+if [ -n "$uid$gid$comment$home$shell" ]; then rewrite $P/passwd "$name" chg; fi
+if [ -n "$groups" ]; then
+  oldifs=$IFS; IFS=,; set -- $groups; IFS=$oldifs
+  for g in "$@"; do
+    has_name $P/group "$g" || die "el grupo '$g' no existe" 6
+    addm() { # linea del grupo -> con el usuario anadido
+      oldifs=$IFS; IFS=:; set -- $1; IFS=$oldifs
+      mem=$4
+      case ",$mem," in *,"$name",*) ;; *) if [ -n "$mem" ]; then mem="$mem,$name"; else mem=$name; fi ;; esac
+      printf '%s:%s:%s:%s\n' "$1" "$2" "$3" "$mem"
+    }
+    rewrite $P/group "$g" addm
+  done
+fi
+exit 0

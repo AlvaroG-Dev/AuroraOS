@@ -37,10 +37,12 @@ _start:
     ; DAP
     mov byte  [0x0500], 0x10
     mov byte  [0x0501], 0
-    mov word  [0x0502], STAGE2_SECTORS
+    mov ax, [bc_s2_sectors]
+    mov word  [0x0502], ax
     mov word  [0x0504], STAGE2_ADDR
     mov word  [0x0506], 0
-    mov dword [0x0508], STAGE2_LBA
+    mov eax, [bc_s2_lba]
+    mov dword [0x0508], eax
     mov dword [0x050C], 0
 
     mov si, 0x0500
@@ -70,6 +72,17 @@ _start:
 drive:      db 0
 msg_err:    db "AURORA: disk error", 13, 10, 0
 
+; ---- Bloque de configuracion de arranque (lo parchea aurora-install; con los
+; valores por omision el MBR se comporta como siempre: stage2 en LBA 1 y la
+; particion FAT se busca en la tabla). El stage2 lo lee de 0x7C00+0x1A0.
+times 0x1A0-($-$$) db 0
+bc_magic:       db 'A','U','R','B'
+bc_s2_lba:      dd STAGE2_LBA
+bc_s2_sectors:  dw STAGE2_SECTORS
+bc_boot_lba:    dd 0        ; inicio de la particion FAT de arranque (0 = buscar en la tabla)
+bc_boot_sects:  dd 0
+bc_boot_part:   db 0        ; numero de particion (para el kernel)
+bc_flags:       db 0
 times 446-($-$$) db 0
 
 ; Tabla de particiones vacía (el Makefile inyecta la real)

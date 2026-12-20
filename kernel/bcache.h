@@ -50,6 +50,8 @@ void bc_put(bc_buf_t *b);
 
 // Escribe todos los búfers sucios de `bdev` y hace bdev_flush. 0 o -EIO.
 int bc_sync_dev(block_device_t *bdev);
+int bc_sync_data_dev(block_device_t *bdev);
+size_t bc_cache_bytes(void);
 int bc_sync_all(void);
 // Descarta todos los búfers de `bdev` (tras sync). -EBUSY si alguno tiene
 // referencias. Se usa en umount para que el siguiente montaje relea el disco.
@@ -67,6 +69,7 @@ void bc_set_journal(block_device_t *bdev, bc_commit_fn commit, bc_done_fn done,
 // Cota de memoria en bytes (por defecto 16 MiB). Expulsa lo que sobre.
 void bc_set_limit(size_t bytes);
 // Cota según la RAM (1/4, 16..512 MiB) y reclamo bajo presión de memoria.
+size_t bc_get_limit(void);
 void bc_autosize(void);
 size_t bc_reclaim(size_t bytes);
 

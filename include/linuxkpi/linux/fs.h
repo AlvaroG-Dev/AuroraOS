@@ -195,7 +195,12 @@ struct file *lkpi_get_file(struct file *f);
 void lkpi_fput(struct file *f);
 static inline struct file *get_file(struct file *f) { return lkpi_get_file(f); }
 #define fput(f) lkpi_fput(f)
-static inline struct file *get_file_rcu(struct file **f) { return lkpi_get_file(*f); }
+static inline struct file *get_file_rcu(struct file **f)
+{
+	struct file *file = READ_ONCE(*f);
+
+	return file ? lkpi_get_file(file) : NULL;
+}
 
 /* llseek */
 loff_t lkpi_vfs_setpos(struct file *file, loff_t offset, loff_t maxsize);
@@ -324,7 +329,15 @@ static inline void init_sync_kiocb(struct kiocb *kiocb, struct file *filp)
 	kiocb->ki_flags = 0;
 }
 static inline bool force_o_largefile(void) { return true; }
-static inline struct file *get_file_active(struct file **f) { return *f; }
+/* Como Linux: devuelve el fichero con una referencia nueva (o NULL). i915 la suelta
+ * con fput() (mmap_singleton): sin la referencia, el segundo mmap_offset liberaba
+ * el fichero compartido mientras otros VMA lo usaban. */
+static inline struct file *get_file_active(struct file **f)
+{
+	struct file *file = READ_ONCE(*f);
+
+	return file ? lkpi_get_file(file) : NULL;
+}
 /* mmap de un fichero en el espacio de usuario del proceso actual (mm/mmap.c). */
 unsigned long lkpi_vm_mmap(struct file *file, unsigned long addr, unsigned long len,
 			   unsigned long prot, unsigned long flag, unsigned long offset);

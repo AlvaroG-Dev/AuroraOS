@@ -1,0 +1,3 @@
+#!/bin/sh
+# AuroraOS gestiona /etc/pam.d por su cuenta: el postinst de libpam-runtime no debe reescribirlo.
+exit 0

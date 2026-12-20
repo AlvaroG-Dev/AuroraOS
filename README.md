@@ -23,12 +23,13 @@ Leyenda: ✅ hecho y probado en QEMU · 🧪 hecho, pendiente de probar en hardw
 | Boot UEFI + BIOS, ELF64, GOP, ISO live, instalador a disco | ✅ | «Raíz en el medio» ([docs/Arranque_Raiz_en_Medio.md](docs/Arranque_Raiz_en_Medio.md)); instalador gráfico `aurora-installer` |
 | Kernel: GDT/IDT, PMM/buddy/slab, paging, demand paging, COW en `fork`, NX/SMEP/SMAP | ✅ | |
 | SMP (ACPI/MADT, LAPIC/IOAPIC, IPI, TLB shootdown), scheduler, hilos, futex | ✅ | [SMP_Impl.md](SMP_Impl.md) |
-| Sistemas de ficheros: FAT32, ext2/ext4, ISO9660, tmpfs, devtmpfs, procfs, sysfs | ✅ | ext4 con diario y recuperación ([docs/Plan_Ext2.md](docs/Plan_Ext2.md)); NTFS no |
+| Sistemas de ficheros: FAT32, ext2/ext4, ISO9660, tmpfs, devtmpfs, procfs, sysfs | ✅ | ext4 con diario y recuperación ([docs/Plan_Ext4.md](docs/Plan_Ext4.md), [docs/Plan_Ext2.md](docs/Plan_Ext2.md)); NTFS no |
 | Almacenamiento: ATA, AHCI/SATA, particiones MBR/GPT/EBR | ✅ | |
 | ABI Linux x86_64 (≈ cientos de syscalls, epoll, signalfd, memfd, SysV shm/sem/msg, AF_UNIX, netlink, rseq…) | ✅ | Pruebas en `tests/compat/` |
 | Usuarios y permisos reales: login, `su`, `sudo`, `passwd`, setuid, `/etc/shadow` | ✅ | [Plan_Usuarios.md](Plan_Usuarios.md) |
 | Drivers de usuario `.aur` (AHCI, xHCI, PS/2…) y de kernel `.kur` | ✅ | |
 | **LinuxKPI**: drivers de Linux 6.18 cargados como `.kur` | ✅ | Capas L0–L7 y L9 (IOMMU, pm_runtime, suspend, ASPM…) en [Plan_LinuxKPI.md](Plan_LinuxKPI.md) |
+| Seguridad: IOMMU/VT-d, verificación de módulos `.kur` | 🟡 | IOMMU solo con `iommu=on`, y los dispositivos sin dominio privado quedan en pass-through; los `.kur` llevan SHA-256 pero **no firma** ([docs/Verificacion_Revision.md](docs/Verificacion_Revision.md), [docs/Plan_Seguridad.md](docs/Plan_Seguridad.md) en la rama `claude/project-thread-e24qbf`) |
 | Gráficos: Intel i915 (Haswell…), virtio-gpu, bochs, simpledrm | ✅ / 🧪 | i915 se prueba en un portátil Haswell |
 | Gráficos: NVIDIA RTX 4060 (módulos abiertos, modeset, Vulkan/GL) | 🧪 | ≈ 52-56 fps en `vkcube`; ver [Plan_NVIDIA.md](Plan_NVIDIA.md) |
 | Red: pila TCP/IP propia (ARP, IP, ICMP, UDP, TCP, DHCP, DNS) | ✅ | |
@@ -126,7 +127,7 @@ AuroraOS/
 
 ## Documentación
 
-[ROADMAP.md](ROADMAP.md) (hitos cerrados) · [TODO.md](TODO.md) · [Plan_LinuxKPI.md](Plan_LinuxKPI.md) · [Plan_NVIDIA.md](Plan_NVIDIA.md) · [Plan_Red.md](Plan_Red.md) · [Plan_Bluetooth.md](Plan_Bluetooth.md) · [Plan_Power.md](Plan_Power.md) · [Plan_Usuarios.md](Plan_Usuarios.md) · [Plan_Wayland_Unificado.md](Plan_Wayland_Unificado.md) · [docs/Plan_Ext2.md](docs/Plan_Ext2.md) · [docs/Plan_GCC_Autocompilacion.md](docs/Plan_GCC_Autocompilacion.md) · [docs/Plan_Toolchain_glibc.md](docs/Plan_Toolchain_glibc.md) · [glibc_port.md](glibc_port.md)
+[ROADMAP.md](ROADMAP.md) (hitos cerrados) · [TODO.md](TODO.md) · [Plan_LinuxKPI.md](Plan_LinuxKPI.md) · [Plan_NVIDIA.md](Plan_NVIDIA.md) · [Plan_Red.md](Plan_Red.md) · [Plan_Bluetooth.md](Plan_Bluetooth.md) · [Plan_Power.md](Plan_Power.md) · [Plan_Usuarios.md](Plan_Usuarios.md) · [Plan_Wayland_Unificado.md](Plan_Wayland_Unificado.md) · [docs/Plan_Ext2.md](docs/Plan_Ext2.md) · [docs/Plan_Ext4.md](docs/Plan_Ext4.md) · [docs/Plan_GCC_Autocompilacion.md](docs/Plan_GCC_Autocompilacion.md) · [docs/Plan_Toolchain_glibc.md](docs/Plan_Toolchain_glibc.md) · [glibc_port.md](glibc_port.md)
 
 ## Filosofía
 

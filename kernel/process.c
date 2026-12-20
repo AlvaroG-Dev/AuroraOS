@@ -1,7 +1,9 @@
 // kernel/process.c
 #include "random.h"
 #include "sysctl.h"
+#include "flight.h"
 #include "process.h"
+#include "ext2.h"
 #include "aur_loader.h"   // [FASE 4.2] struct aur_module_info + parse
 #include "cpu.h"
 #include "gdt.h"
@@ -30,6 +32,28 @@
 #include "vfs.h"
 #include "wait.h"
 #include <stddef.h>
+
+// Diagnostico de memoria agotada: quien tiene las paginas (RSS por proceso).
+static int mem_hog_cb(process_t *p, void *arg) {
+  (void)arg;
+  if (!p->pml4_phys)
+    return 0;
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
+  uint64_t rss = 0;
+  for (vma_t *v = p->vma_list; v; v = v->next)
+    rss += paging_count_present_in(pml4, v->start, v->end);
+  if (rss >= 5000) // >= 20 MiB
+    LOG_WARN("[MEMHOG] pid=%u '%s' rss=%lu MiB", p->pid, p->comm,
+             (unsigned long)(rss / 256));
+  return 0;
+}
+void mem_hog_report(void) {
+  LOG_WARN("[MEMHOG] libres=%lu MiB de %lu MiB", 
+           (unsigned long)(pmm_free_pages_count() / 256),
+           (unsigned long)(pmm_total_usable_pages() / 256));
+  process_for_each(mem_hog_cb, NULL);
+}
+
 
 #define USER_STACK_BASE 0x00007FFFF0000000ULL
 #define USER_STACK_PAGES 4
@@ -251,7 +275,12 @@ void process_for_each(process_iter_cb_t cb, void *arg) {
 // ---------------------------------------------------------------------------
 void process_account_tick(task_t *t) {
   if (t && t->proc) {
-    t->proc->cpu_ticks_user++;
+    // Un tick dentro de una syscall es tiempo de sistema (stime); fuera, de
+    // usuario. Mismo criterio que sched_prof_tick().
+    if (t->syscall_regs)
+      __atomic_fetch_add(&t->proc->cpu_ticks_sys, 1, __ATOMIC_RELAXED);
+    else
+      t->proc->cpu_ticks_user++;
     ptimer_account_tick(t); // ITIMER_VIRTUAL / ITIMER_PROF
   }
 }
@@ -1563,6 +1592,68 @@ int process_reap_orphan(uint32_t pid, int *exit_code_out) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// zombie_reaper: hilo del kernel que recoge zombis que nadie va a esperar:
+//   - autoreap: el padre ignora SIGCHLD o puso SA_NOCLDWAIT (semantica de Linux);
+//   - huerfanos: el padre ya no existe y el hijo no se reasigno a init.
+// Antes esos procesos se quedaban en Z para siempre reteniendo su mm_struct y
+// su pila de kernel. Revisa cada 300 ms; free_reaped_zombie() espera a que la
+// tarea de salida este realmente muerta.
+// ---------------------------------------------------------------------------
+static bool reaper_never(void *arg) { (void)arg; return false; }
+static process_t *zombie_pick_locked(task_t **task_out) {
+  for (process_t *p = process_list; p; p = p->next) {
+    if (!p->is_zombie || p->pid == 1 || p->ppid == 0)
+      continue;
+    int hit = __atomic_load_n(&p->autoreap, __ATOMIC_ACQUIRE);
+    if (!hit) {
+      int has_parent = 0;
+      for (process_t *q = process_list; q; q = q->next)
+        if (q->pid == p->ppid) { has_parent = 1; break; }
+      hit = !has_parent;
+    }
+    if (!hit)
+      continue;
+    // Solo si la tarea de salida ya esta muerta y fuera de CPU: asi
+    // free_reaped_zombie() no espera nunca (un hilo del kernel que girase
+    // ahi atascaria a todos los demas zombis).
+    task_t *et = p->exit_task ? p->exit_task : p->task;
+    if (et && (et->state != TASK_DEAD ||
+               __atomic_load_n(&et->on_cpu, __ATOMIC_ACQUIRE)))
+      continue;
+    process_t **pp = &process_list;
+    while (*pp && *pp != p)
+      pp = &(*pp)->next;
+    if (*pp != p)
+      continue;
+    *pp = p->next;
+    task_t *zt = p->task;
+    if (zt)
+      task_get(zt);
+    *task_out = zt;
+    return p;
+  }
+  return NULL;
+}
+void zombie_reaper_main(void) {
+  wait_queue_t wq;
+  wait_queue_init(&wq);
+  for (;;) {
+    for (;;) {
+      task_t *zt = NULL;
+      unsigned long fl = spin_lock_irqsave(&process_lock);
+      process_t *z = zombie_pick_locked(&zt);
+      spin_unlock_irqrestore(&process_lock, fl);
+      if (!z)
+        break;
+      LOG_TRACE("[REAPER] pid=%u recogido (autoreap=%d)", z->pid, z->autoreap);
+      free_reaped_zombie(z, zt);
+      
+    }
+    wait_event_interruptible_timeout(&wq, reaper_never, &wq, 300);
+  }
+}
+
 int process_waitpid(process_t *parent, int32_t pid, int *status_out,
                     proc_rusage_t *rusage_out, int options) {
   if (!parent)
@@ -1630,12 +1721,22 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
 
       if (rusage_out) {
         rusage_out->utime_ticks = found_zombie->cpu_ticks_user;
-        rusage_out->stime_ticks = 0;
-        rusage_out->minflt = 0;
-        rusage_out->majflt = 0;
-        rusage_out->nvcsw = 0;
-        rusage_out->nivcsw = 0;
-        rusage_out->maxrss_kb = 0;
+        rusage_out->stime_ticks = found_zombie->cpu_ticks_sys;
+        rusage_out->minflt = found_zombie->ru_minflt;
+        rusage_out->majflt = found_zombie->ru_majflt;
+        rusage_out->nvcsw = found_zombie->ru_nvcsw;
+        rusage_out->nivcsw = found_zombie->ru_nivcsw;
+        {
+          // RSS al reapear: el espacio de direcciones sigue entero hasta
+          // free_reaped_zombie().
+          uint64_t pages = 0;
+          if (found_zombie->pml4_phys) {
+            uint64_t *pml4 = (uint64_t *)phys_to_virt(found_zombie->pml4_phys);
+            for (vma_t *v = found_zombie->vma_list; v; v = v->next)
+              pages += paging_count_present_in(pml4, v->start, v->end);
+          }
+          rusage_out->maxrss_kb = (int64_t)(pages * (PAGE_SIZE / 1024));
+        }
       }
 
       free_reaped_zombie(found_zombie, zombie_task);
@@ -1799,8 +1900,16 @@ void process_exit(process_t *proc, int exit_code) {
   pidfd_notify_exit();
 
   if (parent_proc) {
-    __atomic_fetch_or(&parent_proc->pending_signals, 1ULL << SIGCHLD,
-                      __ATOMIC_RELEASE);
+    // Como Linux: si el padre ignora SIGCHLD o puso SA_NOCLDWAIT, el hijo no
+    // queda zombi (nadie va a llamar a wait). Lo recoge zombie_reaper.
+    if (parent_proc->sigactions[SIGCHLD].handler == SIG_IGN ||
+        (parent_proc->sigactions[SIGCHLD].flags & SA_NOCLDWAIT))
+      __atomic_store_n(&proc->autoreap, 1, __ATOMIC_RELEASE);
+    // Con SIGCHLD ignorado Linux ni siquiera lo encola: dejarlo pendiente
+    // cortaba con EINTR los sleep()/nanosleep() de un padre que lo ignora.
+    if (parent_proc->sigactions[SIGCHLD].handler != SIG_IGN)
+      __atomic_fetch_or(&parent_proc->pending_signals, 1ULL << SIGCHLD,
+                        __ATOMIC_RELEASE);
     // waitpid() puede estar en cualquier hilo del padre: despertar a todos
     // los de su child_wq (antes solo al hilo principal).
     wake_up_all(&parent_proc->child_wq);
@@ -1962,6 +2071,7 @@ void *process_sbrk(process_t *proc, int64_t increment) {
 // saltamos ramas ausentes en un solo test.
 // ---------------------------------------------------------------------------
 static int clone_user_space(uint64_t *parent_pml4, uint64_t *child_pml4) {
+  flight_rec("clone_user_space", (uint64_t)parent_pml4, (uint64_t)child_pml4, 0);
   for (int i = 0; i < 256; i++) {
     uint64_t pml4e = parent_pml4[i];
     if (!(pml4e & PTE_PRESENT))
@@ -2270,6 +2380,7 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   child->sid = parent->sid;
   child->exit_code = 0;
   child->is_zombie = 0;
+  child->nice_val = parent->nice_val; // el nice se hereda
   child->team_size = 1; // ← AÑADIR
   child->ctty = parent->ctty;
 
@@ -2600,12 +2711,16 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   int n_exe_segs = 0;
 
   int rc =
-      elf_load_streaming(elf_read_vfs, &ctx, exe_node->size, new_pml4,
+      (exe_node->ops && exe_node->ops->get_page ? elf_load_streaming_lazy
+                                                 : elf_load_streaming)(
+                         elf_read_vfs, &ctx, exe_node->size, new_pml4,
                          load_base, &entry, &vma_start, &vma_end, &phdr_vaddr,
                          &phnum, &phent, interp_path, sizeof(interp_path),
                          &interp_len, exe_segs, &n_exe_segs, ELF_MAX_SEGMENTS);
   if (rc != 0) {
     LOG_WARN("[EXECVE-TRACE] pid=%u elf_load_streaming failed rc=%d", tpid, rc);
+    if (rc == -ENOMEM || pmm_free_pages_count() < 2048)
+      mem_hog_report();
     vfs_node_free(exe_node);
     paging_free_user_space(new_pml4_phys);
     return rc == -ENOMEM ? -ENOMEM : -ENOEXEC;
@@ -2810,6 +2925,27 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   } else {
     for (int i = 0; i < n_exe_segs; i++) {
       uint64_t fl = elf_seg_to_pte_flags(exe_segs[i].flags);
+      if (exe_segs[i].lazy) {
+        // Segmento grande de solo lectura: comparte las paginas del fichero.
+        file_descriptor_t *lf = vfs_kernel_fd_new(exe_node, O_RDONLY);
+        vma_t *lv = lf ? vma_create_file(proc, exe_segs[i].vaddr_start,
+                                         exe_segs[i].vaddr_end, fl, lf,
+                                         exe_segs[i].file_off)
+                       : NULL;
+        if (lv) {
+          lv->type = VMA_SHARED;
+          lv->pad = VMA_F_PRIVRO;
+          if (exe_node->fs && exe_node->fs->name &&
+              strcmp(exe_node->fs->name, "ext2") == 0)
+            ext2_warm_mapping(exe_node, exe_segs[i].file_off,
+                              exe_segs[i].vaddr_end - exe_segs[i].vaddr_start);
+        } else {
+          LOG_ERR("[EXECVE] vma lazy exe seg %d falló", i);
+        }
+        if (lf)
+          vfs_fd_put_ref(lf);
+        continue;
+      }
       if (!vma_create_elf(proc, exe_segs[i].vaddr_start, exe_segs[i].vaddr_end,
                           fl, exe_node))
         LOG_ERR("[EXECVE] vma_create_elf exe seg %d falló", i);

@@ -557,7 +557,7 @@ int main(int argc, char **argv) {
       int pr = poll(&pfd, 1, 0);
       if (pr <= 0 || !(pfd.revents & POLLIN))
         break;
-      char buf[512];
+      char buf[4096];  // salidas largas (apt, compilaciones) sin quedarse atras
       int64_t n = read(g_master, buf, sizeof(buf));
       if (n <= 0)
         break;

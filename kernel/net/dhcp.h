@@ -12,5 +12,6 @@
 // Lanza el kthread de DHCP sobre `n`. Llamar SOLO desde una tarea
 // del scheduler (kmain_task). No bloquea.
 void dhcp_start(netif_t *n);
+void dhcp_link_changed(netif_t *n); // el enlace ha vuelto: readquirir el lease
 
 #endif

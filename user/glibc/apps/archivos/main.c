@@ -304,7 +304,8 @@ static int is_windows_name(const char *name) {
 static int is_runnable(const char *full) {
   const char *name = strrchr(full, '/');
   name = name ? name + 1 : full;
-  if (is_windows_name(name) || !name_cmp(ext_of(name), "desktop"))
+  if (is_windows_name(name) || !name_cmp(ext_of(name), "desktop") ||
+      !name_cmp(ext_of(name), "deb") || !name_cmp(ext_of(name), "appimage"))
     return 1;
   int fd = (int)syscall(SYS_OPENAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)full, (uint64_t)O_RDONLY, 0, 0);
   if (fd < 0)

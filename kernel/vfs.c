@@ -11,6 +11,7 @@
 
 #include "random.h"
 #include "vfs.h"
+#include "sched.h"
 #include "pipe.h"
 #include "usb/usb_hid.h"
 #include "part.h"
@@ -612,6 +613,23 @@ static int umount_busy_cb(process_t *p, void *argp) {
   return 0;
 }
 
+// Operaciones en curso (lookup, statfs) sobre el fs_priv de un mount: se
+// cuentan dentro de g_mounts_lock, al elegir el mount. vfs_umount_fs espera a
+// que lleguen a 0 antes de liberar el FS. Sin esto, el hilo que escribe
+// /data/aurora.log buscaba en el ext2 de /data mientras init lo desmontaba y
+// remontaba al arrancar: ext2_read_inode con el fs ya liberado (division por
+// cero, panico en QEMU arrancando desde USB).
+static int g_fs_ops_inflight;
+
+static void fs_op_done(void) {
+  __atomic_fetch_sub(&g_fs_ops_inflight, 1, __ATOMIC_RELEASE);
+}
+
+static void fs_ops_drain(void) {
+  for (int i = 0; i < 5000 && __atomic_load_n(&g_fs_ops_inflight, __ATOMIC_ACQUIRE) > 0; i++)
+    sched_yield();
+}
+
 int vfs_umount_fs(const char *path) {
   if (!path)
     return -EINVAL;
@@ -644,13 +662,18 @@ int vfs_umount_fs(const char *path) {
   if (ba.busy)
     return -EBUSY;
 
+  klog_file_quiesce(norm); // el hilo del log en vivo suelta su inodo antes de liberar el FS
   if (!is_bind && ops && ops->sync)
     ops->sync(priv);
   rc = vfs_umount(norm); // -EBUSY si hay mounts anidados
-  if (rc != 0)
+  if (rc != 0) {
+    klog_file_resume();
     return rc;
+  }
+  fs_ops_drain(); // ya no esta en la tabla: nadie nuevo llega a priv
   if (!is_bind && ops && ops->umount)
     ops->umount(priv);
+  klog_file_resume();
   return 0;
 }
 
@@ -818,6 +841,8 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
   }
   vfs_fs_ops_t *ops = best->ops;
   void *fs_priv = best->fs_priv;
+  if (!is_bind)
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
   char mount_path[VFS_PATH_MAX];
   memcpy(mount_path, best->path, sizeof(mount_path));
   mount_path[sizeof(mount_path) - 1] = '\0';
@@ -833,7 +858,30 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
     memcpy(new_path, bind_source, src_len);
     memcpy(new_path + src_len, norm + best_len, suffix_len);
     new_path[src_len + suffix_len] = '\0';
-    return vfs_lookup_rec(new_path, depth + 1, no_follow);
+    vfs_node_t *bn = vfs_lookup_rec(new_path, depth + 1, no_follow);
+    // El nodo sale con el path del origen ("/oldroot/dev/dri"). devfs,
+    // sysfs y procfs sacan del nombre el directorio que listan ("/dev/dri",
+    // "/sys/dev/char", "/proc/<pid>/fd") y con el del origen readdir salia
+    // vacio tras el pivot_root. Se deja el path visto por el usuario, salvo
+    // si un enlace simbolico llevo fuera del origen del bind.
+    if (bn && strncmp(bn->name, bind_source, src_len) == 0 &&
+        (src_len == 1 || bn->name[src_len] == '\0' ||
+         bn->name[src_len] == '/')) {
+      const char *tail = bn->name + (src_len == 1 ? 0 : src_len);
+      if (src_len == 1 && tail[0] == '/' && tail[1] == '\0')
+        tail++;
+      size_t mp = mount_is_root ? 0 : strlen(mount_path);
+      size_t tl = strlen(tail);
+      if (mp + tl + 1 <= sizeof(bn->name)) {
+        memmove(bn->name + mp, tail, tl + 1);
+        memcpy(bn->name, mount_path, mp);
+        if (bn->name[0] == '\0') {
+          bn->name[0] = '/';
+          bn->name[1] = '\0';
+        }
+      }
+    }
+    return bn;
   }
 
   const char *rel;
@@ -849,6 +897,7 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
   if (ops->lookup) {
     uint64_t t0 = __builtin_ia32_rdtsc();
     node = ops->lookup(fs_priv, rel);
+    fs_op_done();
     int k = 3;
     if (ops->name) {
       if (ops->name[0] == 't' && ops->name[1] == 'a')
@@ -863,6 +912,8 @@ static vfs_node_t *vfs_lookup_x(const char *path, int depth, int no_follow,
     __atomic_fetch_add(&g_prof_lk_cyc[k], __builtin_ia32_rdtsc() - t0,
                        __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_prof_lk_cnt[k], 1, __ATOMIC_RELAXED);
+  } else {
+    fs_op_done();
   }
 
   // [3.3.c] El nodo debe llevar el path COMPLETO...
@@ -1250,11 +1301,13 @@ int vfs_statfs(const char *path, struct vfs_statfs *out) {
     vfs_fs_ops_t *ops = best->ops;
     void *fs_priv = best->fs_priv;
     unsigned long mflags = best->mflags;
+    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&g_mounts_lock, flags);
 
     memset(out, 0, sizeof(*out));
     if (ops && ops->statfs) {
       rc = ops->statfs(fs_priv, out);
+      fs_op_done();
       if (rc != 0)
         return rc;
     } else {
@@ -2215,6 +2268,36 @@ static int64_t dev_kmsg_write(vfs_node_t *node, uint64_t offset, size_t size,
     g_strace_comm[n] = 0;
     return (int64_t)size;
   }
+  if (size >= 5 && memcmp(buf, "tasks", 5) == 0) {
+    extern void sched_dump_tasks(void);
+    sched_dump_tasks();
+    {
+      extern uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle,
+          g_prof_ticks_kthread, g_prof_sys_ticks[512], g_prof_sys_cnt[512],
+          g_prof_sys_cyc[512], g_prof_wr_cyc[16], g_prof_wr_cnt[16],
+          g_prof_wr_bytes[16];
+      LOG_INFO("[PROF] ticks user=%lu sys=%lu kthread=%lu idle=%lu | en syscall: write=%lu ioctl=%lu execve=%lu openat=%lu | write n=%lu ioctl n=%lu",
+               (unsigned long)g_prof_ticks_user, (unsigned long)g_prof_ticks_sys,
+               (unsigned long)g_prof_ticks_kthread,
+               (unsigned long)g_prof_ticks_idle,
+               (unsigned long)g_prof_sys_ticks[1],
+               (unsigned long)g_prof_sys_ticks[16],
+               (unsigned long)g_prof_sys_ticks[59],
+               (unsigned long)g_prof_sys_ticks[257],
+               (unsigned long)g_prof_sys_cnt[1],
+               (unsigned long)g_prof_sys_cnt[16]);
+      uint64_t f = klog_get_tsc_freq();
+      if (!f)
+        f = 1;
+      for (int i = 0; i < 16; i++)
+        if (g_prof_wr_cnt[i])
+          LOG_INFO("[PROF] write tipo=%d n=%lu us=%lu bytes=%lu", i,
+                   (unsigned long)g_prof_wr_cnt[i],
+                   (unsigned long)(g_prof_wr_cyc[i] / (f / 1000000 ? f / 1000000 : 1)),
+                   (unsigned long)g_prof_wr_bytes[i]);
+    }
+    return (int64_t)size;
+  }
   klog_write_raw((const char *)buf, size);
   return (int64_t)size;
 }
@@ -2503,6 +2586,26 @@ static const devfs_entry_t devfs_entries[] = {
 // 4 KB en pila por llamada.
 // ===========================================================================
 
+// Tamaño del trozo con el que read/write/pread/pwrite pasan datos entre usuario
+// y el nodo (buffer intermedio del kernel). Los FS con caché y E/S por extensión
+// (ext2/ext4) y los discos en crudo piden trozos grandes: con 4 KiB cada lectura
+// de 1 MiB eran 256 llamadas al FS (cada una con su cerrojo) y una anticipación
+// minúscula.
+static vfs_ops_t devfs_block_ops;
+static inline size_t vfs_io_chunk(const vfs_node_t *n, size_t count) {
+  size_t c = 4096;
+  if (n && n->ops && count > 4096) {
+    if (n->ops == &devfs_block_ops)
+      c = 512u * 1024u;
+    else if (n->fs && n->fs->name && n->fs->name[0] == 'e' &&
+             strcmp(n->fs->name, "ext2") == 0)
+      c = 256u * 1024u;
+    if (c > count)
+      c = count;
+  }
+  return c;
+}
+
 static int64_t devfs_block_read(vfs_node_t *node, uint64_t offset, size_t size,
                                 void *buf) {
   block_device_t *bdev = (block_device_t *)node->priv;
@@ -2529,6 +2632,18 @@ static int64_t devfs_block_read(vfs_node_t *node, uint64_t offset, size_t size,
     uint32_t first_off = (uint32_t)(cur % ssz);
 
     size_t want = size - done;
+    // Alineado y con sectores enteros de sobra: directo al buffer, en peticiones
+    // de hasta 512 KiB (antes todo iba de 4 KiB en 4 KiB).
+    if (first_off == 0 && want >= ssz) {
+      uint32_t nfull = (uint32_t)(want / ssz);
+      if (nfull > (512u * 1024u) / ssz)
+        nfull = (512u * 1024u) / ssz;
+      int rc = bdev_read(bdev, first_lba, nfull, out + done);
+      if (rc != 0)
+        return done > 0 ? (int64_t)done : rc;
+      done += (size_t)nfull * ssz;
+      continue;
+    }
     uint32_t nsec = (uint32_t)((first_off + want + ssz - 1) / ssz);
     if (nsec > MAX_SECTORS)
       nsec = MAX_SECTORS;
@@ -2576,6 +2691,16 @@ static int64_t devfs_block_write(vfs_node_t *node, uint64_t offset, size_t size,
     uint32_t first_off = (uint32_t)(cur % ssz);
 
     size_t want = size - done;
+    if (first_off == 0 && want >= ssz) { // directo, hasta 512 KiB por petición
+      uint32_t nfull = (uint32_t)(want / ssz);
+      if (nfull > (512u * 1024u) / ssz)
+        nfull = (512u * 1024u) / ssz;
+      int rc = bdev_write(bdev, first_lba, nfull, in + done);
+      if (rc != 0)
+        return done > 0 ? (int64_t)done : rc;
+      done += (size_t)nfull * ssz;
+      continue;
+    }
     uint32_t nsec = (uint32_t)((first_off + want + ssz - 1) / ssz);
     if (nsec > MAX_SECTORS)
       nsec = MAX_SECTORS;
@@ -2648,7 +2773,7 @@ static int64_t devfs_block_ioctl(vfs_node_t *node, unsigned long req,
     // sobre un disco entero; part_scan no vuelve a registrar lo ya escaneado.
     if (bdev->is_partition)
       return -EINVAL;
-    part_scan(bdev);
+    part_rescan(bdev);
     return 0;
   }
   if (req == BLKSSZGET) {
@@ -3125,6 +3250,23 @@ static void fd_init_wqs(file_descriptor_t *fd) {
   fd->owner = 0;      // [LinuxKPI L4] F_SETOWN
 }
 
+// fd de kernel (fuera de la tabla de ningun proceso) sobre un nodo, con ref
+// propia al nodo. Sirve de respaldo de VMAs; soltar con vfs_fd_put_ref.
+file_descriptor_t *vfs_kernel_fd_new(vfs_node_t *node, int flags) {
+  if (!node)
+    return NULL;
+  file_descriptor_t *fd = (file_descriptor_t *)kmalloc(sizeof(file_descriptor_t));
+  if (!fd)
+    return NULL;
+  vfs_node_ref(node);
+  fd->node = node;
+  fd->offset = 0;
+  fd->flags = flags;
+  fd->ref_count = 1;
+  fd_init_wqs(fd);
+  return fd;
+}
+
 file_descriptor_t *vfs_create_stdio_fd(int stdio_type) {
   file_descriptor_t *fd =
       (file_descriptor_t *)kmalloc(sizeof(file_descriptor_t));
@@ -3150,21 +3292,17 @@ file_descriptor_t *vfs_create_stdio_fd(int stdio_type) {
 // ===========================================================================
 // FDs por proceso
 // ===========================================================================
+static void fd_put(file_descriptor_t *f);
 static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
                          int nofollow) {
   process_t *proc = (process_t *)proc_ptr;
   if (!proc || !path)
     return -EINVAL;
 
-  int free_fd = -1;
-  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
-    if (!proc->fds[i]) {
-      free_fd = i;
-      break;
-    }
-  }
-  if (free_fd == -1)
-    return -EMFILE;
+  // El fd definitivo se elige al final, bajo fd_lock (vfs_fd_install_ref):
+  // elegirlo aqui sin cerrojo hacia que dos hilos abriendo a la vez
+  // recibieran el mismo numero y uno pisara al otro (Chromium: "FD
+  // ownership violation").
 
   // Escritura/creación/truncado en un mount de solo lectura.
   if ((flags & (O_WRONLY | O_RDWR | O_CREAT | 0x200 /*O_TRUNC*/)) &&
@@ -3174,6 +3312,17 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   // /dev/ptmx y /dev/pts/N crean recursos frescos en cada open. La
   // firma de ops->open no permite pasar contexto por-open, así que
   // interceptamos aquí.
+  int free_fd = -1;
+  if (strcmp(path, "/dev/ptmx") == 0 || strncmp(path, "/dev/pts/", 9) == 0) {
+    for (int i = 0; i < MAX_PROCESS_FDS; i++) {
+      if (!proc->fds[i]) {
+        free_fd = i;
+        break;
+      }
+    }
+    if (free_fd == -1)
+      return -EMFILE;
+  }
   if (strcmp(path, "/dev/ptmx") == 0) {
     int rc = pty_open_master_fd(proc, free_fd);
     return rc == 0 ? free_fd : rc;
@@ -3242,7 +3391,11 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   fd_entry->ref_count = 1;
   fd_init_wqs(fd_entry);
 
-  proc->fds[free_fd] = fd_entry;
+  free_fd = vfs_fd_install_ref(proc, fd_entry, 0);
+  if (free_fd < 0) {
+    fd_put(fd_entry);
+    return free_fd;
+  }
   return free_fd;
 }
 
@@ -3302,7 +3455,10 @@ int vfs_close_for_proc(void *proc_ptr, int fd) {
 
   // [fcntl POSIX locks] cerrar cualquier fd suelta los locks del proceso.
   if (f->node)
-    posix_lock_release_file(proc->pid, (void *)f->node->fs, f->node->inode);
+    // Misma clave que k_fcntl_lock (vfs_node_sb): con n->fs el cierre nunca
+    // encontraba el lock en ext2 y apt dejaba /var/lib/dpkg/lock tomado.
+    posix_lock_release_file(proc->pid, (void *)vfs_node_sb(f->node),
+                            f->node->inode);
   fd_put(f);
   return 0;
 }
@@ -3371,7 +3527,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
@@ -3430,8 +3586,73 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   return (int64_t)total;
 }
 
+static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
+                                       size_t count);
+// Perfil (/proc/aurora-prof): write() por tipo de destino y tamaño.
+// 0 otro, 1 pipe, 2 dispositivo de caracteres, 3 ext2, 4 tmpfs, 5 fat32,
+// 6 con write_fd (sockets, evdev...); +8 si count >= 64 KiB.
+uint64_t g_prof_wr_cyc[16], g_prof_wr_cnt[16], g_prof_wr_bytes[16];
+struct prof_wc { char comm[16]; uint64_t cnt, cyc; } g_prof_wc[32];
 int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
                            size_t count) {
+  int k = 0;
+  file_descriptor_t *pf = fd_get_for_proc((process_t *)proc_ptr, fd);
+  if (pf) {
+    vfs_node_t *n = pf->node;
+    if (n && n->ops && n->ops->write_fd)
+      k = 6;
+    else if (n && n->fs && n->fs->name && n->fs->name[0] == 'e')
+      k = 3;
+    else if (n && n->fs && n->fs->name && n->fs->name[0] == 't' &&
+             n->fs->name[1] == 'm')
+      k = 4;
+    else if (n && n->fs && n->fs->name && n->fs->name[0] == 'f')
+      k = 5;
+    else if (n && vfs_node_is_pipe(n))
+      k = 1;
+    else if (n && (n->flags & VFS_CHARDEVICE))
+      k = 2;
+    fd_put(pf);
+  }
+  if (count >= 65536)
+    k += 8;
+  uint64_t t0 = __builtin_ia32_rdtsc();
+  int64_t r = vfs_write_for_proc_impl(proc_ptr, fd, buf, count);
+  __atomic_fetch_add(&g_prof_wr_cyc[k], __builtin_ia32_rdtsc() - t0,
+                     __ATOMIC_RELAXED);
+  {
+    // Por proceso (comm): quien escribe tanto.
+    process_t *pp = (process_t *)proc_ptr;
+    const char *cm = pp ? pp->comm : "";
+    for (int i = 0; i < 32; i++) {
+      char first = __atomic_load_n(&g_prof_wc[i].comm[0], __ATOMIC_ACQUIRE);
+      if (!first) {
+        char exp = 0;
+        if (__atomic_compare_exchange_n(&g_prof_wc[i].comm[0], &exp, cm[0] ? cm[0] : '?', 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          for (int j = 1; j < 15 && cm[j]; j++)
+            g_prof_wc[i].comm[j] = cm[j];
+          first = g_prof_wc[i].comm[0];
+        } else {
+          first = __atomic_load_n(&g_prof_wc[i].comm[0], __ATOMIC_ACQUIRE);
+        }
+      }
+      if (first == (cm[0] ? cm[0] : '?') && strncmp(g_prof_wc[i].comm + 1, cm + 1, 14) == 0) {
+        __atomic_fetch_add(&g_prof_wc[i].cnt, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_prof_wc[i].cyc, __builtin_ia32_rdtsc() - t0,
+                           __ATOMIC_RELAXED);
+        break;
+      }
+    }
+  }
+  __atomic_fetch_add(&g_prof_wr_cnt[k], 1, __ATOMIC_RELAXED);
+  if (r > 0)
+    __atomic_fetch_add(&g_prof_wr_bytes[k], (uint64_t)r, __ATOMIC_RELAXED);
+  return r;
+}
+
+static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
+                                       size_t count) {
   process_t *proc = (process_t *)proc_ptr;
   if (!proc || !buf)
     return -1;
@@ -3454,7 +3675,7 @@ int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
@@ -3564,7 +3785,7 @@ int64_t vfs_pread_for_proc(void *proc_ptr, int fd, void *buf, size_t count,
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
@@ -3641,7 +3862,7 @@ int64_t vfs_pwrite_for_proc(void *proc_ptr, int fd, const void *buf,
   }
 
   mutex_lock(&f->lock);
-  const size_t chunk_size = 4096;
+  const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
@@ -3704,6 +3925,14 @@ int64_t vfs_seek_for_proc(void *proc_ptr, int fd, int64_t offset, int whence) {
   file_descriptor_t *f = fd_get_for_proc(proc, fd);
   if (!f)
     return -1;
+  // Tuberias y sockets no se pueden posicionar: ESPIPE. dpkg/tar/cat lo usan para
+  // saltar relleno con lseek(SEEK_CUR) y, si "funciona", se saltan sin leer y el
+  // flujo se desincroniza (dpkg se caia al desempaquetar).
+  if (f->node && ((f->node->mode & 0170000) == 0010000 ||
+                  (f->node->mode & 0170000) == 0140000)) {
+    fd_put(f);
+    return -ESPIPE;
+  }
   if (f->node && f->node->ops && f->node->ops->llseek) { // [LinuxKPI L4]
     mutex_lock(&f->lock);
     int64_t r = f->node->ops->llseek(f, offset, whence, f->offset);
@@ -4042,4 +4271,16 @@ int64_t vfs_munmap_current(uint64_t addr, uint64_t len) {
 
 file_descriptor_t *vfs_fd_get_current(int fd) {
   return fd_get_for_proc(process_current(), fd);
+}
+
+// Ver vfs.h. ext2_sb_of/fat32_sb_of devuelven NULL si el nodo no es suyo.
+extern const void *ext2_sb_of(const vfs_node_t *n);
+extern const void *fat32_sb_of(const vfs_node_t *n);
+const void *vfs_node_sb(const vfs_node_t *n) {
+  if (!n || !n->fs)
+    return NULL;
+  const void *sb = ext2_sb_of(n);
+  if (!sb)
+    sb = fat32_sb_of(n);
+  return sb ? sb : (const void *)n->fs;
 }

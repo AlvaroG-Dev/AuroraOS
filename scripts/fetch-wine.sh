@@ -48,7 +48,10 @@ command -v zstd >/dev/null || { echo "[wine] falta zstd en el host: apt install 
 mkdir -p "$OUT/arch" "$OUT/debs"
 if [ ! -s "$PKG" ]; then
     echo "[wine] bajando wine $WINE_VER (Arch, ~80 MB)..."
-    curl -fL --retry 4 -o "$PKG.part" "$ARCH_MIRROR/extra/os/x86_64/wine-$WINE_VER-x86_64.pkg.tar.zst"
+    # El espejo solo guarda la ultima version (da 404 al salir otra): se cae al archivo historico.
+    F="wine-$WINE_VER-x86_64.pkg.tar.zst"
+    curl -fL --retry 4 -o "$PKG.part" "$ARCH_MIRROR/extra/os/x86_64/$F" ||
+        curl -fL --retry 4 -o "$PKG.part" "https://archive.archlinux.org/packages/w/wine/$F"
     mv "$PKG.part" "$PKG"
 fi
 rm -rf "$TREE"; mkdir -p "$TREE"
@@ -90,7 +93,8 @@ for d in alsa; do
 done
 
 # Comprobacion: todo NEEDED de Wine debe resolverse con libs/glibc + lo anterior.
-export LD_LIBRARY_PATH="$TREE/usr/lib/x86_64-linux-gnu:$GLIBC"
+# (readelf solo lee cabeceras: no hace falta LD_LIBRARY_PATH, y apuntarlo a libs/glibc rompe
+# sed/touch del host cuando su glibc es mas nueva que la 2.39 de la ISO)
 miss=0
 for f in "$TREE"/usr/lib/wine/x86_64-unix/*.so "$TREE"/usr/bin/wine "$TREE"/usr/bin/wineserver; do
     for n in $(readelf -d "$f" 2>/dev/null | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p'); do

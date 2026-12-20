@@ -59,7 +59,7 @@ struct socket {
 };
 
 // Tabla global de sockets UDP, indexada por puerto local.
-#define UDP_SOCK_MAX 64
+#define UDP_SOCK_MAX 1024
 static socket_t *g_udp_socks[UDP_SOCK_MAX];
 static spinlock_t g_socks_lock;
 
@@ -536,7 +536,7 @@ int socket_send(socket_t *s, const void *buf, size_t len) {
   if (!s || !buf)
     return -EINVAL;
   if (s->is_tcp) {
-    if (!s->tcp || s->tcp->state != TCP_STATE_ESTABLISHED)
+    if (!s->tcp)
       return -ENOTCONN;
     return tcp_send(s->tcp, buf, len);
   }

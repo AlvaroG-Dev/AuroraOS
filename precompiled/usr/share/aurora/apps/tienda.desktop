@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tienda
+Comment=Descarga e instala aplicaciones
+Exec=/usr/bin/tienda
+Icon=/system/icons/app-tienda.bmp
+X-Aurora-Color=2E7CF6
+X-Aurora-Order=15

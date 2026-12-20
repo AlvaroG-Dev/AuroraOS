@@ -32,7 +32,8 @@ int64_t nl_sys_sendmsg(struct process *proc, int fd, uint64_t msg_uptr,
                        uint64_t flags);
 int64_t nl_sys_recvmsg(struct process *proc, int fd, uint64_t msg_uptr,
                        uint64_t flags);
-int64_t nl_sys_sendto(struct process *proc, int fd, uint64_t len);
+int64_t nl_sys_sendto(struct process *proc, int fd, uint64_t buf,
+                      uint64_t len);
 int64_t nl_sys_recvfrom(struct process *proc, int fd, uint64_t buf,
                         uint64_t len, uint64_t flags);
 

@@ -1,0 +1,24 @@
+#!/bin/sh
+prog=groupadd
+. /usr/lib/aurora-apt/aurora-useradd-lib.sh 2>/dev/null || . "$(dirname "$0")/aurora-useradd-lib.sh"
+sys=0; gid=; force=0
+while [ $# -gt 1 ]; do
+  case "$1" in
+    -r|--system) sys=1; shift ;;
+    -f|--force) force=1; shift ;;
+    -o|--non-unique) shift ;;
+    -g|--gid) gid=$2; shift 2 ;;
+    -K|-p|-P|--key|--password|--prefix) shift 2 ;;
+    *) shift ;;
+  esac
+done
+name=$1
+[ -n "$name" ] || die "uso: groupadd [-r] [-g gid] nombre" 2
+if has_name $P/group "$name"; then [ "$force" = 1 ] && exit 0; die "el grupo '$name' ya existe" 9; fi
+if [ -z "$gid" ]; then
+  if [ "$sys" = 1 ]; then gid=$(free_id $P/group 100 999 3); else gid=$(free_id $P/group 1000 60000 3); fi
+fi
+[ -n "$gid" ] || die "sin GID libre" 4
+printf '%s:x:%s:\n' "$name" "$gid" >> $P/group
+[ -f $P/gshadow ] && printf '%s:!::\n' "$name" >> $P/gshadow
+exit 0

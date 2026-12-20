@@ -53,6 +53,7 @@
 #include "paging.h"    // [FASE 4.3] paging_map_page_in, PTE_*
 #include "pci.h"       // pci_{read,write}_config_dword (con pci_config_lock)
 #include "process.h"   // [FASE 4.3] struct process (aur.caps)
+#include "smp_boot.h"
 #include "string.h"
 #include "vfs.h"
 #include <stddef.h>
@@ -281,7 +282,29 @@ done:
   __atomic_store_n(&g_sysfs_refreshing, 0, __ATOMIC_RELEASE);
 }
 
+// /sys/devices/system/cpu/{online,possible,present}: glibc (get_nprocs) y
+// Chromium/V8 cuentan CPUs con ellos; sin ellos V8 dimensionaba mal sus hilos.
+static long cpu_range_show(void *ctx, char *buf, size_t size) {
+  (void)ctx;
+  int n = smp_online_cpus();
+  if (n < 1)
+    n = 1;
+  int len;
+  if (n == 1)
+    len = snprintf(buf, size, "0\n");
+  else
+    len = snprintf(buf, size, "0-%d\n", n - 1);
+  return len;
+}
+
+static const sysfs_dyn_attr_ops_t cpu_range_ops = {.show = cpu_range_show,
+                                                   .store = NULL};
+
 void sysfs_init(void) {
+  sysfs_dyn_add_attr("devices/system/cpu/online", &cpu_range_ops, NULL, 0444);
+  sysfs_dyn_add_attr("devices/system/cpu/possible", &cpu_range_ops, NULL, 0444);
+  sysfs_dyn_add_attr("devices/system/cpu/present", &cpu_range_ops, NULL, 0444);
+
   if (g_sysfs_ready)
     return;
   g_sysfs_ready = 1;

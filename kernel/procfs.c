@@ -11,16 +11,19 @@
 #include "cmdline.h"
 #include "plog.h"
 #include "procfs.h"
+#include "memfd.h"
 #include "bootdev.h"
 #include "block.h"
 #include "cpu.h"
+#include "bcache.h"
 #include "heap.h"
 #include "kmod_sys.h"
 #include "klog.h"
 #include "net/netif.h"
 #include "net/filter.h"
 #include "net/tcp.h"
-#include "pf.h" // vma_t, VMA_ELF, VMA_STACK, VMA_FILE, VMA_ANON
+#include "pf.h"
+#include "ksyms.h" // vma_t, VMA_ELF, VMA_STACK, VMA_FILE, VMA_ANON
 #include "pmm.h"
 #include "process.h"
 #include "pty.h"
@@ -277,6 +280,7 @@ static char *gen_uptime(size_t *out_len) {
 // leyendo antes y despues.
 extern uint64_t g_prof_sys_cyc[512], g_prof_sys_cnt[512];
 extern uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
+uint64_t g_prof_rip_stash[30];
 static char *gen_aurora_prof(size_t *out_len) {
   size_t cap = 32768, o = 0;
   char *buf = (char *)kmalloc(cap);
@@ -341,6 +345,82 @@ static char *gen_aurora_prof(size_t *out_len) {
       o = kappend(buf, o, cap, " ");
       o += kfmt_u64(buf + o, cap - o, g_prof_lk_cyc[i] / (f / 1000000 ? f / 1000000 : 1));
       o = kappend(buf, o, cap, "\n");
+    }
+  }
+  {
+    extern uint64_t g_prof_wr_cyc[16], g_prof_wr_cnt[16], g_prof_wr_bytes[16];
+    extern uint64_t g_klog_dropped_total;
+    o = kappend(buf, o, cap, "klog_descartadas ");
+    o += kfmt_u64(buf + o, cap - o, g_klog_dropped_total);
+    o = kappend(buf, o, cap, "\n");
+    o = kappend(buf, o, cap, "wr_tipo llamadas us bytes\n");
+    for (int i = 0; i < 16; i++) {
+      if (!g_prof_wr_cnt[i])
+        continue;
+      o = kappend(buf, o, cap, "wr");
+      o += kfmt_u64(buf + o, cap - o, (uint64_t)i);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wr_cnt[i]);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wr_cyc[i] / (f / 1000000 ? f / 1000000 : 1));
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wr_bytes[i]);
+      o = kappend(buf, o, cap, "\n");
+    }
+  }
+  {
+    extern struct prof_wc { char comm[16]; uint64_t cnt, cyc; } g_prof_wc[32];
+    o = kappend(buf, o, cap, "write_por_proceso llamadas us\n");
+    for (int i = 0; i < 32 && o < cap - 120; i++) {
+      if (!g_prof_wc[i].comm[0])
+        continue;
+      o = kappend(buf, o, cap, "wc ");
+      o = kappend(buf, o, cap, g_prof_wc[i].comm);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wc[i].cnt);
+      o = kappend(buf, o, cap, " ");
+      o += kfmt_u64(buf + o, cap - o, g_prof_wc[i].cyc / (f / 1000000 ? f / 1000000 : 1));
+      o = kappend(buf, o, cap, "\n");
+    }
+  }
+  {
+    extern struct prof_rip { uint64_t key; uint64_t cnt; } g_prof_rip[1024];
+    o = kappend(buf, o, cap, "kr_ticks funcion (RIP del kernel en cada tick)\n");
+    for (int top = 0; top < 30 && o < cap - 160; top++) {
+      int best = -1;
+      uint64_t bc = 0;
+      for (int i = 0; i < 1024; i++)
+        if (g_prof_rip[i].key && g_prof_rip[i].cnt > bc) {
+          bc = g_prof_rip[i].cnt;
+          best = i;
+        }
+      if (best < 0)
+        break;
+      char sym[96];
+      int sl = kernel_symbolize(g_prof_rip[best].key << 6, sym, sizeof(sym));
+      if (sl <= 0)
+        sym[0] = '?', sym[1] = 0;
+      o = kappend(buf, o, cap, "kr ");
+      o += kfmt_u64(buf + o, cap - o, bc);
+      o = kappend(buf, o, cap, " ");
+      o = kappend(buf, o, cap, sym);
+      o = kappend(buf, o, cap, "\n");
+      // se marca como ya impreso sin perder el dato original
+      g_prof_rip[best].cnt = 0;
+      // restaurar tras la pasada: ver abajo
+      if (top < 30) {
+        extern uint64_t g_prof_rip_stash[30];
+        g_prof_rip_stash[top] = bc | ((uint64_t)best << 48);
+      }
+    }
+    {
+      extern uint64_t g_prof_rip_stash[30];
+      for (int top = 0; top < 30; top++)
+        if (g_prof_rip_stash[top]) {
+          g_prof_rip[g_prof_rip_stash[top] >> 48].cnt =
+              g_prof_rip_stash[top] & 0xFFFFFFFFFFFFULL;
+          g_prof_rip_stash[top] = 0;
+        }
     }
   }
   o = kappend(buf, o, cap, "pf_tipo fallos us\n");
@@ -517,10 +597,18 @@ static char *gen_meminfo(size_t *out_len) {
   // ---- Cabecera ----
   APPEND_KV("MemTotal:       ", total_kb);
   APPEND_KV("MemFree:        ", free_kb);
-  APPEND_KV("MemAvailable:   ", free_kb);
+  // Reclamable sin matar a nadie: la cache de bloques (se devuelve bajo presion
+  // en kswapd y en el fallo de pagina). Las paginas mapeadas de ext2 no se
+  // cuentan como disponibles: solo se sueltan al cerrar el ultimo mapeo.
+  extern size_t bc_cache_bytes(void);
+  extern uint64_t ext2_cached_pages(void);
+  uint64_t bc_kb = bc_cache_bytes() / 1024;
+  uint64_t map_kb = ext2_cached_pages() * page_kb;
+  APPEND_KV("MemAvailable:   ", free_kb + bc_kb);
   APPEND_KV("MemUsed:        ", used_kb);
   APPEND_KV("Buffers:        ", 0);
-  APPEND_KV("Cached:         ", 0);
+  APPEND_KV("Cached:         ", bc_kb + map_kb);
+  APPEND_KV("MappedFileCache:", map_kb);
 
   // ---- Swap ----
   APPEND_KV("SwapCached:     ", 0);
@@ -592,7 +680,7 @@ static char *gen_meminfo(size_t *out_len) {
 }
 
 static char *gen_stat(size_t *out_len) {
-  const size_t CAP = 512;
+  const size_t CAP = 1024;
   char *buf = (char *)kmalloc(CAP);
   if (!buf)
     return NULL;
@@ -602,6 +690,19 @@ static char *gen_stat(size_t *out_len) {
 
   size_t o = 0;
   o = kappend(buf, o, CAP, "cpu  0 0 0 0 0 0 0 0 0 0\n");
+  // Una linea por CPU, como Linux: glibc/Chromium cuentan CPUs con ellas.
+  {
+    int ncpu = smp_online_cpus();
+    if (ncpu < 1)
+      ncpu = 1;
+    if (ncpu > 64)
+      ncpu = 64;
+    for (int i = 0; i < ncpu; i++) {
+      char l[48];
+      snprintf(l, sizeof(l), "cpu%d 0 0 0 0 0 0 0 0 0 0\n", i);
+      o = kappend(buf, o, CAP, l);
+    }
+  }
   o = kappend(buf, o, CAP, "btime 0\n");
   o = kappend(buf, o, CAP, "processes 0\n");
   o = kappend(buf, o, CAP, "procs_running 1\n");
@@ -689,10 +790,7 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   for (vma_t *v = p->vma_list; v; v = v->next) {
     vm_size += (v->end - v->start);
     if (pml4) {
-      for (uint64_t pg = v->start; pg < v->end; pg += PAGE_SIZE) {
-        if (paging_get_phys_in(pml4, pg))
-          vm_rss_pages++;
-      }
+      vm_rss_pages += paging_count_present_in(pml4, v->start, v->end);
     }
   }
 
@@ -757,14 +855,18 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, " ");
 
   // ---- 10-13. minflt cminflt majflt cmajflt ----
-  o = kappend(buf, o, cap, "0 0 0 0 ");
+  o += kfmt_u64(buf + o, cap - o, p->ru_minflt);
+  o = kappend(buf, o, cap, " 0 ");
+  o += kfmt_u64(buf + o, cap - o, p->ru_majflt);
+  o = kappend(buf, o, cap, " 0 ");
 
   // ---- 14. utime ----
   o += kfmt_u64(buf + o, cap - o, p->cpu_ticks_user);
   o = kappend(buf, o, cap, " ");
 
   // ---- 15. stime ----
-  o = kappend(buf, o, cap, "0 ");
+  o += kfmt_u64(buf + o, cap - o, p->cpu_ticks_sys);
+  o = kappend(buf, o, cap, " ");
 
   // ---- 16. cutime ----
   o = kappend(buf, o, cap, "0 ");
@@ -773,10 +875,12 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, "0 ");
 
   // ---- 18. priority ----
-  o = kappend(buf, o, cap, "20 ");
+  o += kfmt_i64(buf + o, cap - o, 20 + (int64_t)p->nice_val);
+  o = kappend(buf, o, cap, " ");
 
   // ---- 19. nice ----
-  o = kappend(buf, o, cap, "0 ");
+  o += kfmt_i64(buf + o, cap - o, (int64_t)p->nice_val);
+  o = kappend(buf, o, cap, " ");
 
   // ---- 20. num_threads ----
   o += kfmt_u64(buf + o, cap - o, (uint64_t)n_threads);
@@ -934,6 +1038,14 @@ static char *gen_vmstat(size_t *out_len) {
 
   // --- Zonas / free lists ---
   VM("nr_free_pages", free_pages);
+  { // cache de bloques (ext2/fat): aciertos/fallos, para medir lecturas del medio
+    struct bc_stats bs;
+    bc_get_stats(&bs);
+    VM("aurora_bcache_hits", bs.hits);
+    VM("aurora_bcache_misses", bs.misses);
+    VM("aurora_bcache_evictions", bs.evictions);
+    VM("aurora_bcache_bufs", bs.bufs);
+  }
   VM("nr_zone_inactive_anon", 0);
   VM("nr_zone_active_anon", 0);
   VM("nr_zone_inactive_file", 0);
@@ -1120,11 +1232,7 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
     uint64_t sz = v->end - v->start;
     vm_size += sz;
     if (pml4) {
-      uint64_t present = 0;
-      for (uint64_t pg = v->start; pg < v->end; pg += PAGE_SIZE) {
-        if (paging_get_phys_in(pml4, pg))
-          present++;
-      }
+      uint64_t present = paging_count_present_in(pml4, v->start, v->end);
       vm_rss += present * PAGE_SIZE;
     }
     switch (v->type) {
@@ -1405,19 +1513,29 @@ static int gen_pid_statm_cb(process_t *p, void *arg) {
   return 1;
 }
 
-static char *gen_pid_file(uint32_t pid, size_t *out_len, process_iter_cb_t cb) {
-  const size_t CAP = 4096;
-  char *buf = (char *)kmalloc(CAP);
+static char *gen_pid_file_cap(uint32_t pid, size_t *out_len, process_iter_cb_t cb, size_t cap) {
+  char *buf = (char *)kmalloc(cap);
   if (!buf)
     return NULL;
-  struct pid_ctx c = {.target_pid = pid, .buf = buf, .cap = CAP};
+  struct pid_ctx c = {.target_pid = pid, .buf = buf, .cap = cap};
   process_for_each(cb, &c);
   if (!c.found) {
     kfree(buf);
     return NULL;
   }
   *out_len = c.len;
+  // Un maps/smaps grande (Firefox: miles de VMAs) se ajusta a lo usado: el nodo
+  // guarda el buffer hasta cerrarse.
+  if (cap > 8192 && c.len + 1 < cap) {
+    char *nb = (char *)krealloc(buf, c.len + 1);
+    if (nb)
+      buf = nb;
+  }
   return buf;
+}
+
+static char *gen_pid_file(uint32_t pid, size_t *out_len, process_iter_cb_t cb) {
+  return gen_pid_file_cap(pid, out_len, cb, 4096);
 }
 
 // ===========================================================================
@@ -1636,7 +1754,7 @@ static int gen_pid_maps_cb(process_t *p, void *arg) {
     uint64_t dev = 0;
     uint64_t ino = 0;
     if (v->file_node) {
-      dev = fs_dev_id(v->file_node->fs);
+      dev = fs_dev_id(vfs_node_sb(v->file_node));
       ino = v->file_node->inode;
     }
     o = kappend(buf, o, cap, "0:");
@@ -1719,7 +1837,7 @@ static int gen_pid_smaps_cb(process_t *p, void *arg) {
     uint64_t dev = 0;
     uint64_t ino = 0;
     if (v->file_node) {
-      dev = fs_dev_id(v->file_node->fs);
+      dev = fs_dev_id(vfs_node_sb(v->file_node));
       ino = v->file_node->inode;
     }
     o = kappend(buf, o, cap, "0:");
@@ -1751,12 +1869,8 @@ static int gen_pid_smaps_cb(process_t *p, void *arg) {
 
     // --- Rss ---
     uint64_t pages_present = 0;
-    if (pml4) {
-      for (uint64_t page = v->start; page < v->end; page += PAGE_SIZE) {
-        if (paging_get_phys_in(pml4, page))
-          pages_present++;
-      }
-    }
+    if (pml4)
+      pages_present = paging_count_present_in(pml4, v->start, v->end);
     uint64_t size_kb = (v->end - v->start) / 1024;
     uint64_t rss_kb = pages_present * 4;
 
@@ -2063,7 +2177,7 @@ static char *gen_mountinfo(size_t *out_len) {
   // vez (deadlock).
   for (size_t i = 0; i < cc.n; i++) {
     vfs_node_t *n = vfs_lookup(entries[i].path);
-    entries[i].dev = n ? fs_dev_id(n->fs) : 31;
+    entries[i].dev = n ? fs_dev_id(vfs_node_sb(n)) : 31;
     if (n)
       vfs_node_free(n);
   }
@@ -2415,7 +2529,7 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
 
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
-    "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", // ← AÑADIR
+    "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
 };
 #define PROCFS_N_PID_ENTRIES                                                   \
   (sizeof(procfs_pid_entries) / sizeof(procfs_pid_entries[0]))
@@ -2465,8 +2579,15 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   if (!(dir->flags & VFS_DIRECTORY))
     return -ENOTDIR;
 
+  // Tras pivot_root /proc es un bind en /oldroot/proc (o similar): el nombre
+  // del nodo trae ese prefijo y sin quitarlo /proc/self/fd listaba la raiz.
+  const char *dname = dir->name;
+  if (strncmp(dname, "/oldroot/proc", 13) == 0 &&
+      (dname[13] == '\0' || dname[13] == '/'))
+    dname += 8;
+
   // [FIX] /proc/bus y /proc/bus/pci — antes del dispatcher de <pid>.
-  if (strcmp(dir->name, "/proc/bus") == 0) {
+  if (strcmp(dname, "/proc/bus") == 0) {
     if (index >= 1) {
       out->name[0] = '\0';
       out->type = 0;
@@ -2481,12 +2602,12 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/bus/pci") == 0)
+  if (strcmp(dname, "/proc/bus/pci") == 0)
     return procfs_readdir_bus_pci(index, out);
 
   // [FIX] /proc/bus/pci/<bus>/
-  if (strncmp(dir->name, "/proc/bus/pci/", 14) == 0) {
-    const char *rest = dir->name + 14;
+  if (strncmp(dname, "/proc/bus/pci/", 14) == 0) {
+    const char *rest = dname + 14;
     if (strlen(rest) == 2) {
       uint8_t bus;
       if (parse_hex_byte(rest, &bus) == 0)
@@ -2499,7 +2620,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
 
   // /proc/net
-  if (strcmp(dir->name, "/proc/net") == 0) {
+  if (strcmp(dname, "/proc/net") == 0) {
     static const char *l[] = {"dev", "route", "tcp", "udp", "tcpstats",
                               "firewall"};
     if (index >= 6) {
@@ -2518,7 +2639,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
 
   // /proc/sys
-  if (strcmp(dir->name, "/proc/sys") == 0) {
+  if (strcmp(dname, "/proc/sys") == 0) {
     static const char *l[] = {"kernel", "vm"};
     if (index >= 2) {
       out->name[0] = '\0';
@@ -2534,7 +2655,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/sys/kernel") == 0) {
+  if (strcmp(dname, "/proc/sys/kernel") == 0) {
     static const char *l[] = {"hostname",    "printk",    "pid_max",
                               "threads-max", "osrelease", "random"};
     const size_t N = sizeof(l) / sizeof(l[0]);
@@ -2552,7 +2673,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/sys/kernel/random") == 0) {
+  if (strcmp(dname, "/proc/sys/kernel/random") == 0) {
     static const char *l[] = {"uuid", "boot_id"};
     if (index >= 2) {
       out->name[0] = '\0';
@@ -2568,7 +2689,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     out->size = 0;
     return 0;
   }
-  if (strcmp(dir->name, "/proc/sys/vm") == 0) {
+  if (strcmp(dname, "/proc/sys/vm") == 0) {
     static const char *l[] = {"overcommit_memory", "max_map_count",
                               "swap_low_pct", "swap_high_pct"};
     const size_t N = sizeof(l) / sizeof(l[0]);
@@ -2588,8 +2709,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
 
   // [FIX] /proc/<pid>/fd/ y /proc/<pid>/.
-  if (strncmp(dir->name, "/proc/", 6) == 0) {
-    const char *p = dir->name + 6;
+  if (strncmp(dname, "/proc/", 6) == 0) {
+    const char *p = dname + 6;
     const char *slash = p;
     while (*slash && *slash != '/')
       slash++;
@@ -2631,8 +2752,22 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         size_t l = strlen(n);
         memcpy(out->name, n, l);
         out->name[l] = '\0';
-        out->type = (strcmp(n, "fd") == 0) ? VFS_DIRECTORY : VFS_FILE;
+        out->type = (strcmp(n, "fd") == 0 || strcmp(n, "task") == 0)
+                        ? VFS_DIRECTORY
+                        : VFS_FILE;
         out->size = 0;
+        return 0;
+      }
+      // /proc/<pid>/task: solo el hilo principal (tid == pid).
+      if (strcmp(slash, "/task") == 0) {
+        out->size = 0;
+        if (index == 0 && process_find_by_pid(pid_v)) {
+          kfmt_u64(out->name, sizeof(out->name), pid_v);
+          out->type = VFS_DIRECTORY;
+        } else {
+          out->name[0] = '\0';
+          out->type = 0;
+        }
         return 0;
       }
     }
@@ -2877,6 +3012,10 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       return make_dir_node("vm");
     if (strcmp(rest, "kernel/random") == 0)
       return make_dir_node("random");
+    if (strcmp(rest, "fs") == 0)
+      return make_dir_node("fs");
+    if (strcmp(rest, "fs/inotify") == 0)
+      return make_dir_node("inotify");
 
     // Fichero concreto: buscar en sysctl
     const sysctl_entry_t *e = sysctl_lookup(rest);
@@ -3066,12 +3205,56 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       if (*q != '\0' || fd_num < 0 || fd_num >= MAX_PROCESS_FDS)
         return NULL;
       process_t *proc = process_find_by_pid(pid);
-      if (!proc || !proc->fds[fd_num] || !proc->fds[fd_num]->node)
+      if (!proc || !proc->fds[fd_num])
         return NULL;
+      if (!proc->fds[fd_num]->node) {
+        // Socket, epoll u otro fd sin nodo VFS: objeto anonimo stat-eable.
+        vfs_node_t *an = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+        if (!an)
+          return NULL;
+        an->flags = VFS_FILE;
+        an->mode = S_IFREG | 0600;
+        an->nlink = 1;
+        memcpy(an->name, "anon_inode", 11);
+        return an;
+      }
 
       const char *target = proc->fds[fd_num]->node->name;
+      if (proc->fds[fd_num]->node->flags & VFS_DIRECTORY)
+        LOG_INFO("[FD-DIR] pid=%u fd=%d target=%s", (unsigned)pid, fd_num,
+                 target ? target : "?");
       if (!target || !target[0])
         target = "/";
+
+      // Pipes, sockets, eventfd...: el nombre no es un path. En Linux el
+      // enlace magico apunta al objeto y stat() funciona; aqui devolvemos un
+      // nodo con el modo del original (Chromium hace fstatat a cada fd).
+      if (target[0] != '/' || !vfs_lookup(target)) {
+        vfs_node_t *src = proc->fds[fd_num]->node;
+        // memfd (nombre "memfd:x", no es un path): abrir /proc/self/fd/N en Linux
+        // reabre el MISMO fichero, p. ej. Firefox lo reabre de solo lectura y lo
+        // mapea. Nodo nuevo que comparte el contenido (vfs_lookup le pone el
+        // nombre y la ref); el stub de abajo solo sirve para stat.
+        if (memfd_is_node(src)) {
+          vfs_node_t *mn = memfd_reopen_node(src);
+          if (mn)
+            return mn;
+        }
+        vfs_node_t *an = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+        if (!an)
+          return NULL;
+        an->flags = (src->flags & VFS_DIRECTORY) ? VFS_DIRECTORY : VFS_FILE;
+        an->mode = (src->mode & 0170000) ? src->mode : (S_IFREG | 0600);
+        an->uid = src->uid;
+        an->gid = src->gid;
+        an->nlink = 1;
+        size_t nl = strlen(target);
+        if (nl >= sizeof(an->name))
+          nl = sizeof(an->name) - 1;
+        memcpy(an->name, target, nl);
+        an->name[nl] = '\0';
+        return an;
+      }
 
       vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
       if (!n)
@@ -3155,6 +3338,68 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       return make_file_node("ctty", empty, 0);
     }
 
+    // <pid>/task y <pid>/task/<tid>: directorios. Chromium (sandbox/linux
+    // ThreadHelpers::IsSingleThreaded) hace fstatat("self/task") y exige
+    // st_nlink == 3 (. + .. + un hilo); sin esto Electron aborta con un CHECK.
+    // task/<tid>/<fichero>: mismo contenido que <pid>/<fichero> (comm, stat,
+    // status...); Chromium lee /proc/<pid>/task/<tid>/status.
+    if (strncmp(rest, "task/", 5) == 0) {
+      const char *q = rest + 5;
+      uint32_t tid = 0;
+      while (*q >= '0' && *q <= '9') {
+        tid = tid * 10 + (uint32_t)(*q - '0');
+        q++;
+      }
+      if (q > rest + 5 && *q == '/' && q[1] && !strchr(q + 1, '/')) {
+        process_t *tp = process_find_by_pid(pid);
+        int ok = tp && tid == (uint32_t)pid;
+        if (tp && !ok) {
+          task_t *tt = sched_find_tid_get(tid);
+          ok = tt && tt->proc == tp;
+          if (tt)
+            task_put(tt);
+        }
+        if (!ok)
+          return NULL;
+        rest = q + 1;
+      }
+    }
+
+    if (strcmp(rest, "task") == 0 || strncmp(rest, "task/", 5) == 0) {
+      process_t *proc = process_find_by_pid(pid);
+      if (!proc)
+        return NULL;
+      if (rest[4] && strchr(rest + 5, '/'))
+        return NULL;
+      if (rest[4]) {
+        // task/<tid>: solo si el hilo existe y sigue vivo. Chromium (sandbox
+        // ThreadHelpers::StopThread) espera a que /proc/self/task/<tid>
+        // desaparezca tras parar un hilo y aborta con un FATAL si no.
+        uint32_t tid = 0;
+        const char *q = rest + 5;
+        if (!*q)
+          return NULL;
+        for (; *q >= '0' && *q <= '9'; q++)
+          tid = tid * 10 + (uint32_t)(*q - '0');
+        if (*q)
+          return NULL;
+        if (tid != (uint32_t)pid) {
+          task_t *tt = sched_find_tid_get(tid);
+          int ok = tt && tt->proc == proc;
+          if (tt)
+            task_put(tt);
+          if (!ok)
+            return NULL;
+        }
+      }
+      vfs_node_t *tn = make_dir_node(rest[4] ? rest + 5 : "task");
+      if (tn) {
+        int nt = proc->team_size > 0 ? proc->team_size : 1;
+        tn->nlink = rest[4] ? 2 : (uint32_t)(2 + nt);
+      }
+      return tn;
+    }
+
     // <pid>/fd — directorio.
     if (strcmp(rest, "fd") == 0) {
       process_t *proc = process_find_by_pid(pid);
@@ -3196,11 +3441,13 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       return buf ? make_file_node("cgroup", buf, len) : NULL;
     }
     if (strcmp(file, "maps") == 0) {
-      buf = gen_pid_file(pid, &len, gen_pid_maps_cb);
+      // glibc (pthread_getattr_np) busca [stack], que es la ultima linea: con 4 KiB
+      // Firefox (miles de VMAs) la perdia y abortaba al arrancar.
+      buf = gen_pid_file_cap(pid, &len, gen_pid_maps_cb, 2u << 20);
       return buf ? make_file_node("maps", buf, len) : NULL;
     }
     if (strcmp(file, "smaps") == 0) {
-      buf = gen_pid_file(pid, &len, gen_pid_smaps_cb);
+      buf = gen_pid_file_cap(pid, &len, gen_pid_smaps_cb, 8u << 20);
       return buf ? make_file_node("smaps", buf, len) : NULL;
     }
     // [FIX] /proc/<pid>/mountinfo — lo pide coreutils df, findmnt, mount.

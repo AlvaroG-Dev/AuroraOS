@@ -276,10 +276,11 @@ static void run_firstboot_packages(void) {
   pid_t pid = fork();
   if (pid == 0) {
     char *argv[] = {"bash", "-c",
-                    "for i in $(seq 1 60); do "
-                    "aurora-pkg check >/dev/null 2>&1 && "
+                    "f=0; for i in $(seq 1 60); do "
+                    "if aurora-pkg check >/dev/null 2>&1; then "
                     "aurora-pkg install $(cat /usr/lib/aurora-apt/firstboot-packages) "
                     "&& rm -f /usr/lib/aurora-apt/firstboot-packages && exit 0; "
+                    "f=$((f+1)); [ $f -ge 3 ] && exit 1; fi; "  /* con red pero apt falla: no es cuestion de esperar */
                     "sleep 20; done",
                     NULL};
     int fd = open("/dev/kmsg", O_WRONLY);
@@ -325,11 +326,13 @@ static int lock_wanted(void) {
 // Precarga: mientras se ve el bloqueo se leen las apps y bibliotecas del
 // escritorio para que la cache de bloques las tenga (el medio puede ser una ISO
 // fria: cada fallo de pagina costaba decenas de ms). Hijo con prioridad minima;
-// aur.preload=0 lo desactiva. Tope de 256 MiB.
+// aur.preload=0 lo desactiva. Tope de 384 MiB.
+static long long g_preload_max = 12 << 20; // tamano maximo por fichero
+
 static void preload_file(const char *path, long long *budget) {
   static char buf[1 << 20];
   struct stat st;
-  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (12 << 20) ||
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > g_preload_max ||
       st.st_size > *budget)
     return;
   int fd = open(path, O_RDONLY);
@@ -369,7 +372,7 @@ static void spawn_preload(void) {
   if (fork() != 0)
     return;
   nice(19);
-  long long budget = 256LL << 20;
+  long long budget = 384LL << 20;
   static const char *bins[] = {
       "/usr/bin/aurora-wayland", "/usr/bin/Xwayland", "/usr/bin/xkbcomp",
       "/usr/bin/terminal", "/usr/bin/bash", "/bin/sh", "/usr/bin/ls",
@@ -378,6 +381,56 @@ static void spawn_preload(void) {
       "/usr/bin/monitor", NULL};
   for (int i = 0; bins[i]; i++)
     preload_file(bins[i], &budget);
+  // Wine: lo que cargan su escritorio (explorer) y una app sencilla. Desde un
+  // pendrive cada fallo de pagina cuesta ~20 ms y abrir la primera app de
+  // Wine tardaba minutos (Portege, 2026-12-03). Mesa por software (Wine va
+  // por llvmpipe salvo con glamor) entra con un tope mayor.
+  if (access("/usr/bin/wineserver", X_OK) == 0) {
+    static const char *wine_unix[] = {
+        "/usr/bin/wine", "/usr/bin/wineserver", "/usr/bin/aurora-wine",
+        "/usr/lib/wine/x86_64-unix/wine-preloader", "/usr/lib/wine/x86_64-unix/wine",
+        "/usr/lib/wine/x86_64-unix/ntdll.so", "/usr/lib/wine/x86_64-unix/win32u.so",
+        "/usr/lib/wine/x86_64-unix/winex11.so", "/usr/lib/wine/x86_64-unix/ws2_32.so",
+        "/usr/lib/wine/x86_64-unix/dnsapi.so", "/usr/lib/wine/x86_64-unix/nsiproxy.so",
+        "/usr/lib/wine/x86_64-unix/winevulkan.so", "/usr/lib/wine/x86_64-unix/opengl32.so",
+        "/usr/lib/wine/x86_64-unix/crypt32.so", "/usr/lib/wine/x86_64-unix/dwrite.so",
+        "/usr/lib/wine/x86_64-unix/mountmgr.so", "/usr/lib/wine/x86_64-unix/winebus.so",
+        "/usr/lib/wine/x86_64-unix/wineusb.so", "/usr/lib/wine/x86_64-unix/winebth.so",
+        "/usr/lib/wine/x86_64-unix/secur32.so",
+        NULL};
+    static const char *wine_win[] = {
+        "ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll",
+        "user32.dll", "win32u.dll", "gdi32.dll", "advapi32.dll", "sechost.dll",
+        "rpcrt4.dll", "cryptbase.dll", "combase.dll", "ole32.dll", "oleaut32.dll",
+        "shell32.dll", "shlwapi.dll", "shcore.dll", "comctl32.dll", "comdlg32.dll",
+        "uxtheme.dll", "imm32.dll", "explorer.exe", "start.exe", "services.exe",
+        "winedevice.exe", "plugplay.exe", "rpcss.exe", "svchost.exe", "conhost.exe",
+        "wineboot.exe", "rundll32.exe", "notepad.exe", "winex11.drv", "setupapi.dll",
+        "cfgmgr32.dll", "ws2_32.dll", "iphlpapi.dll", "nsi.dll", "dnsapi.dll",
+        "nsiproxy.sys", "ntoskrnl.exe", "userenv.dll", "version.dll", "mpr.dll",
+        "wininet.dll", "msctf.dll", "dwmapi.dll", "opengl32.dll", "winevulkan.dll",
+        "coml2.dll", "bcrypt.dll", "crypt32.dll", "dwrite.dll", "propsys.dll",
+        "windowscodecs.dll", "netapi32.dll", "wevtsvc.dll", NULL};
+    for (int i = 0; wine_unix[i]; i++)
+      preload_file(wine_unix[i], &budget);
+    for (int i = 0; wine_win[i]; i++) {
+      char p[256];
+      snprintf(p, sizeof(p), "/usr/lib/wine/x86_64-windows/%s", wine_win[i]);
+      preload_file(p, &budget);
+    }
+    g_preload_max = 64 << 20;
+    DIR *d = opendir("/usr/lib/x86_64-linux-gnu");
+    struct dirent *e;
+    while (d && (e = readdir(d)))
+      if (!strncmp(e->d_name, "libgallium", 10)) {
+        char p[512];
+        snprintf(p, sizeof(p), "/usr/lib/x86_64-linux-gnu/%s", e->d_name);
+        preload_file(p, &budget);
+      }
+    if (d)
+      closedir(d);
+    g_preload_max = 12 << 20;
+  }
   preload_dir("/lib/x86_64-linux-gnu", &budget);
   preload_dir("/usr/lib/x86_64-linux-gnu", &budget);
   _exit(0);
@@ -454,15 +507,54 @@ static void run_fstab(void) {
   }
 }
 
-// Servicio Bluetooth: espera a que aparezca /dev/hci0 y reconecta teclados/ratones emparejados.
-static void run_bluetooth(void) {
-  if (access("/usr/bin/aurora-bt", X_OK) != 0)
+// Paso a disco de la raiz viva: si /data es escribible, los cambios de la raiz (que
+// viven en RAM) se expulsan a un fichero de /data al agotarse la memoria libre.
+static void run_cowspill(void) {
+  if (access("/proc/sys/vm/cow_spill", W_OK) != 0 || access("/data", W_OK) != 0)
+    return;
+  int fd = open("/proc/sys/vm/cow_spill", O_WRONLY);
+  if (fd < 0)
+    return;
+  static const char path[] = "/data/.aurora-cow-spill";
+  if (write(fd, path, sizeof(path) - 1) < 0) {
+    // sin /data util (ro, sin sitio...): la raiz sigue solo en RAM
+  }
+  close(fd);
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor de servicios: arranca demonios de fondo y los relanza si mueren
+// (con espera creciente y tope), en vez de lanzarlos una vez y olvidarlos.
+// ---------------------------------------------------------------------------
+struct svc {
+  const char *bin;     // ejecutable que debe existir
+  const char *cmd;     // linea para sh -c
+  pid_t pid;           // 0 = parado
+  int fails;           // salidas seguidas sin aguantar 60 s
+  time_t started;
+  time_t retry_at;     // 0 = sin reintento pendiente
+};
+static struct svc g_svcs[] = {
+    // Servicio Bluetooth: espera a /dev/hci0 y reconecta teclados/ratones emparejados.
+    {"/usr/bin/aurora-bt", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    // Servicio Wi-Fi: reconecta a las redes guardadas (/data/aurora-wifi/known).
+    {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+};
+#define SVC_N ((int)(sizeof(g_svcs) / sizeof(g_svcs[0])))
+
+static void svc_start(struct svc *v) {
+  v->retry_at = 0;
+  if (access(v->bin, X_OK) != 0)
     return;
   pid_t pid = fork();
   if (pid == 0) {
-    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", NULL};
+    char *argv[] = {"sh", "-c", (char *)v->cmd, NULL};
     execve("/bin/bash", argv, default_envp);
     _exit(127);
+  }
+  if (pid > 0) {
+    v->pid = pid;
+    v->started = time(NULL);
   }
 }
 
@@ -478,13 +570,48 @@ static void run_firewall(void) {
   }
 }
 
-// Servicio Wi-Fi: reconecta solo a las redes guardadas (/data/aurora-wifi/known).
-static void run_wifi(void) {
-  if (access("/usr/bin/aurora-wifi", X_OK) != 0)
+// Llamar tras reapear `pid`: si era un servicio, programa su relanzamiento.
+static int svc_reaped(pid_t pid) {
+  for (int i = 0; i < SVC_N; i++) {
+    struct svc *v = &g_svcs[i];
+    if (v->pid != pid || pid <= 0)
+      continue;
+    time_t now = time(NULL);
+    v->pid = 0;
+    v->fails = (now - v->started >= 60) ? 1 : v->fails + 1;
+    if (v->fails > 12) {
+      fprintf(stderr, "init: %s cae una y otra vez; no se relanza mas\n", v->bin);
+      return 1;
+    }
+    int wait_s = v->fails * 2;
+    if (wait_s > 30)
+      wait_s = 30;
+    v->retry_at = now + wait_s;
+    fprintf(stderr, "init: %s termino; se relanza en %d s\n", v->bin, wait_s);
+    return 1;
+  }
+  return 0;
+}
+
+static void svc_tick(void) {
+  time_t now = time(NULL);
+  for (int i = 0; i < SVC_N; i++)
+    if (g_svcs[i].pid == 0 && g_svcs[i].retry_at && now >= g_svcs[i].retry_at)
+      svc_start(&g_svcs[i]);
+}
+
+static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
+static void run_wifi(void) { svc_start(&g_svcs[1]); }
+
+// aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
+// volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
+static void run_update_bootcheck(void) {
+  if (access("/usr/sbin/aurora-update", X_OK) != 0)
     return;
   pid_t pid = fork();
   if (pid == 0) {
-    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", NULL};
+    setsid();
+    char *argv[] = {"sh", "-c", "exec /usr/sbin/aurora-update daemon > /dev/kmsg 2>&1", NULL};
     execve("/bin/bash", argv, default_envp);
     _exit(127);
   }
@@ -661,6 +788,7 @@ int main(void) {
   if (lck < 0)
     syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
   run_fstab();
+  run_cowspill();
   if (!testing)
     run_firewall();
   run_bluetooth();
@@ -669,6 +797,8 @@ int main(void) {
     run_firstboot_packages();
   if (!testing)
     run_autofsck();
+  if (!testing)
+    run_update_bootcheck();
   run_boot_tests();
   if (!testing)
     spawn_preload();
@@ -678,6 +808,7 @@ int main(void) {
 
   for (;;) {
     int status = 0;
+    svc_tick();
     // Sondeo (no bloqueante): ademas de reapear hijos, vigila la peticion de
     // cambio de sesion que deja aurora-switch en /run (una senal a PID 1 no es
     // fiable aqui: el kernel la trata con la accion por defecto).
@@ -768,6 +899,8 @@ int main(void) {
         term = spawn_terminal();
       }
     }
+    else
+      svc_reaped(pid);
     // huérfanos reapeados por el kernel: nada más que hacer.
   }
 }

@@ -487,7 +487,10 @@ int64_t tty_ioctl(tty_t *tty, unsigned long req, uint64_t arg) {
       return -EFAULT;
     if (p->sid != p->pid)
       return -EPERM;
-    if (tty->session_leader_pid != 0 && tty->session_leader_pid != p->pid)
+    // Otra sesion ya lo tiene: solo root puede quitarselo (Linux exige arg==1; apt
+    // llama con 0 tras setsid y fallaba con EPERM).
+    if (tty->session_leader_pid != 0 && tty->session_leader_pid != p->pid &&
+        p->euid != 0)
       return -EPERM;
     tty->session_leader_pid = p->pid;
     tty->fg_pgid = p->pgid;

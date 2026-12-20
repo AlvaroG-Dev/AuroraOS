@@ -1,0 +1,9 @@
+#!/bin/sh
+prog=groupdel
+. /usr/lib/aurora-apt/aurora-useradd-lib.sh 2>/dev/null || . "$(dirname "$0")/aurora-useradd-lib.sh"
+for a; do name=$a; done
+has_name $P/group "$name" || die "el grupo '$name' no existe" 6
+gone() { :; }
+rewrite $P/group "$name" gone
+[ -f $P/gshadow ] && rewrite $P/gshadow "$name" gone
+exit 0
