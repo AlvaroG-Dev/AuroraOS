@@ -1887,6 +1887,22 @@ static int run_loop(uint64_t deadline_ns) {
       memset(&x, 0, sizeof(x));
       break;
     default:
+      if (x.reason == AVM_EXIT_FAIL && x.fail.code == ENOMEM) {
+        // Sin RAM en el anfitrion para la del huesped: leer su memoria para el
+        // volcado volveria a pedir paginas (y el proceso moriria sin memoria).
+        fprintf(stderr,
+                "aurora-vm: AuroraOS se ha quedado sin RAM libre para la del huesped "
+                "(direccion %llx de %llu MiB). Dale mas RAM al equipo o usa un --mem menor.\n",
+                (unsigned long long)x.fail.qual, (unsigned long long)(g_ram_size >> 20));
+        FILE *mi = fopen("/proc/meminfo", "r");
+        char ln[128];
+        while (mi && fgets(ln, sizeof(ln), mi))
+          if (!strncmp(ln, "Mem", 3) || strstr(ln, "Cached") || !strncmp(ln, "Shmem:", 6))
+            fprintf(stderr, "  %s", ln);
+        if (mi)
+          fclose(mi);
+        return 3;
+      }
       fprintf(stderr,
               "aurora-vm: fallo de VMX (salida %u, motivo %u, codigo %llu, qual 0x%llx); "
               "mira dmesg: lineas [VMX]\n",

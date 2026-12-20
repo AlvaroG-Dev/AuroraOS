@@ -737,8 +737,11 @@ void kswapd_main(void) {
     // barato de reponer), con o sin swap.
     {
       uint64_t fp = pmm_free_pages_count();
-      if (g_swap_high_wm && fp < g_swap_high_wm)
-        bc_reclaim((size_t)(g_swap_high_wm - fp) * 4096);
+      // Sin swap no hay marca alta: se guardan 256 MiB libres igualmente (si
+      // no, la cache se quedaba con todo y la VM o un proceso morian sin RAM).
+      uint64_t hw = g_swap_high_wm ? g_swap_high_wm : 65536;
+      if (fp < hw)
+        bc_reclaim((size_t)(hw - fp) * 4096);
       // La capa COW de la raiz tambien devuelve RAM (al disco de paso): se
       // mantienen ~768 MiB libres para los procesos.
       if (fp < 196608)

@@ -16,6 +16,9 @@
 //    se resuelven dentro de la ventana; las que necesitan un dispositivo salen
 //    a espacio de usuario.
 #include "aurora_vm.h"
+#include "bcache.h"
+#include "blkcow.h"
+#include "slab.h"
 #include "vmx.h"
 #include "cpu.h"
 #include "devtmpfs.h"
@@ -30,6 +33,7 @@
 #include "signal.h"
 #include "string.h"
 #include "uaccess.h"
+#include "wait.h"
 #include "vfs.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -226,6 +230,8 @@ struct avm_vm {
   // EPT
   uint64_t ept_pml4; // fisica
   bool ept_dirty;    // el EPT cambio: INVEPT antes de la siguiente entrada
+  bool mem_short;    // un fallo EPT no encontro pagina libre: liberar cache y reintentar
+  uint64_t mem_short_gpa;
   int last_cpu;      // CPU de la ultima ventana (-1 = ninguna)
   uint64_t *ept_tables;
   size_t ept_ntables, ept_cap;
@@ -1960,6 +1966,15 @@ static int run_window(struct avm_vm *vm, struct avm_exit *x, uint64_t deadline_t
         vm->st.ept_maps++;
         continue;
       } // el evento interrumpido (si lo habia) lo reinyecta la cabecera del bucle
+      if (r2 == -ENOMEM) {
+        // Sin RAM libre en el anfitrion (la cache de bloques o la capa COW se la
+        // han quedado). Aqui no se puede dormir: se corta la ventana, vm_run
+        // libera cache y la misma instruccion vuelve a fallar y se mapea.
+        vm->mem_short = true;
+        vm->mem_short_gpa = gpa;
+        ret = 0;
+        goto leave;
+      }
       if (r2 < 0) {
         fail_exit(x, reason, (uint64_t)(-r2), gpa);
         ret = 1;
@@ -2163,6 +2178,23 @@ leave:;
   return ret;
 }
 
+static wait_queue_t g_vm_mem_wq; // solo para dormir entre intentos
+static bool vm_never(void *arg) {
+  (void)arg;
+  return false;
+}
+
+// Devuelve RAM al sistema para la del huesped (contexto que puede dormir).
+// true si queda algo libre con lo que seguir.
+static bool vm_reclaim_for_guest(void) {
+  uint64_t f0 = pmm_free_pages_count();
+  bc_reclaim(64u << 20);
+  blkcow_reclaim(f0 + 16384);
+  slab_reclaim_pages(16u << 20);
+  uint64_t f1 = pmm_free_pages_count();
+  return f1 > f0 || f1 >= 1024;
+}
+
 static int64_t vm_run(struct avm_vm *vm, uint64_t uarg) {
   struct avm_exit x;
   if (!g_vmx.usable)
@@ -2178,6 +2210,7 @@ static int64_t vm_run(struct avm_vm *vm, uint64_t uarg) {
   uint64_t t_start = tick_count;
   uint64_t tsc_run0 = rdtsc_k();
   uint64_t last_pp = tick_count;
+  int mem_fail = 0;
   vm->st.runs++;
 
   {
@@ -2220,6 +2253,28 @@ static int64_t vm_run(struct avm_vm *vm, uint64_t uarg) {
     }
     if (r == 1)
       break;
+    if (vm->mem_short) {
+      vm->mem_short = false;
+      if (vm_reclaim_for_guest()) {
+        mem_fail = 0;
+      } else if (++mem_fail >= 300) { // ~3 s sin poder liberar nada
+        LOG_ERR("[VMX] sin memoria para la RAM del huesped (gpa %lx, %lu paginas libres)",
+                (unsigned long)vm->mem_short_gpa, (unsigned long)pmm_free_pages_count());
+        memset(&x, 0, sizeof(x));
+        x.reason = AVM_EXIT_FAIL;
+        x.hw_reason = 48; // EPT violation
+        x.fail.code = ENOMEM;
+        x.fail.qual = vm->mem_short_gpa;
+        break;
+      }
+      if (mem_fail) { // dar tiempo a kswapd y a quien escriba sucio a disco
+        if (wait_event_interruptible_timeout(&g_vm_mem_wq, vm_never, NULL, 10) < 0) {
+          x.reason = AVM_EXIT_SIGNAL;
+          break;
+        }
+      }
+      continue;
+    }
     // Ventana cortada (IRQ del host, plazo, cada 2 ticks): ceder solo si hay
     // otra tarea lista. sched_yield saltaba al idle aunque no la hubiera y la
     // VM perdia un tick entero cada vez (~2 ms por salida con ReactOS).
@@ -2580,6 +2635,7 @@ static vfs_ops_t avm_ops = {
 };
 
 void vmx_init(void) {
+  wait_queue_init(&g_vm_mem_wq);
   g_vmx.usable = vmx_probe(&g_vmx.caps);
   g_vmx.basic = g_vmx.caps.flags & AVM_CAP_VMX ? rdmsr(MSR_VMX_BASIC) : 0;
   g_vmx.true_ctls = (g_vmx.basic >> 55) & 1;
