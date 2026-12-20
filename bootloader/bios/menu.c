@@ -6,6 +6,9 @@
  */
 #include "bios.h"
 #include "fat16.h"
+#ifndef BIOS_NO_GFXMENU
+#include "../common/aurora_bootmenu.h"
+#endif
 
 extern uint32_t rm_intcall(uint32_t vec, uint32_t *regs);
 extern void rm_chain(uint32_t drive, uint32_t si);
@@ -60,7 +63,7 @@ static void put_num(int row, int col, int v, uint8_t attr) {
   put(row, col, o, attr);
 }
 
-int bios_menu(const bios_config_t *cfg) {
+static int bios_menu_text(const bios_config_t *cfg) {
   int total = 1 + cfg->nentries;
   int sel = 0;
   int secs = cfg->timeout > 0 ? cfg->timeout : 0; /* 0 = sin cuenta atras */
@@ -111,6 +114,130 @@ int bios_menu(const bios_config_t *cfg) {
     }
   }
   (void)first;
+}
+
+#ifndef BIOS_NO_GFXMENU
+/* ---------------------------------------------------------------------------
+ * Menu grafico (VBE + aurora_bootmenu.h). Dibuja en un buffer en RAM y copia
+ * al LFB solo las filas que cambian. Si no hay VBE lineal o falta memoria,
+ * vuelve al menu de texto.
+ * ------------------------------------------------------------------------- */
+extern void vbe_get(vbe_desc_t *out);
+extern void rm_vbe_set_mode(uint16_t mode);
+extern uint32_t bump_alloc_pages(uint32_t npages);
+
+static uint8_t *g_menu_lfb;
+static uint32_t g_menu_pitch, g_menu_bpp;
+
+static uint32_t gfx_key(void) {
+  uint32_t k = key_poll();
+  if (!k)
+    return 0;
+  uint8_t scan = (uint8_t)(k >> 8), ch = (uint8_t)k;
+  if (ch == 0 || ch == 0xE0) {
+    switch (scan) {
+    case 0x48: return ABM_K_UP;
+    case 0x50: return ABM_K_DOWN;
+    case 0x47: return ABM_K_HOME;
+    case 0x4F: return ABM_K_END;
+    case 0x49: return ABM_K_PGUP;
+    case 0x51: return ABM_K_PGDN;
+    default: return ABM_K_OTHER;
+    }
+  }
+  if (ch == 13)
+    return ABM_K_ENTER;
+  if (ch == 27)
+    return ABM_K_ESC;
+  if (ch >= 0x20 && ch < 0x7F)
+    return ch;
+  return ABM_K_OTHER;
+}
+
+static void gfx_sleep(uint32_t ms) { wait_us(ms * 1000); }
+
+static void gfx_present(int y0, int y1) {
+  const uint32_t *src = g_abm_p.buf;
+  int w = g_abm_p.w;
+  for (int y = y0; y < y1; y++) {
+    const uint32_t *s = src + y * w;
+    uint8_t *d = g_menu_lfb + (uint32_t)y * g_menu_pitch;
+    if (g_menu_bpp == 32) {
+      uint32_t *d32 = (uint32_t *)d;
+      for (int x = 0; x < w; x++)
+        d32[x] = s[x];
+    } else {
+      for (int x = 0; x < w; x++) {
+        d[x * 3 + 0] = (uint8_t)s[x];
+        d[x * 3 + 1] = (uint8_t)(s[x] >> 8);
+        d[x * 3 + 2] = (uint8_t)(s[x] >> 16);
+      }
+    }
+  }
+}
+
+/* 1 = mostrado (resultado en *pick), 0 = no hay modo grafico. */
+static int bios_menu_gfx(const bios_config_t *cfg, const char *notice, int start,
+                         int *pick) {
+  static abm_model_t model;
+  vbe_desc_t v;
+  vbe_get(&v);
+  if (!v.ok || !v.lfb_phys || v.width < 480 || v.height < 360 || v.width > 4096 ||
+      v.height > 2400)
+    return 0;
+  uint32_t bytes = v.width * v.height * 4;
+  uint32_t buf = bump_alloc_pages((bytes + 4095) >> 12);
+  if (!buf)
+    return 0;
+  rm_vbe_set_mode(v.mode);
+  g_menu_lfb = (uint8_t *)v.lfb_phys;
+  g_menu_pitch = v.pitch;
+  g_menu_bpp = v.bpp;
+
+  int n = 1 + cfg->nentries;
+  if (n > ABM_MAX)
+    n = ABM_MAX;
+  model.count = n;
+  model.def = 0;
+  model.timeout = cfg->timeout > 0 ? cfg->timeout : 0;
+  model.mode = "BIOS";
+  model.kind[0] = ABM_KIND_AURORA;
+  abm_cpy(model.name[0], "AuroraOS", ABM_NAME_MAX);
+  abm_cpy(model.detail[0], "Sistema operativo Aurora", ABM_DETAIL_MAX);
+  for (int i = 1; i < n; i++) {
+    const bios_entry_t *e = &cfg->entries[i - 1];
+    abm_cpy(model.name[i], e->name, ABM_NAME_MAX);
+    model.kind[i] = abm_kind_of(e->name);
+    if (e->kind == BIOS_ENTRY_MBR) {
+      abm_cpy(model.detail[i], "Cargador de arranque anterior del disco (MBR)", ABM_DETAIL_MAX);
+    } else {
+      char nb[12];
+      abm_itoa((int)e->lba, nb);
+      abm_cpy(model.detail[i], "Sector de arranque de la partici\xC3\xB3n \xC2\xB7 LBA ", ABM_DETAIL_MAX);
+      int o = abm_len(model.detail[i]);
+      for (int j = 0; nb[j] && o + 1 < ABM_DETAIL_MAX; j++)
+        model.detail[i][o++] = nb[j];
+      model.detail[i][o] = 0;
+    }
+  }
+  abm_plat_t plat = {gfx_key, gfx_sleep, gfx_present, (uint32_t *)buf,
+                     (int)v.width, (int)v.height};
+  *pick = abm_run(&plat, &model, notice, start);
+  return 1;
+}
+#endif
+
+/* Elige el sistema. Devuelve 0 = AuroraOS, n = entrada n-1 de cfg. `notice` es
+ * un aviso de error (o NULL); `start` la entrada preseleccionada. */
+int bios_menu(const bios_config_t *cfg, const char *notice, int start) {
+#ifndef BIOS_NO_GFXMENU
+  int pick = 0;
+  if (bios_menu_gfx(cfg, notice, start, &pick))
+    return pick;
+#endif
+  (void)notice;
+  (void)start;
+  return bios_menu_text(cfg);
 }
 
 int bios_chain(uint8_t drive, const bios_entry_t *e, const uint8_t cur_mbr[512]) {

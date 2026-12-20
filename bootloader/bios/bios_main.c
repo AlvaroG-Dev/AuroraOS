@@ -265,12 +265,27 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
   bios_config_t cfg;
   bios_config_load(drive, NULL, &cfg);
   if (!is_cd && cfg.nentries > 0) {
-    int pick = bios_menu(&cfg);
-    if (pick > 0) {
+    const char *notice = 0;
+    int pick = 0;
+    static char nbuf[96];
+    for (;;) {
+      pick = bios_menu(&cfg, notice, pick);
+      if (pick <= 0)
+        break;
       bios_log("\n[BOOT] arrancando %s\n", cfg.entries[pick - 1].name);
       bios_chain((uint8_t)drive, &cfg.entries[pick - 1], g_mbr);
-      bios_log("[BOOT] no se pudo arrancar esa entrada; sigo con AuroraOS\n");
+      bios_log("[BOOT] no se pudo arrancar esa entrada\n");
+      /* vuelve al menu con un aviso en vez de caer en AuroraOS sin preguntar */
+      static const char pre[] = "No se pudo iniciar ";
+      int o = 0;
+      for (int i = 0; pre[i]; i++)
+        nbuf[o++] = pre[i];
+      for (int i = 0; cfg.entries[pick - 1].name[i] && o < 90; i++)
+        nbuf[o++] = cfg.entries[pick - 1].name[i];
+      nbuf[o] = 0;
+      notice = nbuf;
     }
+    bump_init(e820, e820_count); /* el menu grafico uso memoria del bump */
     for (int i = 0; i < 25 * 80; i++)
       ((uint16_t *)0xB8000)[i] = 0x0F00 | ' ';
   }
