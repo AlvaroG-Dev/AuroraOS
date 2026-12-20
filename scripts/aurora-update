@@ -176,18 +176,30 @@ loader_fetch() {   # descarga y verifica el cargador de este firmware a $STAGE; 
 }
 boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del slot en $SLOT
   SLOT=$(slot_name "$NEW_VER")
-  local d=$ESPDIR/aurora/slots/$SLOT; mkdir -p "$d" || return 1
-  # La ESP es pequena: solo se conservan el slot por defecto, el que esta corriendo y el nuevo.
-  local keep run x; keep=$(st_get default)
-  run=$(tr ' ' '\n' < "${AURORA_UPDATE_CMDLINE:-/proc/cmdline}" 2>/dev/null | sed -n 's/^aur\.slot=//p' | head -1)
+  local d=$ESPDIR/aurora/slots/$SLOT keep x need avail
+  keep=$(st_get default)
+  # La ESP es pequena: solo se conservan el slot por defecto y el nuevo (el que corre ya esta en RAM).
+  # Tambien se borran restos de copias a medias (*.new) de intentos fallidos.
   for x in "$ESPDIR"/aurora/slots/*; do
-    [ -d "$x" ] || continue; x=${x##*/}
-    case $x in "$SLOT"|"$keep"|"$run") continue ;; esac
+    [ -d "$x" ] || continue; rm -f "$x"/*.new; x=${x##*/}
+    case $x in "$SLOT"|"$keep") continue ;; esac
     rm -rf "$ESPDIR/aurora/slots/$x"
   done
+  sync
+  need=$(( ( $(wc -c < "$STAGE/boot/kernel.elf") + $(wc -c < "$STAGE/boot/initrd.tar") ) / 1024 + 2048 ))
+  [ -d "$d" ] && need=$(( need - $(du -sk "$d" | cut -f1) ))
+  avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+  if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
+    say "ESP sin espacio: libre $((avail / 1024)) MiB, hacen falta $((need / 1024)) MiB. Contenido de aurora/:"
+    du -sk "$ESPDIR"/aurora/* "$ESPDIR"/aurora/slots/* 2>/dev/null | awk '{printf "  %d MiB  %s\n", $1/1024, $2}' | while read -r l; do say "$l"; done
+    return 1
+  fi
+  mkdir -p "$d" || return 1
   for f in kernel.elf initrd.tar; do
-    cp "$STAGE/boot/$f" "$d/$f.new" && sync && \
-    [ "$(sha256sum "$d/$f.new" | cut -d' ' -f1)" = "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ] || return 1
+    if ! { cp "$STAGE/boot/$f" "$d/$f.new" && sync && \
+      [ "$(sha256sum "$d/$f.new" | cut -d' ' -f1)" = "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ]; }; then
+      rm -f "$d/$f.new"; [ "$SLOT" = "$keep" ] || rm -rf "$d"; return 1
+    fi
     mv -f "$d/$f.new" "$d/$f"
   done
 }
