@@ -852,6 +852,8 @@ static void dbg_code(const struct avm_regs *r, const char *what, uint64_t a) {
 // en +0x38) y EXCEPTION_RECORD (codigo NTSTATUS de error y direccion del codigo).
 // Con eso se ve la excepcion original aunque la pantalla azul sea de otra cosa
 // (p. ej. un fallo de pagina mientras se despachaba la primera).
+static void gw_dump_page(uint64_t gpa, const char *what);
+static void pt_walk_dump(const struct avm_regs *r, uint64_t va, const char *why);
 static void dbg_win_records(const struct avm_regs *r, const uint8_t *st, int got, uint64_t sp) {
   int shown = 0;
   for (int i = 0; i + 0x100 <= got && shown < 8; i += 8) {
@@ -896,6 +898,14 @@ static void dbg_win_records(const struct avm_regs *r, const uint8_t *st, int got
             (unsigned long long)(sp + (uint64_t)i), code, flags, (unsigned long long)addr, np,
             (unsigned long long)p0, (unsigned long long)p1);
     dbg_code(r, "codigo de la excepcion", addr);
+    // Un #UD o un fallo en una instruccion que no puede darlo (log53): el codigo
+    // que ejecuto la CPU no era el que hay ahora en memoria. Quien escribio esa
+    // pagina (DMA del disco, emulacion...) y como la ve la tabla de paginas.
+    uint64_t epa;
+    if ((addr >> 47) == 0x1FFFF && gva_to_gpa(r, addr, &epa) == 0) {
+      gw_dump_page(epa, "la pagina del codigo");
+      pt_walk_dump(r, addr, "codigo de la excepcion");
+    }
   }
   // TSS (RSP0, IST1-7) e IDT de los vectores con pila propia: para saber en que
   // pila (y por tanto en que manejador) estaba la CPU.
