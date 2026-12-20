@@ -167,6 +167,17 @@ install_loader() {   # instala el cargador nuevo (BIOS o UEFI) ya descargado en 
     mv -f "$D/BOOTX64.NEW" "$D/BOOTX64.EFI"
   fi
 }
+loader_same() {   # el cargador ya instalado es identico al descargado en $STAGE?
+  local n=BOOTX64.EFI sz ns
+  is_bios && n=stage2.bin
+  [ -s "$STAGE/$n" ] || return 1
+  if is_bios; then
+    sz=$(wc -c < "$STAGE/$n"); ns=$(( (sz + 511) / 512 ))
+    [ "$(bios_s2_read "$ns" | head -c "$sz" | sha256sum | cut -d' ' -f1)" = "$LOADER_H" ]
+  else
+    [ "$(sha256sum "$ESPDIR/EFI/BOOT/BOOTX64.EFI" 2>/dev/null | cut -d' ' -f1)" = "$LOADER_H" ]
+  fi
+}
 loader_fetch() {   # descarga y verifica el cargador de este firmware a $STAGE; deja LOADER_H
   local n=BOOTX64.EFI; is_bios && n=stage2.bin
   grep -q "boot/$n" "$STAGE/BOOT.manifest" 2>/dev/null || { say "el servidor no ofrece $n"; return 1; }
@@ -282,7 +293,7 @@ case $cmd in
     # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
     if [ "$BOOTCHG" = 1 ]; then
       if ! esp_mount; then say "AVISO: no se pudo montar la ESP; kernel/initrd no se actualizan"; BOOTCHG=0
-      elif ! loader_has_slots && ! { say "el cargador no tiene slots A/B: lo actualizo primero"; loader_fetch && install_loader && loader_has_slots; }; then
+      elif ! { loader_fetch && { loader_same || { say "actualizo el cargador de arranque (menu de arranque nuevo)"; install_loader; }; }; } && ! loader_has_slots; then
         say "AVISO: no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles); kernel/initrd no se actualizan"; esp_umount; BOOTCHG=0
       else
         boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }
