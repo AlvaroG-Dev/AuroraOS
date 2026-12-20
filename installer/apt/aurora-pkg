@@ -30,7 +30,7 @@ case $cmd in
   install)
     # Un .deb local (doble clic en un paquete): apt lo instala resolviendo sus dependencias.
     for a in "$@"; do
-      case $a in *.deb) apt-get update || true
+      case $a in *.deb) apt-get update || echo "aurora-pkg: no pude actualizar las listas; sigo con las que hay" >&2
         deb=$(readlink -f "$a"); exec apt-get install -y --no-install-recommends "$deb" ;;
       esac
     done
@@ -41,7 +41,9 @@ case $cmd in
       if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q '^hold '; then echo "aurora-pkg: $p ya viene en la ISO"; else want+=("$p"); fi
     done
     [ ${#want[@]} -gt 0 ] || exit 0
-    apt-get update
+    # Si una lista falla (un espejo lento), se sigue con la que ya hay; si de verdad
+    # falta algo, el propio install lo dice ("Unable to locate package").
+    apt-get update || echo "aurora-pkg: no pude actualizar las listas; sigo con las que hay" >&2
     exec apt-get install -y --no-install-recommends "${want[@]}" ;;
   remove)  exec apt-get remove -y "$@" ;;
   search)  exec apt-cache search "$@" ;;

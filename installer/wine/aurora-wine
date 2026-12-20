@@ -5,6 +5,38 @@
 # Prefijo: $WINEPREFIX o ~/.wine. Un prefijo nuevo ya nace con la paleta de
 # Aurora (wine.inf); aquí se sigue el modo claro/oscuro del sistema
 # (/data/aurora-theme, el mismo que usan GTK y Qt) cada vez que se lanza.
+# Sesion grafica con usuario (instalado, o la cuenta "aurora" del live): Xwayland
+# corre como ese usuario y solo acepta clientes X11 suyos ("Authorization
+# required, but no authorization protocol specified"; despues "nodrv_
+# CreateWindow ... The explorer process failed to start", PC real 2026-12-20).
+# Si nos lanzan como root (Archivos, el kernel al ejecutar un .exe, una
+# terminal de root) se repite el programa como ese usuario, que ademas tiene un
+# prefijo en su HOME. AURORA_WINE_ROOT=1 lo desactiva.
+if [ "$(id -u 2>/dev/null)" = 0 ] && [ -z "$AURORA_WINE_ROOT" ] && command -v sudo >/dev/null 2>&1; then
+    su_uid=$(stat -c %u /tmp/.X11-unix/X0 2>/dev/null)
+    su_name=$(stat -c %U /tmp/.X11-unix/X0 2>/dev/null)
+    if [ -z "$su_uid" ] || [ "$su_uid" = 0 ]; then
+        su_name=$(head -n 1 /run/aurora-session 2>/dev/null | tr -d ' \n')
+        su_uid=$(id -u "$su_name" 2>/dev/null)
+    fi
+    if [ -n "$su_name" ] && [ "$su_name" != root ] && [ -n "$su_uid" ] && [ "$su_uid" != 0 ] && [ "$su_name" != UNKNOWN ]; then
+        su_home=$(getent passwd "$su_name" 2>/dev/null | cut -d: -f6)
+        [ -n "$su_home" ] && [ -d "$su_home" ] || su_home=/tmp/aurora-home-$su_uid
+        [ -f /data/aurora-wine.log ] && chmod 666 /data/aurora-wine.log 2>/dev/null
+        mkdir -p "$su_home" 2>/dev/null; chown "$su_uid" "$su_home" 2>/dev/null
+        pass=
+        for v in AURORA_THEME GTK_THEME AURORA_WINE_GPU AURORA_WINE_LOG AURORA_WINE_APP_DEBUG WINEDEBUG WINEDLLOVERRIDES LANG FONTCONFIG_FILE; do
+            eval "val=\${$v}"
+            [ -n "$val" ] && pass="$pass $v=$val"
+        done
+        case "$WINEPREFIX" in /root/*|"") ;; *) pass="$pass WINEPREFIX=$WINEPREFIX" ;; esac
+        echo "[$(date '+%F %T')] aurora-wine: root -> $su_name (uid $su_uid): Xwayland solo acepta clientes de ese usuario" >>/tmp/aurora-wine-launch.log 2>/dev/null
+        # shellcheck disable=SC2086
+        exec sudo -u "$su_name" /usr/bin/env HOME="$su_home" USER="$su_name" LOGNAME="$su_name" \
+            XDG_RUNTIME_DIR=/run/user/$su_uid WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}" \
+            DISPLAY="${DISPLAY:-:0}" PATH="$PATH" $pass AURORA_WINE_ROOT=1 /usr/bin/aurora-wine "$@"
+    fi
+fi
 : "${WINEPREFIX:=${HOME:-/root}/.wine}"
 # Si el prefijo no se puede escribir (en el live, /data sin montar: HOME es de
 # solo lectura), Wine salía con código 1 sin decir nada. Entonces se usa un
@@ -110,6 +142,7 @@ mode=dark
 [ "${AURORA_THEME:-$(cat /data/aurora-theme 2>/dev/null)}" = light ] && mode=light
 
 log "$* (GPU ${AURORA_WINE_GPU:-$gpu_def}, card0=${drv:-?}, prefijo $WINEPREFIX)"
+log "usuario $(id -un 2>/dev/null) (uid $(id -u 2>/dev/null)); X0 de $(stat -c %U /tmp/.X11-unix/X0 2>/dev/null || echo ?); DISPLAY=$DISPLAY XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
 [ -n "$pfx_aviso" ] && log "$pfx_aviso" && echo "aurora-wine: $pfx_aviso" >&2
 
 # Dos lanzamientos a la vez (p. ej. dos iconos del Dock seguidos) creaban el
@@ -201,7 +234,7 @@ if [ ! -f "$ok" ] || ! pfx_completo; then
     # Sus DLL de system32 son enlaces a /usr/lib/wine. .update-timestamp lleva
     # la fecha de wine.inf tal como se ve aqui, para que Wine no lo "actualice".
     if [ ! -f "$WINEPREFIX/system.reg" ] && [ -f "$SHARE/prefix/system.reg" ] &&
-        [ "${USER:-root}" = root ] && [ ! -e "$WINEPREFIX/drive_c" ]; then
+        [ ! -e "$WINEPREFIX/drive_c" ]; then
         t0=$(date +%s)
         mkdir -p "$WINEPREFIX" && cp -a "$SHARE/prefix/." "$WINEPREFIX/" &&
             stat -c %Y /usr/share/wine/wine.inf >"$WINEPREFIX/.update-timestamp" 2>/dev/null

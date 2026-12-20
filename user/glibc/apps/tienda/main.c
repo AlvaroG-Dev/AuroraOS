@@ -173,6 +173,7 @@ static struct {
   char what[80];       // nombre visible
   char line[200];      // última línea de apt
   char acc[512];       // línea en curso
+  char err[200];       // última línea de error de apt / aurora-pkg
   int acc_len;
   int total;           // paquetes nuevos según apt (0 = aún no se sabe)
   int steps;           // pasos hechos (descargas + desempaquetados + configurados)
@@ -205,9 +206,31 @@ static const char *op_stage(void) {
   return "Preparando";
 }
 
+// Registro de lo que dijo aurora-pkg (para saber por qué falló una instalación).
+static void tienda_log(const char *l) {
+  static const char *const files[] = {"/data/aurora-tienda.log", "/tmp/aurora-tienda.log"};
+  for (unsigned i = 0; i < 2; i++) {
+    FILE *f = fopen(files[i], "a");
+    if (f) {
+      fprintf(f, "%s\n", l);
+      fclose(f);
+      return;
+    }
+  }
+}
+
+static int is_err_line(const char *l) {
+  return !strncmp(l, "E:", 2) || !strncmp(l, "Err:", 4) || !strncmp(l, "W: Failed", 9) ||
+         !strncmp(l, "curl:", 5) || !strncmp(l, "aurora-pkg", 10) || strstr(l, "sudo:") ||
+         strstr(l, "Permission denied") || strstr(l, "Read-only") || strstr(l, "No space");
+}
+
 static void op_feed_line(char *l) {
   if (!l[0])
     return;
+  tienda_log(l);
+  if (is_err_line(l))
+    snprintf(g_op.err, sizeof(g_op.err), "%s", l);
   snprintf(g_op.line, sizeof(g_op.line), "%s", l);
   if (g_op.base < 8)
     g_op.base++;
@@ -553,12 +576,29 @@ static void start_remove(item_t *it) {
   op_start("Quitando", it->name, argv);
 }
 
+// Motivo legible de un fallo: solo se habla de internet si apt lo dice.
+static void fail_reason(char *out, size_t n, const char *what) {
+  const char *e = g_op.err[0] ? g_op.err : g_op.line;
+  if (strstr(e, "resolve") || strstr(e, "Temporary failure") || strstr(e, "Unable to connect") ||
+      strstr(e, "Connection") || strstr(e, "Could not connect") || strstr(e, "Network is unreachable") ||
+      strstr(e, "Failed to fetch") || strstr(e, "Timeout"))
+    snprintf(out, n, "%s: sin conexión con el servidor de paquetes (%s)", what, e);
+  else if (strstr(e, "Permission denied") || strstr(e, "sudo:") || strstr(e, "Read-only") ||
+           strstr(e, "necesita root"))
+    snprintf(out, n, "%s: sin permisos para instalar (%s)", what, e);
+  else if (e[0])
+    snprintf(out, n, "%s: no se pudo completar (%s)", what, e);
+  else
+    snprintf(out, n, "%s: no se pudo completar (código %d). Detalles en /data/aurora-tienda.log", what,
+             g_op.status);
+}
+
 static void finish_op_msg(void) {
   refresh_installed();
   if (g_op.status == 0)
     snprintf(g_msg, sizeof(g_msg), "%s: listo.", g_op.what);
   else
-    snprintf(g_msg, sizeof(g_msg), "%s: no se pudo completar. ¿Hay conexión a internet?", g_op.what);
+    fail_reason(g_msg, sizeof(g_msg), g_op.what);
   memset(&g_op, 0, sizeof(g_op)); // libera la barra
 }
 
@@ -855,7 +895,7 @@ static int run_package(const char *file) {
     else if (!valid)
       snprintf(st, sizeof(st), "Este fichero no es un paquete válido");
     else
-      snprintf(st, sizeof(st), "No se pudo instalar. ¿Hay conexión a internet?");
+      fail_reason(st, sizeof(st), "No se pudo instalar");
     text_fit(36, 206, st, PW - 72, g_op.done && g_op.status != 0 ? 0xFFE5533A : P->text, 1);
     if (g_op.active)
       draw_progress(36, 238, PW - 72, op_percent(), g_op.total <= 0, aui__now_ms());
