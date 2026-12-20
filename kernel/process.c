@@ -1,5 +1,7 @@
 // kernel/process.c
 #include "random.h"
+#include "seccomp.h"
+#include "userns.h"
 #include "sysctl.h"
 #include "flight.h"
 #include "process.h"
@@ -1541,6 +1543,14 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
     paging_free_user_space(z->pml4_phys);
   }
   vma_destroy_all(z);
+  seccomp_release(z);
+  userns_put(z->userns);
+  z->userns = NULL;
+  if (z->root)
+    kfree(z->root);
+  if (z->uts_host)
+    kfree(z->uts_host);
+  z->root = z->uts_host = NULL;
   if (z->task) {
     task_put(z->task);
     z->task = NULL;
@@ -2462,6 +2472,13 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   child->fsgid = parent->fsgid;
   child->umask = parent->umask;
   child->no_new_privs = parent->no_new_privs;
+  seccomp_inherit(child, parent);
+  child->userns = userns_get(parent->userns);
+  child->root = parent->root ? kstrdup(parent->root) : NULL;
+  child->uts_host = parent->uts_host ? kstrdup(parent->uts_host) : NULL;
+  child->ipcns = parent->ipcns;
+  child->netns = parent->netns;
+  child->in_pidns = parent->in_pidns;
   child->cap_eff = parent->cap_eff;
   child->cap_prm = parent->cap_prm;
   child->cap_inh = parent->cap_inh;
@@ -2864,8 +2881,8 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   {
     // [U6] Capacidades tras execve (Linux, sin caps de fichero): un proceso
     // "root" (uid o euid 0) gana permitidas = bounding; el resto, solo ambient.
-    uint64_t fp = (proc->uid == 0 || x_euid == 0) ? CAP_FULL_MASK : 0;
-    uint64_t fe = (x_euid == 0) ? CAP_FULL_MASK : 0;
+    uint64_t fp = (uid_rootlike(proc, proc->uid) || uid_rootlike(proc, x_euid)) ? CAP_FULL_MASK : 0;
+    uint64_t fe = uid_rootlike(proc, x_euid) ? CAP_FULL_MASK : 0;
     uint64_t amb = (x_euid != proc->euid || x_egid != proc->egid) ? 0 : proc->cap_amb;
     uint64_t prm = (proc->cap_inh & fp) | (fp & proc->cap_bnd) | amb;
     proc->cap_amb = amb;
@@ -3033,22 +3050,35 @@ int capable(int cap) {
   process_t *p = process_current();
   if (!p)
     return 1;
+  if (p->userns)
+    return 0; // las caps de un espacio de usuario no valen para lo global
   return (p->cap_eff >> cap) & 1;
+}
+
+// uid "root" segun el espacio de usuario del proceso (en el inicial, uid 0).
+int uid_rootlike(const process_t *p, uint32_t kuid) {
+  return userns_from_kuid(p ? p->userns : NULL, kuid) == 0 &&
+         (!p || !p->userns || userns_make_kuid(p->userns, 0) == kuid);
 }
 
 void process_caps_after_setuid(process_t *p, uint32_t ouid, uint32_t oeuid,
                                uint32_t osuid) {
-  if ((ouid == 0 || oeuid == 0 || osuid == 0) && p->uid != 0 && p->euid != 0 &&
-      p->suid != 0) {
+  ouid = uid_rootlike(p, ouid) ? 0 : 1;
+  oeuid = uid_rootlike(p, oeuid) ? 0 : 1;
+  osuid = uid_rootlike(p, osuid) ? 0 : 1;
+  uint32_t nu = uid_rootlike(p, p->uid) ? 0 : 1, ne = uid_rootlike(p, p->euid) ? 0 : 1,
+           ns = uid_rootlike(p, p->suid) ? 0 : 1;
+  if ((ouid == 0 || oeuid == 0 || osuid == 0) && nu != 0 && ne != 0 &&
+      ns != 0) {
     if (!p->keepcaps) {
       p->cap_prm = 0;
       p->cap_eff = 0;
     }
     p->cap_amb = 0;
   }
-  if (oeuid == 0 && p->euid != 0)
+  if (oeuid == 0 && ne != 0)
     p->cap_eff = 0;
-  if (oeuid != 0 && p->euid == 0)
+  if (oeuid != 0 && ne == 0)
     p->cap_eff = p->cap_prm;
 }
 

@@ -21,6 +21,11 @@
 #include <sys/auxv.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/shm.h>
+#include <sched.h>
+#include <grp.h>
+#include <ucontext.h>
 #include <sys/personality.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -486,6 +491,237 @@ static void test_firewall(void) {
   printf("FW: ping=%s\n", up == 1 ? "probado" : "omitido");
 }
 
+
+// ---------------------------------------------------------------------------
+// seccomp (S7): filtros BPF, modo estricto, TRAP/SIGSYS, herencia.
+// ---------------------------------------------------------------------------
+struct sfilt { uint16_t code; uint8_t jt, jf; uint32_t k; };
+struct sfprog { uint16_t len; struct sfilt *filter; };
+#define S_LD_ABS 0x20 /* BPF_LD|BPF_W|BPF_ABS */
+#define S_JEQ_K 0x15
+#define S_RET_K 0x06
+#define S_RET_ALLOW 0x7fff0000u
+#define S_RET_ERRNO(e) (0x00050000u | (e))
+#define S_RET_TRAP 0x00030000u
+#define S_RET_KILL 0x80000000u
+#define S_ARCH_OFF 4
+#define S_NR_OFF 0
+#define X86_64_ARCH 0xC000003Eu
+#define SYS_getppid_n 110
+
+static int sec_filter(uint32_t nr, uint32_t action) {
+  struct sfilt f[] = {
+      {S_LD_ABS, 0, 0, S_NR_OFF},
+      {S_JEQ_K, 0, 1, nr},
+      {S_RET_K, 0, 0, action},
+      {S_RET_K, 0, 0, S_RET_ALLOW},
+  };
+  struct sfprog prog = {4, f};
+  return (int)syscall(317, 1, 0, &prog);
+}
+
+static volatile int g_sigsys_hit, g_sigsys_code, g_sigsys_nr, g_sigsys_arch;
+static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
+  (void)sig;
+  ucontext_t *uc = ucv;
+  g_sigsys_hit++;
+  g_sigsys_code = si->si_code;
+  int *w = (int *)si;
+  g_sigsys_nr = w[6];   // _syscall (offset 0x18)
+  g_sigsys_arch = w[7]; // _arch (0x1c)
+  uc->uc_mcontext.gregs[REG_RAX] = 42; // el manejador emula la syscall
+}
+
+static int wait_child(pid_t pid, int *sig) {
+  int st = 0;
+  waitpid(pid, &st, 0);
+  if (WIFSIGNALED(st)) {
+    *sig = WTERMSIG(st);
+    return -1;
+  }
+  *sig = 0;
+  return WIFEXITED(st) ? WEXITSTATUS(st) : -2;
+}
+
+static void test_seccomp(const char *self) {
+  char buf[8192];
+  // 1) ERRNO: getppid devuelve -EPERM, getpid sigue funcionando.
+  pid_t pid = fork();
+  if (pid == 0) {
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (sec_filter(SYS_getppid_n, S_RET_ERRNO(EPERM)) != 0)
+      _exit(10);
+    errno = 0;
+    long r = syscall(SYS_getppid);
+    if (r != -1 || errno != EPERM)
+      _exit(11);
+    if (getpid() <= 0)
+      _exit(12);
+    // /proc/self/status lo refleja
+    FILE *f = fopen("/proc/self/status", "r");
+    int ok = 0;
+    while (f && fgets(buf, sizeof(buf), f))
+      if (!strncmp(buf, "Seccomp:\t2", 10))
+        ok = 1;
+    if (f)
+      fclose(f);
+    _exit(ok ? 0 : 13);
+  }
+  int sg, rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "seccomp ERRNO (rc=%d sig=%d)", rc, sg);
+
+  // 2) Sin no_new_privs y sin CAP_SYS_ADMIN (uid 65534): EACCES.
+  pid = fork();
+  if (pid == 0) {
+    if (setuid(65534) != 0)
+      _exit(20);
+    int r = sec_filter(SYS_getppid_n, S_RET_ERRNO(EPERM));
+    _exit(r == -1 && errno == EACCES ? 0 : 21);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "filtro sin no_new_privs debe dar EACCES (rc=%d)", rc);
+
+  // 3) KILL: el proceso muere con SIGSYS.
+  pid = fork();
+  if (pid == 0) {
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    sec_filter(SYS_getppid_n, S_RET_KILL);
+    syscall(SYS_getppid);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == -1 && sg == SIGSYS, "KILL debe matar con SIGSYS (rc=%d sig=%d)", rc, sg);
+
+  // 4) TRAP: manejador de SIGSYS que emula la syscall (como Chrome).
+  pid = fork();
+  if (pid == 0) {
+    struct sigaction sa = {0};
+    sa.sa_sigaction = sigsys_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSYS, &sa, NULL);
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    sec_filter(SYS_getppid_n, S_RET_TRAP | 7);
+    long r = syscall(SYS_getppid);
+    if (r != 42)
+      _exit(30);
+    if (g_sigsys_hit != 1 || g_sigsys_code != 1 || g_sigsys_nr != SYS_getppid_n ||
+        (uint32_t)g_sigsys_arch != X86_64_ARCH)
+      _exit(31);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "TRAP/SIGSYS con si_code/nr/arch (rc=%d sig=%d)", rc, sg);
+
+  // 5) TRAP sin manejador: muere con SIGSYS (como Linux).
+  pid = fork();
+  if (pid == 0) {
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    sec_filter(SYS_getppid_n, S_RET_TRAP);
+    syscall(SYS_getppid);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == -1 && sg == SIGSYS, "TRAP sin manejador mata (rc=%d sig=%d)", rc, sg);
+
+  // 6) Varios filtros: gana el mas restrictivo, y se hereda por fork y execve.
+  pid = fork();
+  if (pid == 0) {
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    sec_filter(SYS_getppid_n, S_RET_ERRNO(EACCES));
+    sec_filter(SYS_getppid_n, S_RET_ERRNO(EPERM)); // mas reciente, mismo nivel
+    sec_filter(SYS_getppid_n, S_RET_ALLOW);        // ALLOW no levanta la restriccion
+    errno = 0;
+    if (syscall(SYS_getppid) != -1 || (errno != EPERM && errno != EACCES))
+      _exit(40);
+    pid_t c = fork(); // heredado
+    if (c == 0) {
+      errno = 0;
+      _exit(syscall(SYS_getppid) == -1 ? 0 : 41);
+    }
+    int s2, r2 = wait_child(c, &s2);
+    if (r2 != 0)
+      _exit(42);
+    execl(self, self, "seccomp-exec", (char *)NULL); // sobrevive a execve
+    _exit(43);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "filtros apilados, herencia por fork y execve (rc=%d sig=%d)", rc, sg);
+
+  // 7) Modo estricto: write funciona, getpid mata con SIGSYS.
+  pid = fork();
+  if (pid == 0) {
+    if (prctl(PR_SET_SECCOMP, 1) != 0)
+      _exit(50);
+    if (write(1, "", 0) != 0)
+      _exit(51);
+    syscall(SYS_getpid);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == -1 && sg == SIGSYS, "modo estricto (rc=%d sig=%d)", rc, sg);
+
+  // 8) Programas invalidos: salto hacia atras / carga no alineada / sin RET final.
+  pid = fork();
+  if (pid == 0) {
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    struct sfilt bad1[] = {{S_LD_ABS, 0, 0, 2}, {S_RET_K, 0, 0, S_RET_ALLOW}}; // offset no alineado
+    struct sfilt bad2[] = {{S_LD_ABS, 0, 0, 0}};                              // no acaba en RET
+    struct sfilt bad3[] = {{S_JEQ_K, 5, 0, 1}, {S_RET_K, 0, 0, S_RET_ALLOW}}; // salto fuera
+    struct sfilt bad4[] = {{S_LD_ABS, 0, 0, 64}, {S_RET_K, 0, 0, S_RET_ALLOW}}; // fuera de seccomp_data
+    struct sfprog p1 = {2, bad1}, p2 = {1, bad2}, p3 = {2, bad3}, p4 = {2, bad4}, p0 = {0, bad1};
+    int ok = 1;
+    ok &= syscall(317, 1, 0, &p1) == -1 && errno == EINVAL;
+    ok &= syscall(317, 1, 0, &p2) == -1 && errno == EINVAL;
+    ok &= syscall(317, 1, 0, &p3) == -1 && errno == EINVAL;
+    ok &= syscall(317, 1, 0, &p4) == -1 && errno == EINVAL;
+    ok &= syscall(317, 1, 0, &p0) == -1 && errno == EINVAL;
+    ok &= syscall(317, 1, 0, NULL) == -1 && errno == EFAULT;
+    ok &= syscall(317, 99, 0, NULL) == -1 && errno == EINVAL;
+    uint32_t act = S_RET_ALLOW;
+    ok &= syscall(317, 2, 0, &act) == 0;
+    act = 0x12340000u;
+    ok &= syscall(317, 2, 0, &act) == -1;
+    _exit(ok ? 0 : 60);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "filtros invalidos rechazados (rc=%d)", rc);
+
+  // 9) Un filtro del estilo de los navegadores: lista blanca + comprobacion de arch.
+  pid = fork();
+  if (pid == 0) {
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    static const uint32_t allow[] = {SYS_read, SYS_write, SYS_exit_group, SYS_rt_sigreturn,
+                                     SYS_getpid, SYS_mmap, SYS_munmap, SYS_brk, SYS_close,
+                                     SYS_fstat, SYS_futex, SYS_clock_gettime, SYS_getuid,
+                                     SYS_rt_sigaction, SYS_rt_sigprocmask, SYS_exit};
+    struct sfilt f[64];
+    int n = 0;
+    f[n++] = (struct sfilt){S_LD_ABS, 0, 0, S_ARCH_OFF};
+    f[n++] = (struct sfilt){S_JEQ_K, 1, 0, X86_64_ARCH};
+    f[n++] = (struct sfilt){S_RET_K, 0, 0, S_RET_KILL};
+    f[n++] = (struct sfilt){S_LD_ABS, 0, 0, S_NR_OFF};
+    for (unsigned i = 0; i < sizeof(allow) / sizeof(allow[0]); i++) {
+      f[n++] = (struct sfilt){S_JEQ_K, (uint8_t)(sizeof(allow) / sizeof(allow[0]) - i), 0, allow[i]};
+    }
+    f[n++] = (struct sfilt){S_RET_K, 0, 0, S_RET_ERRNO(ENOSYS)};
+    f[n++] = (struct sfilt){S_RET_K, 0, 0, S_RET_ALLOW};
+    struct sfprog p = {(uint16_t)n, f};
+    if (syscall(317, 1, 0, &p) != 0)
+      _exit(70);
+    if (getpid() <= 0)
+      _exit(71);
+    errno = 0;
+    if (syscall(SYS_getppid) != -1 || errno != ENOSYS)
+      _exit(72);
+    errno = 0;
+    if (open("/etc/passwd", O_RDONLY) != -1) // openat no esta en la lista
+      _exit(73);
+    _exit(errno == ENOSYS ? 0 : 74);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "filtro tipo navegador (lista blanca) (rc=%d sig=%d)", rc, sg);
+}
+
 static void test_mounts(const char *self) {
   // /tmp es nosuid: un binario setuid-root no eleva privilegios ahi.
   if (copy_file(self, "/tmp/sec_suid") == 0 && chmod("/tmp/sec_suid", 04755) == 0) {
@@ -562,9 +798,341 @@ static void test_umip(void) {
     CHECK(faulted, "sgdt deberia fallar con UMIP activo");
 }
 
+
+// ---------------------------------------------------------------------------
+// [S7] Espacios de usuario, chroot y demas aislamiento (lo que usan Chromium,
+// Electron/VS Code y Firefox para su sandbox).
+// ---------------------------------------------------------------------------
+#ifndef CLONE_NEWUSER
+#define CLONE_NEWUSER 0x10000000
+#endif
+#ifndef CLONE_NEWPID
+#define CLONE_NEWPID 0x20000000
+#endif
+#ifndef CLONE_NEWNET
+#define CLONE_NEWNET 0x40000000
+#endif
+#ifndef CLONE_NEWUTS
+#define CLONE_NEWUTS 0x04000000
+#endif
+#ifndef CLONE_NEWIPC
+#define CLONE_NEWIPC 0x08000000
+#endif
+#ifndef CLONE_NEWNS
+#define CLONE_NEWNS 0x00020000
+#endif
+#ifndef CLONE_NEWCGROUP
+#define CLONE_NEWCGROUP 0x02000000
+#endif
+
+static int wr(const char *path, const char *s) {
+  int fd = open(path, O_WRONLY);
+  if (fd < 0)
+    return -1;
+  ssize_t n = write(fd, s, strlen(s));
+  int e = errno;
+  close(fd);
+  if (n != (ssize_t)strlen(s)) {
+    errno = e;
+    return -1;
+  }
+  return 0;
+}
+
+static int self_map(uid_t id) {
+  char b[64];
+  snprintf(b, sizeof(b), "0 %u 1\n", (unsigned)id);
+  if (wr("/proc/self/setgroups", "deny\n") != 0)
+    return -1;
+  if (wr("/proc/self/gid_map", b) != 0)
+    return -2;
+  if (wr("/proc/self/uid_map", b) != 0)
+    return -3;
+  return 0;
+}
+
+static void test_userns(const char *self) {
+  (void)self;
+  int sg, rc;
+  pid_t pid;
+
+  // 1) Sin privilegios: userns + auto-mapeo -> root dentro, nada fuera.
+  pid = fork();
+  if (pid == 0) {
+    if (setgid(1000) != 0 || setuid(1000) != 0)
+      _exit(10);
+    if (unshare(CLONE_NEWUSER) != 0)
+      _exit(11);
+    if (getuid() != 65534)
+      _exit(12); // sin mapa: uid de desbordamiento
+    int m = self_map(1000);
+    if (m != 0)
+      _exit(13 + (-m) * 10);
+    if (getuid() != 0 || geteuid() != 0 || getgid() != 0)
+      _exit(14);
+    if (wr("/proc/self/uid_map", "0 1000 1\n") == 0)
+      _exit(15); // segunda escritura prohibida
+    FILE *f = fopen("/proc/self/status", "r");
+    char line[256];
+    int caps = 0;
+    while (f && fgets(line, sizeof(line), f))
+      if (!strncmp(line, "CapEff:", 7) && strstr(line, "ffff"))
+        caps = 1;
+    if (f)
+      fclose(f);
+    if (!caps)
+      _exit(16);
+    if (sethostname("x", 1) == 0 || errno != EPERM)
+      _exit(17);
+    struct stat st;
+    if (stat("/etc", &st) != 0 || st.st_uid != 65534)
+      _exit(18); // dueno root del host: sin mapa
+    if (setgroups(0, NULL) == 0 || errno != EPERM)
+      _exit(19);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "userns sin privilegios: auto-mapa y caps acotadas (rc=%d sig=%d)", rc, sg);
+
+  // 2) El mapa solo puede ser el propio uid.
+  pid = fork();
+  if (pid == 0) {
+    if (setgid(1000) != 0 || setuid(1000) != 0)
+      _exit(10);
+    if (unshare(CLONE_NEWUSER) != 0)
+      _exit(11);
+    wr("/proc/self/setgroups", "deny\n");
+    if (wr("/proc/self/uid_map", "0 0 1\n") == 0)
+      _exit(12);
+    if (wr("/proc/self/uid_map", "0 1000 2\n") == 0)
+      _exit(13);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "userns: mapeo ajeno rechazado (rc=%d)", rc);
+
+  // 3) Chromium: clone(NEWUSER|NEWPID|NEWNET) + chroot("/proc/self/fdinfo").
+  pid = fork();
+  if (pid == 0) {
+    if (setgid(1000) != 0 || setuid(1000) != 0)
+      _exit(10);
+    if (chroot("/tmp") == 0 || errno != EPERM)
+      _exit(11);
+    long c = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD,
+                     0, 0, 0, 0);
+    if (c < 0)
+      _exit(12);
+    if (c == 0) {
+      if (self_map(1000) != 0)
+        _exit(20);
+      if (chroot("/proc/self/fdinfo") != 0)
+        _exit(21);
+      if (chdir("/") != 0)
+        _exit(22);
+      char cw[64];
+      if (!getcwd(cw, sizeof(cw)) || strcmp(cw, "/") != 0)
+        _exit(23);
+      if (open("/etc/passwd", O_RDONLY) >= 0 || errno != ENOENT)
+        _exit(24);
+      if (open("/../../etc/passwd", O_RDONLY) >= 0)
+        _exit(25);
+      if (socket(AF_INET, SOCK_STREAM, 0) >= 0 || errno != EAFNOSUPPORT)
+        _exit(26);
+      int sv[2];
+      if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        _exit(27);
+      _exit(0);
+    }
+    int st = 0;
+    waitpid((pid_t)c, &st, 0);
+    _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 99);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "sandbox estilo Chromium (clone NEWUSER|NEWPID|NEWNET + chroot) rc=%d sig=%d", rc, sg);
+
+  // 4) UTS: el nombre de host del espacio no se filtra al host.
+  char host0[64] = "", host1[64] = "";
+  gethostname(host0, sizeof(host0));
+  pid = fork();
+  if (pid == 0) {
+    if (setuid(1000) != 0)
+      _exit(10);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWUTS) != 0)
+      _exit(11);
+    if (sethostname("celda", 5) != 0)
+      _exit(12);
+    char h[64];
+    gethostname(h, sizeof(h));
+    _exit(strcmp(h, "celda") == 0 ? 0 : 13);
+  }
+  rc = wait_child(pid, &sg);
+  gethostname(host1, sizeof(host1));
+  CHECK(rc == 0 && strcmp(host0, host1) == 0, "UTS aislado (rc=%d '%s'->'%s')", rc, host0, host1);
+
+  // 5) IPC: la clave SysV creada fuera no existe dentro.
+  int shm = shmget(0x5ec70001, 4096, IPC_CREAT | 0600);
+  pid = fork();
+  if (pid == 0) {
+    if (setuid(1000) != 0)
+      _exit(10);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWIPC) != 0)
+      _exit(11);
+    int r = shmget(0x5ec70001, 0, 0);
+    _exit((r < 0 && errno == ENOENT) ? 0 : 12);
+  }
+  rc = wait_child(pid, &sg);
+  if (shm >= 0)
+    shmctl(shm, IPC_RMID, NULL);
+  CHECK(shm >= 0 && rc == 0, "IPC aislado (shm=%d rc=%d)", shm, rc);
+
+  // 6) El padre (root) escribe el mapa del hijo; el hijo cambia de uid dentro.
+  int go[2], ok[2];
+  if (pipe(go) != 0 || pipe(ok) != 0)
+    exit(2);
+  pid = fork();
+  if (pid == 0) {
+    close(go[1]);
+    close(ok[0]);
+    if (unshare(CLONE_NEWUSER) != 0)
+      _exit(10);
+    if (write(ok[1], "x", 1) != 1)
+      _exit(11);
+    char c;
+    if (read(go[0], &c, 1) != 1)
+      _exit(12);
+    if (getuid() != 0)
+      _exit(13); // 0 -> 0 (raiz del host, rango 0..9)
+    if (setuid(3) != 0 || getuid() != 3)
+      _exit(14);
+    if (setuid(11) == 0)
+      _exit(15); // fuera del mapa 0..9
+    struct stat st;
+    char p[64];
+    snprintf(p, sizeof(p), "/tmp/userns-%d", getppid());
+    if (stat(p, &st) != 0 || st.st_uid != 3)
+      _exit(16);
+    _exit(0);
+  }
+  close(go[0]);
+  close(ok[1]);
+  char c0;
+  if (read(ok[0], &c0, 1) == 1) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%d/uid_map", (int)pid);
+    int w1 = wr(p, "0 0 10\n");
+    snprintf(p, sizeof(p), "/proc/%d/setgroups", (int)pid);
+    wr(p, "deny\n");
+    snprintf(p, sizeof(p), "/proc/%d/gid_map", (int)pid);
+    wr(p, "0 0 10\n");
+    snprintf(p, sizeof(p), "/tmp/userns-%d", (int)getpid());
+    int fd = open(p, O_CREAT | O_WRONLY, 0644);
+    if (fd >= 0) {
+      fchown(fd, 3, 3);
+      close(fd);
+    }
+    if (write(go[1], "g", 1) != 1)
+      w1 = -1;
+    rc = wait_child(pid, &sg);
+    unlink(p);
+    CHECK(w1 == 0 && rc == 0, "mapa escrito por el padre y setuid dentro (w=%d rc=%d)", w1, rc);
+  } else {
+    CHECK(0, "mapa por el padre: el hijo no arranco");
+  }
+  close(go[1]);
+  close(ok[0]);
+
+  // 7) Espacios anidados.
+  pid = fork();
+  if (pid == 0) {
+    if (setgid(1000) != 0 || setuid(1000) != 0)
+      _exit(10);
+    if (unshare(CLONE_NEWUSER) != 0 || self_map(1000) != 0)
+      _exit(11);
+    if (unshare(CLONE_NEWUSER) != 0)
+      _exit(12);
+    if (getuid() != 65534)
+      _exit(13);
+    if (wr("/proc/self/setgroups", "deny\n") != 0 ||
+        wr("/proc/self/gid_map", "0 0 1\n") != 0 ||
+        wr("/proc/self/uid_map", "0 0 1\n") != 0)
+      _exit(14);
+    _exit(getuid() == 0 ? 0 : 15);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "userns anidado (rc=%d)", rc);
+
+  // 8) Mount/cgroup namespaces: aceptados dentro de un userns.
+  pid = fork();
+  if (pid == 0) {
+    if (setuid(1000) != 0)
+      _exit(10);
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWCGROUP) != 0)
+      _exit(11);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "unshare NEWNS|NEWCGROUP dentro de userns (rc=%d)", rc);
+
+  // 9) Sin userns, un no-root no puede crear otros espacios.
+  pid = fork();
+  if (pid == 0) {
+    if (setuid(1000) != 0)
+      _exit(10);
+    if (unshare(CLONE_NEWNET) == 0 || errno != EPERM)
+      _exit(11);
+    if (unshare(CLONE_NEWUTS) == 0 || errno != EPERM)
+      _exit(12);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "no-root sin userns no crea NEWNET/NEWUTS (rc=%d)", rc);
+
+  // 10) chroot clasico de root a un directorio.
+  mkdir("/tmp/jail-s7", 0755);
+  int jf = open("/tmp/jail-s7/dentro", O_CREAT | O_WRONLY, 0644);
+  if (jf >= 0)
+    close(jf);
+  pid = fork();
+  if (pid == 0) {
+    if (chroot("/tmp/jail-s7") != 0)
+      _exit(10);
+    if (chdir("/") != 0)
+      _exit(11);
+    if (open("/dentro", O_RDONLY) < 0)
+      _exit(12);
+    if (open("/etc/passwd", O_RDONLY) >= 0)
+      _exit(13);
+    if (open("/../../../etc/passwd", O_RDONLY) >= 0)
+      _exit(14);
+    char cw[64];
+    if (!getcwd(cw, sizeof(cw)) || strcmp(cw, "/") != 0)
+      _exit(15);
+    if (mkdir("/sub", 0755) != 0)
+      _exit(16);
+    if (chdir("/sub") != 0)
+      _exit(17);
+    if (!getcwd(cw, sizeof(cw)) || strcmp(cw, "/sub") != 0)
+      _exit(18);
+    if (chdir("../../..") != 0)
+      _exit(19);
+    if (!getcwd(cw, sizeof(cw)) || strcmp(cw, "/") != 0)
+      _exit(20);
+    _exit(0);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "chroot jaula de root (rc=%d)", rc);
+  rmdir("/tmp/jail-s7/sub");
+  unlink("/tmp/jail-s7/dentro");
+  rmdir("/tmp/jail-s7");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "child") == 0)
     return child_main();
+  if (argc > 1 && strcmp(argv[1], "seccomp-exec") == 0) {
+    errno = 0;
+    return syscall(SYS_getppid) == -1 ? 0 : 1; // el filtro sobrevive a execve
+  }
   if (argc > 1 && strcmp(argv[1], "euid") == 0) {
     printf("%d\n", (int)geteuid());
     return 0;
@@ -580,6 +1148,8 @@ int main(int argc, char **argv) {
   test_umip();
   test_mounts(self);
   test_firewall();
+  test_seccomp(self);
+  test_userns(self);
   printf("SEC-TEST: %d correctas, %d fallos\n", g_pass, g_fail);
   printf("SEC-TEST: %s\n", g_fail ? "FAIL" : "PASS");
   return g_fail ? 1 : 0;

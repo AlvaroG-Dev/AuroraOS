@@ -123,6 +123,7 @@ typedef struct {
   int used;
   uint16_t seq;
   int32_t key;
+  uint32_t ipcns; // [S7] espacio IPC
   uint32_t uid, gid, cuid, cgid, mode;
   int64_t otime, ctime;
   int nsems;
@@ -142,6 +143,7 @@ typedef struct {
   int used;
   uint16_t seq;
   int32_t key;
+  uint32_t ipcns;
   uint32_t uid, gid, cuid, cgid, mode;
   int64_t stime, rtime, ctime;
   uint64_t cbytes, qnum, qbytes;
@@ -256,7 +258,7 @@ int64_t k_semget(uint64_t key_u, uint64_t nsems, uint64_t flg, uint64_t a4, uint
   int found = -1;
   if (key != IPC_PRIVATE)
     for (int i = 0; i < SEM_SETS; i++)
-      if (g_sems[i].used && g_sems[i].key == key) {
+      if (g_sems[i].used && g_sems[i].key == key && g_sems[i].ipcns == p->ipcns) {
         found = i;
         break;
       }
@@ -313,6 +315,7 @@ int64_t k_semget(uint64_t key_u, uint64_t nsems, uint64_t flg, uint64_t a4, uint
   s->used = 1;
   s->seq = seq;
   s->key = key;
+  s->ipcns = p->ipcns;
   s->nsems = ns;
   s->uid = s->cuid = p->euid;
   s->gid = s->cgid = p->egid;
@@ -701,7 +704,7 @@ int64_t k_msgget(uint64_t key_u, uint64_t flg, uint64_t a3, uint64_t a4, uint64_
   int found = -1;
   if (key != IPC_PRIVATE)
     for (int i = 0; i < MSG_QUEUES; i++)
-      if (g_msgs[i].used && g_msgs[i].key == key) {
+      if (g_msgs[i].used && g_msgs[i].key == key && g_msgs[i].ipcns == p->ipcns) {
         found = i;
         break;
       }
@@ -738,6 +741,7 @@ int64_t k_msgget(uint64_t key_u, uint64_t flg, uint64_t a3, uint64_t a4, uint64_
   q->used = 1;
   q->seq = seq;
   q->key = key;
+  q->ipcns = p->ipcns;
   q->uid = q->cuid = p->euid;
   q->gid = q->cgid = p->egid;
   q->mode = (uint32_t)(flg & 0777);

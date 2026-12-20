@@ -1,6 +1,7 @@
 // kernel/sysctl.c
 #include "random.h"
 #include "sysctl.h"
+#include "userns.h"
 #include "klog.h"
 #include "cmdline.h"
 #include "process.h"
@@ -241,6 +242,18 @@ static int sysctl_max_map_count_write(const char *buf, size_t len) {
   return 0;
 }
 
+// user/max_user_namespaces [S7]
+static int sysctl_max_userns_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, (uint64_t)(g_max_userns < 0 ? 0 : g_max_userns));
+}
+static int sysctl_max_userns_write(const char *buf, size_t len) {
+  uint64_t v;
+  if (parse_u64_simple(buf, len, &v) != 0 || v > 1000000)
+    return -EINVAL;
+  g_max_userns = (int)v;
+  return 0;
+}
+
 // vm/swap_low_pct — porcentaje del total (0..90).
 static int sysctl_swap_low_read(char *buf, size_t cap, size_t *out_len) {
   uint32_t v = swap_get_low_pct();
@@ -425,6 +438,8 @@ static const sysctl_entry_t g_entries[] = {
      sysctl_overcommit_write},
     {"vm/max_map_count", 0644, sysctl_max_map_count_read,
      sysctl_max_map_count_write},
+    {"user/max_user_namespaces", 0644, sysctl_max_userns_read,
+     sysctl_max_userns_write},
     {"vm/swap_low_pct", 0644, sysctl_swap_low_read, sysctl_swap_low_write},
     {"vm/swap_high_pct", 0644, sysctl_swap_high_read, sysctl_swap_high_write},
     {"vm/cow_spill", 0644, sysctl_cow_spill_read, sysctl_cow_spill_write},
