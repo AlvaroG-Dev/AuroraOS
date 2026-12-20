@@ -5,10 +5,15 @@
 : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
 : "${WAYLAND_DISPLAY:=wayland-0}"; export WAYLAND_DISPLAY
 export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland MOZ_APP_REMOTINGNAME=firefox
-# Aurora aun no ofrece los espacios de nombres de usuario ni el filtro seccomp
-# que usa el aislamiento de Firefox (mismo caso que VS Code con --no-sandbox).
-export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 \
-       MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
+# El kernel ya los ofrece (seccomp, userns, chroot), pero el sandbox solo se enciende
+# si el usuario lo pide con `aurora-sandbox on` (crea /etc/aurora/sandbox) y la sonda
+# del kernel confirma que esta todo (`aurora-sandbox probe`). Si no, como antes.
+if [ -e /etc/aurora/sandbox ] && /usr/bin/aurora-sandbox probe -q 2>/dev/null; then
+  :
+else
+  export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 \
+         MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
+fi
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DBUS_REMOTE=0
 # Memoria compartida entre procesos: Firefox exige memfd con sellos (F_SEAL_*) y
 # sin esto cada pestana moria con "Shared memory PlatformHandle is not safe to

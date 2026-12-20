@@ -21,7 +21,7 @@ Ningún cambio de kernel incluido: este documento solo prioriza y especifica.
 
 ## Estado de implementación (2026-12-19)
 
-Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` -> `-s4` -> `-s5` -> `-s6` (acumulativas, sin fusionar a main).
+Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` -> `-s4` -> `-s5` -> `-s6` -> `-s7` (acumulativas, sin fusionar a main).
 
 | Mejora | Estado |
 |---|---|
@@ -35,6 +35,7 @@ Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` -> `-s4` -> `-s5` -> `-s6` (acumul
 | M4 parcial (red): sin respuesta a ping de broadcast, límite de 200 respuestas/s, origen IP imposible descartado, tope de 64 conexiones a medio abrir por escuchador con caducidad de 30 s | hecho, probado (test de ICMP); falta firewall con reglas y SYN cookies |
 | S3 W^X del kernel: `.text` RX, rodata RO+NX, datos NX, alias en el mapa directo, y módulos `.kur` con secciones por permisos (`sec.wx=0`, `sec.modwx=0`) | hecho, probado Haswell y max |
 | M4 firewall con estado (`kernel/net/filter.c`): cadenas IN/OUT, reglas por protocolo, red, puertos, interfaz y estado (NEW/ESTABLISHED/RELATED/INVALID), tabla de conexiones de 2048 entradas, `/proc/net/firewall`, herramienta `aurora-fw` y panel Cortafuegos en Configuración (`sec.fw=0` lo apaga) | hecho, ver abajo |
+| S7 aislamiento para navegadores/Electron: seccomp-bpf (`seccomp(2)`, `prctl`, TRAP/SIGSYS, TSYNC implícito), espacios de usuario con `uid_map`/`gid_map`/`setgroups`, `chroot`, `unshare`/`clone` con `CLONE_NEW*` (UTS e IPC reales, red aislada, PID/NS/CGROUP aceptados) y `sec.userns=0` / `user.max_user_namespaces` como interruptores | hecho en el kernel, probado en QEMU Haswell y max; ver abajo |
 | Resto (M2, M3, M5, M6, L1-L4, SYN cookies) | pendiente |
 
 ### Cortafuegos (S6)
@@ -48,6 +49,29 @@ Ramas `claude/seguridad-s1` -> `-s2` -> `-s3` -> `-s4` -> `-s5` -> `-s6` (acumul
 - Falta: SYN cookies, NAT, reglas con límite de tasa y registro persistente.
 
 Prueba: `user/glibc/apps/sec_test` (boot-test) y el test de kernel `security: CR4 ...`.
+
+### Aislamiento para Chrome, VS Code y Firefox (S7)
+
+Lo que usan sus sandbox y ya existe en el kernel:
+
+- **seccomp-bpf** (`kernel/seccomp.c`): `prctl(PR_SET_SECCOMP)`, `prctl(PR_GET_SECCOMP)` y `seccomp(2)` (modo estricto y filtro, `SECCOMP_FILTER_FLAG_TSYNC` aceptado). Validador de cBPF como el de Linux (solo cargas alineadas dentro de `seccomp_data`, saltos dentro del programa, último insn RET), intérprete, filtros apilados que se heredan por fork y execve. Acciones: ALLOW, ERRNO, TRAP (SIGSYS con `si_code`, `si_syscall`, `si_arch` y `si_call_addr`), KILL_THREAD/KILL_PROCESS (matan el proceso). `USER_NOTIF` y `TRACE` se tratan como ERRNO(ENOSYS). Instalar un filtro exige `no_new_privs` o CAP_SYS_ADMIN. `/proc/PID/status` muestra `NoNewPrivs` y `Seccomp`.
+- **Espacios de usuario** (`kernel/userns.c`): las credenciales guardan siempre el id del kernel; `getuid`, `stat`, `chown`, `getgroups`, `setuid`... y `/proc/PID/status` traducen con el mapa del espacio. `/proc/PID/uid_map`, `gid_map` y `setgroups` con las reglas de Linux (un mapeo por espacio, un proceso sin privilegios solo puede mapear su propio uid y exige `setgroups=deny` para el gid_map, el padre con CAP_SETUID/SETGID puede mapear rangos). Las capacidades dentro de un espacio de usuario solo valen para operaciones del propio espacio (`chroot`, `setuid` dentro del mapa, hostname de un UTS propio) y nunca para lo global (montar, cargar módulos, reiniciar...). Anidados hasta 32 niveles. `sec.userns=0` en la línea de órdenes o `user.max_user_namespaces=0` lo desactivan.
+- **chroot** con raíz por proceso: las rutas absolutas cuelgan de la raíz y `..` no la sobrepasa; `getcwd` devuelve la ruta dentro de la jaula. Chromium (`chroot("/proc/self/fdinfo")`) y Firefox lo usan; por eso existe `/proc/PID/fdinfo` (vacío).
+- **`unshare` y `clone` con `CLONE_NEW*`**: USER (real); UTS (hostname propio, `sethostname`/`uname` por espacio); IPC (colas, semáforos y memoria SysV con espacio de claves propio); NET (aislado: el proceso no puede crear sockets IP, sí AF_UNIX y netlink); PID, NS (montajes) y CGROUP/TIME se aceptan sin efecto.
+
+**Limitaciones conocidas (honestas):**
+
+- Los pid no se renumeran dentro de un espacio PID: el proceso no ve pid 1 y puede ver y señalar los demás procesos del sistema. Los navegadores lo toleran; el aislamiento de procesos es más débil que en Linux.
+- El espacio de red aislado no ofrece ni siquiera loopback IP (se niega AF_INET). Un navegador no lo necesita en sus procesos de contenido.
+- El espacio de montajes no existe de verdad: `mount` dentro de un espacio de usuario falla (EPERM) y no se puede hacer `pivot_root`. Basta para Chromium y Firefox (usan chroot), no para `bwrap`/Flatpak.
+- chroot no reinterpreta enlaces simbólicos absolutos dentro de la jaula y no impide el escape clásico de un root dentro del propio chroot (como en Linux, solo `CAP_SYS_CHROOT` + userns lo acota).
+- Los hilos comparten raíz y espacios (no hay `setns`).
+- Chromium y Electron se niegan a arrancar su sandbox como uid 0, y Aurora corre el escritorio como root: `aurora-run` sigue añadiendo `--no-sandbox` a las apps Electron hasta que haya sesión de usuario sin privilegios. Firefox sí admite root.
+- Firefox: el lanzador `/usr/bin/firefox` mantiene `MOZ_DISABLE_*_SANDBOX` por omisión (comportamiento que ya funcionaba). El sandbox se activa con `aurora-sandbox on` (crea `/etc/aurora/sandbox`); `aurora-sandbox-probe` comprueba que el kernel ofrece lo necesario. Sin probar con el navegador real todavía.
+
+CPU: nada especial; todo es software, igual en Haswell y en CPU nuevas. Coste: una comprobación del filtro por syscall solo en procesos que lo instalaron (los demás no pagan nada).
+
+Pruebas (`sec_test`): ERRNO/KILL/TRAP, apilado, herencia por fork+execve, modo estricto, programas inválidos, lista blanca estilo navegador; userns sin privilegios con auto-mapa, mapas ajenos rechazados, escritura del mapa por el padre, anidado, clone `NEWUSER|NEWPID|NEWNET` + `chroot("/proc/self/fdinfo")` como Chromium, UTS e IPC aislados, chroot de root.
 
 ## Lo que falta (hallazgos)
 

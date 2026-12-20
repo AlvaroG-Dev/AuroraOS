@@ -1124,6 +1124,15 @@ static void test_userns(const char *self) {
   rmdir("/tmp/jail-s7/sub");
   unlink("/tmp/jail-s7/dentro");
   rmdir("/tmp/jail-s7");
+
+  // 11) La sonda de los lanzadores (aurora-sandbox probe) da luz verde.
+  pid = fork();
+  if (pid == 0) {
+    execl("/usr/bin/aurora-sandbox", "aurora-sandbox", "probe", "-q", (char *)NULL);
+    _exit(127);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "aurora-sandbox probe (rc=%d sig=%d)", rc, sg);
 }
 
 int main(int argc, char **argv) {
