@@ -67,6 +67,9 @@ struct avm_stats {
   uint64_t msr_gp;     // RDMSR/WRMSR que dieron #GP
   uint32_t msr_gp_last;
   uint32_t pad0;
+  uint64_t mem_waits;  // fallos EPT sin RAM libre en el anfitrion (se libero cache y se reintento)
+  uint64_t tsc_mem;    // liberando cache / esperando RAM
+  uint64_t tsc_yield;  // cediendo la CPU a otras tareas del anfitrion dentro de AVM_RUN
 };
 
 // Reinicio de la CPU virtual (tras AVM_SET_REGS con el estado de encendido):

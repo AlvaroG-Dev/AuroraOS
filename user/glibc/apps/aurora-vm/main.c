@@ -315,6 +315,22 @@ static int gmem_write(uint64_t gpa, const void *src, unsigned n) {
   return gmem_access(gpa, (uint8_t *)(uintptr_t)src, n, 1);
 }
 // Tablas de paginas: solo en RAM.
+// Campo de /proc/meminfo del anfitrion en MiB (-1 si no esta).
+static long long host_mem_mib(const char *key) {
+  FILE *f = fopen("/proc/meminfo", "r");
+  char ln[128];
+  long long v = -1;
+  size_t kl = strlen(key);
+  while (f && fgets(ln, sizeof(ln), f))
+    if (!strncmp(ln, key, kl)) {
+      v = strtoll(ln + kl, NULL, 10) / 1024;
+      break;
+    }
+  if (f)
+    fclose(f);
+  return v;
+}
+
 static int gpt_read(uint64_t gpa, void *dst, unsigned n) {
   uint8_t *p = dma_ptr(gpa, n);
   if (!p)
@@ -1506,6 +1522,13 @@ static void traza(uint64_t tnow, const struct avm_exit *x) {
               (unsigned long long)(st.ext_exits - ps.ext_exits), (unsigned long long)(st.ept_maps - ps.ept_maps),
               100.0 * (double)(st.tsc_guest - ps.tsc_guest) / tall,
               100.0 * (trun - (double)(st.tsc_guest - ps.tsc_guest)) / tall, 100.0 * (tall - trun) / tall);
+      // Del tiempo del kernel: esperando RAM del anfitrion y cediendo la CPU a
+      // otras tareas (si crecen, el huesped va lento por el anfitrion, no por VT-x).
+      fprintf(stderr, "[rend] sin RAM %llu (%.0f%%) cedido %.0f%% | anfitrion: libre %lld MiB, disponible %lld MiB\n",
+              (unsigned long long)(st.mem_waits - ps.mem_waits),
+              100.0 * (double)(st.tsc_mem - ps.tsc_mem) / tall,
+              100.0 * (double)(st.tsc_yield - ps.tsc_yield) / tall, host_mem_mib("MemFree:"),
+              host_mem_mib("MemAvailable:"));
     }
     if (st.msr_unk != ps.msr_unk || st.msr_gp != ps.msr_gp) {
       fprintf(stderr, "[traza] MSR sin emular: %llu (", (unsigned long long)st.msr_unk);
@@ -2142,6 +2165,30 @@ static int run_bios(const struct bios_opts *o) {
   g_iolog_n = 0;
   g_resets = 0;
   g_ram_size = (uint64_t)o->mem_mb << 20;
+
+  // Windows pone a cero toda su RAM al arrancar: si el anfitrion no la tiene,
+  // la instalacion se arrastra (cada pagina espera a que se libere cache) y acaba
+  // en pantalla azul 0x133. Mejor decirlo ahora, tambien en la pantalla.
+  {
+    long long av = host_mem_mib("MemAvailable:");
+    const char *fz = getenv("AURORA_VM_FORZAR_MEM");
+    if (av >= 0 && av < (long long)o->mem_mb + 384 && !(fz && *fz == '1')) {
+      long long sug = (av - 384) / 256 * 256;
+      char msg[400];
+      snprintf(msg, sizeof(msg),
+               "aurora-vm: AuroraOS solo tiene %lld MiB disponibles y el huesped pide %u MiB "
+               "(+384 de margen).\n  Usa --mem %lld o menos, dale mas RAM al equipo, o "
+               "AURORA_VM_FORZAR_MEM=1 para arrancar igualmente.\n",
+               av, o->mem_mb, sug > 0 ? sug : 0);
+      fputs(msg, stderr);
+      FILE *tty = fopen("/dev/tty", "w");
+      if (tty) {
+        fputs(msg, tty);
+        fclose(tty);
+      }
+      return 1;
+    }
+  }
 
   g_vm = open_vm();
   if (g_vm < 0)

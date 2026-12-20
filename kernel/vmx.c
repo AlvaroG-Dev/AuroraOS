@@ -2254,7 +2254,9 @@ static int64_t vm_run(struct avm_vm *vm, uint64_t uarg) {
     if (r == 1)
       break;
     if (vm->mem_short) {
+      uint64_t tm0 = rdtsc_k();
       vm->mem_short = false;
+      vm->st.mem_waits++;
       if (vm_reclaim_for_guest()) {
         mem_fail = 0;
       } else if (++mem_fail >= 300) { // ~3 s sin poder liberar nada
@@ -2265,14 +2267,17 @@ static int64_t vm_run(struct avm_vm *vm, uint64_t uarg) {
         x.hw_reason = 48; // EPT violation
         x.fail.code = ENOMEM;
         x.fail.qual = vm->mem_short_gpa;
+        vm->st.tsc_mem += rdtsc_k() - tm0;
         break;
       }
       if (mem_fail) { // dar tiempo a kswapd y a quien escriba sucio a disco
         if (wait_event_interruptible_timeout(&g_vm_mem_wq, vm_never, NULL, 10) < 0) {
+          vm->st.tsc_mem += rdtsc_k() - tm0;
           x.reason = AVM_EXIT_SIGNAL;
           break;
         }
       }
+      vm->st.tsc_mem += rdtsc_k() - tm0;
       continue;
     }
     // Ventana cortada (IRQ del host, plazo, cada 2 ticks): ceder solo si hay
@@ -2280,7 +2285,9 @@ static int64_t vm_run(struct avm_vm *vm, uint64_t uarg) {
     // VM perdia un tick entero cada vez (~2 ms por salida con ReactOS).
     if (tick_count - last_pp >= 10 || (cur && cur->need_resched)) {
       last_pp = tick_count;
+      uint64_t ty0 = rdtsc_k();
       sched_preempt_point();
+      vm->st.tsc_yield += rdtsc_k() - ty0;
     }
   }
   x.irq_pending = vm->pending_irq;
