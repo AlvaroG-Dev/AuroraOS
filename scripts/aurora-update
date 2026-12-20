@@ -376,11 +376,14 @@ case $cmd in
   boot-check)
     # Lo lanza init en cada arranque (en segundo plano). Si el kernel actual es un slot en
     # prueba: tras la espera, lo confirma. Si el cargador volvio atras: restaura la raiz.
-    # Restaura los bits setuid/setgid del manifiesto (versiones antiguas de este script los
-    # perdian al aplicar: chown despues de chmod). Sin esto sudo/su/login dejan de funcionar.
+    # Restaura propietario y bits setuid/setgid del manifiesto. Versiones antiguas los perdian
+    # al aplicar (chown despues de chmod) y los bundles de CI llevaban uid 1001: sudo/su/login
+    # dejaban de ser setuid-root. Solo los ficheros con bits especiales (son pocos).
     if [ -f "$INST_MAN" ]; then
-      awk -F'\t' '$1=="f" && $3 ~ /^[2467][0-7][0-7][0-7]$/ {print $3"\t"$5}' "$INST_MAN" | while IFS=$'\t' read -r m r; do
-        [ -f "$ROOT/$r" ] && [ "$(stat -c %a "$ROOT/$r")" != "$m" ] && chmod "$m" "$ROOT/$r" && say "permisos restaurados: $r ($m)"
+      awk -F'\t' '$1=="f" && $3 ~ /^[2467][0-7][0-7][0-7]$/ {print $3"\t"$4"\t"$5}' "$INST_MAN" | while IFS=$'\t' read -r m o r; do
+        [ -f "$ROOT/$r" ] || continue
+        [ "$(stat -c '%a %u:%g' "$ROOT/$r")" = "$m $o" ] && continue
+        chown "$o" "$ROOT/$r" && chmod "$m" "$ROOT/$r" && say "permisos restaurados: $r ($m $o)"
       done
     fi
     CL=$(cat /proc/cmdline 2>/dev/null)
