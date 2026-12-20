@@ -189,6 +189,15 @@ boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del s
   need=$(( ( $(wc -c < "$STAGE/boot/kernel.elf") + $(wc -c < "$STAGE/boot/initrd.tar") ) / 1024 + 2048 ))
   [ -d "$d" ] && need=$(( need - $(du -sk "$d" | cut -f1) ))
   avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+  if [ -n "$avail" ] && [ "$avail" -lt "$need" ] && [ -n "$keep" ] \
+     && [ -s "$ESPDIR/aurora/slots/$keep/kernel.elf" ] && [ -s "$ESPDIR/aurora/slots/$keep/initrd.tar" ] \
+     && [ -f "$ESPDIR/aurora/initrd.tar" ]; then
+    # Con un initrd de ~240 MB no caben base + dos slots en 512 MiB. El slot por defecto ya
+    # arranco bien (esta confirmado), asi que sirve de base: se libera la copia original.
+    say "ESP justa: borro el arranque base (aurora/kernel.elf e initrd.tar); queda el slot $keep"
+    rm -f "$ESPDIR/aurora/kernel.elf" "$ESPDIR/aurora/initrd.tar"; sync
+    avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+  fi
   if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
     say "ESP sin espacio: libre $((avail / 1024)) MiB, hacen falta $((need / 1024)) MiB. Contenido de aurora/:"
     du -sk "$ESPDIR"/aurora/* "$ESPDIR"/aurora/slots/* 2>/dev/null | awk '{printf "  %d MiB  %s\n", $1/1024, $2}' | while read -r l; do say "$l"; done
@@ -294,9 +303,9 @@ case $cmd in
     while IFS=$'\t' read -r t h m o r; do
       d=$ROOT/$r
       case $t in
-        d) mkdir -p "$d"; chmod "$m" "$d"; [ -n "$ROOT" ] || chown "$o" "$d" ;;
+        d) mkdir -p "$d"; [ -n "$ROOT" ] || chown "$o" "$d"; chmod "$m" "$d" ;;
         l) ln -sfn "$h" "$d.aurora-new" && mv -T "$d.aurora-new" "$d" ;;
-        f) chmod "$m" "$d.aurora-new"; [ -n "$ROOT" ] || chown "$o" "$d.aurora-new"; mv -f "$d.aurora-new" "$d" ;;
+        f) [ -n "$ROOT" ] || chown "$o" "$d.aurora-new"; chmod "$m" "$d.aurora-new"; mv -f "$d.aurora-new" "$d" ;;
       esac
     done < "$STAGE/todo"
     while IFS=$'\t' read -r t r; do
@@ -367,6 +376,13 @@ case $cmd in
   boot-check)
     # Lo lanza init en cada arranque (en segundo plano). Si el kernel actual es un slot en
     # prueba: tras la espera, lo confirma. Si el cargador volvio atras: restaura la raiz.
+    # Restaura los bits setuid/setgid del manifiesto (versiones antiguas de este script los
+    # perdian al aplicar: chown despues de chmod). Sin esto sudo/su/login dejan de funcionar.
+    if [ -f "$INST_MAN" ]; then
+      awk -F'\t' '$1=="f" && $3 ~ /^[2467][0-7][0-7][0-7]$/ {print $3"\t"$5}' "$INST_MAN" | while IFS=$'\t' read -r m r; do
+        [ -f "$ROOT/$r" ] && [ "$(stat -c %a "$ROOT/$r")" != "$m" ] && chmod "$m" "$ROOT/$r" && say "permisos restaurados: $r ($m)"
+      done
+    fi
     CL=$(cat /proc/cmdline 2>/dev/null)
     case " $CL " in *" aur.trial=1 "*|*" aur.slotfailed=1 "*) ;; *) exit 0 ;; esac
     case " $CL " in
