@@ -1,0 +1,954 @@
+// user/glibc/apps/tienda/main.c
+//
+// Tienda de Aurora: descarga e instala apps con un clic, y es la ventana que se
+// ve al hacer doble clic en un paquete.
+//
+//   tienda                      la tienda (catálogo, búsqueda, instalar/quitar)
+//   tienda --paquete FICHERO    paquete .deb: muestra cuál es y lo instala solo
+//   tienda --ejecutar FICHERO   .AppImage u otro ejecutable: lo abre con ventana
+//   tienda --instalar PAQUETE   instala un paquete del repositorio y sale
+//
+// La instalación la hace `aurora-pkg` (apt de Ubuntu 24.04); la tienda lee su
+// salida para mostrar el avance.
+
+#define syscall aurora_syscall
+#define puts aurora_puts_userlib
+#define printf aurora_printf_userlib
+
+#include "../../../lib/env.h"
+#include "../../../lib/file.h"
+#include "../../../lib/font_system.h"
+#include "../../../lib/malloc.h"
+#include "../../../lib/process.h"
+#include "../../../lib/string.h"
+#include "../../../syscall.h"
+#include <stdlib.h>
+
+#undef puts
+#undef printf
+#include <stdio.h>
+#include <time.h>
+
+#include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_dialogs.h"
+
+// Las cabeceras de userlib definen su propio open/read/...: de glibc solo se
+// declara lo que no tienen.
+typedef int pid_t_;
+#define pid_t pid_t_
+#define POLLIN 1
+#define WNOHANG 1
+#define WIFEXITED(s) (((s) & 0x7f) == 0)
+#define WEXITSTATUS(s) (((s) >> 8) & 0xff)
+extern int fork(void);
+extern int pipe(int[2]);
+extern int dup2(int, int);
+extern int execv(const char *, char *const[]);
+extern int execvp(const char *, char *const[]);
+extern int execl(const char *, const char *, ...);
+extern int c_waitpid(int pid, int *status, int options) __asm__("waitpid");
+#define waitpid c_waitpid
+extern int chmod(const char *, unsigned);
+extern void _exit(int) __attribute__((noreturn));
+extern char *strtok_r(char *, const char *, char **);
+extern char *strstr(const char *, const char *);
+extern char *strrchr(const char *, int);
+extern char *strncat(char *, const char *, unsigned long);
+
+#define ACCENT 0xFF2E7CF6u // azul de la Tienda
+
+// ---------------------------------------------------------------------------
+// Catálogo (paquetes de Ubuntu 24.04 que funcionan sin servicios del sistema)
+// ---------------------------------------------------------------------------
+typedef struct {
+  const char *pkg, *name, *desc, *cat;
+} cat_t;
+
+static const cat_t CATALOG[] = {
+    {"vlc", "VLC", "Reproduce casi cualquier audio y vídeo", "Multimedia"},
+    {"mpv", "mpv", "Reproductor de vídeo ligero y rápido", "Multimedia"},
+    {"audacity", "Audacity", "Edita y graba audio", "Multimedia"},
+    {"kdenlive", "Kdenlive", "Editor de vídeo", "Multimedia"},
+    {"obs-studio", "OBS Studio", "Graba y emite pantalla y vídeo", "Multimedia"},
+    {"ffmpeg", "FFmpeg", "Convierte audio y vídeo desde la terminal", "Multimedia"},
+    {"gimp", "GIMP", "Editor de imágenes avanzado", "Gráficos"},
+    {"inkscape", "Inkscape", "Dibujo vectorial", "Gráficos"},
+    {"krita", "Krita", "Pintura digital", "Gráficos"},
+    {"blender", "Blender", "Modelado y animación 3D", "Gráficos"},
+    {"libreoffice", "LibreOffice", "Documentos, hojas de cálculo y presentaciones", "Oficina"},
+    {"evince", "Evince", "Visor de documentos PDF", "Oficina"},
+    {"gnumeric", "Gnumeric", "Hoja de cálculo ligera", "Oficina"},
+    {"abiword", "AbiWord", "Procesador de textos ligero", "Oficina"},
+    {"keepassxc", "KeePassXC", "Gestor de contraseñas", "Oficina"},
+    {"falkon", "Falkon", "Navegador web ligero (Qt)", "Internet"},
+    {"filezilla", "FileZilla", "Cliente FTP y SFTP", "Internet"},
+    {"transmission-gtk", "Transmission", "Cliente de descargas BitTorrent", "Internet"},
+    {"qbittorrent", "qBittorrent", "Cliente BitTorrent completo", "Internet"},
+    {"geany", "Geany", "Editor de código rápido", "Desarrollo"},
+    {"vim", "Vim", "Editor de texto modal", "Desarrollo"},
+    {"emacs", "Emacs", "Editor extensible", "Desarrollo"},
+    {"git", "Git", "Control de versiones", "Desarrollo"},
+    {"cmake", "CMake", "Sistema de compilación", "Desarrollo"},
+    {"build-essential", "Herramientas de compilación", "gcc, g++ y make", "Desarrollo"},
+    {"nodejs", "Node.js", "JavaScript fuera del navegador", "Desarrollo"},
+    {"meld", "Meld", "Compara y mezcla ficheros", "Desarrollo"},
+    {"htop", "htop", "Monitor de procesos en la terminal", "Sistema"},
+    {"neofetch", "Neofetch", "Información del sistema en la terminal", "Sistema"},
+    {"p7zip-full", "7-Zip", "Comprime y descomprime 7z, zip, rar...", "Sistema"},
+    {"gnome-mines", "Buscaminas", "El clásico de las minas", "Juegos"},
+    {"supertuxkart", "SuperTuxKart", "Carreras de karts en 3D", "Juegos"},
+    {"extremetuxracer", "Extreme Tux Racer", "Desciende montañas con Tux", "Juegos"},
+    {"wesnoth", "Battle for Wesnoth", "Estrategia por turnos", "Juegos"},
+};
+#define N_CAT ((int)(sizeof(CATALOG) / sizeof(CATALOG[0])))
+
+typedef struct {
+  char pkg[72], name[72], desc[160], cat[24];
+  int inst;
+} item_t;
+#define MAX_ITEMS 80
+static item_t g_item[MAX_ITEMS];
+static int g_nitem;
+static int g_searching; // 1 = resultados de búsqueda, 0 = catálogo
+
+// ---------------------------------------------------------------------------
+// Procesos: ejecutar una orden y leer su salida sin bloquear la ventana
+// ---------------------------------------------------------------------------
+static int spawn_pipe(char *const argv[], pid_t *pid) {
+  int p[2];
+  if (pipe(p) < 0)
+    return -1;
+  pid_t c = fork();
+  if (c < 0) {
+    close(p[0]);
+    close(p[1]);
+    return -1;
+  }
+  if (c == 0) {
+    dup2(p[1], 1);
+    dup2(p[1], 2);
+    close(p[0]);
+    close(p[1]);
+    int nul = open("/dev/null", O_RDONLY);
+    if (nul >= 0)
+      dup2(nul, 0);
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  close(p[1]);
+  *pid = c;
+  return p[0];
+}
+
+// Ejecuta y devuelve toda la salida (hasta cap-1 bytes). -1 si no arranca.
+static int run_capture(char *const argv[], char *out, int cap) {
+  pid_t pid;
+  int fd = spawn_pipe(argv, &pid);
+  if (fd < 0)
+    return -1;
+  int n = 0;
+  for (;;) {
+    ssize_t r = read(fd, out + n, (size_t)(cap - 1 - n));
+    if (r <= 0)
+      break;
+    n += (int)r;
+    if (n >= cap - 1)
+      break;
+  }
+  out[n] = 0;
+  close(fd);
+  int st = 0;
+  waitpid(pid, &st, 0);
+  return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+// ---------------------------------------------------------------------------
+// Estado de una operación (instalar / quitar) con avance
+// ---------------------------------------------------------------------------
+static struct {
+  int active, fd;
+  pid_t pid;
+  char verb[24];       // "Instalando", "Quitando"
+  char what[80];       // nombre visible
+  char line[200];      // última línea de apt
+  char acc[512];       // línea en curso
+  int acc_len;
+  int total;           // paquetes nuevos según apt (0 = aún no se sabe)
+  int steps;           // pasos hechos (descargas + desempaquetados + configurados)
+  int base;            // desplazamiento por fases iniciales (0..100)
+  int done, status;    // done=1 al terminar; status = código de salida
+  uint64_t t0;
+} g_op;
+
+static int op_percent(void) {
+  if (!g_op.active && g_op.done)
+    return 100;
+  if (g_op.total <= 0)
+    return g_op.base; // preparando: lista de paquetes...
+  int p = 8 + (g_op.steps * 92) / (g_op.total * 3);
+  return p > 99 ? 99 : p;
+}
+
+static const char *op_stage(void) {
+  if (g_op.done)
+    return g_op.status == 0 ? "Listo" : "No se pudo completar";
+  if (strstr(g_op.line, "Get:") == g_op.line || strstr(g_op.line, "Fetched"))
+    return "Descargando";
+  if (strstr(g_op.line, "Unpacking") || strstr(g_op.line, "Preparing to unpack") ||
+      strstr(g_op.line, "Selecting previously"))
+    return "Desempaquetando";
+  if (strstr(g_op.line, "Setting up") || strstr(g_op.line, "Processing triggers"))
+    return "Configurando";
+  if (strstr(g_op.line, "Removing"))
+    return "Quitando";
+  return "Preparando";
+}
+
+static void op_feed_line(char *l) {
+  if (!l[0])
+    return;
+  snprintf(g_op.line, sizeof(g_op.line), "%s", l);
+  if (g_op.base < 8)
+    g_op.base++;
+  if (!strncmp(l, "Get:", 4) || !strncmp(l, "Unpacking ", 10) || !strncmp(l, "Setting up ", 11) ||
+      !strncmp(l, "Removing ", 9))
+    g_op.steps++;
+  // "N upgraded, M newly installed, ..." (y "M to remove")
+  int up, nw;
+  if (sscanf(l, "%d upgraded, %d newly installed", &up, &nw) == 2) {
+    g_op.total = up + nw;
+    if (g_op.total < 1)
+      g_op.total = 1;
+  }
+  int rm;
+  if (sscanf(l, "0 upgraded, 0 newly installed, %d to remove", &rm) == 1 && rm > 0)
+    g_op.total = rm, g_op.steps = 0;
+}
+
+static void op_start(const char *verb, const char *what, char *const argv[]) {
+  memset(&g_op, 0, sizeof(g_op));
+  snprintf(g_op.verb, sizeof(g_op.verb), "%s", verb);
+  snprintf(g_op.what, sizeof(g_op.what), "%s", what);
+  g_op.fd = spawn_pipe(argv, &g_op.pid);
+  g_op.t0 = aui__now_ms();
+  if (g_op.fd < 0) {
+    g_op.done = 1;
+    g_op.status = 127;
+    snprintf(g_op.line, sizeof(g_op.line), "No se pudo lanzar aurora-pkg");
+    return;
+  }
+  g_op.active = 1;
+}
+
+// Lee lo que haya; devuelve 1 si hubo algún cambio que dibujar.
+static int op_pump(void) {
+  if (!g_op.active)
+    return 0;
+  int changed = 0;
+  struct pollfd pf = {g_op.fd, POLLIN, 0};
+  while (poll(&pf, 1, 0) > 0) {
+    char buf[256];
+    ssize_t r = read(g_op.fd, buf, sizeof(buf));
+    if (r <= 0) {
+      close(g_op.fd);
+      int st = 0;
+      waitpid(g_op.pid, &st, 0);
+      g_op.status = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+      g_op.active = 0;
+      g_op.done = 1;
+      return 1;
+    }
+    for (ssize_t i = 0; i < r; i++) {
+      if (buf[i] == '\n' || buf[i] == '\r') {
+        g_op.acc[g_op.acc_len] = 0;
+        op_feed_line(g_op.acc);
+        g_op.acc_len = 0;
+      } else if (g_op.acc_len < (int)sizeof(g_op.acc) - 1) {
+        g_op.acc[g_op.acc_len++] = buf[i];
+      }
+    }
+    changed = 1;
+    pf.revents = 0;
+  }
+  return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Consultas a dpkg / apt
+// ---------------------------------------------------------------------------
+static void refresh_installed(void) {
+  if (g_nitem == 0)
+    return;
+  static char out[16384];
+  char *argv[MAX_ITEMS + 8];
+  int n = 0;
+  argv[n++] = "dpkg-query";
+  argv[n++] = "-W";
+  argv[n++] = "-f=${Package}|${Status}\n";
+  for (int i = 0; i < g_nitem && n < MAX_ITEMS + 6; i++)
+    argv[n++] = g_item[i].pkg;
+  argv[n] = NULL;
+  for (int i = 0; i < g_nitem; i++)
+    g_item[i].inst = 0;
+  if (run_capture(argv, out, sizeof(out)) < 0)
+    return;
+  for (char *s = NULL, *l = strtok_r(out, "\n", &s); l; l = strtok_r(NULL, "\n", &s)) {
+    char *bar = strchr(l, '|');
+    if (!bar)
+      continue;
+    *bar = 0;
+    int len = (int)strlen(bar + 1);
+    if (len >= 14 && !strcmp(bar + 1 + len - 14, "ok installed")) {
+      // Status = "install ok installed" / "hold ok installed"
+    }
+    if (strstr(bar + 1, "ok installed") && !strstr(bar + 1, "not-installed"))
+      for (int i = 0; i < g_nitem; i++)
+        if (!strcmp(g_item[i].pkg, l))
+          g_item[i].inst = 1;
+  }
+}
+
+static void load_catalog(void) {
+  g_nitem = 0;
+  g_searching = 0;
+  for (int i = 0; i < N_CAT && g_nitem < MAX_ITEMS; i++) {
+    item_t *it = &g_item[g_nitem++];
+    snprintf(it->pkg, sizeof(it->pkg), "%s", CATALOG[i].pkg);
+    snprintf(it->name, sizeof(it->name), "%s", CATALOG[i].name);
+    snprintf(it->desc, sizeof(it->desc), "%s", CATALOG[i].desc);
+    snprintf(it->cat, sizeof(it->cat), "%s", CATALOG[i].cat);
+  }
+  refresh_installed();
+}
+
+// Busca en todo el repositorio de Ubuntu con apt-cache.
+static void do_search(const char *q) {
+  static char out[24576];
+  char *argv[] = {"apt-cache", "search", "--names-only", (char *)q, NULL};
+  int rc = run_capture(argv, out, sizeof(out));
+  g_nitem = 0;
+  g_searching = 1;
+  if (rc != 0)
+    return;
+  for (char *s = NULL, *l = strtok_r(out, "\n", &s); l && g_nitem < MAX_ITEMS;
+       l = strtok_r(NULL, "\n", &s)) {
+    char *sep = strstr(l, " - ");
+    if (!sep)
+      continue;
+    *sep = 0;
+    item_t *it = &g_item[g_nitem++];
+    snprintf(it->pkg, sizeof(it->pkg), "%s", l);
+    snprintf(it->name, sizeof(it->name), "%s", l);
+    snprintf(it->desc, sizeof(it->desc), "%s", sep + 3);
+    snprintf(it->cat, sizeof(it->cat), "Paquete");
+  }
+  refresh_installed();
+}
+
+// .desktop que instala un paquete (para "Abrir").
+static int find_desktop(const char *pkg, char *out, int cap) {
+  static char buf[32768];
+  char *argv[] = {"dpkg", "-L", (char *)pkg, NULL};
+  if (run_capture(argv, buf, sizeof(buf)) != 0)
+    return 0;
+  for (char *s = NULL, *l = strtok_r(buf, "\n", &s); l; l = strtok_r(NULL, "\n", &s)) {
+    int n = (int)strlen(l);
+    if (n > 8 && !strcmp(l + n - 8, ".desktop") && strstr(l, "/applications/")) {
+      snprintf(out, (size_t)cap, "%s", l);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void open_desktop(const char *path) {
+  char *argv[] = {"/usr/bin/aurora-run", "--", (char *)path, NULL};
+  spawn_args("/usr/bin/aurora-run", argv, 3);
+}
+
+// ---------------------------------------------------------------------------
+// Dibujo común
+// ---------------------------------------------------------------------------
+static const font_aa_t *g_fr, *g_fb;
+static aui_canvas_t g_cv;
+static const aui_pal_t *g_P;
+
+// Texto recortado con "…" para que quepa en w píxeles.
+static void text_fit(int x, int y, const char *s, int w, uint32_t col, int bold) {
+  char t[256];
+  snprintf(t, sizeof(t), "%s", s);
+  const font_aa_t *f = bold ? g_fb : g_fr;
+  if (ui_text_width(f, t) > w) {
+    int n = (int)strlen(t);
+    while (n > 1 && ui_text_width(f, t) + ui_text_width(f, "...") > w) {
+      n--;
+      while (n > 1 && ((unsigned char)t[n] & 0xC0) == 0x80)
+        n--;
+      t[n] = 0;
+    }
+    strncat(t, "...", sizeof(t) - strlen(t) - 1);
+  }
+  aui_text(&g_cv, x, y, t, col, f);
+}
+
+static void draw_progress(int x, int y, int w, int pct, int indeterminate, uint64_t now) {
+  aui_fill_round(&g_cv, x, y, w, 10, 5, g_P->field);
+  if (indeterminate) {
+    int seg = w / 4, pos = (int)((now / 6) % (uint64_t)(w + seg)) - seg;
+    int x0 = pos < 0 ? 0 : pos, x1 = pos + seg > w ? w : pos + seg;
+    if (x1 > x0)
+      aui_fill_round(&g_cv, x + x0, y, x1 - x0, 10, 5, ACCENT);
+  } else if (pct > 0) {
+    int fw = w * pct / 100;
+    if (fw < 10)
+      fw = 10;
+    aui_fill_round(&g_cv, x, y, fw, 10, 5, ACCENT);
+  }
+}
+
+// Icono de la tienda / paquete: cuadrado redondeado azul con una flecha.
+static void draw_pkg_icon(int x, int y, int s) {
+  aui_fill_round(&g_cv, x, y, s, s, s / 4, ACCENT);
+  int cx = x + s / 2, top = y + s / 5, bot = y + s * 3 / 5;
+  aui_fill(&g_cv, cx - s / 16, top, s / 8, bot - top, 0xFFFFFFFF);
+  for (int i = 0; i < s / 4; i++)
+    aui_fill(&g_cv, cx - (s / 4 - i), bot - s / 8 + i, 2 * (s / 4 - i) + 1, 1, 0xFFFFFFFF);
+  aui_fill_round(&g_cv, x + s / 5, y + s * 7 / 10, s * 3 / 5, s / 14 + 1, 2, 0xFFFFFFFF);
+}
+
+static inline int inside(int px, int py, int x, int y, int w, int h) {
+  return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+// ---------------------------------------------------------------------------
+// Tienda
+// ---------------------------------------------------------------------------
+#define SW 800
+#define SH 580
+#define ROW_H 68
+#define LIST_Y 128
+#define LIST_H (SH - LIST_Y - 12)
+
+static int g_win;
+static int g_scroll, g_hover = -1, g_focus_search = 1;
+static char g_q[96];
+static aui_field_t g_qf = {g_q, sizeof(g_q), 0, 0};
+static char g_msg[160];
+static int g_dirty = 1;
+static uint32_t g_theme_seen;
+static char g_cur_pkg[72]; // paquete de la operación en curso (para refrescar)
+
+static int visible_rows(void) { return LIST_H / ROW_H; }
+static int max_scroll(void) {
+  int m = g_nitem - visible_rows();
+  return m < 0 ? 0 : m;
+}
+
+static void btn_rect(int row, int *x, int *y, int *w, int *h) {
+  *w = 112;
+  *h = 32;
+  *x = SW - 24 - *w;
+  *y = LIST_Y + row * ROW_H + (ROW_H - *h) / 2;
+}
+
+static void draw_store(void) {
+  g_P = (g_theme_seen & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
+  const aui_pal_t *P = g_P;
+  aui_fill(&g_cv, 0, 0, SW, SH, P->bg);
+  draw_pkg_icon(24, 18, 48);
+  aui_text_bold(&g_cv, 84, 20, "Tienda de Aurora", P->text, g_fb);
+  aui_text(&g_cv, 84, 20 + g_fb->height + 2, "Instala aplicaciones con un clic", P->dim, g_fr);
+
+  // Búsqueda
+  const int fx = 24, fy = 78, fw = SW - 48 - 130, fh = 38;
+  aui_dlg_accent = ACCENT;
+  aui_field_draw(&g_cv, P, fx, fy, fw, fh, &g_qf, g_fr,
+                 g_focus_search && ((aui__now_ms() / 500) & 1));
+  if (!g_q[0])
+    aui_text(&g_cv, fx + 10, fy + (fh - g_fr->height) / 2, "Buscar en todo el repositorio de Ubuntu", P->dim, g_fr);
+  int bx = fx + fw + 10, bw = SW - 24 - bx;
+  aui_button(&g_cv, P, bx, fy, bw, fh, g_searching ? "Catálogo" : "Buscar", 1,
+             g_hover == 1000, 0, g_fr);
+
+  // Lista
+  aui_fill_round(&g_cv, 12, LIST_Y - 4, SW - 24, LIST_H + 8, 12, P->panel);
+  if (g_nitem == 0) {
+    aui_text_centered(&g_cv, 0, LIST_Y, SW, LIST_H, "No se encontró ningún paquete con ese nombre.", P->dim, g_fr);
+  }
+  int rows = visible_rows();
+  for (int r = 0; r < rows && g_scroll + r < g_nitem; r++) {
+    item_t *it = &g_item[g_scroll + r];
+    int y = LIST_Y + r * ROW_H;
+    if (r > 0)
+      aui_fill(&g_cv, 24, y, SW - 48, 1, P->line);
+    // Monograma de color
+    uint32_t h = 0;
+    for (const char *c = it->pkg; *c; c++)
+      h = h * 31 + (unsigned char)*c;
+    static const uint32_t cols[] = {0xFF2E7CF6, 0xFFE5533A, 0xFF17A3A8, 0xFFE59A12,
+                                    0xFF8B5CF6, 0xFF2DA66B, 0xFFEC4899, 0xFF64748B};
+    aui_fill_round(&g_cv, 28, y + 12, 44, 44, 11, cols[h % 8]);
+    char mono[8] = {0};
+    mono[0] = it->name[0] >= 'a' && it->name[0] <= 'z' ? (char)(it->name[0] - 32) : it->name[0];
+    aui_text_centered(&g_cv, 28, y + 12, 44, 44, mono, 0xFFFFFFFF, g_fb);
+    int tx = 88, tw = SW - 24 - 112 - 16 - tx;
+    text_fit(tx, y + 12, it->name, tw, P->text, 1);
+    text_fit(tx, y + 12 + g_fb->height + 2, it->desc, tw, P->dim, 0);
+    // Botón
+    int bx2, by2, bw2, bh2;
+    btn_rect(r, &bx2, &by2, &bw2, &bh2);
+    int busy = g_op.active && !strcmp(g_cur_pkg, it->pkg);
+    if (busy) {
+      char pct[24];
+      snprintf(pct, sizeof(pct), "%d %%", op_percent());
+      aui_button(&g_cv, P, bx2, by2, bw2, bh2, pct, 0, 0, 0, g_fr);
+    } else if (it->inst) {
+      // Abrir (principal) a la izquierda y Quitar (texto) a la derecha
+      aui_button(&g_cv, P, bx2 - 84, by2, 80, bh2, "Quitar", 0, g_hover == r * 2 + 1, 0, g_fr);
+      aui_button(&g_cv, P, bx2, by2, bw2, bh2, "Abrir", 1, g_hover == r * 2, 0, g_fr);
+    } else {
+      aui_button(&g_cv, P, bx2, by2, bw2, bh2, "Obtener", 1, g_hover == r * 2, 0, g_fr);
+    }
+  }
+  // Barra de desplazamiento
+  if (g_nitem > rows) {
+    int track = LIST_H - 8, th = track * rows / g_nitem;
+    if (th < 24)
+      th = 24;
+    int ty = LIST_Y + 4 + (track - th) * g_scroll / max_scroll();
+    aui_fill_round(&g_cv, SW - 18, ty, 5, th, 2, P->press);
+  }
+
+  // Barra de estado / operación en curso
+  if (g_op.active || (g_op.done && g_msg[0] == 0)) {
+    aui_fill_round(&g_cv, 12, SH - 56, SW - 24, 48, 12, aui_mix(P->panel, ACCENT, 40));
+    char t[200];
+    snprintf(t, sizeof(t), "%s %s: %s", g_op.verb, g_op.what, op_stage());
+    text_fit(28, SH - 52, t, SW - 56, P->text, 1);
+    if (g_op.active)
+      draw_progress(28, SH - 28, SW - 56, op_percent(), g_op.total <= 0, aui__now_ms());
+  } else if (g_msg[0]) {
+    aui_fill_round(&g_cv, 12, SH - 44, SW - 24, 32, 10, aui_mix(P->panel, ACCENT, 40));
+    text_fit(28, SH - 44 + (32 - g_fr->height) / 2, g_msg, SW - 56, P->text, 0);
+  }
+  sys_win_blit(g_win, 0, 0, SW, SH, 0, 0, SW, g_cv.px);
+}
+
+static void start_install(item_t *it) {
+  if (g_op.active)
+    return;
+  g_msg[0] = 0;
+  snprintf(g_cur_pkg, sizeof(g_cur_pkg), "%s", it->pkg);
+  char *argv[] = {"aurora-pkg", "install", it->pkg, NULL};
+  op_start("Instalando", it->name, argv);
+}
+
+static void start_remove(item_t *it) {
+  if (g_op.active)
+    return;
+  g_msg[0] = 0;
+  snprintf(g_cur_pkg, sizeof(g_cur_pkg), "%s", it->pkg);
+  char *argv[] = {"aurora-pkg", "remove", it->pkg, NULL};
+  op_start("Quitando", it->name, argv);
+}
+
+static void finish_op_msg(void) {
+  refresh_installed();
+  if (g_op.status == 0)
+    snprintf(g_msg, sizeof(g_msg), "%s: listo.", g_op.what);
+  else
+    snprintf(g_msg, sizeof(g_msg), "%s: no se pudo completar. ¿Hay conexión a internet?", g_op.what);
+  memset(&g_op, 0, sizeof(g_op)); // libera la barra
+}
+
+static void do_search_or_catalog(void) {
+  g_scroll = 0;
+  g_msg[0] = 0;
+  if (g_q[0]) {
+    do_search(g_q);
+  } else {
+    load_catalog();
+  }
+  g_dirty = 1;
+}
+
+static void store_click(int mx, int my) {
+  g_focus_search = inside(mx, my, 24, 78, SW - 48 - 130, 38);
+  int fx = 24, fw = SW - 48 - 130, bx = fx + fw + 10, bw = SW - 24 - bx;
+  if (inside(mx, my, bx, 78, bw, 38)) {
+    if (g_searching) {
+      g_q[0] = 0;
+      g_qf.len = 0;
+    }
+    do_search_or_catalog();
+    return;
+  }
+  int rows = visible_rows();
+  for (int r = 0; r < rows && g_scroll + r < g_nitem; r++) {
+    item_t *it = &g_item[g_scroll + r];
+    int bx2, by2, bw2, bh2;
+    btn_rect(r, &bx2, &by2, &bw2, &bh2);
+    if (g_op.active && !strcmp(g_cur_pkg, it->pkg))
+      continue;
+    if (it->inst && inside(mx, my, bx2 - 84, by2, 80, bh2)) {
+      start_remove(it);
+      return;
+    }
+    if (inside(mx, my, bx2, by2, bw2, bh2)) {
+      if (it->inst) {
+        char d[300];
+        if (find_desktop(it->pkg, d, sizeof(d)))
+          open_desktop(d);
+        else
+          snprintf(g_msg, sizeof(g_msg), "%s no tiene ventana: úsalo desde la terminal.", it->name);
+      } else {
+        start_install(it);
+      }
+      return;
+    }
+  }
+}
+
+static int hit_store(int mx, int my) {
+  int fx = 24, fw = SW - 48 - 130, bx = fx + fw + 10, bw = SW - 24 - bx;
+  if (inside(mx, my, bx, 78, bw, 38))
+    return 1000;
+  int rows = visible_rows();
+  for (int r = 0; r < rows && g_scroll + r < g_nitem; r++) {
+    int bx2, by2, bw2, bh2;
+    btn_rect(r, &bx2, &by2, &bw2, &bh2);
+    if (inside(mx, my, bx2, by2, bw2, bh2))
+      return r * 2;
+    if (g_item[g_scroll + r].inst && inside(mx, my, bx2 - 84, by2, 80, bh2))
+      return r * 2 + 1;
+  }
+  return -1;
+}
+
+static int run_store(void) {
+  g_win = aui__create_fixed_window(SW, SH + AUI_TITLEBAR_H, "Tienda");
+  if (g_win < 0)
+    return 1;
+  sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
+  g_cv.px = (uint32_t *)malloc((size_t)SW * SH * 4);
+  g_cv.w = SW;
+  g_cv.h = SH;
+  if (!g_cv.px)
+    return 1;
+  g_theme_seen = sys_theme_get();
+  aui_dlg_accent = ACCENT;
+  load_catalog();
+  for (;;) {
+    winsrv_event_t ev;
+    while (sys_win_poll_event(g_win, &ev, 0) > 0) {
+      if (ev.type == WINSRV_EV_CLOSE) {
+        if (g_op.active) {
+          if (!aui_confirm("Hay una instalación en curso",
+                           "Si cierras la Tienda ahora, la instalación seguirá en segundo plano.",
+                           "Quedarse", "Cerrar"))
+            continue;
+        }
+        sys_win_destroy(g_win);
+        _exit(0);
+      } else if (ev.type == WINSRV_EV_TTY_INPUT && g_focus_search) {
+        int c = (int)(ev.x & 0xFF);
+        if (c == '\r' || c == '\n')
+          do_search_or_catalog();
+        else if (c == 0x1B) {
+          g_q[0] = 0;
+          g_qf.len = 0;
+          do_search_or_catalog();
+        } else if (c != '\t') {
+          aui_field_key(&g_qf, (int)ev.x);
+        }
+        g_dirty = 1;
+      } else if (ev.type == WINSRV_EV_MOUSE) {
+        int btn = (int)(ev.data & 0xFF), rel = (ev.data >> 8) & 1, mo = (ev.data >> 9) & 1;
+        if (btn == 64 || btn == 65) {
+          g_scroll += btn == 64 ? -2 : 2;
+          if (g_scroll < 0)
+            g_scroll = 0;
+          if (g_scroll > max_scroll())
+            g_scroll = max_scroll();
+          g_dirty = 1;
+        } else if (btn == 0 && !rel && !mo) {
+          store_click(ev.x, ev.y);
+          g_dirty = 1;
+        }
+        int h = hit_store(ev.x, ev.y);
+        if (h != g_hover) {
+          g_hover = h;
+          g_dirty = 1;
+        }
+      } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
+        g_dirty = 1;
+      }
+    }
+    if (g_op.active) {
+      if (op_pump())
+        g_dirty = 1;
+      g_dirty = 1; // la barra sin porcentaje se anima
+    }
+    if (g_op.done && !g_op.active) {
+      finish_op_msg();
+      g_dirty = 1;
+    }
+    uint32_t th = sys_theme_get();
+    if (th != g_theme_seen) {
+      g_theme_seen = th;
+      g_dirty = 1;
+    }
+    if (g_focus_search)
+      g_dirty = 1;
+    if (g_dirty) {
+      draw_store();
+      g_dirty = 0;
+    }
+    struct pollfd pfd = {-1, 0, 0};
+    poll(&pfd, 1, g_op.active ? 60 : 120);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ventana de paquete: .deb con doble clic (muestra cuál es y lo instala solo)
+// ---------------------------------------------------------------------------
+#define PW 560
+#define PH 330
+
+static void field_of(const char *deb, const char *field, char *out, int cap) {
+  char buf[4096];
+  char *argv[] = {"dpkg-deb", "-f", (char *)deb, (char *)field, NULL};
+  out[0] = 0;
+  if (run_capture(argv, buf, sizeof(buf)) != 0)
+    return;
+  // El campo puede traer varias líneas (Description): se queda la primera.
+  char *nl = strchr(buf, '\n');
+  if (nl)
+    *nl = 0;
+  snprintf(out, (size_t)cap, "%s", buf);
+}
+
+static void fmt_size(long kb, char *out, int cap) {
+  if (kb >= 1024)
+    snprintf(out, (size_t)cap, "%ld,%ld MB", kb / 1024, (kb % 1024) * 10 / 1024);
+  else
+    snprintf(out, (size_t)cap, "%ld KB", kb);
+}
+
+static int run_package(const char *file) {
+  char pkg[96], ver[64], desc[200], arch[24], isz[24], maint[120];
+  field_of(file, "Package", pkg, sizeof(pkg));
+  field_of(file, "Version", ver, sizeof(ver));
+  field_of(file, "Description", desc, sizeof(desc));
+  field_of(file, "Architecture", arch, sizeof(arch));
+  field_of(file, "Installed-Size", isz, sizeof(isz));
+  field_of(file, "Maintainer", maint, sizeof(maint));
+
+  g_win = aui__create_fixed_window(PW, PH + AUI_TITLEBAR_H, "Instalar paquete");
+  if (g_win < 0)
+    return 1;
+  sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
+  g_cv.px = (uint32_t *)malloc((size_t)PW * PH * 4);
+  g_cv.w = PW;
+  g_cv.h = PH;
+  if (!g_cv.px)
+    return 1;
+  aui_dlg_accent = ACCENT;
+  g_theme_seen = sys_theme_get();
+
+  const char *base = strrchr(file, '/');
+  base = base ? base + 1 : file;
+  int valid = pkg[0] != 0;
+  char sizebuf[32] = "";
+  if (isz[0])
+    fmt_size(atol(isz), sizebuf, sizeof(sizebuf));
+
+  if (valid) {
+    char *argv[] = {"aurora-pkg", "install", (char *)file, NULL};
+    // apt necesita "./" o ruta absoluta para tratarlo como fichero.
+    static char abs[1100];
+    if (file[0] != '/') {
+      snprintf(abs, sizeof(abs), "./%s", file);
+      argv[2] = abs;
+    }
+    op_start("Instalando", pkg, argv);
+  } else {
+    g_op.done = 1;
+    g_op.status = 1;
+    snprintf(g_op.line, sizeof(g_op.line), "No es un paquete .deb válido");
+  }
+
+  char desktop[300] = "";
+  int checked = 0, hover = -1;
+  for (;;) {
+    winsrv_event_t ev;
+    while (sys_win_poll_event(g_win, &ev, 0) > 0) {
+      if (ev.type == WINSRV_EV_CLOSE ||
+          (ev.type == WINSRV_EV_TTY_INPUT && (ev.x & 0xFF) == 0x1B && !g_op.active)) {
+        if (g_op.active)
+          continue; // no se cierra a mitad de una instalación
+        sys_win_destroy(g_win);
+        _exit(g_op.status == 0 ? 0 : 1);
+      } else if (ev.type == WINSRV_EV_MOUSE) {
+        int btn = (int)(ev.data & 0xFF), rel = (ev.data >> 8) & 1, mo = (ev.data >> 9) & 1;
+        int bx = PW - 24 - 120, by = PH - 20 - 36;
+        int on_open = inside(ev.x, ev.y, bx, by, 120, 36);
+        int on_close = inside(ev.x, ev.y, bx - 130, by, 120, 36);
+        hover = on_open ? 0 : on_close ? 1 : -1;
+        if (btn == 0 && !rel && !mo && !g_op.active) {
+          if (on_open && g_op.status == 0 && desktop[0]) {
+            open_desktop(desktop);
+            sys_win_destroy(g_win);
+            _exit(0);
+          } else if ((on_close) || (on_open && !(g_op.status == 0 && desktop[0]))) {
+            sys_win_destroy(g_win);
+            _exit(g_op.status == 0 ? 0 : 1);
+          }
+        }
+      }
+    }
+    op_pump();
+    if (g_op.done && !g_op.active && !checked) {
+      checked = 1;
+      if (g_op.status == 0 && valid)
+        find_desktop(pkg, desktop, sizeof(desktop));
+    }
+    uint32_t th = sys_theme_get();
+    g_theme_seen = th;
+    g_P = (th & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
+    const aui_pal_t *P = g_P;
+    aui_fill(&g_cv, 0, 0, PW, PH, P->bg);
+    draw_pkg_icon(28, 28, 72);
+    int tx = 120, tw = PW - tx - 28;
+    text_fit(tx, 28, valid ? pkg : base, tw, P->text, 1);
+    char l2[200];
+    snprintf(l2, sizeof(l2), "Versión %s%s%s", ver[0] ? ver : "?", arch[0] ? "  ·  " : "", arch);
+    if (valid)
+      text_fit(tx, 28 + g_fb->height + 4, l2, tw, P->dim, 0);
+    if (valid && sizebuf[0]) {
+      char l3[100];
+      snprintf(l3, sizeof(l3), "Ocupa %s en disco", sizebuf);
+      text_fit(tx, 28 + g_fb->height + 4 + g_fr->height + 2, l3, tw, P->dim, 0);
+    }
+    if (valid && desc[0])
+      text_fit(28, 118, desc, PW - 56, P->text, 0);
+    text_fit(28, 118 + g_fr->height + 6, base, PW - 56, P->dim, 0);
+    if (valid && maint[0]) {
+      char m[160];
+      snprintf(m, sizeof(m), "Mantenedor: %s", maint);
+      text_fit(28, 118 + 2 * (g_fr->height + 6), m, PW - 56, P->dim, 0);
+    }
+    // Estado
+    aui_fill_round(&g_cv, 20, 196, PW - 40, 66, 12, P->panel);
+    char st[240];
+    if (g_op.active)
+      snprintf(st, sizeof(st), "%s...  %d %%", op_stage(), op_percent());
+    else if (g_op.status == 0)
+      snprintf(st, sizeof(st), "%s se ha instalado correctamente", pkg);
+    else if (!valid)
+      snprintf(st, sizeof(st), "Este fichero no es un paquete válido");
+    else
+      snprintf(st, sizeof(st), "No se pudo instalar. ¿Hay conexión a internet?");
+    text_fit(36, 206, st, PW - 72, g_op.done && g_op.status != 0 ? 0xFFE5533A : P->text, 1);
+    if (g_op.active)
+      draw_progress(36, 238, PW - 72, op_percent(), g_op.total <= 0, aui__now_ms());
+    else
+      text_fit(36, 234, g_op.line, PW - 72, P->dim, 0);
+    // Botones
+    int bx = PW - 24 - 120, by = PH - 20 - 36;
+    if (!g_op.active) {
+      int can_open = g_op.status == 0 && desktop[0];
+      aui_button(&g_cv, P, bx, by, 120, 36, can_open ? "Abrir" : "Cerrar", 1, hover == 0, 0, g_fr);
+      if (can_open)
+        aui_button(&g_cv, P, bx - 130, by, 120, 36, "Cerrar", 0, hover == 1, 0, g_fr);
+    }
+    sys_win_blit(g_win, 0, 0, PW, PH, 0, 0, PW, g_cv.px);
+    struct pollfd pfd = {-1, 0, 0};
+    poll(&pfd, 1, g_op.active ? 60 : 120);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ventana de ejecución: .AppImage y otros ejecutables sueltos
+// ---------------------------------------------------------------------------
+static int run_exec(const char *file) {
+  const char *base = strrchr(file, '/');
+  base = base ? base + 1 : file;
+  chmod(file, 0755);
+  g_win = aui__create_fixed_window(PW, 200 + AUI_TITLEBAR_H, "Abriendo aplicación");
+  if (g_win < 0)
+    return 1;
+  sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
+  g_cv.px = (uint32_t *)malloc((size_t)PW * 200 * 4);
+  g_cv.w = PW;
+  g_cv.h = 200;
+  if (!g_cv.px)
+    return 1;
+  aui_dlg_accent = ACCENT;
+  pid_t pid = fork();
+  if (pid == 0) {
+    int nul = open("/dev/null", O_RDWR);
+    if (nul >= 0) {
+      dup2(nul, 0);
+      dup2(nul, 1);
+      dup2(nul, 2);
+    }
+    execl("/usr/bin/aurora-run", "aurora-run", "--", file, (char *)NULL);
+    _exit(127);
+  }
+  uint64_t t0 = aui__now_ms();
+  int st = 0, exited = 0;
+  for (;;) {
+    winsrv_event_t ev;
+    while (sys_win_poll_event(g_win, &ev, 0) > 0)
+      if (ev.type == WINSRV_EV_CLOSE) {
+        sys_win_destroy(g_win);
+        _exit(0);
+      }
+    uint64_t now = aui__now_ms();
+    if (!exited && pid > 0 && waitpid(pid, &st, WNOHANG) == pid)
+      exited = 1;
+    if (exited && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+      sys_win_destroy(g_win);
+      char h[160];
+      snprintf(h, sizeof(h), "No se pudo abrir %s", base);
+      aui_error(h, "El programa terminó con un error al arrancar.");
+      _exit(1);
+    }
+    // La app tarda en abrir su ventana: se da un margen y se cierra esta.
+    if (now - t0 > 6000 || (exited && now - t0 > 1200)) {
+      sys_win_destroy(g_win);
+      _exit(0);
+    }
+    const aui_pal_t *P = (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
+    g_P = P;
+    aui_fill(&g_cv, 0, 0, PW, 200, P->bg);
+    draw_pkg_icon(28, 28, 64);
+    text_fit(112, 30, base, PW - 140, P->text, 1);
+    aui_text(&g_cv, 112, 30 + g_fb->height + 4, "Abriendo la aplicación...", P->dim, g_fr);
+    draw_progress(28, 130, PW - 56, 0, 1, now);
+    sys_win_blit(g_win, 0, 0, PW, 200, 0, 0, PW, g_cv.px);
+    struct pollfd pfd = {-1, 0, 0};
+    poll(&pfd, 1, 30);
+  }
+}
+
+// ---------------------------------------------------------------------------
+int main(int argc, char **argv) {
+  g_fr = font_system_ui();
+  g_fb = font_system_ui_bold();
+  if (!g_fr || !g_fb)
+    return 1;
+  if (argc >= 3 && !strcmp(argv[1], "--paquete"))
+    return run_package(argv[2]);
+  if (argc >= 3 && !strcmp(argv[1], "--ejecutar"))
+    return run_exec(argv[2]);
+  if (argc >= 3 && !strcmp(argv[1], "--instalar")) {
+    static char *a[] = {"aurora-pkg", "install", NULL, NULL};
+    a[2] = argv[2];
+    execvp("aurora-pkg", a);
+    return 127;
+  }
+  return run_store();
+}

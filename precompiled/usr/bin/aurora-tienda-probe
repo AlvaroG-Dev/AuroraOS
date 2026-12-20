@@ -1,0 +1,44 @@
+#!/bin/sh
+# Prueba de la Tienda (QEMU): ventana de .deb con avance (aurora-pkg simulado), AppImage y tienda.
+export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/0
+echo "TND: inicio"
+if [ ! -S /run/user/0/wayland-0 ]; then
+  mkdir -p /run/user/0
+  /usr/bin/aurora-wayland > /tmp/aw.log 2>&1 &
+  sleep 15
+fi
+mkdir -p /tmp/fake /tmp/pk/DEBIAN /tmp/pk/usr/share/applications
+cat > /tmp/pk/DEBIAN/control <<'C'
+Package: hola-aurora
+Version: 1.2.3
+Architecture: all
+Maintainer: Equipo de pruebas <pruebas@example.org>
+Installed-Size: 2300
+Description: Programa de ejemplo para probar la Tienda
+ Segunda linea de la descripcion.
+C
+dpkg-deb -b /tmp/pk /tmp/hola-aurora_1.2.3_all.deb >/dev/null 2>&1; echo "TND: deb $(ls -l /tmp/hola-aurora_1.2.3_all.deb 2>&1)"
+cat > /tmp/fake/aurora-pkg <<'F'
+#!/bin/sh
+echo "Reading package lists..."; sleep 2
+echo "The following NEW packages will be installed:"; echo "  hola-aurora libfoo"
+echo "0 upgraded, 2 newly installed, 0 to remove and 0 not upgraded."; sleep 2
+for p in 1 2; do echo "Get:$p http://archive.ubuntu.com/ubuntu noble/main pkg$p 1.0 [100 kB]"; sleep 3; done
+for p in 1 2; do echo "Unpacking pkg$p (1.0) ..."; sleep 3; done
+for p in 1 2; do echo "Setting up pkg$p (1.0) ..."; sleep 3; done
+exit 0
+F
+chmod +x /tmp/fake/aurora-pkg
+export PATH=/tmp/fake:$PATH
+echo "TND: lanzando deb"
+aurora-run /tmp/hola-aurora_1.2.3_all.deb > /tmp/tnd1.out 2>&1 &
+sleep 12
+echo "TND: SHOT1"; sleep 8
+sleep 20
+echo "TND: SHOT2"; sleep 8
+pkill tienda; sleep 2
+echo "TND: tienda"
+tienda > /tmp/tnd2.out 2>&1 &
+sleep 12
+echo "TND: SHOT3"; sleep 8
+echo "TND: FIN"

@@ -28,6 +28,12 @@ case $cmd in
   update) exec apt-get update ;;
   check)  curl -fsS --max-time 15 -o /dev/null http://archive.ubuntu.com/ubuntu/dists/noble/Release && echo "red OK" ;;
   install)
+    # Un .deb local (doble clic en un paquete): apt lo instala resolviendo sus dependencias.
+    for a in "$@"; do
+      case $a in *.deb) apt-get update || true
+        deb=$(readlink -f "$a"); exec apt-get install -y --no-install-recommends "$deb" ;;
+      esac
+    done
     pk=(); for a in "$@"; do for p in $(group "$a"); do pk+=("$p"); done; done
     # Los paquetes que ya trae la ISO constan como "hold": pedirlos a apt da "Held packages
     # were changed". Se saltan (ya estan) y se instala solo lo que falta.
