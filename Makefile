@@ -781,8 +781,8 @@ $(ISO_OUT): iso_root
 	 xxd -r -p build/mbr_part.hex build/mbr_part.bin; \
 	 dd if=build/mbr_part.bin of=$(ISO_OUT) bs=1 seek=446 conv=notrunc status=none; \
 	 \
-	 echo "  [ISO] Inyectando stage2.bin en LBA 1"; \
-	 dd if=bootloader/bios/stage2.bin of=$(ISO_OUT) bs=512 seek=1 conv=notrunc status=none
+	 echo "  [ISO] Inyectando stage2-iso.bin en LBA 1"; \
+	 dd if=bootloader/bios/stage2-iso.bin of=$(ISO_OUT) bs=512 seek=1 conv=notrunc status=none
 
 	@# ROOT_ON_MEDIA=1: particion 2 = root.img (ext2, tipo 0x83) dentro de la ISO, y
 	@# firma de disco MBR aleatoria (bytes 440..443): el cargador la pasa al kernel

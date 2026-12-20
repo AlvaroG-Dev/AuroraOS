@@ -123,7 +123,7 @@ typedef struct {
 } bios_config_t;
 
 /* Menu de arranque (menu.c). Devuelve 0 = AuroraOS, n = entrada n-1 de cfg. */
-int bios_menu(const bios_config_t *cfg);
+int bios_menu(const bios_config_t *cfg, const char *notice, int start);
 /* No vuelve si arranca el otro sistema; devuelve -1 si no pudo. */
 int bios_chain(uint8_t drive, const bios_entry_t *e, const uint8_t cur_mbr[512]);
 
