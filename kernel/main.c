@@ -28,6 +28,8 @@
 #include "bus.h"
 #include "completion.h"
 #include "cpu.h"
+#include "random.h"
+#include "sysctl.h"
 #include "driver.h"
 #include "elf.h"
 #include "bcache.h"
@@ -55,6 +57,7 @@
 #include "net/dhcp.h"
 #include "net/e1000e.h"
 #include "net/icmp.h"
+#include "net/filter.h"
 #include "net/ip.h"
 #include "net/loopback.h"
 #include "net/net_proxy.h"
@@ -518,6 +521,7 @@ static int net_init_task(void *arg) {
   net_init();
   loopback_init();
   ip_init();
+  fw_init();
   arp_init();
   icmp_init();
   udp_init();
@@ -1341,6 +1345,8 @@ void kmain(struct kernel_boot_info *kinfo) {
   g_boot_info = boot;
   bootdev_init(&boot);
   cmdline_init(boot.cmdline);
+  random_init();
+  sysctl_init();
   {
     // Salida por UART: solo en VM por defecto (ver serial.c); serial=on|off fuerza.
     char sv[8];
@@ -1418,6 +1424,7 @@ void kmain(struct kernel_boot_info *kinfo) {
   uint64_t cr3;
   __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
   paging_init((uint64_t *)cr3, max_phys_addr);
+  cpu_harden_bsp();
   plog_attach(boot.plog_base, boot.plog_size);
 
   {
@@ -1457,6 +1464,15 @@ void kmain(struct kernel_boot_info *kinfo) {
     __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
     cr0 |= (1ULL << 16);
     __asm__ volatile("movq %0, %%cr0" : : "r"(cr0));
+  }
+  {
+    // [SEC] W^X del kernel (despues de uaccess_init, que parchea .text, y con
+    // CR0.WP ya activo). sec.wx=0 lo desactiva.
+    char wv[8] = {0};
+    if (cmdline_get("sec.wx", wv, sizeof(wv)) == 1 && wv[0] == '0')
+      LOG_WARN("[SEC] W^X del kernel desactivado (sec.wx=0)");
+    else
+      paging_protect_kernel_image();
   }
   heap_init();
   vmap_init(); // [LinuxKPI L4] antes del primer proceso

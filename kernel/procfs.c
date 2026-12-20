@@ -11,6 +11,7 @@
 #include "cmdline.h"
 #include "plog.h"
 #include "procfs.h"
+#include "memfd.h"
 #include "bootdev.h"
 #include "block.h"
 #include "cpu.h"
@@ -19,11 +20,13 @@
 #include "kmod_sys.h"
 #include "klog.h"
 #include "net/netif.h"
+#include "net/filter.h"
 #include "net/tcp.h"
 #include "pf.h"
 #include "ksyms.h" // vma_t, VMA_ELF, VMA_STACK, VMA_FILE, VMA_ANON
 #include "pmm.h"
 #include "process.h"
+#include "userns.h"
 #include "pty.h"
 #include "sched.h"
 #include "smp_boot.h"
@@ -140,6 +143,85 @@ static int procfs_sysctl_open(vfs_node_t *node, int flags) {
   (void)node;
   (void)flags;
   return 0;
+}
+
+
+// [S7] /proc/<pid>/{uid_map,gid_map,setgroups}
+typedef struct {
+  char *buf;
+  size_t len;
+  const sysctl_entry_t *entry;
+  uint32_t pid;
+  int kind; // 0 uid_map, 1 gid_map, 2 setgroups
+} procfs_idmap_data_t;
+
+static int64_t procfs_idmap_write(vfs_node_t *node, uint64_t offset, size_t size,
+                                  const void *buf) {
+  (void)offset;
+  if (!node || !node->priv || !buf)
+    return -EINVAL;
+  procfs_idmap_data_t *d = (procfs_idmap_data_t *)node->priv;
+  process_t *t = process_find_by_pid(d->pid);
+  process_t *w = process_current();
+  if (!t || !w || !t->userns)
+    return -EPERM;
+  int rc = d->kind == 2
+               ? userns_setgroups_write(w, t->userns, (const char *)buf, size)
+               : userns_map_write(w, t->userns, d->kind, (const char *)buf, size);
+  if (rc < 0)
+    return rc;
+  return (int64_t)size;
+}
+
+static vfs_ops_t procfs_idmap_ops = {
+    .read = procfs_read,
+    .write = procfs_idmap_write,
+    .open = procfs_sysctl_open,
+    .close = procfs_sysctl_close,
+};
+
+static vfs_node_t *make_idmap_node(const char *name, uint32_t pid, int kind) {
+  process_t *t = process_find_by_pid(pid);
+  if (!t)
+    return NULL;
+  char *b = (char *)kmalloc(512);
+  if (!b)
+    return NULL;
+  int l;
+  if (kind == 2)
+    l = snprintf(b, 512, "%s\n",
+                 (t->userns && t->userns->setgroups_deny) ? "deny" : "allow");
+  else
+    l = userns_map_read(t->userns, kind, b, 512);
+  if (l < 0)
+    l = 0;
+  vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+  procfs_idmap_data_t *d = (procfs_idmap_data_t *)kzalloc(sizeof(*d));
+  if (!n || !d) {
+    kfree(b);
+    if (n)
+      kfree(n);
+    if (d)
+      kfree(d);
+    return NULL;
+  }
+  strcpy(n->name, name);
+  n->flags = VFS_FILE;
+  n->ops = &procfs_idmap_ops;
+  n->mode = S_IFREG | 0644;
+  n->uid = t->euid; // como Linux: dueno el propio proceso
+  n->gid = t->egid;
+  d->buf = b;
+  d->len = (size_t)l;
+  d->pid = pid;
+  d->kind = kind;
+  n->size = (uint64_t)l;
+  n->priv = d;
+  return n;
+}
+
+static int fw_write_cb(const char *buf, size_t len) {
+  return fw_command(buf, len);
 }
 
 static vfs_ops_t procfs_sysctl_rw_ops = {
@@ -1298,23 +1380,23 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
 
   // ===== Uid / Gid =====
   o = kappend(buf, o, cap, "Uid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->uid);
+  o += kfmt_u64(buf + o, cap - o, cur_uid_view(process_current(), p->uid));
   buf[o++] = '\t';
-  o += kfmt_u64(buf + o, cap - o, p->euid);
+  o += kfmt_u64(buf + o, cap - o, cur_uid_view(process_current(), p->euid));
   buf[o++] = '\t';
-  o += kfmt_u64(buf + o, cap - o, p->suid);
+  o += kfmt_u64(buf + o, cap - o, cur_uid_view(process_current(), p->suid));
   buf[o++] = '\t';
-  o += kfmt_u64(buf + o, cap - o, p->fsuid);
+  o += kfmt_u64(buf + o, cap - o, cur_uid_view(process_current(), p->fsuid));
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "Gid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->gid);
+  o += kfmt_u64(buf + o, cap - o, cur_gid_view(process_current(), p->gid));
   buf[o++] = '\t';
-  o += kfmt_u64(buf + o, cap - o, p->egid);
+  o += kfmt_u64(buf + o, cap - o, cur_gid_view(process_current(), p->egid));
   buf[o++] = '\t';
-  o += kfmt_u64(buf + o, cap - o, p->sgid);
+  o += kfmt_u64(buf + o, cap - o, cur_gid_view(process_current(), p->sgid));
   buf[o++] = '\t';
-  o += kfmt_u64(buf + o, cap - o, p->fsgid);
+  o += kfmt_u64(buf + o, cap - o, cur_gid_view(process_current(), p->fsgid));
   buf[o++] = '\n';
 
   // ===== FDSize =====
@@ -1329,6 +1411,13 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
     if (i + 1 < p->ngroups)
       buf[o++] = ' ';
   }
+  buf[o++] = '\n';
+
+  o = kappend(buf, o, cap, "NoNewPrivs:\t");
+  buf[o++] = (char)('0' + (p->no_new_privs ? 1 : 0));
+  buf[o++] = '\n';
+  o = kappend(buf, o, cap, "Seccomp:\t");
+  buf[o++] = (char)('0' + p->seccomp_mode);
   buf[o++] = '\n';
 
   {
@@ -1507,19 +1596,29 @@ static int gen_pid_statm_cb(process_t *p, void *arg) {
   return 1;
 }
 
-static char *gen_pid_file(uint32_t pid, size_t *out_len, process_iter_cb_t cb) {
-  const size_t CAP = 4096;
-  char *buf = (char *)kmalloc(CAP);
+static char *gen_pid_file_cap(uint32_t pid, size_t *out_len, process_iter_cb_t cb, size_t cap) {
+  char *buf = (char *)kmalloc(cap);
   if (!buf)
     return NULL;
-  struct pid_ctx c = {.target_pid = pid, .buf = buf, .cap = CAP};
+  struct pid_ctx c = {.target_pid = pid, .buf = buf, .cap = cap};
   process_for_each(cb, &c);
   if (!c.found) {
     kfree(buf);
     return NULL;
   }
   *out_len = c.len;
+  // Un maps/smaps grande (Firefox: miles de VMAs) se ajusta a lo usado: el nodo
+  // guarda el buffer hasta cerrarse.
+  if (cap > 8192 && c.len + 1 < cap) {
+    char *nb = (char *)krealloc(buf, c.len + 1);
+    if (nb)
+      buf = nb;
+  }
   return buf;
+}
+
+static char *gen_pid_file(uint32_t pid, size_t *out_len, process_iter_cb_t cb) {
+  return gen_pid_file_cap(pid, out_len, cb, 4096);
 }
 
 // ===========================================================================
@@ -2514,6 +2613,7 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
     "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
+    "fdinfo", "uid_map", "gid_map", "setgroups",
 };
 #define PROCFS_N_PID_ENTRIES                                                   \
   (sizeof(procfs_pid_entries) / sizeof(procfs_pid_entries[0]))
@@ -2605,8 +2705,9 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
 
   // /proc/net
   if (strcmp(dname, "/proc/net") == 0) {
-    static const char *l[] = {"dev", "route", "tcp", "udp", "tcpstats"};
-    if (index >= 5) {
+    static const char *l[] = {"dev", "route", "tcp", "udp", "tcpstats",
+                              "firewall"};
+    if (index >= 6) {
       out->name[0] = '\0';
       out->type = 0;
       out->size = 0;
@@ -2735,7 +2836,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         size_t l = strlen(n);
         memcpy(out->name, n, l);
         out->name[l] = '\0';
-        out->type = (strcmp(n, "fd") == 0 || strcmp(n, "task") == 0)
+        out->type = (strcmp(n, "fd") == 0 || strcmp(n, "task") == 0 ||
+                     strcmp(n, "fdinfo") == 0)
                         ? VFS_DIRECTORY
                         : VFS_FILE;
         out->size = 0;
@@ -2883,6 +2985,36 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     size_t len = 0;
     char *b = gen_net_route(&len);
     return b ? make_file_node("route", b, len) : NULL;
+  }
+  if (strcmp(name, "net/firewall") == 0) {
+    // [SEC S6] Lectura: reglas + conntrack. Escritura: ordenes (aurora-fw).
+    size_t len = 0;
+    char *b = fw_dump(&len);
+    if (!b)
+      return NULL;
+    vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    procfs_sysctl_data_t *sd =
+        (procfs_sysctl_data_t *)kzalloc(sizeof(procfs_sysctl_data_t));
+    if (!n || !sd) {
+      kfree(b);
+      if (n)
+        kfree(n);
+      if (sd)
+        kfree(sd);
+      return NULL;
+    }
+    static const sysctl_entry_t fw_entry = {"net/firewall", 0644, NULL,
+                                            fw_write_cb};
+    strcpy(n->name, "firewall");
+    n->flags = VFS_FILE;
+    n->ops = &procfs_sysctl_rw_ops;
+    n->mode = S_IFREG | 0644;
+    sd->entry = &fw_entry;
+    sd->buf = b;
+    sd->len = len;
+    n->size = len;
+    n->priv = sd;
+    return n;
   }
   if (strcmp(name, "net/tcpstats") == 0) {
     char *b = (char *)kmalloc(1024);
@@ -3184,6 +3316,15 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       // nodo con el modo del original (Chromium hace fstatat a cada fd).
       if (target[0] != '/' || !vfs_lookup(target)) {
         vfs_node_t *src = proc->fds[fd_num]->node;
+        // memfd (nombre "memfd:x", no es un path): abrir /proc/self/fd/N en Linux
+        // reabre el MISMO fichero, p. ej. Firefox lo reabre de solo lectura y lo
+        // mapea. Nodo nuevo que comparte el contenido (vfs_lookup le pone el
+        // nombre y la ref); el stub de abajo solo sirve para stat.
+        if (memfd_is_node(src)) {
+          vfs_node_t *mn = memfd_reopen_node(src);
+          if (mn)
+            return mn;
+        }
         vfs_node_t *an = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
         if (!an)
           return NULL;
@@ -3344,6 +3485,18 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       return tn;
     }
 
+    if (strcmp(rest, "fdinfo") == 0) { // [S7] vacio: lo usan los sandbox (chroot)
+      if (!process_find_by_pid(pid))
+        return NULL;
+      return make_dir_node("fdinfo");
+    }
+    if (strcmp(rest, "uid_map") == 0)
+      return make_idmap_node("uid_map", pid, 0);
+    if (strcmp(rest, "gid_map") == 0)
+      return make_idmap_node("gid_map", pid, 1);
+    if (strcmp(rest, "setgroups") == 0)
+      return make_idmap_node("setgroups", pid, 2);
+
     // <pid>/fd — directorio.
     if (strcmp(rest, "fd") == 0) {
       process_t *proc = process_find_by_pid(pid);
@@ -3385,11 +3538,13 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       return buf ? make_file_node("cgroup", buf, len) : NULL;
     }
     if (strcmp(file, "maps") == 0) {
-      buf = gen_pid_file(pid, &len, gen_pid_maps_cb);
+      // glibc (pthread_getattr_np) busca [stack], que es la ultima linea: con 4 KiB
+      // Firefox (miles de VMAs) la perdia y abortaba al arrancar.
+      buf = gen_pid_file_cap(pid, &len, gen_pid_maps_cb, 2u << 20);
       return buf ? make_file_node("maps", buf, len) : NULL;
     }
     if (strcmp(file, "smaps") == 0) {
-      buf = gen_pid_file(pid, &len, gen_pid_smaps_cb);
+      buf = gen_pid_file_cap(pid, &len, gen_pid_smaps_cb, 8u << 20);
       return buf ? make_file_node("smaps", buf, len) : NULL;
     }
     // [FIX] /proc/<pid>/mountinfo — lo pide coreutils df, findmnt, mount.

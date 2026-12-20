@@ -195,6 +195,7 @@ typedef struct process {
   // groups: grupos suplementarios. Por ahora 0 (nadie los usa).
   // -------------------------------------------------------------------------
   uint32_t uid;
+  uint32_t persona; // personality(2): ADDR_NO_RANDOMIZE (0x0040000)
   uint32_t euid;
   uint32_t suid;
   uint32_t fsuid;
@@ -205,6 +206,16 @@ typedef struct process {
   uint32_t umask;
   // [U1.4] prctl(PR_SET_NO_NEW_PRIVS): execve ya no concede setuid/setgid.
   uint8_t no_new_privs;
+  // [S7] seccomp: modo (0 sin, 1 estricto, 2 filtro) y cadena de filtros BPF.
+  uint8_t seccomp_mode;
+  struct seccomp_filter *seccomp;
+  struct user_ns *userns; // [S7] NULL = espacio de usuario inicial
+  char *root;             // [S7] chroot (NULL = "/")
+  char *uts_host;         // [S7] hostname del espacio UTS propio (NULL = global)
+  uint32_t ipcns;         // [S7] espacio IPC (0 = inicial)
+  uint8_t netns;          // [S7] espacio de red aislado (sin AF_INET*/PACKET)
+  uint8_t in_pidns;       // [S7] dentro de un espacio PID propio (solo marca)
+  struct { uint8_t valid; uint32_t data; int32_t nr; uint64_t addr; } sigsys; // siginfo del SIGSYS de seccomp
   // [U6] Capabilities (Linux): root las tiene todas; el resto, solo las que reciba.
   uint64_t cap_eff, cap_prm, cap_inh, cap_bnd, cap_amb;
   uint8_t keepcaps; // prctl(PR_SET_KEEPCAPS)
@@ -407,13 +418,18 @@ process_t *process_current(void);
 #define CAP_SYS_RESOURCE 24
 #define CAP_SYS_TIME 25
 #define CAP_MKNOD 27
+#define CAP_SYSLOG 34
 #define CAP_LAST_CAP 40
 #define CAP_FULL_MASK ((1ULL << (CAP_LAST_CAP + 1)) - 1)
+// Capacidad con efecto GLOBAL: dentro de un espacio de usuario no vale
+// (ver userns.h; para operaciones acotadas al espacio, cap_in_ns()).
 static inline int cap_raised(const process_t *p, int cap) {
-  return p && ((p->cap_eff >> cap) & 1);
+  return p && !p->userns && ((p->cap_eff >> cap) & 1);
 }
 // ¿El proceso actual tiene la capacidad? Contexto kernel (sin proceso): si.
 int capable(int cap);
+// uid "root" en el espacio de usuario del proceso (no solo kuid 0).
+int uid_rootlike(const process_t *p, uint32_t kuid);
 // Ajusta las caps tras un cambio de uid/euid/suid (reglas de setuid de Linux).
 void process_caps_after_setuid(process_t *p, uint32_t ouid, uint32_t oeuid,
                                uint32_t osuid);

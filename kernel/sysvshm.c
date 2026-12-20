@@ -81,6 +81,7 @@ typedef struct {
   int used;
   uint16_t seq;
   int32_t key;
+  uint32_t ipcns; // [S7] espacio IPC
   uint64_t size;
   uint32_t uid, gid, cuid, cgid, mode;
   int32_t cpid, lpid;
@@ -161,7 +162,7 @@ int64_t k_shmget(uint64_t key_u, uint64_t size, uint64_t flg, uint64_t a4, uint6
   int found = -1;
   if (key != IPC_PRIVATE)
     for (int i = 0; i < SHM_SEGS; i++)
-      if (g_segs[i].used && g_segs[i].key == key) {
+      if (g_segs[i].used && g_segs[i].key == key && g_segs[i].ipcns == p->ipcns) {
         found = i;
         break;
       }
@@ -214,6 +215,7 @@ int64_t k_shmget(uint64_t key_u, uint64_t size, uint64_t flg, uint64_t a4, uint6
   s->used = 1;
   s->seq = seq;
   s->key = key;
+  s->ipcns = p->ipcns;
   s->size = size;
   s->uid = s->cuid = p->euid;
   s->gid = s->cgid = p->egid;

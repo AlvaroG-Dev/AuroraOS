@@ -18,6 +18,7 @@
 #include "kur.h"
 #include "kur_loader.h"
 #include "process.h"
+#include "sysctl.h"
 #include "string.h"
 #include "uaccess.h"
 #include "vfs.h"
@@ -185,7 +186,8 @@ char *kmod_gen_proc_modules(size_t *out_len) {
     // ignora).
     len += (size_t)snprintf(buf + len, cap - len, " %s 0x%016lx%s\n",
                             r < 0 ? "Unloading" : "Live",
-                            (unsigned long)m->base_va, m->boot ? " (B)" : "");
+                            (unsigned long)(kptr_visible() ? m->base_va : 0),
+                            m->boot ? " (B)" : "");
   }
   *out_len = len;
   return buf;

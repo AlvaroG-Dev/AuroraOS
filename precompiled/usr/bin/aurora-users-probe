@@ -1,0 +1,11 @@
+#!/bin/sh
+# Prueba de cuentas (QEMU): usuario aurora, sudo, su, sudo su.
+echo "USR: inicio"
+id aurora 2>&1 | sed 's/^/USR: id aurora: /'
+grep -n "^aurora" /etc/passwd /etc/shadow | sed 's/^/USR: /' | cut -c1-90
+ls -l /usr/bin/sudo /usr/bin/su | sed 's/^/USR: /'
+echo "USR: === como aurora"
+su aurora -c 'id; echo HOME=$HOME; sudo id; echo "rc=$?"; sudo su -c id; echo "rc=$?"; sudo -u root su -c "id; echo en-root"; echo "rc=$?"; su -c id; echo "rc=$?"' 2>&1 | sed 's/^/USR: /'
+echo "USR: === como root su aurora"
+su aurora -c 'id' 2>&1 | sed 's/^/USR: /'
+echo "USR: FIN"

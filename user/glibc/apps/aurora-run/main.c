@@ -488,6 +488,16 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Paquetes: .deb se instala con la Tienda (ventana con el avance) y las
+  // .AppImage se abren con una ventana de "Abriendo...".
+  if (force == K_NONE && !que && !terminal && is_file("/usr/bin/tienda")) {
+    const char *mode = has_ext(path, ".deb") ? "--paquete"
+                       : has_ext(path, ".appimage") ? "--ejecutar" : NULL;
+    if (mode) {
+      execl("/usr/bin/tienda", "tienda", mode, path, (char *)NULL);
+    }
+  }
+
   enum kind k = force;
   const char *why = "--con";
   if (k == K_NONE) {

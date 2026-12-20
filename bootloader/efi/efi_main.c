@@ -14,6 +14,7 @@
 #include "../include/persist_log.h"
 #include "efi_min.h"
 #include "splash.h"
+#include "../common/aurora_bootmenu.h"
 #include <stdarg.h>
 
 /* ---- Globals ---- */
@@ -1133,6 +1134,10 @@ static int edid_preferred(UINT32 *w, UINT32 *h) {
 }
 
 static EFI_STATUS setup_framebuffer(void) {
+  static int done;
+  if (done)
+    return gop ? EFI_SUCCESS : EFI_NOT_FOUND;
+  done = 1;
   read_edid();
   EFI_STATUS status = gBS->LocateProtocol(
       (EFI_GUID *)&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&gop);
@@ -1218,6 +1223,132 @@ static EFI_STATUS setup_framebuffer(void) {
             gop->Mode->Info->VerticalResolution, gop->Mode->FrameBufferBase,
             gop->Mode->FrameBufferSize, gop->Mode->Info->PixelsPerScanLine * 4);
   return EFI_SUCCESS;
+}
+
+
+/* ===========================================================================
+ * Menu de arranque grafico (bootloader/common/aurora_bootmenu.h)
+ * ===========================================================================
+ */
+static UINT8 *g_menu_fb;
+static UINT32 g_menu_pitch;
+static BOOLEAN g_menu_swap; /* formato RGBX en vez de BGRX */
+
+static UINT32 menu_gfx_key(void) {
+  EFI_INPUT_KEY k;
+  if (EFI_ERROR(gST->ConIn->ReadKeyStroke(gST->ConIn, &k)))
+    return 0;
+  switch (k.ScanCode) {
+  case 0x01: return ABM_K_UP;
+  case 0x02: return ABM_K_DOWN;
+  case 0x05: return ABM_K_HOME;
+  case 0x06: return ABM_K_END;
+  case 0x09: return ABM_K_PGUP;
+  case 0x0A: return ABM_K_PGDN;
+  case 0x17: return ABM_K_ESC;
+  default: break;
+  }
+  if (k.UnicodeChar == 0x0D)
+    return ABM_K_ENTER;
+  if (k.UnicodeChar >= 0x20 && k.UnicodeChar < 0x7F)
+    return k.UnicodeChar;
+  return ABM_K_OTHER;
+}
+
+static void menu_gfx_sleep(UINT32 ms) { gBS->Stall(ms * 1000); }
+
+static void menu_gfx_present(int y0, int y1) {
+  const UINT32 *src = g_abm_p.buf;
+  int w = g_abm_p.w;
+  for (int y = y0; y < y1; y++) {
+    UINT32 *d = (UINT32 *)(g_menu_fb + (UINT64)y * g_menu_pitch);
+    const UINT32 *s = src + (UINT64)y * w;
+    if (!g_menu_swap) {
+      for (int x = 0; x < w; x++)
+        d[x] = s[x];
+    } else {
+      for (int x = 0; x < w; x++) {
+        UINT32 c = s[x];
+        d[x] = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);
+      }
+    }
+  }
+}
+
+static void menu_ascii(char *out, UINTN max, const CHAR16 *in) {
+  UINTN i = 0;
+  for (; in[i] && i + 1 < max; i++)
+    out[i] = (in[i] >= 0x20 && in[i] < 0x7F) ? (char)in[i] : '?';
+  out[i] = 0;
+}
+
+static void menu_hex(char *out, UINT64 v) {
+  static const char hx[] = "0123456789ABCDEF";
+  int n = 0;
+  char t[17];
+  do {
+    t[n++] = hx[v & 15];
+    v >>= 4;
+  } while (v && n < 16);
+  int o = 0;
+  out[o++] = '0';
+  out[o++] = 'x';
+  while (n)
+    out[o++] = t[--n];
+  out[o] = 0;
+}
+
+/* Muestra el menu grafico. Devuelve 0 = AuroraOS, n = entrada n-1.
+ * *gfx = 0 si no se pudo usar el modo grafico (el llamador usa el de texto). */
+static UINTN boot_menu_gfx(const boot_config_t *cfg, const char *notice,
+                           int *gfx, UINTN start) {
+  static abm_model_t model;
+  static UINT32 *buf;
+  static UINTN buf_bytes;
+  *gfx = 0;
+  setup_framebuffer();
+  if (!gop || !gop->Mode || !gop->Mode->Info)
+    return 0;
+  UINT32 w = gop->Mode->Info->HorizontalResolution;
+  UINT32 h = gop->Mode->Info->VerticalResolution;
+  if (gop->Mode->Info->PixelFormat > 1 || !gop->Mode->FrameBufferBase ||
+      w < 480 || h < 360)
+    return 0;
+  if (!buf) {
+    buf_bytes = (UINTN)w * h * 4;
+    VOID *mem = NULL;
+    if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, buf_bytes, &mem)) || !mem)
+      return 0;
+    buf = (UINT32 *)mem;
+  }
+  g_menu_fb = (UINT8 *)(UINTN)gop->Mode->FrameBufferBase;
+  g_menu_pitch = gop->Mode->Info->PixelsPerScanLine * 4;
+  g_menu_swap = gop->Mode->Info->PixelFormat == 0;
+
+  UINTN n = 1 + cfg->nentries;
+  if (n > ABM_MAX)
+    n = ABM_MAX;
+  model.count = (int)n;
+  model.def = 0;
+  model.timeout = (int)cfg->timeout;
+  model.mode = "UEFI";
+  model.kind[0] = ABM_KIND_AURORA;
+  abm_cpy(model.name[0], "AuroraOS", ABM_NAME_MAX);
+  abm_cpy(model.detail[0], "Sistema operativo Aurora", ABM_DETAIL_MAX);
+  for (UINTN i = 1; i < n; i++) {
+    menu_ascii(model.name[i], ABM_NAME_MAX, cfg->entries[i - 1].name);
+    menu_ascii(model.detail[i], ABM_DETAIL_MAX, cfg->entries[i - 1].path);
+    model.kind[i] = abm_kind_of(model.name[i]);
+  }
+  abm_plat_t plat = {menu_gfx_key, menu_gfx_sleep, menu_gfx_present, buf,
+                     (int)w, (int)h};
+  gST->ConOut->EnableCursor(gST->ConOut, 0);
+  *gfx = 1;
+  UINTN pick = (UINTN)abm_run(&plat, &model, notice, (int)start);
+  /* deja la pantalla limpia para el siguiente cargador / el splash */
+  gST->ConOut->SetAttribute(gST->ConOut, 0x07);
+  gST->ConOut->ClearScreen(gST->ConOut);
+  return pick;
 }
 
 /* ===========================================================================
@@ -1811,15 +1942,43 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
   load_boot_config(cfg_root, &cfg);
   slot_select(cfg_root, &cfg);
 
-  /* Menu de arranque solo si hay otros sistemas registrados en aurora.conf. */
+  /* Menu de arranque solo si hay otros sistemas registrados en aurora.conf.
+   * Grafico si hay GOP; si no, el de texto. Si la entrada elegida no arranca,
+   * vuelve al menu con un aviso en vez de caer en AuroraOS sin preguntar. */
   if (cfg.nentries > 0) {
-    UINTN pick = boot_menu(&cfg);
-    if (pick > 0) {
+    static char notice[ABM_DETAIL_MAX];
+    const char *nt = NULL;
+    UINTN start = 0;
+    for (;;) {
+      int gfx = 0;
+      UINTN pick = boot_menu_gfx(&cfg, nt, &gfx, start);
+      if (!gfx)
+        pick = boot_menu(&cfg);
+      if (pick == 0)
+        break;
       efi_print(L"[BOOT] Arrancando %s (%s)\n", cfg.entries[pick - 1].name,
                 cfg.entries[pick - 1].path);
       EFI_STATUS cs = chain_efi(image_handle, cfg.entries[pick - 1].path);
-      efi_print(L"[BOOT] La entrada no arranco (estado %lx); sigo con AuroraOS\n",
-                (UINT64)cs);
+      efi_print(L"[BOOT] La entrada no arranco (estado %lx)\n", (UINT64)cs);
+      if (!gfx)
+        break; /* texto: sigue con AuroraOS como antes */
+      char nm[ABM_NAME_MAX], hx[20];
+      menu_ascii(nm, sizeof(nm), cfg.entries[pick - 1].name);
+      menu_hex(hx, (UINT64)cs);
+      int o = 0;
+      const char *a = "No se pudo iniciar ", *b = " (estado ";
+      for (int i = 0; a[i]; i++) notice[o++] = a[i];
+      for (int i = 0; nm[i] && o < 60; i++) notice[o++] = nm[i];
+      for (int i = 0; b[i]; i++) notice[o++] = b[i];
+      for (int i = 0; hx[i]; i++) notice[o++] = hx[i];
+      notice[o++] = ')';
+      if (cs == EFI_NOT_FOUND) { /* causa mas habitual: el cargador ya no esta */
+        const char *c = ": no se encuentra el cargador";
+        for (int i = 0; c[i] && o < ABM_DETAIL_MAX - 1; i++) notice[o++] = c[i];
+      }
+      notice[o] = 0;
+      nt = notice;
+      start = pick;
     }
   }
 

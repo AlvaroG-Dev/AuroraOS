@@ -2,7 +2,7 @@
 TARGET  = BOOTX64.EFI
 SRCS    = efi_main.c splash.c
 OBJS    = $(SRCS:.c=.o)
-HDRS    = efi_min.h splash.h ../include/kernel_boot_info.h ../include/persist_log.h
+HDRS    = efi_min.h splash.h $(wildcard ../common/*.h) ../include/kernel_boot_info.h ../include/persist_log.h
 
 CC      = clang
 LD      = lld-link

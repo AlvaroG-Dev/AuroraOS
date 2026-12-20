@@ -1,5 +1,6 @@
 // kernel/net/netif.c
 
+#include "../random.h"
 #include "netif.h"
 #include "../klog.h"
 #include "../spinlock.h"
@@ -274,6 +275,7 @@ void netif_rx(skb_t *skb) {
     return;
 
   size_t len = skb_len(skb);
+  random_add_entropy(len);
   if (len < 14) {
     skb_free(skb);
     return;

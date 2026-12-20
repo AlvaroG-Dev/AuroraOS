@@ -1,4 +1,8 @@
 // kernel/process.c
+#include "random.h"
+#include "seccomp.h"
+#include "userns.h"
+#include "sysctl.h"
 #include "flight.h"
 #include "process.h"
 #include "ext2.h"
@@ -65,6 +69,15 @@ static uint32_t next_pid = 1;
 static process_t *process_list = NULL;
 static spinlock_t process_lock;
 static uint64_t next_user_vaddr = 0x0000000000400000ULL;
+
+// [SEC] ASLR de usuario (Plan_Seguridad M1). kernel.randomize_va_space (0 = sin
+// ASLR) y personality(ADDR_NO_RANDOMIZE) lo desactivan; sec.aslr=0 en cmdline.
+#define ADDR_NO_RANDOMIZE 0x0040000u
+static uint64_t aslr_pages(const process_t *p, int bits) {
+  if (g_aslr_mode == 0 || (p && (p->persona & ADDR_NO_RANDOMIZE)))
+    return 0;
+  return (random_u64() & ((1ULL << bits) - 1)) << 12;
+}
 
 // Reader ELF sobre un vfs_node_t ya resuelto. No toca fds ni offset de
 // fichero: usa directamente node->ops->read(node, offset, ...). El nodo
@@ -483,18 +496,7 @@ static uint64_t setup_arg_block(uint64_t *pml4, uint64_t stack_top, int argc,
   // --- 16 bytes random para AT_RANDOM ---
   uint64_t random_va = new_rsp + str_off;
   {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t r = ((uint64_t)hi << 32) | lo;
-    r ^= 0x9E3779B97F4A7C15ULL;
-    r ^= (r << 13);
-    r ^= (r >> 7);
-    r ^= (r << 17);
-    memcpy(scratch + str_off, &r, 8);
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t r2 = ((uint64_t)hi << 32) | lo;
-    r2 ^= 0xBF58476D1CE4E5B9ULL;
-    memcpy(scratch + str_off + 8, &r2, 8);
+    random_bytes(scratch + str_off, 16);
   }
   str_off += 16;
 
@@ -628,6 +630,7 @@ static void set_brk_after_exe(process_t *proc, const elf_segment_t *segs,
   if (!end)
     return;
   end = (end + 0xFFFULL) & ~0xFFFULL;
+  end += aslr_pages(proc, 13); // brk aleatorio (hasta 32 MiB tras el ejecutable)
   proc->heap_start = end;
   proc->heap_end = end;
   proc->heap_max = end + (USER_HEAP_MAX - USER_HEAP_BASE);
@@ -912,6 +915,8 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   uint64_t *pml4 = (uint64_t *)phys_to_virt(pml4_phys);
 
   uint64_t load_base = __sync_fetch_and_add(&next_user_vaddr, 0x200000ULL);
+  if (g_aslr_mode)
+    load_base = 0x555555554000ULL + aslr_pages(NULL, 28);
 
   uint64_t entry = 0;
   uint64_t elf_vma_start = ~0ULL;
@@ -965,7 +970,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     }
 
     struct elf_vfs_ctx ictx = {.node = interp_inode};
-    uint64_t interp_load_base = 0x00007f0000000000ULL;
+    uint64_t interp_load_base = 0x00007f0000000000ULL + aslr_pages(NULL, 24);
     uint64_t interp_entry = 0, interp_phdr = 0;
     uint16_t interp_phnum = 0, interp_phent = 0;
 
@@ -987,7 +992,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
              (void *)final_entry);
   }
 
-  uint64_t stack_base = USER_STACK_BASE;
+  uint64_t stack_base = USER_STACK_BASE - aslr_pages(NULL, 16);
   uint64_t stack_top = stack_base + USER_STACK_SIZE;
   for (uint64_t off = 0; off < USER_STACK_SIZE; off += PAGE_SIZE) {
     uint64_t phys = pmm_alloc_page();
@@ -1075,7 +1080,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   proc->heap_start = USER_HEAP_BASE;
   proc->heap_end = USER_HEAP_BASE;
   proc->heap_max = USER_HEAP_MAX;
-  proc->next_mmap_addr = USER_MMAP_BASE;
+  proc->next_mmap_addr = USER_MMAP_BASE + aslr_pages(NULL, 28);
 
   proc->vma_list = NULL;
   proc->vma_cache = NULL;
@@ -1538,6 +1543,14 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
     paging_free_user_space(z->pml4_phys);
   }
   vma_destroy_all(z);
+  seccomp_release(z);
+  userns_put(z->userns);
+  z->userns = NULL;
+  if (z->root)
+    kfree(z->root);
+  if (z->uts_host)
+    kfree(z->uts_host);
+  z->root = z->uts_host = NULL;
   if (z->task) {
     task_put(z->task);
     z->task = NULL;
@@ -2427,6 +2440,7 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   child->stack_base = parent->stack_base;
   child->stack_low = parent->stack_low;
   child->stack_top = parent->stack_top;
+  child->persona = parent->persona;
   child->stack_guard = parent->stack_guard;
 
   child->fs_base = parent->fs_base;
@@ -2458,6 +2472,13 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   child->fsgid = parent->fsgid;
   child->umask = parent->umask;
   child->no_new_privs = parent->no_new_privs;
+  seccomp_inherit(child, parent);
+  child->userns = userns_get(parent->userns);
+  child->root = parent->root ? kstrdup(parent->root) : NULL;
+  child->uts_host = parent->uts_host ? kstrdup(parent->uts_host) : NULL;
+  child->ipcns = parent->ipcns;
+  child->netns = parent->netns;
+  child->in_pidns = parent->in_pidns;
   child->cap_eff = parent->cap_eff;
   child->cap_prm = parent->cap_prm;
   child->cap_inh = parent->cap_inh;
@@ -2695,7 +2716,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   }
   uint64_t *new_pml4 = (uint64_t *)phys_to_virt(new_pml4_phys);
 
-  uint64_t load_base = 0x555555554000ULL;
+  uint64_t load_base = 0x555555554000ULL + aslr_pages(proc, 28);
 
   struct elf_vfs_ctx ctx = {.node = exe_node};
   uint64_t entry = 0, vma_start = ~0ULL, vma_end = 0;
@@ -2755,7 +2776,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     }
 
     struct elf_vfs_ctx ictx = {.node = interp_inode};
-    uint64_t interp_load_base = 0x00007f0000000000ULL;
+    uint64_t interp_load_base = 0x00007f0000000000ULL + aslr_pages(proc, 24);
     uint64_t interp_entry = 0;
     uint64_t interp_phdr = 0;
     uint16_t interp_phnum = 0, interp_phent = 0;
@@ -2776,7 +2797,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     final_entry = interp_entry;
   }
 
-  uint64_t stack_base = USER_STACK_BASE;
+  uint64_t stack_base = USER_STACK_BASE - aslr_pages(proc, 16);
   uint64_t stack_top = stack_base + USER_STACK_SIZE;
   for (uint64_t off = 0; off < USER_STACK_SIZE; off += PAGE_SIZE) {
     uint64_t phys = pmm_alloc_page();
@@ -2840,7 +2861,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   proc->heap_start = USER_HEAP_BASE;
   proc->heap_end = USER_HEAP_BASE;
   proc->heap_max = USER_HEAP_MAX;
-  proc->next_mmap_addr = USER_MMAP_BASE;
+  proc->next_mmap_addr = USER_MMAP_BASE + aslr_pages(proc, 28);
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -2860,8 +2881,8 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   {
     // [U6] Capacidades tras execve (Linux, sin caps de fichero): un proceso
     // "root" (uid o euid 0) gana permitidas = bounding; el resto, solo ambient.
-    uint64_t fp = (proc->uid == 0 || x_euid == 0) ? CAP_FULL_MASK : 0;
-    uint64_t fe = (x_euid == 0) ? CAP_FULL_MASK : 0;
+    uint64_t fp = (uid_rootlike(proc, proc->uid) || uid_rootlike(proc, x_euid)) ? CAP_FULL_MASK : 0;
+    uint64_t fe = uid_rootlike(proc, x_euid) ? CAP_FULL_MASK : 0;
     uint64_t amb = (x_euid != proc->euid || x_egid != proc->egid) ? 0 : proc->cap_amb;
     uint64_t prm = (proc->cap_inh & fp) | (fp & proc->cap_bnd) | amb;
     proc->cap_amb = amb;
@@ -3029,22 +3050,35 @@ int capable(int cap) {
   process_t *p = process_current();
   if (!p)
     return 1;
+  if (p->userns)
+    return 0; // las caps de un espacio de usuario no valen para lo global
   return (p->cap_eff >> cap) & 1;
+}
+
+// uid "root" segun el espacio de usuario del proceso (en el inicial, uid 0).
+int uid_rootlike(const process_t *p, uint32_t kuid) {
+  return userns_from_kuid(p ? p->userns : NULL, kuid) == 0 &&
+         (!p || !p->userns || userns_make_kuid(p->userns, 0) == kuid);
 }
 
 void process_caps_after_setuid(process_t *p, uint32_t ouid, uint32_t oeuid,
                                uint32_t osuid) {
-  if ((ouid == 0 || oeuid == 0 || osuid == 0) && p->uid != 0 && p->euid != 0 &&
-      p->suid != 0) {
+  ouid = uid_rootlike(p, ouid) ? 0 : 1;
+  oeuid = uid_rootlike(p, oeuid) ? 0 : 1;
+  osuid = uid_rootlike(p, osuid) ? 0 : 1;
+  uint32_t nu = uid_rootlike(p, p->uid) ? 0 : 1, ne = uid_rootlike(p, p->euid) ? 0 : 1,
+           ns = uid_rootlike(p, p->suid) ? 0 : 1;
+  if ((ouid == 0 || oeuid == 0 || osuid == 0) && nu != 0 && ne != 0 &&
+      ns != 0) {
     if (!p->keepcaps) {
       p->cap_prm = 0;
       p->cap_eff = 0;
     }
     p->cap_amb = 0;
   }
-  if (oeuid == 0 && p->euid != 0)
+  if (oeuid == 0 && ne != 0)
     p->cap_eff = 0;
-  if (oeuid != 0 && p->euid == 0)
+  if (oeuid != 0 && ne == 0)
     p->cap_eff = p->cap_prm;
 }
 

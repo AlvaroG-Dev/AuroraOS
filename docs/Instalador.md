@@ -79,5 +79,16 @@ Etiqueta, Montar/Desmontar, Tabla nueva (GPT o DOS), Actualizar.
 - `aurora.conf`: `timeout=N`, `entry=Nombre|mbr:/aurora/oldmbr.bin` (BIOS), `entry=Nombre|pbr:LBA` (BIOS),
   `entry=Nombre|efi:\ruta` (UEFI). El menú solo aparece si hay entradas.
 - Límites: un cargador UEFI no puede arrancar un Linux instalado en modo BIOS (y al revés): se instala en el
-  modo con el que se arrancó la ISO (`aur.fw=` en /proc/cmdline). El stage2 BIOS debe caber en 63 sectores (ISO híbrida).
+  modo con el que se arrancó la ISO (`aur.fw=` en /proc/cmdline). El `stage2-iso.bin` (ISO híbrida) debe caber en 63
+  sectores; el `stage2.bin` del disco instalado (con el menú gráfico) puede llegar a 120 sectores (60 KB).
+- **Menú de arranque gráfico** (UEFI y BIOS, `bootloader/common/aurora_bootmenu.h`, mismo código en los dos): tarjetas
+  por sistema con icono y color propios (AuroraOS, Windows, Linux, otros), texto Inter, cuenta atrás con barra de
+  progreso, `↑ ↓ Inicio Fin AvPág RePág`, `1-9` acceso directo, `Intro` iniciar, cualquier tecla detiene la cuenta.
+  Si un sistema no arranca vuelve al menú con un aviso en vez de caer en AuroraOS. Resolución: la del GOP (UEFI) o el
+  mejor modo VBE lineal de 32 bpp hasta 1920x1080 (BIOS); la UI se escala sola. Sin GOP/VBE lineal usa el menú de
+  texto de siempre. Se ve igual en los dos modos; la etiqueta de arriba a la derecha dice `UEFI` o `BIOS`.
+  - Vista previa sin arrancar nada: `gcc -O1 -I bootloader/common -o /tmp/abm tools/bootmenu_preview.c &&
+    /tmp/abm menu.ppm 1280 720 2 4` (ancho, alto, seleccionada, nº de entradas).
+  - La fuente se regenera con `tools/gen_bootmenu_font.py` (subconjunto ASCII de Inter 14 del kernel, 4 bits).
+  - BIOS: `stage2.bin` lleva el menú gráfico (~58 KB); `stage2-iso.bin` no (la ISO nunca muestra menú).
 - Pruebas: `tests/bios/run_loader_test.sh`, `run_uefi_menu_test.sh`, `run_install_bios_test.sh`.

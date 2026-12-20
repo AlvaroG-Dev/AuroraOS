@@ -7,6 +7,9 @@
 #include "byteorder.h"
 #include "checksum.h"
 #include "ip.h"
+#include "netif.h"
+#include "../sched.h"
+#include "../time.h"
 
 #define ICMP_CB_MAX 4
 static icmp_echo_reply_fn g_reply_cbs[ICMP_CB_MAX];
@@ -22,9 +25,27 @@ static inline void wr16be(uint8_t *p, uint16_t v) {
 // ---------------------------------------------------------------------------
 // Input (skb ya tiene el IP header quitado por ip_input).
 // ---------------------------------------------------------------------------
+// [SEC] Anti-smurf y limite de tasa de respuestas a ping.
+static int icmp_dst_is_unicast_local(uint32_t dst_ip) {
+  for (netif_t *n = netif_first(); n; n = n->next)
+    if (n->ip != 0 && n->ip == dst_ip)
+      return 1;
+  return 0;
+}
+#define ICMP_ECHO_RATE_MAX 200 // respuestas por segundo
+static uint64_t g_icmp_win_start;
+static uint32_t g_icmp_win_count;
+static int icmp_echo_rate_ok(void) {
+  uint64_t now = sched_get_ticks();
+  if (now - g_icmp_win_start >= KERNEL_HZ) {
+    g_icmp_win_start = now;
+    g_icmp_win_count = 0;
+  }
+  return ++g_icmp_win_count <= ICMP_ECHO_RATE_MAX;
+}
+
 static void icmp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
                        uint8_t proto) {
-  (void)dst_ip;
   (void)proto;
 
   size_t len = skb_len(skb);
@@ -46,6 +67,12 @@ static void icmp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
   uint16_t seq = rd16be(h + 6);
 
   if (type == ICMP_TYPE_ECHO_REQUEST && code == 0) {
+    // Nunca responder a broadcast/multicast (amplificacion "smurf") ni pasar
+    // de la tasa maxima (inundacion de ping).
+    if (!icmp_dst_is_unicast_local(dst_ip) || !icmp_echo_rate_ok()) {
+      skb_free(skb);
+      return;
+    }
     // Mutación in-place: type=8 → type=0. Recalculamos checksum.
     h[0] = ICMP_TYPE_ECHO_REPLY;
     h[2] = 0;

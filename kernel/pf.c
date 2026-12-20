@@ -1,4 +1,5 @@
 // kernel/pf.c
+#include "random.h"
 #include "flight.h"
 #include "pf.h"
 #include "cpu.h"
@@ -11,6 +12,7 @@
 #include "paging.h"
 #include "pmm.h"
 #include "process.h"
+#include "sysctl.h"
 #include "sched.h"
 #include "serial.h"
 #include "signal.h"
@@ -923,6 +925,12 @@ static int handle_page_fault_inner(registers_t *regs) {
                  proc->pid, (void *)regs->rip, (void *)cr2,
                  (unsigned long)err, (void *)vma->start, (void *)vma->end,
                  (unsigned long)vma->flags);
+        LOG_WARN("[PF]   vma type=%d pad=%lx fd=%p node=%p name='%s' priv=%p off=%lx",
+                 (int)vma->type, (unsigned long)vma->pad, (void *)vma->file_fd,
+                 vma->file_fd ? (void *)vma->file_fd->node : NULL,
+                 (vma->file_fd && vma->file_fd->node) ? vma->file_fd->node->name : "-",
+                 (vma->file_fd && vma->file_fd->node) ? vma->file_fd->node->priv : NULL,
+                 (unsigned long)vma->file_offset);
         signal_force_fault(SIGSEGV, 2 /* SEGV_ACCERR */, cr2, regs);
       }
       return 1;
@@ -1496,6 +1504,9 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
       return -EINVAL;
     if (addr >= USER_LIMIT || len > USER_LIMIT - addr)
       return -EINVAL;
+    // vm.mmap_min_addr: sin mapear la pagina 0 (explotacion de NULL-deref).
+    if (addr < g_mmap_min_addr && !capable(CAP_SYS_RAWIO))
+      return -EPERM;
     if (is_noreplace) {
       vma_t *v = proc->vma_list;
       while (v) {
@@ -1513,7 +1524,8 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
     base = 0;
     if (addr != 0) {
       uint64_t hint = addr & ~0xFFFULL;
-      if (hint < USER_LIMIT && len <= USER_LIMIT - hint) {
+      if (hint >= g_mmap_min_addr && hint < USER_LIMIT &&
+          len <= USER_LIMIT - hint) {
         uint64_t hint_end = hint + len;
         vma_t *v = proc->vma_list;
         int collision = 0;

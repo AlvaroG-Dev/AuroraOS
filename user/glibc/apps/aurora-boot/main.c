@@ -445,8 +445,10 @@ int main(void) {
   if (disk_etc) {
     mkdir("/etc", 0755);
     copy_missing("/oldroot/etc", "/etc");
-    // Live: las cuentas guardadas en /data/etc (USB con persistencia) mandan sobre las de la imagen.
-    if (live) {
+    // Las cuentas guardadas en /data/etc mandan sobre las de la imagen: en el live (USB con
+    // persistencia) y en el sistema instalado, donde aurora-install deja ahi la cuenta del
+    // usuario (sin esto la sesion arrancaba como root: "usuario no valido").
+    {
       static const char *const acct[] = {"passwd", "group", "shadow"};
       for (int i = 0; i < 3; i++) {
         char s[64], d[64];

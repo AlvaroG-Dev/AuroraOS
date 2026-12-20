@@ -1349,6 +1349,7 @@ void tmpfs_init(void) {
       LOG_ERR("[TMPFS] mount /tmp: %d", rc);
       tmpfs_destroy(tmp);
     } else {
+      vfs_set_mount_flags("/tmp", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
       LOG_INFO("[TMPFS] /tmp montado (%llu MB)", (unsigned long long)tmp_mb);
     }
   }
@@ -1376,6 +1377,7 @@ void tmpfs_init(void) {
       vfs_mkdir("/var/tmp", 01777);
       vfs_mkdir("/var/log", 0755);
       vfs_mkdir("/var/run", 0755);
+      vfs_set_mount_flags("/var", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
       LOG_INFO("[TMPFS] /var montado (%llu MB)", (unsigned long long)var_mb);
     }
   }
@@ -1395,6 +1397,7 @@ void tmpfs_init(void) {
       // XDG_RUNTIME_DIR=/run/user/<uid> (Wayland: socket y locks).
       vfs_mkdir("/run/user", 0755);
       vfs_mkdir("/run/user/0", 0711); // [U5] traversable: los sockets llevan su propio modo
+      vfs_set_mount_flags("/run", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
       LOG_INFO("[TMPFS] /run montado (64 MB)");
     }
   }
@@ -1418,6 +1421,7 @@ void tmpfs_init(void) {
       LOG_ERR("[TMPFS] mount /dev/shm: %d", rc);
       tmpfs_destroy(shm);
     } else {
+      vfs_set_mount_flags("/dev/shm", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
       LOG_INFO("[TMPFS] /dev/shm montado (%llu MB)", (unsigned long long)shm_mb);
     }
   }

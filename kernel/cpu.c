@@ -341,4 +341,136 @@ void cpu_hwp_init_ap(void) {
       wrmsr(MSR_IA32_PERF_CTL, ctl);
     }
   }
-}
+}
+// ============================================================================
+// [SEC] CR4: SMEP / SMAP / UMIP (se detecta por CPUID; sin la caracteristica
+// simplemente no se activa). Plan_Seguridad.md S2.
+// ============================================================================
+#include "cmdline.h"
+#include "string.h"
+
+#define CR4_UMIP (1ULL << 11)
+#define CR4_SMEP (1ULL << 20)
+#define CR4_SMAP (1ULL << 21)
+
+static uint64_t g_cr4_hardening;
+
+static uint64_t sec_read_cr4(void) {
+  uint64_t v;
+  __asm__ volatile("movq %%cr4, %0" : "=r"(v));
+  return v;
+}
+
+void cpu_harden_bsp(void) {
+  uint64_t cr4 = sec_read_cr4();
+  uint32_t a, b, c, d;
+  cpuid(0, 0, &a, &b, &c, &d);
+  int umip_hw = 0;
+  if (a >= 7) {
+    cpuid(7, 0, &a, &b, &c, &d);
+    umip_hw = (c >> 2) & 1;
+  }
+  // UMIP (sgdt/sidt/sldt/smsw/str prohibidos en ring 3): opt-in con sec.umip=1
+  // porque aun no se emulan (Linux los emula con valores falsos); algun
+  // programa antiguo o de Wine puede usarlos.
+  char v[8] = {0};
+  int want_umip = cmdline_get("sec.umip", v, sizeof(v)) == 1 && v[0] == '1';
+  if (umip_hw && want_umip) {
+    cr4 |= CR4_UMIP;
+    __asm__ volatile("movq %0, %%cr4" : : "r"(cr4));
+  }
+  g_cr4_hardening = cr4 & (CR4_UMIP | CR4_SMEP | CR4_SMAP);
+  LOG_INFO("[SEC] CPU0 CR4: SMEP=%d SMAP=%d UMIP=%d (UMIP hw=%d, sec.umip=%d)",
+           !!(cr4 & CR4_SMEP), !!(cr4 & CR4_SMAP), !!(cr4 & CR4_UMIP), umip_hw,
+           want_umip);
+}
+
+void cpu_harden_ap(int cpu) {
+  uint64_t cr4 = sec_read_cr4() | g_cr4_hardening;
+  __asm__ volatile("movq %0, %%cr4" : : "r"(cr4));
+  cr4 = sec_read_cr4();
+  LOG_INFO("[SEC] CPU%d CR4: SMEP=%d SMAP=%d UMIP=%d", cpu, !!(cr4 & CR4_SMEP),
+           !!(cr4 & CR4_SMAP), !!(cr4 & CR4_UMIP));
+}
+
+#include "test.h"
+static void sec_cr4_selftest(void) {
+  uint64_t cr4 = sec_read_cr4();
+  if (cpu_has_smep())
+    TEST_ASSERT(cr4 & CR4_SMEP, "SMEP: CR4.SMEP activo en CPU con SMEP");
+  else
+    TEST_ASSERT(!(cr4 & CR4_SMEP), "SMEP: CR4.SMEP apagado sin soporte");
+  if (cpu_has_smap())
+    TEST_ASSERT(cr4 & CR4_SMAP, "SMAP: CR4.SMAP activo en CPU con SMAP");
+  else
+    TEST_ASSERT(!(cr4 & CR4_SMAP), "SMAP: CR4.SMAP apagado sin soporte");
+  TEST_ASSERT(cpu_smap_enabled == !!(cr4 & CR4_SMAP),
+              "SMAP: stac/clac parcheados si y solo si no hay SMAP");
+}
+REGISTER_TEST("security: CR4 SMEP/SMAP coherente con CPUID", sec_cr4_selftest);
+
+#include "paging.h"
+#include "memlayout.h"
+// [SEC] W^X del kernel: permisos reales de las paginas de la imagen.
+static void sec_wx_selftest(void) {
+  extern uint8_t __text_start, __text_end, __rodata_start, __data_start;
+  extern uint8_t _kernel_end;
+  char wv[8] = {0};
+  if (cmdline_get("sec.wx", wv, sizeof(wv)) == 1 && wv[0] == '0')
+    return; // desactivado a proposito
+  uint64_t t = (uint64_t)&__text_start + 0x1000;
+  uint64_t tl = ((uint64_t)&__text_end - 0x1000) & ~0xFFFULL;
+  uint64_t r = (uint64_t)&__rodata_start;
+  uint64_t d = (uint64_t)&__data_start;
+  uint64_t f;
+  f = paging_kernel_leaf_flags(t);
+  TEST_ASSERT((f & PTE_PRESENT) && !(f & PTE_WRITABLE) && !(f & PTE_NX),
+              ".text: RX (flags %lx)", (unsigned long)f);
+  f = paging_kernel_leaf_flags(tl);
+  TEST_ASSERT(!(f & PTE_WRITABLE) && !(f & PTE_NX), ".text final: RX (%lx)",
+              (unsigned long)f);
+  f = paging_kernel_leaf_flags(r);
+  TEST_ASSERT(!(f & PTE_WRITABLE) && (f & PTE_NX), ".rodata: RO+NX (%lx)",
+              (unsigned long)f);
+  f = paging_kernel_leaf_flags(d);
+  TEST_ASSERT((f & PTE_WRITABLE) && (f & PTE_NX), ".data: RW+NX (%lx)",
+              (unsigned long)f);
+  f = paging_kernel_leaf_flags((uint64_t)&_kernel_end - 0x1000);
+  TEST_ASSERT((f & PTE_NX), "bss: NX (%lx)", (unsigned long)f);
+  // Alias en el mapa fisico directo: ni escribible ni ejecutable.
+  f = paging_kernel_leaf_flags(PHYS_MAP_BASE + (t - KERNEL_VMA));
+  TEST_ASSERT(!(f & PTE_WRITABLE) && (f & PTE_NX), "alias de .text: RO+NX (%lx)",
+              (unsigned long)f);
+  // Ninguna pagina de la imagen es a la vez escribible y ejecutable.
+  int wx = 0;
+  for (uint64_t va = (uint64_t)&__text_start & ~0xFFFULL; va < (uint64_t)&_kernel_end;
+       va += 0x1000) {
+    f = paging_kernel_leaf_flags(va);
+    if ((f & PTE_PRESENT) && (f & PTE_WRITABLE) && !(f & PTE_NX))
+      wx++;
+  }
+  TEST_ASSERT(wx == 0, "paginas W+X en la imagen: %d", wx);
+}
+REGISTER_TEST("security: W^X de la imagen del kernel", sec_wx_selftest);
+
+#include "kur_loader.h"
+// [SEC] W^X en modulos .kur cargados: ninguna pagina escribible y ejecutable.
+static void sec_modwx_selftest(void) {
+  char wv[8] = {0};
+  if (cmdline_get("sec.modwx", wv, sizeof(wv)) == 1 && wv[0] == '0')
+    return;
+  int mods = 0, wx = 0;
+  for (int i = 0; i < KUR_MAX_MODULES; i++) {
+    struct kur_module *m = kur_loader_get(i);
+    if (!m || !m->base_va)
+      continue;
+    mods++;
+    for (uint64_t va = m->base_va; va < m->base_va + m->base_size; va += 0x1000) {
+      uint64_t f = paging_kernel_leaf_flags(va);
+      if ((f & PTE_PRESENT) && (f & PTE_WRITABLE) && !(f & PTE_NX))
+        wx++;
+    }
+  }
+  TEST_ASSERT(wx == 0, "%d paginas W+X en %d modulos .kur", wx, mods);
+}
+REGISTER_TEST("security: W^X de los modulos .kur", sec_modwx_selftest);

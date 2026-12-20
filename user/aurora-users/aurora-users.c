@@ -100,7 +100,9 @@ static const char *stored_hash(const struct passwd *pw) {
 // 0 = correcta. Cuentas bloqueadas ("*", "!...", "x") nunca validan.
 static int check_password(const struct passwd *pw, const char *plain) {
   const char *h = stored_hash(pw);
-  if (!h || !*h || h[0] == '*' || h[0] == '!' || strcmp(h, "x") == 0)
+  if (h && !*h)
+    return 0; // campo vacio: cuenta sin contrasena (usuario "aurora" del live)
+  if (!h || h[0] == '*' || h[0] == '!' || strcmp(h, "x") == 0)
     return -1;
   char *c = crypt(plain, h);
   if (!c)
@@ -110,7 +112,7 @@ static int check_password(const struct passwd *pw, const char *plain) {
 
 static int account_locked(const struct passwd *pw) {
   const char *h = stored_hash(pw);
-  return !h || !*h || h[0] == '*' || h[0] == '!' || strcmp(h, "x") == 0;
+  return !h || h[0] == '*' || h[0] == '!' || strcmp(h, "x") == 0;
 }
 
 // ---- cambio de identidad --------------------------------------------------
@@ -234,7 +236,8 @@ static int cmd_su(int argc, char **argv) {
   struct passwd *pw = getpwnam(target);
   if (!pw)
     die("su: usuario '%s' no existe", target);
-  if (getuid() != 0) {
+  const char *sh = stored_hash(pw);
+  if (getuid() != 0 && !(sh && !*sh)) { // cuenta sin contrasena: no se pide
     char pass[256];
     if (read_secret("Password: ", pass, sizeof(pass)) != 0)
       return 1;

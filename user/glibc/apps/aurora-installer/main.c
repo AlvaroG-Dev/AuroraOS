@@ -854,7 +854,7 @@ static void draw(void) {
       button(g_root_auto, "Recomendado", g_root_custom == 0, 0);
       textf(cx + 100, by2 + 8, "Tamaño del sistema; el resto es para /data", P->dim, F_SMALL);
     }
-    g_next_lbl = "Continuar"; g_next_on = g_plan_ok; g_back_on = 1;
+    g_next_lbl = "Instalar"; g_next_on = g_plan_ok; g_back_on = 1;
     break;
   }
   case S_EXTRAS:
@@ -978,8 +978,7 @@ static void draw(void) {
       l[0] = 0; sappend(l, "Equipo: ", sizeof(l)); sappend(l, g_host, sizeof(l));
       text(lx, ly + 56, l, P->text);
       { char t[24]; l[0] = 0; sappend(l, "Sistema: ", sizeof(l)); utoa_((unsigned long long)g_plan_root / 1024, t); sappend(l, t, sizeof(l)); sappend(l, " GB   Datos: ", sizeof(l)); utoa_((unsigned long long)g_plan_data / 1024, t); sappend(l, t, sizeof(l)); sappend(l, " GB", sizeof(l)); text(lx, ly + 84, l, P->text); }
-      int np = 0; for (int i = 0; i < N_PKG; i++) np += g_pkg_on[i];
-      { char t[12]; l[0] = 0; sappend(l, "Extras: ", sizeof(l)); if (np) { utoa_((unsigned long long)np, t); sappend(l, t, sizeof(l)); sappend(l, np == 1 ? " paquete (se descarga con red)" : " paquetes (se descargan con red)", sizeof(l)); } else sappend(l, "ninguno", sizeof(l)); text(lx, ly + 112, l, P->text); }
+      text(lx, ly + 112, "Aplicaciones: todas (los extras se descargan con red)", P->text);
       ctext(cxm, ly + 150, "Esta acción no se puede deshacer.", P->dim, F_SMALL);
     }
     g_btn_cancel = (rect_t){sh.x + 36, sh.y + sh.h - 64, 200, BTN_H};
@@ -1028,10 +1027,12 @@ static void go_next(void) {
   case S_SYSTEM:
     if (!g_plan_ok) break;
     if (!valid_host(g_host)) break;
-    g_step = S_EXTRAS; break;
+    // Sin pregunta de extras: se instalan todos (se descargan con red al primer arranque).
+    for (int i = 0; i < N_PKG; i++) g_pkg_on[i] = 1;
+    g_confirm = 1; break;
   case S_EXTRAS: g_confirm = 1; break;
   case S_DONE:
-    if (g_failed) { g_step = g_repair ? S_DISK : S_EXTRAS; if (g_repair) g_repair = 0; g_failed = 0; }
+    if (g_failed) { g_step = g_repair ? S_DISK : S_SYSTEM; if (g_repair) g_repair = 0; g_failed = 0; }
     else run_cmd("/usr/bin/reboot", NULL);
     break;
   }

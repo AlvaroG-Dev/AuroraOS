@@ -6,12 +6,14 @@
 #include "arp.h"
 #include "byteorder.h"
 #include "checksum.h"
+#include "filter.h"
 #include "icmp.h"
 #include "ip.h"
 #include "netif.h"
 #include "skb.h"
 #include <stdint.h>
 
+#define FWC(s) fw_command((s), strlen(s))
 #define IP_TEST 0x0A000001u
 #define IP_PEER 0x0A000002u
 #define IP_LOOP 0x7F000001u
@@ -322,3 +324,113 @@ static void test_icmp_ping_loopback(void) {
   icmp_set_echo_reply_cb(NULL);
 }
 REGISTER_TEST("net/icmp: ping loopback end-to-end", test_icmp_ping_loopback);
+// [SEC] Un ping a broadcast no se responde (anti-smurf) y un origen imposible
+// (0.0.0.0 / multicast) se descarta en ip_input.
+static void test_icmp_no_reply_broadcast_and_bad_src(void) {
+  mock_setup();
+  icmp_set_echo_reply_cb(NULL);
+  learn_peer();
+
+  skb_t *s = build_icmp_skb(IP_PEER, 0xFFFFFFFFu, 8, 0, 0x1111, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build broadcast");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 0);
+
+  s = build_icmp_skb(0u, IP_TEST, 8, 0, 0x2222, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build src 0");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 0);
+
+  s = build_icmp_skb(0xE0000001u, IP_TEST, 8, 0, 0x3333, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build src multicast");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 0);
+
+  // Y un ping normal sigue contestandose.
+  s = build_icmp_skb(IP_PEER, IP_TEST, 8, 0, 0x4444, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build normal");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 1);
+  mock_teardown();
+}
+REGISTER_TEST("net/icmp: sin respuesta a broadcast ni origen invalido (SEC)",
+              test_icmp_no_reply_broadcast_and_bad_src);
+
+// [SEC S6] Cortafuegos de punta a punta por ip_input/ip_output: la respuesta a
+// un ping nuestro solo entra si el conntrack la reconoce.
+static void test_fw_through_ip(void) {
+  mock_setup();
+  fw_reset();
+  reset_cb();
+  icmp_set_echo_reply_cb(on_reply);
+  learn_peer();
+  TEST_ASSERT_EQ(FWC("policy in drop"), 0);
+
+  // Sin reglas: ping de salida acepta, la respuesta se descarta.
+  TEST_ASSERT_EQ(icmp_echo_request(IP_PEER, 0x4242, 1, "x", 1), 0);
+  TEST_ASSERT_EQ(g_tx_count, 1);
+  skb_t *s = build_icmp_skb(IP_PEER, IP_TEST, 0, 0, 0x4242, 1, "x", 1, 0);
+  TEST_ASSERT(s != NULL, "build reply");
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_cb_hits, 0);
+
+  // Con la regla de estado, la respuesta entra; otra con otro id, no.
+  TEST_ASSERT_EQ(FWC("add in accept state established,related"), 0);
+  g_tx_count = 0;
+  TEST_ASSERT_EQ(icmp_echo_request(IP_PEER, 0x4243, 1, "x", 1), 0);
+  s = build_icmp_skb(IP_PEER, IP_TEST, 0, 0, 0x4243, 1, "x", 1, 0);
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_cb_hits, 1);
+  s = build_icmp_skb(IP_PEER, IP_TEST, 0, 0, 0x9999, 1, "x", 1, 0);
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_cb_hits, 1);
+
+  // Un ping entrante (NEW) no se contesta hasta permitir ICMP.
+  g_tx_count = 0;
+  s = build_icmp_skb(IP_PEER, IP_TEST, 8, 0, 0x5555, 1, "x", 1, 0);
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 0);
+  TEST_ASSERT_EQ(FWC("add in accept proto icmp"), 0);
+  s = build_icmp_skb(IP_PEER, IP_TEST, 8, 0, 0x5555, 2, "x", 1, 0);
+  if (s) {
+    s->netif = &g_nif;
+    netif_rx(s);
+  }
+  TEST_ASSERT_EQ(g_tx_count, 1);
+
+  // Cadena OUT: bloquear ICMP de salida hace fallar el envio.
+  TEST_ASSERT_EQ(FWC("add out drop proto icmp"), 0);
+  g_tx_count = 0;
+  TEST_ASSERT(icmp_echo_request(IP_PEER, 0x4244, 1, "x", 1) != 0, "out drop");
+  TEST_ASSERT_EQ(g_tx_count, 0);
+
+  fw_reset();
+  icmp_set_echo_reply_cb(NULL);
+  mock_teardown();
+}
+REGISTER_TEST("net/fw: de punta a punta por ip_input/ip_output (SEC)",
+              test_fw_through_ip);

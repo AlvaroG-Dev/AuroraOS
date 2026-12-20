@@ -199,6 +199,28 @@ static int session_from_cmdline(char *name, size_t cap) {
   return 1;
 }
 
+// Live (ISO): sin aur.session ni pruebas ni instalador, la sesion corre como el
+// usuario "aurora" (sin contrasena, en wheel con sudo sin clave) para que las
+// apps que se niegan a correr como root (Chromium, Electron...) funcionen.
+// aur.session=root en la linea del kernel vuelve a root.
+static int live_default_session(char *name, size_t cap) {
+  char cl[2048] = "";
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd >= 0) {
+    ssize_t n = read(fd, cl, sizeof(cl) - 1);
+    close(fd);
+    cl[n > 0 ? n : 0] = 0;
+  }
+  if (strstr(cl, "aur.session=") || strstr(cl, "aur.mode=installer") ||
+      access("/system/boot-tests", F_OK) == 0)
+    return 0;
+  struct passwd *pw = getpwnam("aurora");
+  if (!pw || pw->pw_uid == 0 || strlen(pw->pw_name) >= cap)
+    return 0;
+  strcpy(name, pw->pw_name);
+  return 1;
+}
+
 static void session_init(const char *name) {
   g_sess_ok = 0;
   if (!name || !*name || !strcmp(name, "root")) {
@@ -241,6 +263,10 @@ static void session_init(const char *name) {
   for (int i = 0; own[i]; i++) {
     mkdir(own[i], 0755);
     chown(own[i], res->pw_uid, res->pw_gid);
+  }
+  if (!strncmp(res->pw_dir, "/tmp/", 5)) { // HOME del live: en tmpfs
+    mkdir(res->pw_dir, 0700);
+    chown(res->pw_dir, res->pw_uid, res->pw_gid);
   }
   write_session_file(res->pw_name);
   printf("init: sesion de usuario %s (uid %u)\n", res->pw_name, res->pw_uid);
@@ -431,6 +457,21 @@ static void spawn_preload(void) {
       closedir(d);
     g_preload_max = 12 << 20;
   }
+  // Firefox: libxul (~190 MB) y omni.ja; sin esto el primer arranque lee todo del
+  // disco por fallos de pagina (10-15 s en el sistema instalado). Presupuesto aparte.
+  if (access("/usr/lib/firefox/libxul.so", R_OK) == 0) {
+    long long fb = 320LL << 20;
+    g_preload_max = 256 << 20;
+    static const char *ff[] = {
+        "/usr/lib/firefox/libxul.so", "/usr/lib/firefox/firefox-bin",
+        "/usr/lib/firefox/omni.ja", "/usr/lib/firefox/browser/omni.ja",
+        "/usr/lib/firefox/libmozsandbox.so", "/usr/lib/firefox/libmozgtk.so",
+        "/usr/lib/firefox/libnss3.so", "/usr/lib/firefox/libmozsqlite3.so",
+        "/usr/lib/firefox/libnspr4.so", "/usr/lib/firefox/liblgpllibs.so", NULL};
+    for (int i = 0; ff[i]; i++)
+      preload_file(ff[i], &fb);
+    g_preload_max = 12 << 20;
+  }
   preload_dir("/lib/x86_64-linux-gnu", &budget);
   preload_dir("/usr/lib/x86_64-linux-gnu", &budget);
   _exit(0);
@@ -555,6 +596,18 @@ static void svc_start(struct svc *v) {
   if (pid > 0) {
     v->pid = pid;
     v->started = time(NULL);
+  }
+}
+
+// [SEC S6] Carga las reglas del cortafuegos (guardadas o recomendadas).
+static void run_firewall(void) {
+  if (access("/usr/bin/aurora-fw", X_OK) != 0)
+    return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-fw apply > /dev/kmsg 2>&1", NULL};
+    execve("/bin/bash", argv, default_envp);
+    _exit(127);
   }
 }
 
@@ -762,7 +815,8 @@ int main(void) {
   gpu_env_setup();
   {
     char sname[64];
-    session_init(session_from_cmdline(sname, sizeof(sname)) ? sname : NULL);
+    session_init((session_from_cmdline(sname, sizeof(sname)) ||
+                  live_default_session(sname, sizeof(sname))) ? sname : NULL);
   }
   // En modo de pruebas (boot-tests) cada test arranca su propio servidor.
   detect_installer_mode();
@@ -777,6 +831,8 @@ int main(void) {
     syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
   run_fstab();
   run_cowspill();
+  if (!testing)
+    run_firewall();
   run_bluetooth();
   run_wifi();
   if (!testing)

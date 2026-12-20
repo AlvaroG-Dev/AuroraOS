@@ -5,6 +5,8 @@
 // Todos los handlers tienen prefijo k_ (Linux) o a_ (Aurora) para
 // distinguir de un vistazo a qué ABI pertenecen.
 
+#include "random.h"
+#include "cmdline.h"
 #include "power.h"
 #include "syscall.h"
 #include "flight.h"
@@ -55,9 +57,12 @@ int64_t k_msgsnd(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t k_msgrcv(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 int64_t k_msgctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #include "process.h"
+#include "sysctl.h"
 #include "rtc.h"
 #include "sched.h"
 #include "serial.h"
+#include "seccomp.h"
+#include "userns.h"
 #include "signal.h"
 #include "signalfd.h"
 #include "ptimer.h"
@@ -303,6 +308,43 @@ typedef struct {
   const char *name;
 } syscall_entry_t;
 
+// ---------------------------------------------------------------------------
+// [S7] chroot: path jaulado. Con proc->root, las rutas absolutas del usuario
+// cuelgan de la raiz y ".." no la sobrepasa. Los symlinks absolutos NO se
+// reinterpretan dentro de la jaula (limitacion documentada).
+// ---------------------------------------------------------------------------
+static int jail_resolve(process_t *proc, int user_abs, const char *full,
+                        char *out, size_t outlen) {
+  if (!proc || !proc->root)
+    return vfs_resolve_path("/", full, out, outlen);
+  const char *root = proc->root;
+  size_t rl = strlen(root);
+  const char *v = full;
+  if (!user_abs) {
+    if (strncmp(full, root, rl) == 0 && (full[rl] == '/' || full[rl] == '\0'))
+      v = full[rl] ? full + rl : "/";
+    else
+      v = "/";
+  }
+  char vn[VFS_PATH_MAX];
+  int rc = vfs_resolve_path("/", v, vn, sizeof(vn));
+  if (rc != 0)
+    return rc;
+  size_t vl = strlen(vn);
+  if (vl == 1 && vn[0] == '/')
+    vl = 0;
+  if (rl + vl + 1 > outlen)
+    return -ENAMETOOLONG;
+  memcpy(out, root, rl);
+  memcpy(out + rl, vn, vl);
+  out[rl + vl] = '\0';
+  if (rl + vl == 0) {
+    out[0] = '/';
+    out[1] = '\0';
+  }
+  return 0;
+}
+
 static int resolve_user_path(process_t *proc, const char *uptr, char *out,
                              size_t outlen) {
   if (!uptr || !out || outlen < 2)
@@ -314,6 +356,20 @@ static int resolve_user_path(process_t *proc, const char *uptr, char *out,
   if (n == 0)
     return -EINVAL;
   const char *cwd = (proc && proc->cwd[0]) ? proc->cwd : "/";
+  if (proc && proc->root) {
+    char full[VFS_PATH_MAX];
+    if (raw[0] == '/') {
+      memcpy(full, raw, strlen(raw) + 1);
+    } else {
+      size_t cl = strlen(cwd), rl2 = strlen(raw);
+      if (cl + 1 + rl2 + 1 > sizeof(full))
+        return -ENAMETOOLONG;
+      memcpy(full, cwd, cl);
+      full[cl] = '/';
+      memcpy(full + cl + 1, raw, rl2 + 1);
+    }
+    return jail_resolve(proc, raw[0] == '/', full, out, outlen);
+  }
   return vfs_resolve_path(cwd, raw, out, outlen);
 }
 
@@ -371,8 +427,11 @@ static void vfs_to_linux_stat(const vfs_stat_t *vs, uint64_t size, uint64_t dev,
   out->st_ino = vs->inode;
   out->st_nlink = vs->nlink ? vs->nlink : ((vs->flags & VFS_DIRECTORY) ? 2 : 1);
   out->st_mode = mode;
-  out->st_uid = vs->uid;
-  out->st_gid = vs->gid;
+  {
+    process_t *sp_ = process_current();
+    out->st_uid = cur_uid_view(sp_, vs->uid);
+    out->st_gid = cur_gid_view(sp_, vs->gid);
+  }
   out->st_rdev = (int64_t)vs->rdev;
   out->st_size = (int64_t)size;
   out->st_blksize = 512;
@@ -659,7 +718,7 @@ static int64_t k_openat(uint64_t dfd, uint64_t path, uint64_t flags,
     }
 
     char norm[VFS_PATH_MAX];
-    int rc = vfs_resolve_path("/", full, norm, sizeof(norm));
+    int rc = jail_resolve(proc, rel[0] == '/', full, norm, sizeof(norm));
     if (rc != 0)
       return rc;
     return do_open_resolved(proc, norm, (int)flags);
@@ -731,6 +790,19 @@ static int64_t k_fstat(uint64_t fd, uint64_t statbuf, uint64_t a3, uint64_t a4,
 
   linux_stat_t ls;
   vfs_to_linux_stat(&vs, vs.size, dev, &ls);
+  // Un memfd es un fichero sin nombre: Linux da st_nlink = 0, y su tamano es el
+  // actual del objeto compartido (un nodo reabierto por /proc/self/fd/N guarda
+  // una copia vieja; Firefox compara st_size con lo que va a mapear y, si es
+  // menor, rechaza la memoria compartida: "PlatformHandle is not safe to map").
+  if ((int)fd >= 0 && (int)fd < MAX_PROCESS_FDS && proc->fds[fd] &&
+      memfd_is_node(proc->fds[fd]->node)) {
+    ls.st_nlink = 0;
+    int64_t msz = memfd_node_size(proc->fds[fd]->node);
+    if (msz >= 0) {
+      ls.st_size = msz;
+      ls.st_blocks = (msz + 511) / 512;
+    }
+  }
   if (copy_to_user((void *)statbuf, &ls, sizeof(ls)) < 0)
     return -EFAULT;
   return 0;
@@ -848,7 +920,7 @@ static int64_t k_fstatat(uint64_t dfd, uint64_t path, uint64_t statbuf,
   }
 
   char norm[VFS_PATH_MAX];
-  int rc = vfs_resolve_path("/", full, norm, sizeof(norm));
+  int rc = jail_resolve(proc, rel[0] == '/', full, norm, sizeof(norm));
   if (rc != 0)
     return rc;
 
@@ -952,7 +1024,7 @@ static int resolve_at_path(process_t *proc, int dfd, const char *upath,
   if (n == 0)
     return -EINVAL;
   if (rel[0] == '/')
-    return vfs_resolve_path("/", rel, out, outlen);
+    return jail_resolve(proc, 1, rel, out, outlen);
 
   char full[VFS_PATH_MAX];
   const char *base = dir_node->name;
@@ -968,7 +1040,7 @@ static int resolve_at_path(process_t *proc, int dfd, const char *upath,
     full[bl] = '/';
     memcpy(full + bl + 1, rel, rl + 1);
   }
-  return vfs_resolve_path("/", full, out, outlen);
+  return jail_resolve(proc, 0, full, out, outlen);
 }
 
 static int64_t k_mkdirat(uint64_t dfd, uint64_t path, uint64_t mode,
@@ -1130,10 +1202,18 @@ static int64_t k_getcwd(uint64_t buf, uint64_t size, uint64_t a3, uint64_t a4,
     return -EFAULT;
   if (!buf || size == 0)
     return -EINVAL;
-  size_t len = strlen(proc->cwd) + 1;
+  const char *cw = proc->cwd;
+  if (proc->root) {
+    size_t rl = strlen(proc->root);
+    if (strncmp(cw, proc->root, rl) == 0 && (cw[rl] == '/' || cw[rl] == '\0'))
+      cw = cw[rl] ? cw + rl : "/";
+    else
+      cw = "/";
+  }
+  size_t len = strlen(cw) + 1;
   if (len > (size_t)size)
     return -ERANGE;
-  if (copy_to_user((void *)buf, proc->cwd, len) < 0)
+  if (copy_to_user((void *)buf, cw, len) < 0)
     return -EFAULT;
   return (int64_t)len;
 }
@@ -1351,7 +1431,7 @@ static int64_t k_getuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
   process_t *p = process_current();
-  return p ? (int64_t)p->uid : -EFAULT;
+  return p ? (int64_t)cur_uid_view(p, p->uid) : -EFAULT;
 }
 
 static int64_t k_geteuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1362,7 +1442,7 @@ static int64_t k_geteuid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
   process_t *p = process_current();
-  return p ? (int64_t)p->euid : -EFAULT;
+  return p ? (int64_t)cur_uid_view(p, p->euid) : -EFAULT;
 }
 
 static int64_t k_getgid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1373,7 +1453,7 @@ static int64_t k_getgid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
   process_t *p = process_current();
-  return p ? (int64_t)p->gid : -EFAULT;
+  return p ? (int64_t)cur_gid_view(p, p->gid) : -EFAULT;
 }
 
 static int64_t k_getegid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1384,7 +1464,7 @@ static int64_t k_getegid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
   process_t *p = process_current();
-  return p ? (int64_t)p->egid : -EFAULT;
+  return p ? (int64_t)cur_gid_view(p, p->egid) : -EFAULT;
 }
 
 // setuid(uid). Linux x86_64:
@@ -1400,8 +1480,10 @@ static int64_t k_setuid_raw(uint64_t uid, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t u = (uint32_t)uid;
-  if (cap_raised(p, CAP_SETUID)) {
+  uint32_t u = cur_make_kuid(p, (uint32_t)uid);
+  if (u == USERNS_NONE)
+    return -EINVAL;
+  if (cap_in_ns(p, CAP_SETUID)) {
     p->uid = u;
     p->euid = u;
     p->suid = u;
@@ -1435,8 +1517,10 @@ static int64_t k_setgid(uint64_t gid, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t g = (uint32_t)gid;
-  if (cap_raised(p, CAP_SETGID)) {
+  uint32_t g = cur_make_kgid(p, (uint32_t)gid);
+  if (g == USERNS_NONE)
+    return -EINVAL;
+  if (cap_in_ns(p, CAP_SETGID)) {
     p->gid = g;
     p->egid = g;
     p->sgid = g;
@@ -1462,7 +1546,19 @@ static int64_t k_setreuid_raw(uint64_t ruid, uint64_t euid, uint64_t a3,
     return -EFAULT;
   int32_t r = (int32_t)ruid;
   int32_t e = (int32_t)euid;
-  int was_root = (cap_raised(p, CAP_SETUID));
+  if (r != -1) {
+    uint32_t k_ = cur_make_kuid(p, (uint32_t)r);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    r = (int32_t)k_;
+  }
+  if (e != -1) {
+    uint32_t k_ = cur_make_kuid(p, (uint32_t)e);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    e = (int32_t)k_;
+  }
+  int was_root = (cap_in_ns(p, CAP_SETUID));
 
   if (r != -1) {
     if (!was_root && (uint32_t)r != p->uid && (uint32_t)r != p->euid)
@@ -1502,7 +1598,19 @@ static int64_t k_setregid(uint64_t rgid, uint64_t egid, uint64_t a3,
     return -EFAULT;
   int32_t r = (int32_t)rgid;
   int32_t e = (int32_t)egid;
-  int was_root = (cap_raised(p, CAP_SETGID));
+  if (r != -1) {
+    uint32_t k_ = cur_make_kgid(p, (uint32_t)r);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    r = (int32_t)k_;
+  }
+  if (e != -1) {
+    uint32_t k_ = cur_make_kgid(p, (uint32_t)e);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    e = (int32_t)k_;
+  }
+  int was_root = (cap_in_ns(p, CAP_SETGID));
 
   if (r != -1) {
     if (!was_root && (uint32_t)r != p->gid && (uint32_t)r != p->egid)
@@ -1532,7 +1640,25 @@ static int64_t k_setresuid_raw(uint64_t ruid, uint64_t euid, uint64_t suid,
   if (!p)
     return -EFAULT;
   int32_t r = (int32_t)ruid, e = (int32_t)euid, s = (int32_t)suid;
-  int was_root = (cap_raised(p, CAP_SETUID));
+  if (r != -1) {
+    uint32_t k_ = cur_make_kuid(p, (uint32_t)r);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    r = (int32_t)k_;
+  }
+  if (e != -1) {
+    uint32_t k_ = cur_make_kuid(p, (uint32_t)e);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    e = (int32_t)k_;
+  }
+  if (s != -1) {
+    uint32_t k_ = cur_make_kuid(p, (uint32_t)s);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    s = (int32_t)k_;
+  }
+  int was_root = (cap_in_ns(p, CAP_SETUID));
 
   if (!was_root) {
     // Cada valor debe estar entre los uid/euid/suid actuales.
@@ -1575,7 +1701,25 @@ static int64_t k_setresgid(uint64_t rgid, uint64_t egid, uint64_t sgid,
   if (!p)
     return -EFAULT;
   int32_t r = (int32_t)rgid, e = (int32_t)egid, s = (int32_t)sgid;
-  int was_root = (cap_raised(p, CAP_SETGID));
+  if (r != -1) {
+    uint32_t k_ = cur_make_kgid(p, (uint32_t)r);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    r = (int32_t)k_;
+  }
+  if (e != -1) {
+    uint32_t k_ = cur_make_kgid(p, (uint32_t)e);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    e = (int32_t)k_;
+  }
+  if (s != -1) {
+    uint32_t k_ = cur_make_kgid(p, (uint32_t)s);
+    if (k_ == USERNS_NONE)
+      return -EINVAL;
+    s = (int32_t)k_;
+  }
+  int was_root = (cap_in_ns(p, CAP_SETGID));
 
   if (!was_root) {
     if (r != -1 && (uint32_t)r != p->gid && (uint32_t)r != p->egid &&
@@ -1607,7 +1751,8 @@ static int64_t k_getresuid(uint64_t r_ptr, uint64_t e_ptr, uint64_t s_ptr,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t vals[3] = {p->uid, p->euid, p->suid};
+  uint32_t vals[3] = {cur_uid_view(p, p->uid), cur_uid_view(p, p->euid),
+                      cur_uid_view(p, p->suid)};
   uint64_t ptrs[3] = {r_ptr, e_ptr, s_ptr};
   for (int i = 0; i < 3; i++) {
     if (ptrs[i] == 0)
@@ -1627,7 +1772,8 @@ static int64_t k_getresgid(uint64_t r_ptr, uint64_t e_ptr, uint64_t s_ptr,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t vals[3] = {p->gid, p->egid, p->sgid};
+  uint32_t vals[3] = {cur_gid_view(p, p->gid), cur_gid_view(p, p->egid),
+                      cur_gid_view(p, p->sgid)};
   uint64_t ptrs[3] = {r_ptr, e_ptr, s_ptr};
   for (int i = 0; i < 3; i++) {
     if (ptrs[i] == 0)
@@ -1652,9 +1798,12 @@ static int64_t k_setfsuid(uint64_t uid, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t old = p->fsuid;
-  uint32_t u = (uint32_t)uid;
-  if (cap_raised(p, CAP_SETUID) || u == p->uid || u == p->euid || u == p->suid ||
+  uint32_t old = cur_uid_view(p, p->fsuid);
+  uint32_t u = cur_make_kuid(p, (uint32_t)uid);
+  if (u == USERNS_NONE)
+    return (int64_t)old;
+  uint32_t oldk = p->fsuid;
+  if (cap_in_ns(p, CAP_SETUID) || u == p->uid || u == p->euid || u == p->suid ||
       u == p->fsuid)
     p->fsuid = u;
   {
@@ -1662,9 +1811,10 @@ static int64_t k_setfsuid(uint64_t uid, uint64_t a2, uint64_t a3, uint64_t a4,
     const uint64_t fsmask = (1ULL << CAP_CHOWN) | (1ULL << CAP_DAC_OVERRIDE) |
                             (1ULL << CAP_DAC_READ_SEARCH) | (1ULL << CAP_FOWNER) |
                             (1ULL << CAP_FSETID);
-    if (old == 0 && p->fsuid != 0)
+    int was0 = uid_rootlike(p, oldk), now0 = uid_rootlike(p, p->fsuid);
+    if (was0 && !now0)
       p->cap_eff &= ~fsmask;
-    else if (old != 0 && p->fsuid == 0)
+    else if (!was0 && now0)
       p->cap_eff |= (p->cap_prm & fsmask);
   }
   return (int64_t)old; // Linux devuelve el valor anterior
@@ -1679,9 +1829,11 @@ static int64_t k_setfsgid(uint64_t gid, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t old = p->fsgid;
-  uint32_t g = (uint32_t)gid;
-  if (cap_raised(p, CAP_SETGID) || g == p->gid || g == p->egid || g == p->sgid ||
+  uint32_t old = cur_gid_view(p, p->fsgid);
+  uint32_t g = cur_make_kgid(p, (uint32_t)gid);
+  if (g == USERNS_NONE)
+    return (int64_t)old;
+  if (cap_in_ns(p, CAP_SETGID) || g == p->gid || g == p->egid || g == p->sgid ||
       g == p->fsgid)
     p->fsgid = g;
   return (int64_t)old;
@@ -1705,8 +1857,10 @@ static int64_t k_getgroups(uint64_t size, uint64_t list, uint64_t a3,
     return 0;
   if (!access_ok((void *)list, (size_t)p->ngroups * sizeof(uint32_t)))
     return -EFAULT;
-  if (copy_to_user((void *)list, p->groups,
-                   (size_t)p->ngroups * sizeof(uint32_t)) < 0)
+  uint32_t gv[NGROUPS_MAX];
+  for (int i = 0; i < p->ngroups && i < NGROUPS_MAX; i++)
+    gv[i] = cur_gid_view(p, p->groups[i]);
+  if (copy_to_user((void *)list, gv, (size_t)p->ngroups * sizeof(uint32_t)) < 0)
     return -EFAULT;
   return p->ngroups;
 }
@@ -1720,7 +1874,9 @@ static int64_t k_setgroups(uint64_t size, uint64_t list, uint64_t a3,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  if (!cap_raised(p, CAP_SETGID))
+  if (!cap_in_ns(p, CAP_SETGID))
+    return -EPERM;
+  if (p->userns && p->userns->setgroups_deny)
     return -EPERM;
   if (size > NGROUPS_MAX)
     return -EINVAL;
@@ -1733,6 +1889,12 @@ static int64_t k_setgroups(uint64_t size, uint64_t list, uint64_t a3,
   uint32_t tmp[NGROUPS_MAX];
   if (copy_from_user(tmp, (void *)list, (size_t)size * sizeof(uint32_t)) < 0)
     return -EFAULT;
+  for (uint64_t i = 0; i < size; i++) {
+    uint32_t kg = cur_make_kgid(p, tmp[i]);
+    if (kg == USERNS_NONE)
+      return -EINVAL;
+    tmp[i] = kg;
+  }
   for (uint64_t i = 0; i < size; i++)
     p->groups[i] = tmp[i];
   p->ngroups = (int)size;
@@ -1937,6 +2099,25 @@ static int64_t k_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
         return -EPERM;
       pp->cap_amb |= bit;
       return 0;
+    }
+    return -EINVAL;
+  }
+  case 21: /* PR_GET_SECCOMP */ {
+    process_t *pp = process_current();
+    return pp ? pp->seccomp_mode : 0;
+  }
+  case 22: /* PR_SET_SECCOMP */ {
+    process_t *pp = process_current();
+    if (!pp)
+      return -EINVAL;
+    if (arg2 == 1)
+      return seccomp_install_strict(pp);
+    if (arg2 == 2) {
+      // arg3 = struct sock_fprog { u16 len; struct sock_filter *filter; }
+      uint64_t prog = arg3, hdr[2];
+      if (!prog || copy_from_user(hdr, (const void *)prog, 16) != 0)
+        return -EFAULT;
+      return seccomp_install_filter(pp, prog, 0);
     }
     return -EINVAL;
   }
@@ -2546,11 +2727,17 @@ static int64_t k_munlockall(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 static int64_t k_personality(uint64_t persona, uint64_t a2, uint64_t a3,
                              uint64_t a4, uint64_t a5) {
   (void)a2; (void)a3; (void)a4; (void)a5;
-  if ((uint32_t)persona == 0xffffffffu || (uint32_t)persona == 0)
-    return 0;
-  // ADDR_NO_RANDOMIZE (0x0040000) y similares: aceptados (sin ASLR que quitar).
-  if (((uint32_t)persona & 0xff) == 0)
-    return 0;
+  process_t *pp = process_current();
+  uint32_t old = pp ? pp->persona : 0;
+  if ((uint32_t)persona == 0xffffffffu)
+    return (int64_t)old;
+  // Solo PER_LINUX (byte bajo 0); ADDR_NO_RANDOMIZE (0x0040000) se guarda y
+  // desactiva el ASLR en los exec siguientes. El resto de banderas se ignora.
+  if (((uint32_t)persona & 0xff) == 0) {
+    if (pp)
+      pp->persona = (uint32_t)persona & 0x0040000u;
+    return (int64_t)old;
+  }
   return -EINVAL;
 }
 
@@ -2874,7 +3061,12 @@ static int64_t k_uname(uint64_t buf, uint64_t a2, uint64_t a3, uint64_t a4,
   size_t hnl = strlen(g_hostname);
   if (hnl >= sizeof(u.nodename))
     hnl = sizeof(u.nodename) - 1;
-  memcpy(u.nodename, g_hostname, hnl); // sethostname se refleja en uname
+  process_t *up = process_current();
+  const char *hn = (up && up->uts_host) ? up->uts_host : g_hostname;
+  hnl = strlen(hn);
+  if (hnl >= sizeof(u.nodename))
+    hnl = sizeof(u.nodename) - 1;
+  memcpy(u.nodename, hn, hnl); // sethostname se refleja en uname
   strcpy(u.release, "0.1.0");
   strcpy(u.version, "Aurora OS v0.1.0");
   strcpy(u.machine, "x86_64");
@@ -4084,23 +4276,21 @@ static int64_t k_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags,
   if (!access_ok((void *)buf, buflen))
     return -EFAULT;
 
+  // Nunca bloquea: el generador se siembra al arrancar (ver random.c).
   size_t written = 0;
-  uint8_t out[8];
+  uint8_t out[256];
   while (written < buflen) {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t r = ((uint64_t)hi << 32) | lo;
-    r ^= (r << 13);
-    r ^= (r >> 7);
-    r ^= (r << 17);
     size_t n = buflen - written;
-    if (n > 8)
-      n = 8;
-    memcpy(out, &r, n);
-    if (copy_to_user((uint8_t *)buf + written, out, n) < 0)
+    if (n > sizeof(out))
+      n = sizeof(out);
+    random_bytes(out, n);
+    if (copy_to_user((uint8_t *)buf + written, out, n) < 0) {
+      memset(out, 0, sizeof(out));
       return -EFAULT;
+    }
     written += n;
   }
+  memset(out, 0, sizeof(out));
   return (int64_t)buflen;
 }
 
@@ -4983,7 +5173,7 @@ static int64_t k_statx(uint64_t dfd, uint64_t path_uptr, uint64_t flags,
         memcpy(full + bl + 1, rel, rl + 1);
       }
     }
-    int rc = vfs_resolve_path("/", full, path, sizeof(path));
+    int rc = jail_resolve(proc, rel[0] == '/', full, path, sizeof(path));
     if (rc != 0)
       return rc;
   }
@@ -5114,6 +5304,123 @@ static int64_t k_pivot_root(uint64_t new_root_uptr, uint64_t put_old_uptr,
 // vía sched_create_forked_user_task_ex) y poner rax=0 en el hijo. El
 // hijo ejecuta `call *%r9` él solo.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// [S7] Espacios de nombres. Ver docs/Plan_Seguridad.md (S7) para el alcance:
+//   USER   real (uid_map/gid_map, caps por espacio)
+//   UTS    hostname propio       IPC  claves SysV separadas
+//   NET    aislado = sin sockets AF_INET (solo AF_UNIX/netlink)
+//   PID    solo marca (los pids siguen siendo los globales)
+//   NS/CGROUP/TIME  aceptados sin efecto (mount() sigue exigiendo
+//          privilegio global, asi que dentro de un espacio de usuario falla)
+// ---------------------------------------------------------------------------
+#define CLONE_NEWTIME_F 0x00000080ULL
+#define CLONE_NEWNS_F 0x00020000ULL
+#define CLONE_NEWCGROUP_F 0x02000000ULL
+#define CLONE_NEWUTS_F 0x04000000ULL
+#define CLONE_NEWIPC_F 0x08000000ULL
+#define CLONE_NEWUSER_F 0x10000000ULL
+#define CLONE_NEWPID_F 0x20000000ULL
+#define CLONE_NEWNET_F 0x40000000ULL
+#define NS_FLAGS_CLONE                                                        \
+  (CLONE_NEWNS_F | CLONE_NEWCGROUP_F | CLONE_NEWUTS_F | CLONE_NEWIPC_F |      \
+   CLONE_NEWUSER_F | CLONE_NEWPID_F | CLONE_NEWNET_F)
+
+typedef struct {
+  struct user_ns *userns;
+  char *uts_host;
+  uint32_t ipcns;
+  uint8_t netns, in_pidns;
+  uint64_t cap_eff, cap_prm, cap_inh;
+  int new_user, new_uts;
+} ns_saved_t;
+
+static uint32_t g_ipcns_next = 1;
+
+static int sec_userns_enabled(void) {
+  char v[8];
+  return !(cmdline_get("sec.userns", v, sizeof(v)) == 1 && v[0] == '0');
+}
+
+extern char g_hostname[64];
+
+static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
+  memset(sv, 0, sizeof(*sv));
+  flags &= NS_FLAGS_CLONE | CLONE_NEWTIME_F;
+  sv->userns = p->userns;
+  sv->uts_host = p->uts_host;
+  sv->ipcns = p->ipcns;
+  sv->netns = p->netns;
+  sv->in_pidns = p->in_pidns;
+  sv->cap_eff = p->cap_eff;
+  sv->cap_prm = p->cap_prm;
+  sv->cap_inh = p->cap_inh;
+  if (!flags)
+    return 0;
+  if (flags & CLONE_NEWUSER_F) {
+    if (!sec_userns_enabled() && !capable(CAP_SYS_ADMIN)) {
+      LOG_INFO("[SEC] userns denegado (sec.userns=0) pid=%u", (unsigned)p->pid);
+      return -EPERM;
+    }
+    if (p->root)
+      return -EPERM; // Linux: no se crea userns desde un chroot
+    struct user_ns *ns = userns_create(p);
+    if (!ns)
+      return -ENOSPC;
+    p->userns = ns;
+    p->cap_eff = p->cap_prm = CAP_FULL_MASK;
+    sv->new_user = 1;
+  }
+  if (flags & ~CLONE_NEWUSER_F) {
+    if (!cap_in_ns(p, CAP_SYS_ADMIN)) {
+      if (sv->new_user) {
+        userns_put(p->userns);
+        p->userns = sv->userns;
+        p->cap_eff = sv->cap_eff;
+        p->cap_prm = sv->cap_prm;
+      }
+      return -EPERM;
+    }
+  }
+  if (flags & CLONE_NEWUTS_F) {
+    p->uts_host = kstrdup(p->uts_host ? p->uts_host : g_hostname);
+    sv->new_uts = 1;
+  }
+  if (flags & CLONE_NEWIPC_F)
+    p->ipcns = __atomic_add_fetch(&g_ipcns_next, 1, __ATOMIC_RELAXED);
+  if (flags & CLONE_NEWNET_F)
+    p->netns = 1;
+  if (flags & CLONE_NEWPID_F)
+    p->in_pidns = 1;
+  LOG_INFO("[SEC] ns pid=%u flags=0x%lx user=%d", (unsigned)p->pid,
+           (unsigned long)flags, sv->new_user);
+  return 0;
+}
+
+// Deshace ns_enter (el padre de un clone con CLONE_NEW*: solo el hijo cambia).
+static void ns_rollback(process_t *p, ns_saved_t *sv) {
+  if (sv->new_user)
+    userns_put(p->userns);
+  if (sv->new_uts && p->uts_host)
+    kfree(p->uts_host);
+  p->userns = sv->userns;
+  p->uts_host = sv->uts_host;
+  p->ipcns = sv->ipcns;
+  p->netns = sv->netns;
+  p->in_pidns = sv->in_pidns;
+  p->cap_eff = sv->cap_eff;
+  p->cap_prm = sv->cap_prm;
+  p->cap_inh = sv->cap_inh;
+}
+
+// Confirma ns_enter (unshare): se sueltan las referencias anteriores.
+static void ns_commit(process_t *p, ns_saved_t *sv) {
+  (void)p;
+  if (sv->new_user)
+    userns_put(sv->userns);
+  if (sv->new_uts && sv->uts_host)
+    kfree(sv->uts_host);
+}
+
 #define CLONE_VM 0x00000100ULL
 #define CLONE_FS 0x00000200ULL
 #define CLONE_FILES 0x00000400ULL
@@ -5140,7 +5447,7 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
                        CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
                        CLONE_PARENT_SETTID | CLONE_CHILD_SETTID |
                        CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_VFORK;
-  uint64_t unknown = flags & ~(supported | 0xffULL);
+  uint64_t unknown = flags & ~(supported | NS_FLAGS_CLONE | 0xffULL);
   if (unknown) {
     LOG_WARN("[CLONE] flags no soportados: 0x%lx", (unsigned long)unknown);
     return -EINVAL;
@@ -5149,8 +5456,22 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
   // posix_spawn de glibc: clone(CLONE_VM|CLONE_VFORK|SIGCHLD, pila_nueva).
   // Se emula con fork COW arrancando el hijo en la pila indicada (el padre no
   // se bloquea; si el exec del hijo falla, sale con 127 como en vfork).
-  if (!(flags & CLONE_THREAD))
+  if (!(flags & CLONE_THREAD)) {
+    if (flags & NS_FLAGS_CLONE) {
+      // Solo el hijo cambia de espacios: se aplican al padre, se hace el
+      // fork (que hereda) y se restauran.
+      ns_saved_t sv;
+      int nrc = ns_enter(parent, flags, &sv);
+      if (nrc < 0)
+        return nrc;
+      int64_t frc = sys_fork_ex((flags & CLONE_VFORK) ? stack : 0);
+      ns_rollback(parent, &sv);
+      return frc;
+    }
     return sys_fork_ex((flags & CLONE_VFORK) ? stack : 0);
+  }
+  if (flags & NS_FLAGS_CLONE)
+    return -EINVAL; // CLONE_NEW* con CLONE_THREAD no existe
   if (!(flags & CLONE_VM))
     return -EINVAL;
 
@@ -5915,6 +6236,23 @@ static int64_t k_chown(uint64_t path_ptr, uint64_t uid, uint64_t gid,
                        uint64_t a4, uint64_t a5) {
   (void)a4;
   (void)a5;
+  {
+    process_t *cp_ = process_current();
+    if (cp_ && cp_->userns) {
+      if ((int32_t)uid != -1) {
+        uint32_t k_ = cur_make_kuid(cp_, (uint32_t)uid);
+        if (k_ == USERNS_NONE)
+          return -EINVAL;
+        uid = k_;
+      }
+      if ((int32_t)gid != -1) {
+        uint32_t k_ = cur_make_kgid(cp_, (uint32_t)gid);
+        if (k_ == USERNS_NONE)
+          return -EINVAL;
+        gid = k_;
+      }
+    }
+  }
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
@@ -5929,6 +6267,23 @@ static int64_t k_fchown(uint64_t fd, uint64_t uid, uint64_t gid, uint64_t a4,
                         uint64_t a5) {
   (void)a4;
   (void)a5;
+  {
+    process_t *cp_ = process_current();
+    if (cp_ && cp_->userns) {
+      if ((int32_t)uid != -1) {
+        uint32_t k_ = cur_make_kuid(cp_, (uint32_t)uid);
+        if (k_ == USERNS_NONE)
+          return -EINVAL;
+        uid = k_;
+      }
+      if ((int32_t)gid != -1) {
+        uint32_t k_ = cur_make_kgid(cp_, (uint32_t)gid);
+        if (k_ == USERNS_NONE)
+          return -EINVAL;
+        gid = k_;
+      }
+    }
+  }
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
@@ -6146,13 +6501,83 @@ static int64_t k_vhangup(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uin
 
 // unshare(): los hilos comparten ya fs/ficheros segun CLONE_*; solo se admiten
 // los flags que no cambian nada visible. Los espacios de nombres no existen.
+// seccomp(op, flags, args)
+static int64_t k_seccomp(uint64_t op, uint64_t flags, uint64_t uargs, uint64_t a4, uint64_t a5) {
+  (void)a4; (void)a5;
+  process_t *pp = process_current();
+  if (!pp)
+    return -EINVAL;
+  switch (op) {
+  case 0: /* SECCOMP_SET_MODE_STRICT */
+    if (flags || uargs)
+      return -EINVAL;
+    return seccomp_install_strict(pp);
+  case 1: /* SECCOMP_SET_MODE_FILTER */
+    return seccomp_install_filter(pp, uargs, (uint32_t)flags);
+  case 2: /* SECCOMP_GET_ACTION_AVAIL */ {
+    uint32_t a;
+    if (flags || copy_from_user(&a, (const void *)uargs, 4) != 0)
+      return flags ? -EINVAL : -EFAULT;
+    return seccomp_action_avail(a);
+  }
+  case 3: /* SECCOMP_GET_NOTIF_SIZES: sin USER_NOTIF */
+    return -ENOSYS;
+  }
+  return -EINVAL;
+}
+
 static int64_t k_unshare(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
   (void)a2; (void)a3; (void)a4; (void)a5;
   const uint64_t benign = 0x200ULL /*CLONE_FS*/ | 0x400ULL /*CLONE_FILES*/ |
                           0x40000ULL /*CLONE_SYSVSEM*/;
-  if ((flags & ~benign) == 0)
-    return 0;
-  return -EPERM; // CLONE_NEW*: sin espacios de nombres
+  if (flags & ~(benign | NS_FLAGS_CLONE | CLONE_NEWTIME_F))
+    return -EINVAL;
+  process_t *p = process_current();
+  if (!p)
+    return -EFAULT;
+  ns_saved_t sv;
+  int rc = ns_enter(p, flags, &sv);
+  if (rc < 0)
+    return rc;
+  ns_commit(p, &sv);
+  return 0;
+}
+
+// chroot(2). Exige CAP_SYS_CHROOT en el espacio de usuario del proceso.
+static int64_t k_chroot(uint64_t path_ptr, uint64_t a2, uint64_t a3,
+                        uint64_t a4, uint64_t a5) {
+  (void)a2; (void)a3; (void)a4; (void)a5;
+  process_t *p = process_current();
+  if (!p)
+    return -EFAULT;
+  if (!cap_in_ns(p, CAP_SYS_CHROOT))
+    return -EPERM;
+  char np[VFS_PATH_MAX];
+  int rc = resolve_user_path(p, (const char *)path_ptr, np, sizeof(np));
+  if (rc != 0)
+    return rc;
+  vfs_node_t *node = vfs_lookup(np);
+  if (!node)
+    return -ENOENT;
+  int isdir = (node->flags & VFS_DIRECTORY) != 0;
+  int acc = isdir ? vfs_check_access(node, VFS_X_OK) : 0;
+  vfs_node_free(node);
+  if (!isdir)
+    return -ENOTDIR;
+  if (acc != 0)
+    return acc;
+  char *nr = NULL;
+  if (!(np[0] == '/' && np[1] == '\0')) {
+    nr = kstrdup(np);
+    if (!nr)
+      return -ENOMEM;
+  }
+  char *old = p->root;
+  p->root = nr;
+  if (old)
+    kfree(old);
+  LOG_INFO("[SEC] chroot pid=%u -> %s", (unsigned)p->pid, nr ? nr : "/");
+  return 0;
 }
 
 // NUMA: un solo nodo. libnuma/Mesa/jemalloc piden la politica y la ignoran.
@@ -6469,7 +6894,8 @@ static int64_t k_sethostname(uint64_t name_uptr, uint64_t len, uint64_t a3,
   (void)a3;
   (void)a4;
   (void)a5;
-  if (!capable(CAP_SYS_ADMIN))
+  process_t *hp = process_current();
+  if (hp && hp->uts_host ? !cap_in_ns(hp, CAP_SYS_ADMIN) : !capable(CAP_SYS_ADMIN))
     return -EPERM;
   if (len > sizeof(g_hostname) - 1)
     return -EINVAL;
@@ -6482,6 +6908,14 @@ static int64_t k_sethostname(uint64_t name_uptr, uint64_t len, uint64_t a3,
     return -EFAULT;
   if (memchr(buf, '\0', len))
     return -EINVAL;
+  if (hp && hp->uts_host) {
+    char *nh = kstrndup(buf, len);
+    if (!nh)
+      return -ENOMEM;
+    kfree(hp->uts_host);
+    hp->uts_host = nh;
+    return 0;
+  }
   memcpy(g_hostname, buf, len);
   g_hostname[len] = '\0';
   return 0;
@@ -6595,6 +7029,8 @@ static int64_t k_klogctl(uint64_t type, uint64_t buf, uint64_t len, uint64_t a4,
   case SYSLOG_ACTION_READ:
   case SYSLOG_ACTION_READ_ALL:
   case SYSLOG_ACTION_READ_CLEAR: {
+    if (g_dmesg_restrict && !capable(CAP_SYSLOG))
+      return -EPERM;
     if (len == 0) {
       return 0;
     }
@@ -6624,6 +7060,8 @@ static int64_t k_klogctl(uint64_t type, uint64_t buf, uint64_t len, uint64_t a4,
   }
 
   case SYSLOG_ACTION_CLEAR:
+    if (g_dmesg_restrict && !capable(CAP_SYSLOG))
+      return -EPERM;
     klog_clear();
     return 0;
 
@@ -6945,6 +7383,8 @@ static int64_t k_socket(uint64_t domain, uint64_t type, uint64_t protocol,
     return nl_sys_socket(proc, type, protocol);
   if (domain != AF_INET)
     return -EAFNOSUPPORT;
+  if (proc->netns)
+    return -EAFNOSUPPORT; // espacio de red aislado: sin red IP
   return inet_socket_create(proc, (int)type, (int)protocol);
 }
 
@@ -9731,6 +10171,8 @@ static const syscall_entry_t linux_table[] = {
     [219] = {k_restart_syscall, "restart_syscall"},
     [153] = {k_vhangup, "vhangup"},
     [272] = {k_unshare, "unshare"},
+    [161] = {k_chroot, "chroot"},
+    [317] = {k_seccomp, "seccomp"},
     [237] = {k_mbind, "mbind"},
     [238] = {k_set_mempolicy, "set_mempolicy"},
     [239] = {k_get_mempolicy, "get_mempolicy"},
@@ -10187,6 +10629,33 @@ uint64_t syscall_handler_c(registers_t *regs) {
   uint64_t arg5 = regs->r8;
 
   task_t *cur = sched_current();
+
+  // [S7] seccomp: antes de nada, incluso para syscalls que no existen.
+  {
+    process_t *sp = cur ? (process_t *)cur->proc : NULL;
+    if (sp && sp->seccomp_mode) {
+      uint64_t sa[6] = {arg1, arg2, arg3, arg4, arg5, regs->r9};
+      int trap = 0;
+      uint32_t sdata = 0;
+      int64_t sr = seccomp_check(sp, regs, num, sa, &trap, &sdata);
+      if (sr != 0) {
+        if (sr == INT64_MIN) {
+          LOG_WARN("[SECCOMP] PID=%u (%s) syscall %lu no permitida: proceso terminado",
+                   sp->pid, sp->name, (unsigned long)num);
+          sp->term_signal = 31; // SIGSYS
+          process_exit_group_current(128 + 31);
+        }
+        registers_t *sv = cur->syscall_regs;
+        cur->syscall_regs = regs;
+        regs->rax = (uint64_t)sr;
+        if (trap)
+          signal_raise_sigsys(regs->rip, (int)num, sdata);
+        signal_check_pending();
+        cur->syscall_regs = sv;
+        return regs->rax;
+      }
+    }
+  }
 
   syscall_fn_t fn = NULL;
   if (num < (uint64_t)LINUX_TABLE_N) {
