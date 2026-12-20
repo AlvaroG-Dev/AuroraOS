@@ -1349,6 +1349,7 @@ void tmpfs_init(void) {
       LOG_ERR("[TMPFS] mount /tmp: %d", rc);
       tmpfs_destroy(tmp);
     } else {
+      vfs_set_mount_flags("/tmp", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
       LOG_INFO("[TMPFS] /tmp montado (%llu MB)", (unsigned long long)tmp_mb);
     }
   }
@@ -1376,6 +1377,7 @@ void tmpfs_init(void) {
       vfs_mkdir("/var/tmp", 01777);
       vfs_mkdir("/var/log", 0755);
       vfs_mkdir("/var/run", 0755);
+      vfs_set_mount_flags("/var", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
       LOG_INFO("[TMPFS] /var montado (%llu MB)", (unsigned long long)var_mb);
     }
   }
@@ -1395,6 +1397,7 @@ void tmpfs_init(void) {
       // XDG_RUNTIME_DIR=/run/user/<uid> (Wayland: socket y locks).
       vfs_mkdir("/run/user", 0755);
       vfs_mkdir("/run/user/0", 0711); // [U5] traversable: los sockets llevan su propio modo
+      vfs_set_mount_flags("/run", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
       LOG_INFO("[TMPFS] /run montado (64 MB)");
     }
   }
@@ -1402,7 +1405,13 @@ void tmpfs_init(void) {
   // ---------------------------------------------------------------------
   // [5] /dev/shm
   // ---------------------------------------------------------------------
-  void *shm = tmpfs_new(16 * 1024 * 1024);
+  // Como Linux: 50 % de la RAM (las paginas se piden al usarlas). Con 16 MB
+  // fijos Chromium/Electron recibia ENOSPC en ftruncate de sus ficheros de
+  // memoria compartida (fuentes, GPU) y abortaba con un CHECK.
+  uint64_t shm_mb = (pmm_total_usable_pages() * 4096ULL / 2) >> 20;
+  if (shm_mb < 64)
+    shm_mb = 64;
+  void *shm = tmpfs_new((size_t)shm_mb * 1024 * 1024);
   if (!shm) {
     LOG_ERR("[TMPFS] sin memoria para /dev/shm");
   } else {
@@ -1412,7 +1421,8 @@ void tmpfs_init(void) {
       LOG_ERR("[TMPFS] mount /dev/shm: %d", rc);
       tmpfs_destroy(shm);
     } else {
-      LOG_INFO("[TMPFS] /dev/shm montado (16 MB)");
+      vfs_set_mount_flags("/dev/shm", VFS_MS_NOSUID | VFS_MS_NODEV); // [SEC]
+      LOG_INFO("[TMPFS] /dev/shm montado (%llu MB)", (unsigned long long)shm_mb);
     }
   }
 }

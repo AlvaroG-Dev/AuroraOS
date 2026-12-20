@@ -22,6 +22,12 @@ int memfd_is_node(struct vfs_node *node);
 // soltarlo). Si el nodo se cerrara con alguna aun puesta, no se liberan.
 void memfd_vm_hold(struct vfs_node *node, int delta);
 
+// Nodo nuevo que comparte el contenido del memfd `src` (NULL si no lo es).
+struct vfs_node *memfd_reopen_node(struct vfs_node *src);
+
+// Tamano logico actual del memfd (-1 si no lo es).
+int64_t memfd_node_size(struct vfs_node *node);
+
 // [SysV shm] memfd interno (sin fd de usuario) de `size` bytes; una ref.
 struct file_descriptor;
 struct file_descriptor *memfd_new_kernel(const char *name, uint64_t size);

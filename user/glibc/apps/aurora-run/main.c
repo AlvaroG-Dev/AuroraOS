@@ -29,6 +29,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -297,6 +300,127 @@ static void die_msg(const char *path, const char *why) {
   fprintf(stderr, "aurora-run: %s: %s\n", path, why);
 }
 
+#define MAX_TRACK 1024
+static struct { pid_t pid; char comm[20]; } g_track[MAX_TRACK];
+static int g_ntrack;
+
+static int read_comm(pid_t pid, char *out, size_t n) {
+  char f[64];
+  snprintf(f, sizeof(f), "/proc/%d/comm", (int)pid);
+  FILE *fp = fopen(f, "r");
+  if (!fp)
+    return -1;
+  if (!fgets(out, (int)n, fp)) {
+    fclose(fp);
+    return -1;
+  }
+  fclose(fp);
+  out[strcspn(out, "\n")] = 0;
+  return 0;
+}
+
+static int read_ppid(pid_t pid) {
+  char f[64], line[256];
+  snprintf(f, sizeof(f), "/proc/%d/status", (int)pid);
+  FILE *fp = fopen(f, "r");
+  if (!fp)
+    return -1;
+  int pp = -1;
+  while (fgets(line, sizeof(line), fp))
+    if (!strncmp(line, "PPid:", 5)) {
+      pp = atoi(line + 5);
+      break;
+    }
+  fclose(fp);
+  return pp;
+}
+
+static int tracked_index(pid_t pid) {
+  for (int i = 0; i < g_ntrack; i++)
+    if (g_track[i].pid == pid)
+      return i;
+  return -1;
+}
+
+static int is_tracked(pid_t pid) {
+  return tracked_index(pid) >= 0;
+}
+
+// Anade a g_track todo proceso cuyo ancestro sea `root` (varias pasadas: un
+// hijo puede aparecer en /proc antes que su padre en el listado).
+static void track_descendants(pid_t root) {
+  for (int pass = 0; pass < 4; pass++) {
+    int added = 0;
+    DIR *d = opendir("/proc");
+    if (!d)
+      return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+      pid_t pid = (pid_t)atoi(e->d_name);
+      if (pid <= 1 || pid == getpid())
+        continue;
+      int tr = tracked_index(pid);
+      if (tr < 0 && g_ntrack >= MAX_TRACK)
+        continue;
+      int pp = read_ppid(pid);
+      if (tr >= 0) { // el nombre cambia con execve (sh -> code): se refresca
+        if (pp == root || (pp > 1 && is_tracked(pp)))
+          read_comm(pid, g_track[tr].comm, sizeof(g_track[0].comm));
+        continue;
+      }
+      if (pp == root || (pp > 1 && is_tracked(pp))) {
+        g_track[g_ntrack].pid = pid;
+        if (read_comm(pid, g_track[g_ntrack].comm, sizeof(g_track[0].comm)) == 0)
+          g_ntrack++;
+        added = 1;
+      }
+    }
+    closedir(d);
+    if (!added)
+      break;
+  }
+}
+
+// Sigue siendo el mismo proceso (mismo nombre) y no un pid reutilizado.
+static int tracked_alive(int i) {
+  char c[20];
+  return read_comm(g_track[i].pid, c, sizeof(c)) == 0 && !strcmp(c, g_track[i].comm);
+}
+
+static int any_tracked_alive(void) {
+  for (int i = 0; i < g_ntrack; i++)
+    if (tracked_alive(i))
+      return 1;
+  return 0;
+}
+
+static void kill_tracked(int sig) {
+  for (int i = 0; i < g_ntrack; i++)
+    if (tracked_alive(i))
+      kill(g_track[i].pid, sig);
+}
+
+static volatile pid_t g_child_pg;
+static void fwd_term(int sig) {
+  if (g_child_pg > 0)
+    kill(-g_child_pg, sig);
+}
+
+// Electron/Chromium: junto al binario hay resources.pak / icudtl.dat.
+static int is_electron(const char *path) {
+  char dir[1024], f[1100];
+  snprintf(dir, sizeof(dir), "%s", path);
+  char *sl = strrchr(dir, '/');
+  if (!sl)
+    return 0;
+  *sl = 0;
+  snprintf(f, sizeof(f), "%s/icudtl.dat", dir);
+  if (is_file(f))
+    return 1;
+  snprintf(f, sizeof(f), "%s/resources.pak", dir);
+  return is_file(f);
+}
+
 int main(int argc, char **argv) {
   int que = 0, terminal = 0, binfmt = 0;
   enum kind force = K_NONE;
@@ -364,6 +488,16 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Paquetes: .deb se instala con la Tienda (ventana con el avance) y las
+  // .AppImage se abren con una ventana de "Abriendo...".
+  if (force == K_NONE && !que && !terminal && is_file("/usr/bin/tienda")) {
+    const char *mode = has_ext(path, ".deb") ? "--paquete"
+                       : has_ext(path, ".appimage") ? "--ejecutar" : NULL;
+    if (mode) {
+      execl("/usr/bin/tienda", "tienda", mode, path, (char *)NULL);
+    }
+  }
+
   enum kind k = force;
   const char *why = "--con";
   if (k == K_NONE) {
@@ -424,11 +558,78 @@ int main(int argc, char **argv) {
     die_msg(path, "no es un programa que Aurora sepa abrir");
     return 126;
   }
+  // Apps Electron/Chromium (VS Code...): como root sin --no-sandbox abortan con
+  // int3 ("Running as root without --no-sandbox is not supported"), que es lo
+  // que pasaba al reabrir VS Code desde el lanzador. Aurora corre todo como
+  // root y no tiene sandbox de usuario: se anaden los flags que necesita.
+  if (k == K_LINUX && getuid() == 0 && is_electron(path)) {
+    int has_sb = 0, has_ud = 0, has_gpu = 0;
+    for (int j = i + 1; j < argc; j++) {
+      if (!strcmp(argv[j], "--no-sandbox"))
+        has_sb = 1;
+      else if (!strncmp(argv[j], "--user-data-dir", 15))
+        has_ud = 1;
+      else if (!strncmp(argv[j], "--disable-gpu", 13))
+        has_gpu = 1;
+    }
+    if (!has_sb && nc < MAX_ARGS + 4)
+      nargv[nc++] = "--no-sandbox";
+    if (!has_gpu && nc < MAX_ARGS + 4)
+      nargv[nc++] = "--disable-gpu";
+    if (!has_ud && nc < MAX_ARGS + 4 && access("/data", W_OK) == 0 &&
+        strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
+      nargv[nc++] = "--user-data-dir=/data/vsc";
+  }
   for (int j = i + 1; j < argc && nc < MAX_ARGS + 6; j++)
     nargv[nc++] = argv[j];
   nargv[nc] = NULL;
   if (terminal)
     prog = TERMINAL;
+  // Electron/Chromium lanzado desde el escritorio (sin terminal): al cerrar la
+  // ventana el proceso principal sale, pero los hijos (GPU, red, extensiones,
+  // zygote...) se quedaban vivos como huerfanos con cientos de MB. aurora-run
+  // los vigila: arranca la app en su propio grupo y, cuando sale el principal,
+  // da unos segundos de cortesia y termina lo que quede del grupo.
+  if (k == K_LINUX && !terminal && !isatty(STDIN_FILENO) && is_electron(path)) {
+    pid_t child = fork();
+    if (child == 0) {
+      setpgid(0, 0);
+      execv(prog, nargv);
+      _exit(errno == ENOENT ? 127 : 126);
+    }
+    if (child > 0) {
+      setpgid(child, child);
+      signal(SIGTERM, fwd_term);
+      signal(SIGINT, fwd_term);
+      g_child_pg = child;
+      int st = 0;
+      // Mientras vive el principal se anotan sus descendientes: algunos hijos
+      // (resolutor del entorno del shell, terminales) cambian de sesion con
+      // setsid y no caerian con el grupo.
+      for (;;) {
+        pid_t w = waitpid(child, &st, WNOHANG);
+        if (w == child)
+          break;
+        if (w < 0 && errno != EINTR)
+          break;
+        track_descendants(child);
+        usleep(500000);
+      }
+      track_descendants(child);
+      for (int t = 0; t < 30; t++) { // ~3 s para que salgan solos
+        if (kill(-child, 0) < 0 && !any_tracked_alive())
+          break;
+        usleep(100000);
+      }
+      kill_tracked(SIGTERM);
+      if (kill(-child, SIGTERM) == 0 || any_tracked_alive()) {
+        usleep(1500000);
+        kill_tracked(SIGKILL);
+        kill(-child, SIGKILL);
+      }
+      return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    }
+  }
   execv(prog, nargv);
   fprintf(stderr, "aurora-run: %s: %s\n", prog, strerror(errno));
   return errno == ENOENT ? 127 : 126;

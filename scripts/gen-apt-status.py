@@ -93,7 +93,11 @@ try:
         v = re.search(r"^Version: (\S+)", block, re.M)
         if not m or not v or not m.group(1).endswith("t64") or re.search(r"^Provides:", block, re.M):
             return block
-        return block.rstrip("\n") + f"\nProvides: {m.group(1)[:-3]} (= {v.group(1)})\n"
+        pv = f"{m.group(1)[:-3]} (= {v.group(1)})"
+        q = re.match(r"(\d+)\.(\d+)\.(\d+)", v.group(1))
+        if m.group(1) == "libqt5core5t64" and q:   # libqt5gui5t64 etc. dependen de qtbase-abi-X-Y-Z
+            pv += ", qtbase-abi-%s-%s-%s" % q.groups()
+        return block.rstrip("\n") + f"\nProvides: {pv}\n"
     blocks = [prov(b) for b in re.split(r"\n{2,}", open(base).read().strip("\n"))]
     for p in new:
         blocks.append(prov(f"Package: {p}\nStatus: hold ok installed\nPriority: optional\nSection: libs\n"

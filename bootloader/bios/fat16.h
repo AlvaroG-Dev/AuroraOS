@@ -12,6 +12,9 @@ int fat16_find(const char *path_8_3, fat_file_t *out);
 int fat16_read(uint8_t drive, const fat_file_t *f, uint32_t off, uint32_t len,
                void *buf);
 
+/* Reescribe el primer sector (512 B) de un fichero ya existente. Solo disco. */
+int fat16_write_first_sector(const fat_file_t *f, const void *buf512);
+
 uint32_t fat16_data_start_lba(void);
 uint32_t fat16_cluster_size(void);
 

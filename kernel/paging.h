@@ -58,6 +58,9 @@ int paging_map_range(uint64_t virt, uint64_t phys, uint64_t size,
                      uint64_t flags);
 int paging_unmap_page(uint64_t virt);
 uint64_t paging_get_phys(uint64_t virt);
+// [SEC] W^X de la imagen del kernel y flags de la hoja (para pruebas).
+void paging_protect_kernel_image(void);
+uint64_t paging_kernel_leaf_flags(uint64_t va);
 void paging_invalidate_tlb(uint64_t virt);
 
 // [H3] Invalida el TLB de la página 'virt' en TODOS los CPUs online.

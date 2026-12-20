@@ -46,6 +46,19 @@ static int int13_read_impl(uint8_t drive, uint32_t lba, uint16_t count,
   return 0;
 }
 
+extern int rm_int13_write(uint8_t drive, uint32_t lba, uint16_t count,
+                          void *buf);
+
+/* Escribe `count` sectores de 512 B (copia por el buffer de rebote). */
+int int13_write_512(uint8_t drive, uint32_t lba, uint16_t count,
+                    const void *buf) {
+  if (count == 0 || count > BOUNCE_BUF_SIZE / 512)
+    return -1;
+  copy_mem((void *)BOUNCE_BUF_ADDR, buf, (uint32_t)count * 512);
+  return rm_int13_write(drive, lba, count, (void *)BOUNCE_BUF_ADDR) == 0 ? 0
+                                                                          : -1;
+}
+
 int int13_read(uint8_t drive, uint32_t lba, uint16_t count, void *buf) {
   return int13_read_impl(drive, lba, count, 2048, buf);
 }

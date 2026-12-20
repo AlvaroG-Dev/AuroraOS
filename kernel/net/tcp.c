@@ -3,6 +3,7 @@
 // TCP completo con WSCALE, CWND, RTO dinámico, fast retransmit,
 // fast recovery (NewReno) y autotune de ventana de recepción.
 
+#include "../random.h"
 #include "tcp.h"
 #include "../heap.h"
 #include "../klog.h"
@@ -983,8 +984,25 @@ static void tcp_handle_syn_sent(tcp_conn_t *c, skb_t *skb, const tcp_hdr_t *h,
   skb_free(skb);
 }
 
+// [SEC] Inundacion de SYN: tope de conexiones a medio abrir por escuchador.
+#define TCP_SYN_RCVD_MAX 64
+static unsigned tcp_count_embryonic(const tcp_conn_t *listener) {
+  unsigned n = 0;
+  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+  for (int i = 0; i < TCP_HASH_BUCKETS; i++)
+    for (tcp_conn_t *p = g_tcp_buckets[i]; p; p = p->next)
+      if (p->parent_listener == listener && p->state == TCP_STATE_SYN_RECEIVED)
+        n++;
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  return n;
+}
+
 static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
                               const tcp_hdr_t *h, uint32_t src_ip) {
+  if (tcp_count_embryonic(listener) >= TCP_SYN_RCVD_MAX) {
+    skb_free(skb); // se descarta el SYN: el cliente reintenta
+    return;
+  }
   tcp_conn_t *child = tcp_conn_alloc();
   if (!child) {
     skb_free(skb);
@@ -1117,6 +1135,80 @@ static void tcp_handle_syn_received(tcp_conn_t *c, skb_t *skb,
 // ---------------------------------------------------------------------------
 // Fast retransmit + fast recovery (NewReno)
 // ---------------------------------------------------------------------------
+// Opciones SACK (kind 5) de un ACK entrante -> bloques del emisor.
+static void tcp_parse_sack_blocks(tcp_conn_t *c, const uint8_t *seg,
+                                  const tcp_hdr_t *h) {
+  uint8_t n = 0;
+  size_t i = TCP_HDR_MIN_LEN;
+  while (i < h->hdr_len) {
+    uint8_t kind = seg[i];
+    if (kind == 0)
+      break;
+    if (kind == 1) {
+      i++;
+      continue;
+    }
+    if (i + 1 >= h->hdr_len)
+      break;
+    uint8_t olen = seg[i + 1];
+    if (olen < 2 || i + olen > h->hdr_len)
+      break;
+    if (kind == 5) {
+      for (size_t o = i + 2; o + 8 <= i + olen && n < 4; o += 8) {
+        c->snd_sack_l[n] = rd32be(seg + o);
+        c->snd_sack_r[n] = rd32be(seg + o + 4);
+        n++;
+      }
+    }
+    i += olen;
+  }
+  c->snd_nsack = n;
+}
+
+static int tcp_range_sacked(const tcp_conn_t *c, uint32_t s, uint32_t e) {
+  for (int i = 0; i < c->snd_nsack; i++)
+    if ((int32_t)(s - c->snd_sack_l[i]) >= 0 &&
+        (int32_t)(e - c->snd_sack_r[i]) <= 0)
+      return 1;
+  return 0;
+}
+
+// Con SACK: en cada dup ACK de la recuperacion se retransmite el primer hueco
+// aun no reenviado (por debajo del mayor byte con SACK), no solo la cabeza.
+static void tcp_sack_retransmit(tcp_conn_t *c) {
+  unsigned long rf = spin_lock_irqsave(&c->rx_lock);
+  if (!c->snd_nsack) {
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+    return;
+  }
+  uint32_t hi = c->snd_sack_r[0];
+  for (int i = 1; i < c->snd_nsack; i++)
+    if ((int32_t)(c->snd_sack_r[i] - hi) > 0)
+      hi = c->snd_sack_r[i];
+  uint32_t from = c->snd_una;
+  if ((int32_t)(c->rexmit_next - from) > 0)
+    from = c->rexmit_next;
+  for (skb_t *v = c->rtx_head; v; v = v->next) {
+    uint8_t *raw = skb_data(v);
+    size_t raw_len = skb_len(v);
+    size_t h2 = (size_t)((raw[12] >> 4) & 0x0F) * 4;
+    if (raw_len <= h2)
+      continue;
+    uint32_t sq = v->tcp_seq, eq = sq + (uint32_t)(raw_len - h2);
+    if ((int32_t)(sq - hi) >= 0)
+      break;
+    if ((int32_t)(sq - from) < 0 || tcp_range_sacked(c, sq, eq))
+      continue;
+    c->rexmit_next = eq;
+    c->last_ack_tick = sched_get_ticks();
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+    (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, sq, c->rcv_nxt, raw + h2,
+                              raw_len - h2, /*do_enqueue=*/0);
+    return;
+  }
+  spin_unlock_irqrestore(&c->rx_lock, rf);
+}
+
 static void tcp_fast_retransmit(tcp_conn_t *c) {
   unsigned long rf = spin_lock_irqsave(&c->rx_lock);
   skb_t *v = c->rtx_head;
@@ -1144,6 +1236,7 @@ static void tcp_fast_retransmit(tcp_conn_t *c) {
   c->cwnd = new_ssthresh + 3u * mss;
   c->in_fast_recovery = 1;
   c->recover_seq = c->snd_nxt;
+  c->rexmit_next = seq + (uint32_t)plen;
   c->last_ack_tick = sched_get_ticks();
   c->rtx_consec_retries++;
   spin_unlock_irqrestore(&c->rx_lock, rf);
@@ -1222,11 +1315,20 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         c->rtx_consec_retries = 0;
         c->dup_ack_count = 0;
         acked_new = 1;
+        // El ACK nuevo deshace el backoff exponencial del RTO (antes quedaba
+        // en hasta 60 s para siempre tras la primera retransmision).
+        if (c->rtt_measured) {
+          uint64_t r0 = c->srtt_ms + 4 * (uint64_t)c->rttvar_ms;
+          if (r0 < TCP_RTO_MIN_MS) r0 = TCP_RTO_MIN_MS;
+          if (r0 > TCP_RTO_MAX_MS) r0 = TCP_RTO_MAX_MS;
+          c->rto_ms = (uint32_t)r0;
+        } else {
+          c->rto_ms = TCP_RTO_INITIAL_MS;
+        }
 
         // [RTT] Karn's algorithm: solo muestrear si no hubo retransmisión.
         if (c->rtt_probe_outstanding &&
-            (int32_t)(hdr.ack - c->rtt_probe_seq) >= 0 &&
-            c->rtx_total_retries == 0) {
+            (int32_t)(hdr.ack - c->rtt_probe_seq) >= 0) {
           uint64_t rtt = sched_get_ticks() - c->rtt_probe_tick;
           c->rtt_probe_outstanding = 0;
           spin_unlock_irqrestore(&c->rx_lock, rx_flags);
@@ -1254,6 +1356,11 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         c->dup_ack_count++;
       }
 
+      if (hdr.hdr_len > TCP_HDR_MIN_LEN)
+        tcp_parse_sack_blocks(c, skb_data(skb), &hdr);
+      else
+        c->snd_nsack = 0;
+
       // Actualizar ventana del peer.
       uint32_t w = hdr.window;
       if (c->wscale_negotiated && !(hdr.flags & TCP_SYN))
@@ -1270,6 +1377,7 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         tcp_fast_retransmit(c);
       } else if (is_dup_ack && c->in_fast_recovery) {
         // Fast recovery: cada dup ACK extra infla cwnd en 1 MSS.
+        tcp_sack_retransmit(c);
         uint16_t mss = c->peer_mss ? c->peer_mss : 1460;
         unsigned long f = spin_lock_irqsave(&c->rx_lock);
         c->cwnd += mss;
@@ -1313,6 +1421,24 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         }
         spin_unlock_irqrestore(&c->rx_lock, rxf);
         wake_up_all(&c->rx_wq);
+      }
+
+      // ACK parcial en recuperacion (NewReno): el siguiente hueco se
+      // retransmite ya, sin esperar otro RTO (con backoff).
+      if (acked_new && c->in_fast_recovery && c->rtx_head &&
+          (int32_t)(c->snd_una - c->recover_seq) < 0) {
+        skb_t *v = c->rtx_head;
+        uint8_t *raw = skb_data(v);
+        size_t raw_len = skb_len(v);
+        size_t h2 = (size_t)((raw[12] >> 4) & 0x0F) * 4;
+        if (raw_len > h2) {
+          unsigned long pf = spin_lock_irqsave(&c->rx_lock);
+          c->last_ack_tick = sched_get_ticks();
+          spin_unlock_irqrestore(&c->rx_lock, pf);
+          (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, v->tcp_seq,
+                                    c->rcv_nxt, raw + h2, raw_len - h2,
+                                    /*do_enqueue=*/0);
+        }
       }
     }
 
@@ -1405,9 +1531,9 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
 // tcp_connect
 // ---------------------------------------------------------------------------
 static uint32_t tcp_pick_isn(void) {
-  uint32_t lo, hi;
-  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-  uint32_t isn = lo ^ (hi * 0x9E3779B1u);
+  // ISN impredecible (CSPRNG); evita la suplantación de conexiones por
+  // adivinación de secuencia (RFC 6528).
+  uint32_t isn = random_u32();
   if (isn == 0)
     isn = 1;
   return isn;
@@ -1853,6 +1979,13 @@ void tcp_timer_tick(void) {
     tcp_conn_t *c = g_tcp_buckets[i];
     while (c) {
       tcp_conn_t *next = c->next;
+      // [SEC] Conexion a medio abrir que nunca completa el saludo: se da por
+      // muerta a los 30 s (deja de contar para el tope por escuchador).
+      if (c->state == TCP_STATE_SYN_RECEIVED && c->syn_sent_tick &&
+          now - c->syn_sent_tick >= 30000) {
+        c->state = TCP_STATE_CLOSED;
+        c->peer_closed = 1;
+      }
       // ACK retrasado vencido.
       if (c->ack_pending && (c->state == TCP_STATE_ESTABLISHED ||
                              c->state == TCP_STATE_CLOSE_WAIT) &&
@@ -1873,6 +2006,16 @@ void tcp_timer_tick(void) {
           if (v) {
             cons = ++c->rtx_consec_retries;
             c->rtx_total_retries++;
+            c->rtt_probe_outstanding = 0; // Karn
+            if (!c->in_fast_recovery) {
+              uint16_t m = c->peer_mss ? c->peer_mss : 1460;
+              uint32_t fl = c->snd_nxt - c->snd_una;
+              c->ssthresh = fl / 2 < 2u * m ? 2u * m : fl / 2;
+              c->cwnd = m;
+              c->in_fast_recovery = 1;
+              c->recover_seq = c->snd_nxt;
+              c->rexmit_next = 0;
+            }
           }
           spin_unlock_irqrestore(&c->rx_lock, rf);
 

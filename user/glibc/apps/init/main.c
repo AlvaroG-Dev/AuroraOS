@@ -199,6 +199,28 @@ static int session_from_cmdline(char *name, size_t cap) {
   return 1;
 }
 
+// Live (ISO): sin aur.session ni pruebas ni instalador, la sesion corre como el
+// usuario "aurora" (sin contrasena, en wheel con sudo sin clave) para que las
+// apps que se niegan a correr como root (Chromium, Electron...) funcionen.
+// aur.session=root en la linea del kernel vuelve a root.
+static int live_default_session(char *name, size_t cap) {
+  char cl[2048] = "";
+  int fd = open("/proc/cmdline", O_RDONLY);
+  if (fd >= 0) {
+    ssize_t n = read(fd, cl, sizeof(cl) - 1);
+    close(fd);
+    cl[n > 0 ? n : 0] = 0;
+  }
+  if (strstr(cl, "aur.session=") || strstr(cl, "aur.mode=installer") ||
+      access("/system/boot-tests", F_OK) == 0)
+    return 0;
+  struct passwd *pw = getpwnam("aurora");
+  if (!pw || pw->pw_uid == 0 || strlen(pw->pw_name) >= cap)
+    return 0;
+  strcpy(name, pw->pw_name);
+  return 1;
+}
+
 static void session_init(const char *name) {
   g_sess_ok = 0;
   if (!name || !*name || !strcmp(name, "root")) {
@@ -242,6 +264,10 @@ static void session_init(const char *name) {
     mkdir(own[i], 0755);
     chown(own[i], res->pw_uid, res->pw_gid);
   }
+  if (!strncmp(res->pw_dir, "/tmp/", 5)) { // HOME del live: en tmpfs
+    mkdir(res->pw_dir, 0700);
+    chown(res->pw_dir, res->pw_uid, res->pw_gid);
+  }
   write_session_file(res->pw_name);
   printf("init: sesion de usuario %s (uid %u)\n", res->pw_name, res->pw_uid);
 }
@@ -276,10 +302,11 @@ static void run_firstboot_packages(void) {
   pid_t pid = fork();
   if (pid == 0) {
     char *argv[] = {"bash", "-c",
-                    "for i in $(seq 1 60); do "
-                    "aurora-pkg check >/dev/null 2>&1 && "
+                    "f=0; for i in $(seq 1 60); do "
+                    "if aurora-pkg check >/dev/null 2>&1; then "
                     "aurora-pkg install $(cat /usr/lib/aurora-apt/firstboot-packages) "
                     "&& rm -f /usr/lib/aurora-apt/firstboot-packages && exit 0; "
+                    "f=$((f+1)); [ $f -ge 3 ] && exit 1; fi; "  /* con red pero apt falla: no es cuestion de esperar */
                     "sleep 20; done",
                     NULL};
     int fd = open("/dev/kmsg", O_WRONLY);
@@ -430,6 +457,21 @@ static void spawn_preload(void) {
       closedir(d);
     g_preload_max = 12 << 20;
   }
+  // Firefox: libxul (~190 MB) y omni.ja; sin esto el primer arranque lee todo del
+  // disco por fallos de pagina (10-15 s en el sistema instalado). Presupuesto aparte.
+  if (access("/usr/lib/firefox/libxul.so", R_OK) == 0) {
+    long long fb = 320LL << 20;
+    g_preload_max = 256 << 20;
+    static const char *ff[] = {
+        "/usr/lib/firefox/libxul.so", "/usr/lib/firefox/firefox-bin",
+        "/usr/lib/firefox/omni.ja", "/usr/lib/firefox/browser/omni.ja",
+        "/usr/lib/firefox/libmozsandbox.so", "/usr/lib/firefox/libmozgtk.so",
+        "/usr/lib/firefox/libnss3.so", "/usr/lib/firefox/libmozsqlite3.so",
+        "/usr/lib/firefox/libnspr4.so", "/usr/lib/firefox/liblgpllibs.so", NULL};
+    for (int i = 0; ff[i]; i++)
+      preload_file(ff[i], &fb);
+    g_preload_max = 12 << 20;
+  }
   preload_dir("/lib/x86_64-linux-gnu", &budget);
   preload_dir("/usr/lib/x86_64-linux-gnu", &budget);
   _exit(0);
@@ -521,25 +563,96 @@ static void run_cowspill(void) {
   close(fd);
 }
 
-// Servicio Bluetooth: espera a que aparezca /dev/hci0 y reconecta teclados/ratones emparejados.
-static void run_bluetooth(void) {
-  if (access("/usr/bin/aurora-bt", X_OK) != 0)
+// ---------------------------------------------------------------------------
+// Supervisor de servicios: arranca demonios de fondo y los relanza si mueren
+// (con espera creciente y tope), en vez de lanzarlos una vez y olvidarlos.
+// ---------------------------------------------------------------------------
+struct svc {
+  const char *bin;     // ejecutable que debe existir
+  const char *cmd;     // linea para sh -c
+  pid_t pid;           // 0 = parado
+  int fails;           // salidas seguidas sin aguantar 60 s
+  time_t started;
+  time_t retry_at;     // 0 = sin reintento pendiente
+};
+static struct svc g_svcs[] = {
+    // Servicio Bluetooth: espera a /dev/hci0 y reconecta teclados/ratones emparejados.
+    {"/usr/bin/aurora-bt", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    // Servicio Wi-Fi: reconecta a las redes guardadas (/data/aurora-wifi/known).
+    {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+};
+#define SVC_N ((int)(sizeof(g_svcs) / sizeof(g_svcs[0])))
+
+static void svc_start(struct svc *v) {
+  v->retry_at = 0;
+  if (access(v->bin, X_OK) != 0)
     return;
   pid_t pid = fork();
   if (pid == 0) {
-    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", NULL};
+    char *argv[] = {"sh", "-c", (char *)v->cmd, NULL};
+    execve("/bin/bash", argv, default_envp);
+    _exit(127);
+  }
+  if (pid > 0) {
+    v->pid = pid;
+    v->started = time(NULL);
+  }
+}
+
+// [SEC S6] Carga las reglas del cortafuegos (guardadas o recomendadas).
+static void run_firewall(void) {
+  if (access("/usr/bin/aurora-fw", X_OK) != 0)
+    return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-fw apply > /dev/kmsg 2>&1", NULL};
     execve("/bin/bash", argv, default_envp);
     _exit(127);
   }
 }
 
-// Servicio Wi-Fi: reconecta solo a las redes guardadas (/data/aurora-wifi/known).
-static void run_wifi(void) {
-  if (access("/usr/bin/aurora-wifi", X_OK) != 0)
+// Llamar tras reapear `pid`: si era un servicio, programa su relanzamiento.
+static int svc_reaped(pid_t pid) {
+  for (int i = 0; i < SVC_N; i++) {
+    struct svc *v = &g_svcs[i];
+    if (v->pid != pid || pid <= 0)
+      continue;
+    time_t now = time(NULL);
+    v->pid = 0;
+    v->fails = (now - v->started >= 60) ? 1 : v->fails + 1;
+    if (v->fails > 12) {
+      fprintf(stderr, "init: %s cae una y otra vez; no se relanza mas\n", v->bin);
+      return 1;
+    }
+    int wait_s = v->fails * 2;
+    if (wait_s > 30)
+      wait_s = 30;
+    v->retry_at = now + wait_s;
+    fprintf(stderr, "init: %s termino; se relanza en %d s\n", v->bin, wait_s);
+    return 1;
+  }
+  return 0;
+}
+
+static void svc_tick(void) {
+  time_t now = time(NULL);
+  for (int i = 0; i < SVC_N; i++)
+    if (g_svcs[i].pid == 0 && g_svcs[i].retry_at && now >= g_svcs[i].retry_at)
+      svc_start(&g_svcs[i]);
+}
+
+static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
+static void run_wifi(void) { svc_start(&g_svcs[1]); }
+
+// aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
+// volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
+static void run_update_bootcheck(void) {
+  if (access("/usr/sbin/aurora-update", X_OK) != 0)
     return;
   pid_t pid = fork();
   if (pid == 0) {
-    char *argv[] = {"sh", "-c", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", NULL};
+    setsid();
+    char *argv[] = {"sh", "-c", "exec /usr/sbin/aurora-update daemon > /dev/kmsg 2>&1", NULL};
     execve("/bin/bash", argv, default_envp);
     _exit(127);
   }
@@ -702,7 +815,8 @@ int main(void) {
   gpu_env_setup();
   {
     char sname[64];
-    session_init(session_from_cmdline(sname, sizeof(sname)) ? sname : NULL);
+    session_init((session_from_cmdline(sname, sizeof(sname)) ||
+                  live_default_session(sname, sizeof(sname))) ? sname : NULL);
   }
   // En modo de pruebas (boot-tests) cada test arranca su propio servidor.
   detect_installer_mode();
@@ -717,12 +831,16 @@ int main(void) {
     syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
   run_fstab();
   run_cowspill();
+  if (!testing)
+    run_firewall();
   run_bluetooth();
   run_wifi();
   if (!testing)
     run_firstboot_packages();
   if (!testing)
     run_autofsck();
+  if (!testing)
+    run_update_bootcheck();
   run_boot_tests();
   if (!testing)
     spawn_preload();
@@ -732,6 +850,7 @@ int main(void) {
 
   for (;;) {
     int status = 0;
+    svc_tick();
     // Sondeo (no bloqueante): ademas de reapear hijos, vigila la peticion de
     // cambio de sesion que deja aurora-switch en /run (una senal a PID 1 no es
     // fiable aqui: el kernel la trata con la accion por defecto).
@@ -822,6 +941,8 @@ int main(void) {
         term = spawn_terminal();
       }
     }
+    else
+      svc_reaped(pid);
     // huérfanos reapeados por el kernel: nada más que hacer.
   }
 }

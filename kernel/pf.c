@@ -1,4 +1,5 @@
 // kernel/pf.c
+#include "random.h"
 #include "flight.h"
 #include "pf.h"
 #include "cpu.h"
@@ -11,6 +12,7 @@
 #include "paging.h"
 #include "pmm.h"
 #include "process.h"
+#include "sysctl.h"
 #include "sched.h"
 #include "serial.h"
 #include "signal.h"
@@ -233,8 +235,30 @@ void vma_destroy_all(struct process *proc) {
 // y puede dormir) hace todo el reclaim en background. Si aún así no
 // hay páginas, el proceso muere por OOM — es lo correcto cuando la
 // demanda excede la memoria disponible.
+// Pagina para un proceso. Si no hay libres, reclamo DIRECTO antes de rendirse
+// (matar al proceso): se devuelve cache de bloques (la mas barata de reponer) y,
+// si hay swap, se expulsan paginas anonimas. Antes solo kswapd actuaba, cada
+// 500 ms, y una rafaga de fallos (arranque de VS Code: ~1 GB) agotaba la RAM
+// antes de que despertase. Solo se usa en el camino de fallo de pagina de
+// usuario: ahi no se tiene ningun cerrojo de bloques.
+extern size_t bc_reclaim(size_t bytes);
+static uint64_t user_alloc_page(void) {
+  uint64_t p = pmm_alloc_page();
+  if (p)
+    return p;
+  bc_reclaim(16u << 20);
+  p = pmm_alloc_page();
+  if (p)
+    return p;
+  if (swap_device_count() > 0)
+    for (int i = 0; i < 256; i++)
+      if (!swap_reclaim_one())
+        break;
+  return pmm_alloc_page();
+}
+
 static uint64_t alloc_user_page_zeroed(void) {
-  uint64_t phys = pmm_alloc_page();
+  uint64_t phys = user_alloc_page();
   if (!phys)
     return 0;
   memset(phys_to_virt(phys), 0, PAGE_SIZE);
@@ -301,6 +325,10 @@ uint64_t g_prof_pf_cnt[8], g_prof_pf_cyc[8];
 static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_addr,
                                uint64_t err_code);
 #define PF_AROUND_PAGES 16
+#define PF_AROUND_SHARED 32 // paginas compartidas del fichero (128 KiB)
+extern int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
+                                 uint64_t *phys_out, int create);
+extern int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out);
 static int pte_already_present(struct process *proc, uint64_t addr);
 static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
                           uint64_t err_code) {
@@ -310,6 +338,10 @@ static int try_vma_demand(struct process *proc, vma_t *vma, uint64_t fault_addr,
   int r = try_vma_demand_impl(proc, vma, fault_addr, err_code);
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
   unsigned t = (unsigned)vma->type & 7;
+  // pf7 = VMA_SHARED que NO es mapeo privado de fichero (memoria compartida,
+  // memfd, tmpfs): separa el coste de Chromium del de su binario (pf5).
+  if (vma->type == VMA_SHARED && !(vma->pad & VMA_F_PRIVRO))
+    t = 7;
   __atomic_fetch_add(&g_prof_pf_cyc[t], (((uint64_t)hi << 32) | lo) - t0, __ATOMIC_RELAXED);
   __atomic_fetch_add(&g_prof_pf_cnt[t], 1, __ATOMIC_RELAXED);
   return r;
@@ -349,7 +381,7 @@ static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_
       // MAP_PRIVATE de fichero: leer comparte la pagina del fichero (sin
       // escritura); escribir la copia (COW, como la page cache de Linux).
       if (is_write) {
-        uint64_t np = pmm_alloc_page();
+        uint64_t np = user_alloc_page();
         if (!np)
           return 0;
         memcpy(phys_to_virt(np), phys_to_virt(sphys), PAGE_SIZE);
@@ -365,6 +397,48 @@ static int try_vma_demand_impl(struct process *proc, vma_t *vma, uint64_t fault_
                              (vma->flags & ~(uint64_t)PTE_WRITABLE) |
                                  PTE_PRESENT | PTE_SPECIAL | PTE_SHARED_OBJ) != 0)
         return 0;
+      // Fault-around (como Linux): en lecturas se mapean tambien las paginas
+      // vecinas (ventana de 16 alineada) que ya estan en la cache del fichero,
+      // sin E/S ni asignacion: un fallo de ~50 us pasa a cubrir 64 KiB.
+      {
+        uint64_t *pml = (uint64_t *)phys_to_virt(proc->pml4_phys);
+        uint64_t wstart = spage & ~(uint64_t)(PF_AROUND_SHARED * PAGE_SIZE - 1);
+        if (wstart < vma->start)
+          wstart = vma->start;
+        uint64_t wend = wstart + PF_AROUND_SHARED * PAGE_SIZE;
+        if (wend > vma->end)
+          wend = vma->end;
+        uint32_t cnt = (uint32_t)((wend - wstart) / PAGE_SIZE);
+        uint64_t phs[PF_AROUND_SHARED];
+        uint64_t po0 = (vma->file_offset + (wstart - vma->start)) / PAGE_SIZE;
+        // Con memoria de sobra se crean las paginas vecinas que falten (una
+        // sola toma del cerrojo del FS); con poca, solo las ya cacheadas.
+        int create = pmm_free_pages_count() > pmm_total_usable_pages() / 4;
+        if (cnt && ext2_get_pages_around(sf->node, po0, cnt, phs, create) == 0) {
+          for (uint32_t k = 0; k < cnt; k++) {
+            uint64_t va = wstart + (uint64_t)k * PAGE_SIZE;
+            if (va == spage || !phs[k] || paging_get_phys_in(pml, va))
+              continue;
+            (void)paging_map_page_in(
+                pml, va, phs[k],
+                (vma->flags & ~(uint64_t)PTE_WRITABLE) | PTE_PRESENT |
+                    PTE_SPECIAL | PTE_SHARED_OBJ);
+          }
+        } else {
+          for (uint64_t va = wstart; va < wend; va += PAGE_SIZE) {
+            if (va == spage || paging_get_phys_in(pml, va))
+              continue;
+            uint64_t po = (vma->file_offset + (va - vma->start)) / PAGE_SIZE;
+            uint64_t ph = 0;
+            if (ext2_peek_page(sf->node, po, &ph) != 0 || !ph)
+              continue;
+            (void)paging_map_page_in(
+                pml, va, ph,
+                (vma->flags & ~(uint64_t)PTE_WRITABLE) | PTE_PRESENT |
+                    PTE_SPECIAL | PTE_SHARED_OBJ);
+          }
+        }
+      }
       return 1;
     }
     if (paging_map_page_in((uint64_t *)phys_to_virt(proc->pml4_phys), spage,
@@ -386,7 +460,7 @@ private_copy:;
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
   uint64_t t0 = ((uint64_t)hi << 32) | lo;
 
-  uint64_t phys = pmm_alloc_page();
+  uint64_t phys = user_alloc_page();
   if (!phys)
     return 0;
 
@@ -412,7 +486,11 @@ private_copy:;
     // siguientes: Electron (224 MB de binario) pasaba de un fallo de 5-90 ms
     // por cada 4 KiB a uno por cada 64 KiB.
     uint64_t npg = 1;
-    if (vma->type == VMA_FILE && !(vma->flags & PTE_WRITABLE) && !is_write) {
+    // Cada proceso tiene copias PROPIAS de estas paginas (no hay page cache
+    // compartida): con poca memoria libre no se especula, o los hijos de
+    // Chromium agotaban la RAM antes de lanzar el proceso de GPU.
+    if (vma->type == VMA_FILE && !(vma->flags & PTE_WRITABLE) && !is_write &&
+        pmm_free_pages_count() > pmm_total_usable_pages() / 4) {
       uint64_t room = (vma->end - page) / PAGE_SIZE;
       npg = room < PF_AROUND_PAGES ? room : PF_AROUND_PAGES;
       if (npg > 1)
@@ -461,7 +539,7 @@ private_copy:;
       uint64_t va = page + k * PAGE_SIZE;
       if (pte_already_present(proc, va))
         continue;
-      uint64_t np = pmm_alloc_page();
+      uint64_t np = user_alloc_page();
       if (!np)
         break;
       uint64_t left = (uint64_t)around_len - k * PAGE_SIZE;
@@ -566,7 +644,7 @@ static int pf_privfile_cow(struct process *proc, uint64_t cr2) {
     mm_unlock(proc);
     return 0;
   }
-  uint64_t np = pmm_alloc_page();
+  uint64_t np = user_alloc_page();
   if (!np) {
     mm_unlock(proc);
     return -1;
@@ -620,7 +698,7 @@ static int pf_handle_cow(struct process *proc, uint64_t cr2) {
     return 1;
   }
 
-  uint64_t new_phys = pmm_alloc_page();
+  uint64_t new_phys = user_alloc_page();
   if (!new_phys) {
     mm_unlock(proc);
     return -1;
@@ -660,6 +738,9 @@ void kill_current_process(registers_t *regs, const char *reason) {
 // los primeros 128 PIDs (los relevantes son sh, python3, terminal).
 // ---------------------------------------------------------------------------
 volatile uint64_t g_pf_per_pid[128] = {0};
+// Contador global de swap-in (para distinguir fallos mayores en el envoltorio).
+// Aproximado con varias CPUs; solo alimenta ru_majflt.
+static uint64_t pf_swapin_count;
 
 extern void user_diag_stack(registers_t *regs);
 static int handle_page_fault_inner(registers_t *regs) {
@@ -765,13 +846,14 @@ static int handle_page_fault_inner(registers_t *regs) {
         uint32_t sw_type = pte_swap_type(raw_pte);
         uint32_t sw_slot = pte_swap_offset(raw_pte);
 
-        uint64_t new_phys = pmm_alloc_page();
+        uint64_t new_phys = user_alloc_page();
         if (!new_phys) {
           mm_unlock(proc);
           kill_current_process(regs, "swap-in: sin memoria física");
           return 1;
         }
 
+        __atomic_fetch_add(&pf_swapin_count, 1, __ATOMIC_RELAXED);
         if (swap_read_page(sw_type, sw_slot, new_phys) != 0) {
           pmm_free_page(new_phys);
           mm_unlock(proc);
@@ -843,6 +925,12 @@ static int handle_page_fault_inner(registers_t *regs) {
                  proc->pid, (void *)regs->rip, (void *)cr2,
                  (unsigned long)err, (void *)vma->start, (void *)vma->end,
                  (unsigned long)vma->flags);
+        LOG_WARN("[PF]   vma type=%d pad=%lx fd=%p node=%p name='%s' priv=%p off=%lx",
+                 (int)vma->type, (unsigned long)vma->pad, (void *)vma->file_fd,
+                 vma->file_fd ? (void *)vma->file_fd->node : NULL,
+                 (vma->file_fd && vma->file_fd->node) ? vma->file_fd->node->name : "-",
+                 (vma->file_fd && vma->file_fd->node) ? vma->file_fd->node->priv : NULL,
+                 (unsigned long)vma->file_offset);
         signal_force_fault(SIGSEGV, 2 /* SEGV_ACCERR */, cr2, regs);
       }
       return 1;
@@ -934,7 +1022,20 @@ static int handle_page_fault_inner(registers_t *regs) {
 }
 
 int handle_page_fault(registers_t *regs) {
-  return handle_page_fault_inner(regs);
+  uint64_t err = regs->error_code;
+  uint64_t before = pf_swapin_count;
+  int rc = handle_page_fault_inner(regs);
+  // [RUSAGE] ru_minflt / ru_majflt (getrusage, wait4, /proc/PID/stat).
+  if (rc && (err & 0x04)) {
+    process_t *p = process_current();
+    if (p) {
+      if (pf_swapin_count != before)
+        __atomic_fetch_add(&p->ru_majflt, 1, __ATOMIC_RELAXED);
+      else
+        __atomic_fetch_add(&p->ru_minflt, 1, __ATOMIC_RELAXED);
+    }
+  }
+  return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1411,6 +1512,9 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
       return -EINVAL;
     if (addr >= USER_LIMIT || len > USER_LIMIT - addr)
       return -EINVAL;
+    // vm.mmap_min_addr: sin mapear la pagina 0 (explotacion de NULL-deref).
+    if (addr < g_mmap_min_addr && !capable(CAP_SYS_RAWIO))
+      return -EPERM;
     if (is_noreplace) {
       vma_t *v = proc->vma_list;
       while (v) {
@@ -1428,7 +1532,8 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
     base = 0;
     if (addr != 0) {
       uint64_t hint = addr & ~0xFFFULL;
-      if (hint < USER_LIMIT && len <= USER_LIMIT - hint) {
+      if (hint >= g_mmap_min_addr && hint < USER_LIMIT &&
+          len <= USER_LIMIT - hint) {
         uint64_t hint_end = hint + len;
         vma_t *v = proc->vma_list;
         int collision = 0;
@@ -1616,6 +1721,9 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
         return -ENOMEM;
       v->type = VMA_SHARED;
       v->pad = VMA_F_PRIVRO;
+      if ((prot & MMAP_PROT_EXEC) && len >= (4ull << 20) && f->node->fs &&
+          f->node->fs->name && strcmp(f->node->fs->name, "ext2") == 0)
+        ext2_warm_mapping(f->node, offset, len); // precarga asincrona
       return (int64_t)base;
     }
     // MAP_SHARED escribible sobre un FS sin get_page no se puede honrar. De

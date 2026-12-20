@@ -519,6 +519,7 @@ int vfs_open_nofollow_for_proc(void *proc_ptr, const char *path, int flags);
 // del proceso, put la suelta, install consume la ref en el primer fd libre.
 file_descriptor_t *vfs_fd_get_ref(void *proc_ptr, int fd);
 void vfs_fd_put_ref(file_descriptor_t *f);
+file_descriptor_t *vfs_kernel_fd_new(vfs_node_t *node, int flags);
 int vfs_fd_install_ref(void *proc_ptr, file_descriptor_t *f, int cloexec);
 
 // [LinuxKPI L4] Nodos y fds para la capa (vfs.c). vfs_node_alloc da un nodo

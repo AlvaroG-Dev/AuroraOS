@@ -92,3 +92,5 @@ size_t klog_snapshot(char *out, size_t max_len);
 // Pausa/reanuda la escritura del log en vivo (/data/aurora.log) alrededor de un umount
 void klog_file_quiesce(const char *mnt);
 void klog_file_resume(void);
+
+void klog_throttle_enable(void); // limita lineas/s (ERR/PANIC exentos)

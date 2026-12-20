@@ -28,9 +28,21 @@ case $cmd in
   update) exec apt-get update ;;
   check)  curl -fsS --max-time 15 -o /dev/null http://archive.ubuntu.com/ubuntu/dists/noble/Release && echo "red OK" ;;
   install)
+    # Un .deb local (doble clic en un paquete): apt lo instala resolviendo sus dependencias.
+    for a in "$@"; do
+      case $a in *.deb) apt-get update || true
+        deb=$(readlink -f "$a"); exec apt-get install -y --no-install-recommends "$deb" ;;
+      esac
+    done
     pk=(); for a in "$@"; do for p in $(group "$a"); do pk+=("$p"); done; done
+    # Los paquetes que ya trae la ISO constan como "hold": pedirlos a apt da "Held packages
+    # were changed". Se saltan (ya estan) y se instala solo lo que falta.
+    want=(); for p in "${pk[@]}"; do
+      if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q '^hold '; then echo "aurora-pkg: $p ya viene en la ISO"; else want+=("$p"); fi
+    done
+    [ ${#want[@]} -gt 0 ] || exit 0
     apt-get update
-    exec apt-get install -y --no-install-recommends "${pk[@]}" ;;
+    exec apt-get install -y --no-install-recommends "${want[@]}" ;;
   remove)  exec apt-get remove -y "$@" ;;
   search)  exec apt-cache search "$@" ;;
   show)    exec apt-cache show "$@" ;;

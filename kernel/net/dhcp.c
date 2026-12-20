@@ -359,27 +359,14 @@ static void dhcp_sleep_ms(uint64_t ms) {
                                    ms);
 }
 
-static void dhcp_thread(void) {
-  netif_t *n = g_dhcp.netif;
-  if (!n) {
-    LOG_ERR("[DHCP] dhcp_thread sin netif");
-    return;
-  }
-
-  LOG_INFO("[DHCP] kthread arrancado en %s", n->name);
-
-  // [1] Esperar a que el link esté up.
-  for (int i = 0; i < 50 && !n->is_up; i++)
-    dhcp_sleep_ms(100);
-  if (!n->is_up) {
-    LOG_WARN("[DHCP] %s nunca llegó a up; abort", n->name);
-    return;
-  }
+// Una ronda completa DISCOVER/OFFER/REQUEST/ACK y aplicacion de la
+// configuracion. 0 = lease adquirido; <0 = fallo (el demonio reintenta).
+static int dhcp_acquire(netif_t *n) {
 
   // [2] Registrar el handler en el puerto 68.
   if (udp_register_port(DHCP_CLIENT_PORT, dhcp_rx) != 0) {
     LOG_ERR("[DHCP] no se pudo registrar puerto 68");
-    return;
+    return -1;
   }
 
   // [3] XID aleatorio.
@@ -427,9 +414,9 @@ static void dhcp_thread(void) {
   }
 
   if (!got_offer) {
-    LOG_ERR("[DHCP] sin OFFER tras 6 intentos; DHCP abortado");
+    LOG_ERR("[DHCP] sin OFFER tras 6 intentos en esta ronda");
     udp_unregister_port(DHCP_CLIENT_PORT);
-    return;
+    return -1;
   }
 
   // [5] REQUEST con retransmisiones.
@@ -462,8 +449,8 @@ static void dhcp_thread(void) {
   udp_unregister_port(DHCP_CLIENT_PORT);
 
   if (!got_ack) {
-    LOG_ERR("[DHCP] sin ACK; DHCP abortado");
-    return;
+    LOG_ERR("[DHCP] sin ACK en esta ronda");
+    return -1;
   }
 
   // [6] Aplicar configuración.
@@ -492,6 +479,70 @@ static void dhcp_thread(void) {
 
   // [7] DNS.
   dhcp_write_resolv_conf(g_dhcp.dns);
+  return 0;
+}
+
+// Demonio DHCP (kthread permanente). Antes hacia UNA ronda y abandonaba: si el
+// enlace tardaba mas de 5 s (cable, Wi-Fi, router lento) o el servidor no
+// contestaba a la primera, la red se quedaba sin IP hasta el siguiente
+// arranque. Ahora:
+//   - espera al enlace sin limite y reintenta con espera creciente (5 s .. 60 s);
+//   - renueva el lease a la mitad de su duracion;
+//   - si el enlace cae y vuelve, adquiere de nuevo.
+static int g_dhcp_kick; // el enlace volvio: readquirir ya
+
+void dhcp_link_changed(netif_t *n) {
+  if (n && n == g_dhcp.netif)
+    __atomic_store_n(&g_dhcp_kick, 1, __ATOMIC_RELEASE);
+}
+
+static void dhcp_thread(void) {
+  netif_t *n = g_dhcp.netif;
+  if (!n) {
+    LOG_ERR("[DHCP] dhcp_thread sin netif");
+    return;
+  }
+  LOG_INFO("[DHCP] demonio arrancado en %s", n->name);
+
+  uint64_t backoff = 5000;
+  for (;;) {
+    // [1] Esperar a que el enlace este arriba (sin limite).
+    int logged = 0;
+    while (!n->is_up) {
+      if (!logged) {
+        LOG_INFO("[DHCP] esperando enlace en %s", n->name);
+        logged = 1;
+      }
+      dhcp_sleep_ms(500);
+    }
+
+    if (dhcp_acquire(n) != 0) {
+      LOG_WARN("[DHCP] %s sin lease; nuevo intento en %lu s", n->name,
+               (unsigned long)(backoff / 1000));
+      dhcp_sleep_ms(backoff);
+      if (backoff < 60000)
+        backoff *= 2;
+      if (backoff > 60000)
+        backoff = 60000;
+      continue;
+    }
+    backoff = 5000;
+
+    // [2] Con lease: dormir hasta T1 (mitad del lease, minimo 60 s, maximo 12 h)
+    // vigilando el enlace; si cae, salir para readquirir al volver.
+    uint64_t t1 = g_dhcp.lease_time ? (uint64_t)g_dhcp.lease_time * 500ULL : 3600000ULL;
+    if (t1 < 60000) t1 = 60000;
+    if (t1 > 12ULL * 3600 * 1000) t1 = 12ULL * 3600 * 1000;
+    for (uint64_t waited = 0; waited < t1 && n->is_up; waited += 1000) {
+      if (__atomic_exchange_n(&g_dhcp_kick, 0, __ATOMIC_ACQ_REL))
+        break; // enlace repuesto: puede ser otra red
+      dhcp_sleep_ms(1000);
+    }
+    if (!n->is_up)
+      LOG_WARN("[DHCP] enlace caido en %s; se readquirira al volver", n->name);
+    else
+      LOG_INFO("[DHCP] renovando lease en %s", n->name);
+  }
 }
 
 // ---------------------------------------------------------------------------

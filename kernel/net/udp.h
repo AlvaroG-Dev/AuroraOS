@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define UDP_HDR_LEN 8
-#define UDP_PORT_MAX 64
+#define UDP_PORT_MAX 1024
 
 // El skb que recibe el handler tiene el header UDP ya quitado:
 // skb_data() apunta al payload, skb_len() es la longitud del payload.

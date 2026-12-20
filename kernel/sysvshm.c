@@ -81,11 +81,13 @@ typedef struct {
   int used;
   uint16_t seq;
   int32_t key;
+  uint32_t ipcns; // [S7] espacio IPC
   uint64_t size;
   uint32_t uid, gid, cuid, cgid, mode;
   int32_t cpid, lpid;
   int64_t atime, dtime, ctime;
   file_descriptor_t *f; // memfd del segmento (una referencia nuestra)
+  int dead;             // IPC_RMID con attaches vivos: el id sigue valido (como Linux)
 } shm_seg_t;
 
 static shm_seg_t g_segs[SHM_SEGS];
@@ -109,6 +111,25 @@ static shm_seg_t *seg_by_id(int id) {
 static uint64_t seg_nattch(const shm_seg_t *s) {
   int rc = __atomic_load_n(&s->f->ref_count, __ATOMIC_ACQUIRE);
   return rc > 1 ? (uint64_t)(rc - 1) : 0;
+}
+
+// Segmentos con IPC_RMID cuyo ultimo attach ya se fue: liberar su memoria.
+static void shm_reap(void) {
+  file_descriptor_t *drop[8];
+  int n = 0;
+  shm_lock();
+  for (int i = 0; i < SHM_SEGS && n < 8; i++) {
+    shm_seg_t *s = &g_segs[i];
+    if (s->used && s->dead && seg_nattch(s) == 0) {
+      drop[n++] = s->f;
+      s->used = 0;
+      s->f = NULL;
+      s->dead = 0;
+    }
+  }
+  shm_unlock();
+  for (int i = 0; i < n; i++)
+    vfs_fd_put_ref(drop[i]);
 }
 
 static int is_owner(const process_t *p, const shm_seg_t *s) {
@@ -136,11 +157,12 @@ int64_t k_shmget(uint64_t key_u, uint64_t size, uint64_t flg, uint64_t a4, uint6
   if (!p)
     return -EFAULT;
   int32_t key = (int32_t)key_u;
+  shm_reap();
   shm_lock();
   int found = -1;
   if (key != IPC_PRIVATE)
     for (int i = 0; i < SHM_SEGS; i++)
-      if (g_segs[i].used && g_segs[i].key == key) {
+      if (g_segs[i].used && g_segs[i].key == key && g_segs[i].ipcns == p->ipcns) {
         found = i;
         break;
       }
@@ -193,6 +215,7 @@ int64_t k_shmget(uint64_t key_u, uint64_t size, uint64_t flg, uint64_t a4, uint6
   s->used = 1;
   s->seq = seq;
   s->key = key;
+  s->ipcns = p->ipcns;
   s->size = size;
   s->uid = s->cuid = p->euid;
   s->gid = s->cgid = p->egid;
@@ -402,11 +425,21 @@ int64_t k_shmctl(uint64_t id, uint64_t cmd, uint64_t buf, uint64_t a4, uint64_t 
       rc = -EPERM;
       break;
     }
+    // Como Linux: con attaches vivos el segmento queda marcado (clave privada)
+    // y su id SIGUE valido hasta el ultimo shmdt/exit. MIT-SHM lo necesita: el
+    // cliente hace IPC_RMID y Xwayland aun puede hacer shmat de ese id; con el
+    // id liberado el attach fallaba (EINVAL) y Chromium/Electron cerraba.
+    if (seg_nattch(s) > 0) {
+      s->dead = 1;
+      s->key = IPC_PRIVATE;
+      shm_unlock();
+      return 0;
+    }
     file_descriptor_t *f = s->f;
     s->used = 0;
     s->f = NULL;
     shm_unlock();
-    vfs_fd_put_ref(f); // la memoria sigue mientras algún proceso la tenga mapeada
+    vfs_fd_put_ref(f);
     return 0;
   }
   case SHM_LOCK:

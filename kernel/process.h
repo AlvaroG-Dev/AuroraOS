@@ -62,16 +62,16 @@ typedef struct {
 // ---------------------------------------------------------------------------
 // [RUSAGE] Contadores de recursos por proceso. Los llena process_waitpid
 // al reapear un zombie; k_wait4 los traduce al struct rusage de Linux.
-// Los que no contabilizamos todavía van a 0.
+// maxrss_kb es el RSS en el momento de reapear (aproxima el pico).
 // ---------------------------------------------------------------------------
 typedef struct {
   uint64_t utime_ticks; // tiempo CPU en userland (ticks de 1 ms)
-  uint64_t stime_ticks; // tiempo CPU en kernel (siempre 0 por ahora)
-  uint64_t minflt;      // page faults resueltos sin I/O (0)
-  uint64_t majflt;      // page faults con I/O (0)
-  uint64_t nvcsw;       // context switches voluntarios (0)
-  uint64_t nivcsw;      // context switches involuntarios (0)
-  int64_t maxrss_kb;    // RSS máximo en KB (0)
+  uint64_t stime_ticks; // tiempo CPU en kernel (ticks dentro de syscalls)
+  uint64_t minflt;      // page faults resueltos sin I/O
+  uint64_t majflt;      // page faults con I/O (swap-in)
+  uint64_t nvcsw;       // context switches voluntarios
+  uint64_t nivcsw;      // context switches involuntarios
+  int64_t maxrss_kb;    // RSS en KB al terminar
 } proc_rusage_t;
 
 // Bitmap de close-on-exec por fd (un bit por entrada de fds[]).
@@ -195,6 +195,7 @@ typedef struct process {
   // groups: grupos suplementarios. Por ahora 0 (nadie los usa).
   // -------------------------------------------------------------------------
   uint32_t uid;
+  uint32_t persona; // personality(2): ADDR_NO_RANDOMIZE (0x0040000)
   uint32_t euid;
   uint32_t suid;
   uint32_t fsuid;
@@ -205,6 +206,16 @@ typedef struct process {
   uint32_t umask;
   // [U1.4] prctl(PR_SET_NO_NEW_PRIVS): execve ya no concede setuid/setgid.
   uint8_t no_new_privs;
+  // [S7] seccomp: modo (0 sin, 1 estricto, 2 filtro) y cadena de filtros BPF.
+  uint8_t seccomp_mode;
+  struct seccomp_filter *seccomp;
+  struct user_ns *userns; // [S7] NULL = espacio de usuario inicial
+  char *root;             // [S7] chroot (NULL = "/")
+  char *uts_host;         // [S7] hostname del espacio UTS propio (NULL = global)
+  uint32_t ipcns;         // [S7] espacio IPC (0 = inicial)
+  uint8_t netns;          // [S7] espacio de red aislado (sin AF_INET*/PACKET)
+  uint8_t in_pidns;       // [S7] dentro de un espacio PID propio (solo marca)
+  struct { uint8_t valid; uint32_t data; int32_t nr; uint64_t addr; } sigsys; // siginfo del SIGSYS de seccomp
   // [U6] Capabilities (Linux): root las tiene todas; el resto, solo las que reciba.
   uint64_t cap_eff, cap_prm, cap_inh, cap_bnd, cap_amb;
   uint8_t keepcaps; // prctl(PR_SET_KEEPCAPS)
@@ -251,6 +262,13 @@ typedef struct process {
   // sched_tick() cada vez que la tarea de este proceso corre. Al reapear
   // el proceso, process_waitpid lo vuelca a proc_rusage_t.
   uint64_t cpu_ticks_user;
+  // [RUSAGE] Ticks dentro de syscalls (stime) y contadores de fallos de
+  // pagina / cambios de contexto. Varios hilos del proceso los pueden tocar
+  // a la vez: siempre con __atomic_fetch_add.
+  uint64_t cpu_ticks_sys;
+  uint8_t autoreap; // el padre ignora SIGCHLD / SA_NOCLDWAIT: lo recoge zombie_reaper
+  int8_t nice_val; // setpriority/getpriority (-20..19); el planificador no lo usa aun
+  uint64_t ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw;
 
   // setitimer(ITIMER_VIRTUAL/ITIMER_PROF): ticks hasta vencer (0 = desarmado)
   // y recarga. Los descuenta ptimer_account_tick() en el tick. ITIMER_REAL y
@@ -400,13 +418,18 @@ process_t *process_current(void);
 #define CAP_SYS_RESOURCE 24
 #define CAP_SYS_TIME 25
 #define CAP_MKNOD 27
+#define CAP_SYSLOG 34
 #define CAP_LAST_CAP 40
 #define CAP_FULL_MASK ((1ULL << (CAP_LAST_CAP + 1)) - 1)
+// Capacidad con efecto GLOBAL: dentro de un espacio de usuario no vale
+// (ver userns.h; para operaciones acotadas al espacio, cap_in_ns()).
 static inline int cap_raised(const process_t *p, int cap) {
-  return p && ((p->cap_eff >> cap) & 1);
+  return p && !p->userns && ((p->cap_eff >> cap) & 1);
 }
 // ¿El proceso actual tiene la capacidad? Contexto kernel (sin proceso): si.
 int capable(int cap);
+// uid "root" en el espacio de usuario del proceso (no solo kuid 0).
+int uid_rootlike(const process_t *p, uint32_t kuid);
 // Ajusta las caps tras un cambio de uid/euid/suid (reglas de setuid de Linux).
 void process_caps_after_setuid(process_t *p, uint32_t ouid, uint32_t oeuid,
                                uint32_t osuid);

@@ -78,12 +78,12 @@ static int g_dirty = 1;
 static uint32_t g_theme_seen;
 static char g_msg[128];
 
-enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_WIFI, S_BT, S_DISP, S_ALMAC, S_ACERCA, S_COUNT };
+enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_WIFI, S_BT, S_FW, S_DISP, S_ALMAC, S_ACTUAL, S_ACERCA, S_COUNT };
 static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Pantalla", "Red", "Wi-Fi",
-                                          "Bluetooth", "Dispositivos", "Almacenamiento", "Acerca de"};
+                                          "Bluetooth", "Cortafuegos", "Dispositivos", "Almacenamiento", "Actualizaciones", "Acerca de"};
 // Cada sección con su color (el verde aurora es solo de la identidad).
 static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF6366F1, 0xFF0EA5E9, 0xFF3B82F6,
-                                            0xFF2563EB, 0xFFF59E0B, 0xFF64748B, 0xFF475569};
+                                            0xFF2563EB, 0xFFEF4444, 0xFFF59E0B, 0xFF64748B, 0xFF14B8A6, 0xFF475569};
 #define G_ETH S_COUNT
 #define G_LO (S_COUNT + 1)
 #define HEAD_Y 22 // título de la sección
@@ -686,6 +686,82 @@ static void load_pci(void) {
 static int g_walls_loaded;     // (definidos con los fondos, más abajo)
 static char g_wall_cur[192];
 
+static int g_fw_editing;
+static void load_fw(void);
+// ---- Actualizaciones (aurora-update; el servicio vive en init: aurora-update daemon) ----
+#define UPD_RUN "/run/aurora-update"
+typedef struct {
+  char ver[64], url[200], state[16], text[160], slot[48], auto_mode[16];
+  char log[6][120];
+  int nlog, daemon, trial, can_rollback;
+} upd_t;
+static upd_t g_upd;
+
+static void load_upd(void) {
+  upd_t *u = &g_upd;
+  char b[1024], line[256];
+  memset(u, 0, sizeof(*u));
+  if (read_small("/usr/share/aurora-update/version", b, sizeof(b)) > 0) {
+    snprintf(u->ver, sizeof(u->ver), "%s", b);
+    u->ver[strcspn(u->ver, "\r\n")] = 0;
+  }
+  snprintf(u->url, sizeof(u->url), "%s",
+           "https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest");
+  snprintf(u->auto_mode, sizeof(u->auto_mode), "check");
+  if (read_small("/data/etc/aurora-update.conf", b, sizeof(b)) > 0) {
+    for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) {
+      if (!strncmp(l, "url=", 4))
+        snprintf(u->url, sizeof(u->url), "%s", l + 4);
+      else if (!strncmp(l, "auto=", 5))
+        snprintf(u->auto_mode, sizeof(u->auto_mode), "%s", l + 5);
+    }
+  }
+  if (read_small("/proc/cmdline", b, sizeof(b)) > 0) {
+    char *q = strstr(b, "aur.slot=");
+    if (q) {
+      q += 9;
+      snprintf(u->slot, sizeof(u->slot), "%.*s", (int)strcspn(q, " \r\n"), q);
+    }
+    u->trial = strstr(b, "aur.trial=1") != NULL;
+  }
+  if (read_small(UPD_RUN "/status", line, sizeof(line)) > 0) {
+    line[strcspn(line, "\r\n")] = 0;
+    char *bar = strchr(line, '|');
+    if (bar) {
+      *bar = 0;
+      snprintf(u->state, sizeof(u->state), "%s", line);
+      snprintf(u->text, sizeof(u->text), "%s", bar + 1);
+    }
+    u->daemon = 1;
+  }
+  if (read_small(UPD_RUN "/log", b, sizeof(b)) > 0) {
+    size_t n = strlen(b);
+    while (n && (b[n - 1] == '\n' || b[n - 1] == '\r'))
+      b[--n] = 0;
+    // últimas 6 líneas
+    char *ls[64];
+    int nl = 0;
+    for (char *l = strtok(b, "\n"); l && nl < 64; l = strtok(NULL, "\n"))
+      ls[nl++] = l;
+    for (int i = nl > 6 ? nl - 6 : 0; i < nl; i++)
+      snprintf(u->log[u->nlog++], sizeof(u->log[0]), "%s", ls[i]);
+  }
+  FILE *bf = fopen("/data/update/backup/files.tar", "r");
+  if (bf) {
+    u->can_rollback = 1;
+    fclose(bf);
+  }
+}
+
+static void upd_request(const char *cmd) {
+  FILE *f = fopen(UPD_RUN "/cmd", "w");
+  if (f) {
+    fputs(cmd, f);
+    fputc('\n', f);
+    fclose(f);
+  }
+}
+
 static void refresh_live(void) {
   memset(&g_si, 0, sizeof(g_si));
   sys_sysinfo(&g_si);
@@ -704,8 +780,12 @@ static void refresh_live(void) {
     load_pci();
   if (g_sec == S_BT)
     load_bt();
+  if (g_sec == S_FW && !g_fw_editing)
+    load_fw();
   if (g_sec == S_ALMAC)
     load_mounts();
+  if (g_sec == S_ACTUAL)
+    load_upd();
   if (g_sec == S_FONDO && g_walls_loaded) { // lo puede cambiar Imágenes
     char cur[sizeof(g_wall_cur)];
     if (sys_wallpaper_get(cur, sizeof(cur)) >= 0)
@@ -1156,7 +1236,7 @@ static void draw_pantalla(void) {
 
 // ---- Zonas pulsables (se rellenan al dibujar cada página) ----
 enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE,
-       H_GOTO, H_DISP_FILT, H_DISP_PAGE };
+       H_GOTO, H_DISP_FILT, H_DISP_PAGE, H_UPD_CHECK, H_UPD_APPLY, H_UPD_ROLLBACK, H_FW_TOGGLE, H_FW_PROFILE, H_FW_SAVE, H_FW_DEL, H_FW_PORT };
 typedef struct {
   int x, y, w, h, id, arg;
 } hit_t;
@@ -1283,9 +1363,20 @@ static void tile(int kind, int x, int y, int s, uint32_t col) {
   static const char *const n[S_COUNT + 2] = {
       "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-video-display",
       "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
-      "sim-computer", "sim-drive-harddisk", "sim-help-about", "sim-network-wired", "sim-network-workgroup"};
+      "sim-emblem-system", "sim-computer", "sim-drive-harddisk", "sim-view-refresh", "sim-help-about", "sim-network-wired", "sim-network-workgroup"};
   (void)col;
   int is = s * 5 / 8;
+  if (kind == S_FW) { // escudo (no hay icono de tema para el cortafuegos)
+    uint32_t c = kind == g_sec && s <= 26 ? P->sel_text : P->dim;
+    int sw = is * 3 / 4, sx = x + (s - sw) / 2, sy = y + (s - is) / 2;
+    for (int r = 0; r < is; r++) {
+      int half = r < is * 3 / 5 ? sw / 2 : (sw / 2) * (is - r) / (is - is * 3 / 5);
+      if (half < 1)
+        half = 1;
+      fill(sx + sw / 2 - half, sy + r, 2 * half, 1, c);
+    }
+    return;
+  }
   aui_canvas_t cv = {g_px, WIN_W, WIN_H};
   aic_draw(&cv, n[kind], x + (s - is) / 2, y + (s - is) / 2, is, kind == g_sec && s <= 26 ? P->sel_text : P->dim);
 }
@@ -1822,6 +1913,54 @@ static void draw_almac(void) {
   (void)fh;
 }
 
+static void draw_actual(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  upd_t *u = &g_upd;
+  page_title("Actualizaciones", "canal de desarrollo");
+  int busy = !strcmp(u->state, "busy");
+  uint32_t C = k_sec_col[S_ACTUAL];
+  // Estado + botones
+  card(CX, BODY_Y, w, 76);
+  const char *st = !u->daemon ? "Servicio de actualizaciones no activo"
+                 : u->text[0] ? u->text : "Sin comprobar todavía";
+  uint32_t sc = !strcmp(u->state, "error") ? P->warn : !strcmp(u->state, "available") ? C : P->text;
+  text_fit(CX + 16, BODY_Y + 14, st, w - 16 - 330, sc);
+  char sub[160];
+  snprintf(sub, sizeof(sub), "Instalada: %s", u->ver[0] ? u->ver : "(sin versión)");
+  text_fit(CX + 16, BODY_Y + 14 + fh + 4, sub, w - 16 - 330, P->dim);
+  int bx = CX + w - 16 - 104, by = BODY_Y + 24;
+  int can = u->daemon && !busy;
+  btn(bx, by, 104, 28, busy ? "Ocupado..." : "Comprobar", can ? C : P->line, can ? 0xFFFFFFFF : P->dim);
+  if (can)
+    hit(bx, by, 104, 28, H_UPD_CHECK, 0);
+  int av = can && !strcmp(u->state, "available");
+  btn(bx - 112, by, 104, 28, "Actualizar", av ? C : P->line, av ? 0xFFFFFFFF : P->dim);
+  if (av)
+    hit(bx - 112, by, 104, 28, H_UPD_APPLY, 0);
+  int rb = can && u->can_rollback;
+  btn(bx - 224, by, 104, 28, "Revertir", P->line, rb ? P->text : P->dim);
+  if (rb)
+    hit(bx - 224, by, 104, 28, H_UPD_ROLLBACK, 0);
+
+  int y = BODY_Y + 88;
+  card(CX, y, w, 36 * 4);
+  int ry = row_kv(CX, y, w, "Servidor", u->url);
+  card_sep(CX, ry, w);
+  ry = row_kv(CX, ry, w, "Kernel en uso", u->slot[0] ? u->slot : "base");
+  card_sep(CX, ry, w);
+  ry = row_kv(CX, ry, w, "Arranque de prueba", u->trial ? "sí (se confirma al llegar al escritorio)" : "no");
+  card_sep(CX, ry, w);
+  row_kv(CX, ry, w, "Comprobación automática", !strcmp(u->auto_mode, "off") ? "desactivada"
+         : !strcmp(u->auto_mode, "apply") ? "cada 6 h, aplica y avisa" : "cada 6 h, avisa");
+  y += 36 * 4 + 14;
+  if (u->nlog) {
+    text(CX, y, "Último resultado", P->dim);
+    y += fh + 8;
+    for (int i = 0; i < u->nlog && y + fh < WIN_H - 8; i++, y += fh + 4)
+      text_fit(CX, y, u->log[i], w, P->text);
+  }
+}
+
 static void draw_acerca(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   // Identidad: el verde aurora solo aquí.
@@ -1886,6 +2025,264 @@ static void draw_acerca(void) {
 }
 
 // Y de cada entrada de la barra lateral, con un título por grupo.
+
+// ---- Cortafuegos (kernel: /proc/net/firewall; herramienta: aurora-fw) ----
+#define FW_MAXR 40
+typedef struct {
+  int chain, pos; // cadena (0 entrada, 1 salida) y posicion dentro de ella
+  char text[128];
+  unsigned long pkts;
+} fw_row_t;
+static fw_row_t g_fwr[FW_MAXR];
+static int g_nfwr, g_fw_have, g_fw_on;
+static char g_fw_pol[2][8];
+static unsigned long g_fw_in_drop, g_fw_in_ok, g_fw_nconn;
+static int g_fw_editing;
+static char g_fw_edit[24];
+
+static const char *fw_tok(const char *s, const char *key, char *out, size_t cap) {
+  // valor que sigue a " key " en la linea
+  char pat[24];
+  snprintf(pat, sizeof(pat), " %s ", key);
+  const char *f = strstr(s, pat);
+  if (!f)
+    return NULL;
+  f += strlen(pat);
+  size_t n = strcspn(f, " #");
+  if (n >= cap)
+    n = cap - 1;
+  memcpy(out, f, n);
+  out[n] = 0;
+  return out;
+}
+
+// "add in accept proto tcp dport 22 state new" -> "Permitir TCP, puerto 22, conexiones nuevas"
+static void fw_describe(const char *raw, char *out, size_t cap) {
+  char v[64];
+  int acc = strstr(raw, " accept") != NULL;
+  size_t o = (size_t)snprintf(out, cap, "%s", acc ? "Permitir " : "Bloquear ");
+  int any = 0;
+#define ADD(...) do { o += (size_t)snprintf(out + o, o < cap ? cap - o : 0, __VA_ARGS__); any = 1; } while (0)
+  if (fw_tok(raw, "proto", v, sizeof(v))) {
+    if (!strcmp(v, "icmp"))
+      ADD("ping/ICMP");
+    else {
+      for (char *c = v; *c; c++)
+        if (*c >= 'a' && *c <= 'z')
+          *c -= 32;
+      ADD("%s", v);
+    }
+  }
+  if (fw_tok(raw, "dport", v, sizeof(v)))
+    ADD("%spuerto %s", any ? ", " : "", v);
+  if (fw_tok(raw, "sport", v, sizeof(v)))
+    ADD("%sorigen puerto %s", any ? ", " : "", v);
+  if (fw_tok(raw, "src", v, sizeof(v)))
+    ADD("%sdesde %s", any ? ", " : "", v);
+  if (fw_tok(raw, "dst", v, sizeof(v)))
+    ADD("%shacia %s", any ? ", " : "", v);
+  if (fw_tok(raw, "iface", v, sizeof(v)))
+    ADD("%sen %s", any ? ", " : "", v);
+  if (fw_tok(raw, "state", v, sizeof(v))) {
+    char t[64] = "";
+    char *sv = NULL;
+    for (char *w = strtok_r(v, ",", &sv); w; w = strtok_r(NULL, ",", &sv)) {
+      const char *n = !strcmp(w, "new") ? "nuevas" : !strcmp(w, "established") ? "establecidas"
+                    : !strcmp(w, "related") ? "relacionadas" : "no validas";
+      if (t[0])
+        strncat(t, ", ", sizeof(t) - strlen(t) - 1);
+      strncat(t, n, sizeof(t) - strlen(t) - 1);
+    }
+    ADD("%sconexiones %s", any ? ", " : "", t);
+  }
+  if (!any)
+    ADD("todo el trafico");
+#undef ADD
+}
+
+static void load_fw(void) {
+  g_nfwr = 0;
+  g_fw_have = 0;
+  static char buf[49152];
+  int fd = open("/proc/net/firewall", O_RDONLY);
+  if (fd < 0)
+    return;
+  size_t n = 0;
+  for (;;) {
+    ssize_t r = read(fd, buf + n, sizeof(buf) - 1 - n);
+    if (r <= 0)
+      break;
+    n += (size_t)r;
+  }
+  close(fd);
+  buf[n] = 0;
+  g_fw_have = 1;
+  g_fw_on = !strncmp(buf, "enable", 6);
+  g_fw_in_drop = g_fw_in_ok = g_fw_nconn = 0;
+  snprintf(g_fw_pol[0], sizeof(g_fw_pol[0]), "?");
+  snprintf(g_fw_pol[1], sizeof(g_fw_pol[1]), "?");
+  int cnt[2] = {0, 0};
+  char *sv = NULL;
+  for (char *l = strtok_r(buf, "\n", &sv); l; l = strtok_r(NULL, "\n", &sv)) {
+    if (!strncmp(l, "policy in ", 10))
+      snprintf(g_fw_pol[0], sizeof(g_fw_pol[0]), "%s", l + 10);
+    else if (!strncmp(l, "policy out ", 11))
+      snprintf(g_fw_pol[1], sizeof(g_fw_pol[1]), "%s", l + 11);
+    else if (!strncmp(l, "# in: aceptados=", 16)) {
+      sscanf(l + 16, "%lu descartados=%lu", &g_fw_in_ok, &g_fw_in_drop);
+    } else if (!strncmp(l, "# conntrack ", 12)) {
+      g_fw_nconn = strtoul(l + 12, NULL, 10);
+    } else if (!strncmp(l, "add ", 4) && g_nfwr < FW_MAXR) {
+      fw_row_t *r = &g_fwr[g_nfwr];
+      r->chain = !strncmp(l + 4, "out ", 4);
+      r->pos = ++cnt[r->chain];
+      char *h = strstr(l, " # pkts=");
+      r->pkts = h ? strtoul(h + 8, NULL, 10) : 0;
+      if (h)
+        *h = 0;
+      fw_describe(l, r->text, sizeof(r->text));
+      g_nfwr++;
+    }
+  }
+}
+
+static int fw_cmd(const char *cmd) {
+  int fd = open("/proc/net/firewall", O_WRONLY);
+  if (fd < 0)
+    return -1;
+  ssize_t w = write(fd, cmd, strlen(cmd));
+  close(fd);
+  if (w < 0) {
+    snprintf(g_msg, sizeof(g_msg), "El kernel rechazó la orden (hacen falta permisos de administrador).");
+    return -1;
+  }
+  return 0;
+}
+
+static int fw_tool(const char *a1, const char *a2) {
+  char *argv[4] = {"aurora-fw", (char *)a1, (char *)a2, NULL};
+  int pid = spawn_args("/usr/bin/aurora-fw", argv, a2 ? 3 : 2);
+  if (pid <= 0)
+    return -1;
+  int st = 0;
+  waitpid(pid, &st, 0);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+}
+
+static void fw_profile(int which) {
+  if (which == 0) { // recomendado
+    fw_cmd("enable\ndefault");
+    snprintf(g_msg, sizeof(g_msg), "Perfil recomendado: todo permitido salvo servicios peligrosos de entrada (SMB, RDP, telnet...).");
+  } else { // permitir todo
+    fw_cmd("enable\nflush\npolicy in accept\npolicy out accept\nct flush");
+    snprintf(g_msg, sizeof(g_msg), "Todo el tráfico está permitido (cortafuegos sin reglas).");
+  }
+}
+
+static void fw_open_port(void) {
+  int n = (int)strlen(g_fw_edit);
+  int ok = n > 0;
+  for (int i = 0; i < n; i++) {
+    char c = g_fw_edit[i];
+    if (!((c >= '0' && c <= '9') || c == '/' || c == 't' || c == 'c' || c == 'p' || c == 'u' || c == 'd'))
+      ok = 0;
+  }
+  if (!ok || !(g_fw_edit[0] >= '0' && g_fw_edit[0] <= '9')) {
+    aui_info("Puerto no válido", "Escribe un número de puerto, por ejemplo 22 o 5353/udp.");
+    return;
+  }
+  if (fw_tool("allow", g_fw_edit) == 0)
+    snprintf(g_msg, sizeof(g_msg), "Puerto %s abierto para conexiones nuevas.", g_fw_edit);
+  else
+    snprintf(g_msg, sizeof(g_msg), "No se pudo abrir el puerto %s.", g_fw_edit);
+  g_fw_edit[0] = 0;
+  g_fw_editing = 0;
+  load_fw();
+}
+
+#define FW_ROW_H 30
+static void draw_fw(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  page_title("Cortafuegos", NULL);
+  if (!g_fw_have) {
+    text(CX, BODY_Y + 8, "El kernel no tiene cortafuegos (arranque con sec.fw=0).", P->dim);
+    return;
+  }
+  // Estado
+  card(CX, BODY_Y, w, 84);
+  fill_round(CX + 18, BODY_Y + 17, 12, 12, 6, g_fw_on ? P->ok : P->warn);
+  text(CX + 42, BODY_Y + 12, g_fw_on ? "Cortafuegos activo" : "Cortafuegos apagado", P->text);
+  char sub[160];
+  if (!g_fw_on)
+    snprintf(sub, sizeof(sub), "Se acepta todo el tráfico, sin comprobar nada.");
+  else if (!strcmp(g_fw_pol[0], "drop"))
+    snprintf(sub, sizeof(sub), "Entrada: solo respuestas a tus conexiones y lo que permitas abajo.");
+  else
+    snprintf(sub, sizeof(sub), "Entrada: se acepta todo salvo los servicios peligrosos y lo que bloquees abajo.");
+  text_fit(CX + 42, BODY_Y + 14 + fh, sub, w - 42 - 130, P->dim);
+  char st[160];
+  snprintf(st, sizeof(st), "%lu conexiones seguidas  -  %lu paquetes de entrada bloqueados", g_fw_nconn, g_fw_in_drop);
+  text_fit(CX + 42, BODY_Y + 50, st, w - 60, P->dim);
+  btn(CX + w - 112, BODY_Y + 16, 96, 30, g_fw_on ? "Apagar" : "Encender", g_fw_on ? P->line : P->ok,
+      g_fw_on ? P->text : 0xFF0B1F15);
+  hit(CX + w - 112, BODY_Y + 16, 96, 30, H_FW_TOGGLE, 0);
+
+  // Perfiles
+  int y = BODY_Y + 96;
+  card(CX, y, w, 52);
+  text(CX + 16, y + (52 - fh) / 2, "Perfil", P->dim);
+  int bx = CX + 90;
+  btn(bx, y + 11, 130, 30, "Recomendado", P->line, P->text);
+  hit(bx, y + 11, 130, 30, H_FW_PROFILE, 0);
+  btn(bx + 142, y + 11, 130, 30, "Permitir todo", P->line, P->text);
+  hit(bx + 142, y + 11, 130, 30, H_FW_PROFILE, 1);
+  btn(CX + w - 16 - 150, y + 11, 150, 30, "Guardar reglas", P->accent, 0xFFFFFFFF);
+  hit(CX + w - 16 - 150, y + 11, 150, 30, H_FW_SAVE, 0);
+
+  // Abrir un puerto
+  y += 64;
+  text(CX, y + 5, "Reglas", P->text);
+  int fx = CX + w - 250, fwd = 170;
+  fill_round(fx, y, fwd, 28, 8, P->card);
+  stroke_round(fx, y, fwd, 28, 8, 1, g_fw_editing ? P->accent : P->line, P->card);
+  if (g_fw_editing || g_fw_edit[0]) {
+    int ex = text(fx + 10, y + (28 - fh) / 2, g_fw_edit, P->text);
+    if (g_fw_editing && ((now_ms() / 500) & 1))
+      fill(ex + 1, y + 6, 1, 16, P->text);
+  } else {
+    text(fx + 10, y + (28 - fh) / 2, "Abrir puerto: 22", P->dim);
+  }
+  hit(fx, y, fwd, 28, H_FW_PORT, 0);
+  btn(fx + fwd + 8, y, 72, 28, "Abrir", P->accent, 0xFFFFFFFF);
+  hit(fx + fwd + 8, y, 72, 28, H_FW_PORT, 1);
+
+  y += 38;
+  if (g_nfwr == 0) {
+    text(CX, y + 4, "Sin reglas. Con el perfil Recomendado se crean las básicas.", P->dim);
+    return;
+  }
+  int maxrows = (WIN_H - 40 - y) / FW_ROW_H;
+  int shown = 0;
+  for (int i = 0; i < g_nfwr && shown < maxrows; i++, shown++) {
+    fw_row_t *r = &g_fwr[i];
+    int ry = y + shown * FW_ROW_H;
+    card(CX, ry, w, FW_ROW_H - 4);
+    text(CX + 14, ry + (FW_ROW_H - 4 - fh) / 2, r->chain ? "Sal." : "Ent.", P->dim);
+    char cnt[32];
+    snprintf(cnt, sizeof(cnt), "%lu pq", r->pkts);
+    int cw = ui_text_width(g_font, cnt);
+    text_fit(CX + 62, ry + (FW_ROW_H - 4 - fh) / 2, r->text, w - 62 - 100 - cw - 20, P->text);
+    text(CX + w - 90 - cw - 12, ry + (FW_ROW_H - 4 - fh) / 2, cnt, P->dim);
+    btn(CX + w - 84, ry + 2, 72, FW_ROW_H - 8, "Quitar", P->line, P->text);
+    hit(CX + w - 84, ry + 2, 72, FW_ROW_H - 8, H_FW_DEL, r->chain * 100 + r->pos);
+  }
+  if (shown < g_nfwr) {
+    char more[80];
+    snprintf(more, sizeof(more), "... y %d reglas más (aurora-fw list en el terminal)", g_nfwr - shown);
+    text(CX, y + shown * FW_ROW_H + 2, more, P->dim);
+  }
+}
+
 static int side_y(int i) {
   int g = i >= S_DISP ? 3 : i >= S_RED ? 2 : 1;
   return 14 + g * 30 + i * 36;
@@ -1916,7 +2313,9 @@ static void redraw(void) {
   case S_WIFI: draw_wifi(); break;
   case S_DISP: draw_disp(); break;
   case S_BT: draw_bt(); break;
+  case S_FW: draw_fw(); break;
   case S_ALMAC: draw_almac(); break;
+  case S_ACTUAL: draw_actual(); break;
   case S_ACERCA: draw_acerca(); break;
   }
   if (g_msg[0])
@@ -1931,6 +2330,7 @@ static void set_section(int s) {
   g_sec = s;
   g_editing = 0;
   g_pw_edit = 0;
+  g_fw_editing = 0;
   g_wf_sel[0] = 0;
   g_msg[0] = 0;
   if (s == S_FONDO && !g_walls_loaded)
@@ -1955,6 +2355,18 @@ static int on_hit(int id, int arg) {
   switch (id) {
   case H_GOTO:
     set_section(arg);
+    return 1;
+  case H_UPD_CHECK:
+    upd_request("check");
+    snprintf(g_upd.state, sizeof(g_upd.state), "busy");
+    return 1;
+  case H_UPD_APPLY:
+    upd_request("apply");
+    snprintf(g_upd.state, sizeof(g_upd.state), "busy");
+    return 1;
+  case H_UPD_ROLLBACK:
+    upd_request("rollback");
+    snprintf(g_upd.state, sizeof(g_upd.state), "busy");
     return 1;
   case H_WF_SCAN:
     if (!wf_busy()) {
@@ -1999,6 +2411,35 @@ static int on_hit(int id, int arg) {
   case H_WF_PAGE:
     g_wf_page = g_wf_page + arg < 0 ? 0 : g_wf_page + arg;
     return 1;
+  case H_FW_TOGGLE:
+    fw_cmd(g_fw_on ? "disable" : "enable");
+    g_msg[0] = 0;
+    load_fw();
+    return 1;
+  case H_FW_PROFILE:
+    fw_profile(arg);
+    load_fw();
+    return 1;
+  case H_FW_SAVE:
+    if (fw_tool("save", NULL) == 0)
+      snprintf(g_msg, sizeof(g_msg), "Reglas guardadas: se cargarán en el próximo arranque.");
+    else
+      snprintf(g_msg, sizeof(g_msg), "No se pudieron guardar las reglas (¿no hay disco de datos?).");
+    return 1;
+  case H_FW_DEL: {
+    char c[40];
+    snprintf(c, sizeof(c), "del %s %d", arg >= 100 ? "out" : "in", arg % 100);
+    fw_cmd(c);
+    g_msg[0] = 0;
+    load_fw();
+    return 1;
+  }
+  case H_FW_PORT:
+    if (arg == 1)
+      fw_open_port();
+    else
+      g_fw_editing = 1;
+    return 1;
   case H_DISP_FILT:
     g_disp_filter = arg;
     g_disp_page = 0;
@@ -2031,6 +2472,7 @@ static void on_click(int x, int y) {
     g_pw_edit = 0;
     g_wf_sel[0] = 0;
   }
+  g_fw_editing = 0;
   if (g_sec == S_APARIENCIA && y >= MODE_Y && y < MODE_Y + MODE_H + 30) {
     for (int i = 0; i < 2; i++) {
       int bx = CX + i * (MODE_W + 24);
@@ -2071,7 +2513,7 @@ static void on_byte(unsigned char c) {
     g_esc[g_esc_n++] = (char)c;
     if (g_esc_n >= 3 && ((c >= 'A' && c <= 'Z') || c == '~')) {
       g_esc[g_esc_n] = 0;
-      if (!g_editing && !g_pw_edit) {
+      if (!g_editing && !g_pw_edit && !g_fw_editing) {
         if (!strcmp(g_esc + 1, "[A"))
           set_section(g_sec - 1);
         else if (!strcmp(g_esc + 1, "[B"))
@@ -2082,6 +2524,7 @@ static void on_byte(unsigned char c) {
       g_esc_n = 0;
       if (g_editing) // Esc suelto: cancelar
         g_editing = 0;
+      g_fw_editing = 0;
       if (g_pw_edit) {
         g_pw_edit = 0;
         g_wf_sel[0] = 0;
@@ -2105,6 +2548,21 @@ static void on_byte(unsigned char c) {
     } else if (c >= 0x20 && c < 0x7F && pn < 63) {
       g_pw[pn] = (char)c;
       g_pw[pn + 1] = 0;
+    }
+    g_dirty = 1;
+    return;
+  }
+  if (g_fw_editing) {
+    int fn = (int)strlen(g_fw_edit);
+    if (c == '\r' || c == '\n') {
+      fw_open_port();
+    } else if (c == 0x7F || c == 0x08) {
+      if (fn > 0)
+        g_fw_edit[fn - 1] = 0;
+    } else if (((c >= '0' && c <= '9') || c == '/' || c == 't' || c == 'c' || c == 'p' || c == 'u' || c == 'd') &&
+               fn < 14) {
+      g_fw_edit[fn] = (char)c;
+      g_fw_edit[fn + 1] = 0;
     }
     g_dirty = 1;
     return;
@@ -2191,7 +2649,7 @@ int main(int argc, char **argv) {
       refresh_live();
       g_dirty = 1;
     }
-    if ((g_editing || g_pw_edit) && (int)((t / 500) & 1) != blink) {
+    if ((g_editing || g_pw_edit || g_fw_editing) && (int)((t / 500) & 1) != blink) {
       blink = (int)((t / 500) & 1);
       g_dirty = 1;
     }

@@ -1,4 +1,5 @@
 // kernel/input.c
+#include "random.h"
 #include "input.h"
 #include "klog.h"
 #include "sched.h"
@@ -25,6 +26,8 @@ void input_init(void) {
 void input_push(const input_event_t *ev) {
   if (!ev)
     return;
+
+  random_add_entropy(((uint64_t)ev->type << 32) ^ (uint64_t)ev->code ^ ((uint64_t)(uint32_t)ev->value << 16));
 
   unsigned long flags = spin_lock_irqsave(&input_lock);
 

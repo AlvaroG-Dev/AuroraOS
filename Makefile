@@ -93,6 +93,8 @@ WITH_DEVTOOLS ?= 1
 WITH_APT ?= 1
 # Wine 11 (WoW64) para aplicaciones Windows: scripts/fetch-wine.sh (+680 MB).
 WITH_WINE ?= 1
+# WITH_FIREFOX=1 (por defecto) instala Firefox (navegador): scripts/fetch-firefox.sh. =0 lo omite.
+WITH_FIREFOX ?= 1
 export WITH_NVIDIA
 export WITH_MESA
 
@@ -615,16 +617,40 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	fi
 
 # ---------------------------------------------------------------------------
+# Navegador web: Firefox oficial de Mozilla + libasound de Ubuntu 24.04
+# (scripts/fetch-firefox.sh). installer/firefox: envoltorio /usr/bin/firefox
+# (sin sandbox de usuario, Wayland), politicas, prefs por software y entrada en
+# Aplicaciones.
+# ---------------------------------------------------------------------------
+	@if [ "$(WITH_FIREFOX)" = "1" ]; then \
+		bash scripts/fetch-firefox.sh || exit 1; \
+		echo "[Makefile] Instalando Firefox..."; \
+		cp -a build/firefox/root/usr/. sysroot/usr/; \
+		install -m 755 installer/firefox/aurora-firefox sysroot/usr/bin/firefox; \
+		mkdir -p sysroot/usr/lib/firefox/distribution sysroot/usr/lib/firefox/browser/defaults/preferences; \
+		install -m 644 installer/firefox/policies.json sysroot/usr/lib/firefox/distribution/policies.json; \
+		install -m 644 installer/firefox/aurora.js sysroot/usr/lib/firefox/browser/defaults/preferences/aurora.js; \
+		mkdir -p sysroot/usr/share/applications; \
+		install -m 644 installer/firefox/firefox.desktop sysroot/usr/share/applications/firefox.desktop; \
+		mkdir -p sysroot/usr/share/aurora; grep -q '^Navegador|' sysroot/usr/share/aurora/dock.conf 2>/dev/null || echo 'Navegador|firefox|Fx|FF7139|/system/icons/app-firefox.bmp|/usr/bin/firefox' >> sysroot/usr/share/aurora/dock.conf; \
+		for s in 16 32 48 64 128; do \
+			mkdir -p sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps; \
+			install -m 644 build/firefox/root/usr/lib/firefox/browser/chrome/icons/default/default$$s.png sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps/firefox.png; \
+		done; \
+	fi
+
+# ---------------------------------------------------------------------------
 # ISO instaladora: motor aurora-install + lo necesario para dejar un disco
 # arrancable (kernel, cargador UEFI, initrd minimo con aurora-boot, aurora.conf).
 # En una build normal se retiran para que no engorden la ISO completa.
 # ---------------------------------------------------------------------------
 	@if [ "$(INSTALLER)" = "1" ]; then \
 		echo "[Makefile] INSTALLER: preparando /usr/share/aurora-installer..."; \
-		$(MAKE) -C bootloader/efi >/dev/null && $(MAKE) -C kernel >/dev/null || exit 1; \
+		$(MAKE) -C bootloader/efi >/dev/null && $(MAKE) -C bootloader/bios >/dev/null && $(MAKE) -C kernel >/dev/null || exit 1; \
 		mkdir -p sysroot/usr/share/aurora-installer sysroot/usr/sbin; \
 		install -m 755 scripts/aurora-install sysroot/usr/sbin/aurora-install; \
 		cp -f $(BOOTX64_EFI) $(KERNEL_ELF) sysroot/usr/share/aurora-installer/; \
+		cp -f bootloader/bios/stage1_mbr.bin bootloader/bios/stage2.bin sysroot/usr/share/aurora-installer/; \
 		cp -f $(AURORA_CONF) sysroot/usr/share/aurora-installer/aurora.conf; \
 		echo 1 > sysroot/etc/aurora-installer; \
 		mkdir -p sysroot/system/brand && cp -f assets/brand/aurora-emblem-192.argb sysroot/system/brand/; \
@@ -633,7 +659,13 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		rm -rf sysroot/usr/share/aurora-installer sysroot/usr/sbin/aurora-install sysroot/etc/aurora-installer sysroot/system/brand; \
 	fi
 
+	@# aurora-update (canal dev): cliente + clave publica (installer/update-dev.pub, ver docs/Plan_Actualizaciones_Dev.md)
+	@install -D -m 755 scripts/aurora-update sysroot/usr/sbin/aurora-update
+	@install -D -m 755 scripts/aurora-disk sysroot/usr/sbin/aurora-disk
+	@mkdir -p sysroot/usr/share/aurora-update
+	@if [ -f installer/update-dev.pub ]; then install -m 644 installer/update-dev.pub sysroot/usr/share/aurora-update/dev.pub; else echo "[Makefile] AVISO: falta installer/update-dev.pub: aurora-update no podra verificar nada (scripts/mk-update-bundle.sh --genkey)"; fi
 	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
+	@scripts/mk-update-bundle.sh --embed --sysroot sysroot
 ifeq ($(ROOT_ON_MEDIA),1)
 	@mkdir -p build
 	scripts/mk-boot-initrd.sh sysroot $(BOOT_INITRD)
@@ -702,11 +734,11 @@ iso_root: $(EFI_IMG) $(BOOTX64_EFI) $(BIOS_IMG)
 # fuentes + espacio de trabajo: USB_DATA_MB=3072. WITH_SOURCE=0 -> 64 MB.
 WITH_SOURCE ?= 1
 SRC_DATA_MB ?= 3072
-USB_DATA_MB ?= $(if $(filter ext2-1,$(USB_DATA_FS)-$(WITH_SOURCE)),$(SRC_DATA_MB),64)
-# Sistema de ficheros de la particion de datos (AURORADATA): fat32 (por defecto)
-# o ext2 (por defecto; rw si se desmontó limpio; uid/gid/modos reales; necesita
-# mke2fs/e2fsprogs). USB_DATA_FS=fat32 vuelve a FAT32. Ver docs/Plan_Ext2.md.
-USB_DATA_FS ?= ext2
+USB_DATA_MB ?= $(if $(filter ext2-1 ext4-1,$(USB_DATA_FS)-$(WITH_SOURCE)),$(SRC_DATA_MB),64)
+# Sistema de ficheros de la particion de datos (AURORADATA): ext4 (por defecto,
+# con journal jbd2: tras un corte de luz se repara solo al montar; uid/gid/modos
+# reales; necesita mke2fs/e2fsprogs), ext2 o fat32. Ver docs/Plan_Ext2.md y docs/Plan_Ext4.md.
+USB_DATA_FS ?= ext4
 
 # aurora.iso: ISO híbrida (BIOS + UEFI) para CD y USB.
 # ---------------------------------------------------------------------------
@@ -756,8 +788,8 @@ $(ISO_OUT): iso_root
 	 xxd -r -p build/mbr_part.hex build/mbr_part.bin; \
 	 dd if=build/mbr_part.bin of=$(ISO_OUT) bs=1 seek=446 conv=notrunc status=none; \
 	 \
-	 echo "  [ISO] Inyectando stage2.bin en LBA 1"; \
-	 dd if=bootloader/bios/stage2.bin of=$(ISO_OUT) bs=512 seek=1 conv=notrunc status=none
+	 echo "  [ISO] Inyectando stage2-iso.bin en LBA 1"; \
+	 dd if=bootloader/bios/stage2-iso.bin of=$(ISO_OUT) bs=512 seek=1 conv=notrunc status=none
 
 	@# ROOT_ON_MEDIA=1: particion 2 = root.img (ext2, tipo 0x83) dentro de la ISO, y
 	@# firma de disco MBR aleatoria (bytes 440..443): el cargador la pasa al kernel
@@ -788,9 +820,9 @@ $(ISO_OUT): iso_root
 	 dd if=/dev/null of=$(ISO_OUT) bs=1M seek=$$start_mb count=0 status=none; \
 	 rm -f build/usbdata.img; \
 	 dd if=/dev/zero of=build/usbdata.img bs=1M count=$(USB_DATA_MB) status=none; \
-	 if [ "$(USB_DATA_FS)" = "ext2" ]; then \
+	 if [ "$(USB_DATA_FS)" = "ext2" ] || [ "$(USB_DATA_FS)" = "ext4" ]; then \
 	   export PATH="$$PATH:/sbin:/usr/sbin"; \
-	   command -v mke2fs >/dev/null || { echo "[ISO] ERROR: USB_DATA_FS=ext2 necesita mke2fs (paquete e2fsprogs)"; exit 1; }; \
+	   command -v mke2fs >/dev/null || { echo "[ISO] ERROR: USB_DATA_FS=$(USB_DATA_FS) necesita mke2fs (paquete e2fsprogs)"; exit 1; }; \
 	   srcopt=""; \
 	   if [ "$(WITH_SOURCE)" = "1" ]; then \
 	     echo "[ISO] Copiando fuentes del repo a /AuroraOS de la particion de datos..."; \
@@ -802,9 +834,14 @@ $(ISO_OUT): iso_root
 	     fi; \
 	     srcopt="-d build/src_tree"; \
 	   fi; \
-	   mke2fs -q -F -t ext2 -b 4096 -I 256 -L AURORADATA -m 0 -O none,sparse_super,large_file,filetype,ext_attr,dir_index -E root_owner=0:0 $$srcopt build/usbdata.img || exit 1; \
+	   if [ "$(USB_DATA_FS)" = "ext4" ]; then \
+	     dfeat=none,has_journal,extent,flex_bg,huge_file,dir_nlink,extra_isize,metadata_csum,sparse_super,large_file,filetype,ext_attr,dir_index; \
+	   else \
+	     dfeat=none,sparse_super,large_file,filetype,ext_attr,dir_index; \
+	   fi; \
+	   mke2fs -q -F -t $(USB_DATA_FS) -b 4096 -I 256 -L AURORADATA -m 0 -O $$dfeat -E root_owner=0:0 $$srcopt build/usbdata.img || exit 1; \
 	   rm -rf build/src_tree; \
-	   echo "[ISO] ext2 creado: $$(dumpe2fs -h build/usbdata.img 2>/dev/null | grep -i '^Filesystem features' | tr -s ' ')"; \
+	   echo "[ISO] $(USB_DATA_FS) creado: $$(dumpe2fs -h build/usbdata.img 2>/dev/null | grep -i '^Filesystem features' | tr -s ' ')"; \
 	   ptype=83; \
 	 else \
 	   mkfs.fat -F 32 -n AURORADATA build/usbdata.img >/dev/null; \
@@ -1608,3 +1645,14 @@ clean:
 	rm -f aurora.iso
 	rm -f serial.log debug.log qemu_debug.log 
 	rm -f tools/aurbuild
+
+# Paquete de actualizacion para aurora-update (canal dev). Tras `make iso`:
+#   make update-bundle && cd build/update && python3 -m http.server 8000
+# La primera vez: scripts/mk-update-bundle.sh --genkey (y commit de installer/update-dev.pub).
+.PHONY: update-bundle
+update-bundle:
+	scripts/mk-update-bundle.sh --sysroot sysroot --out build/update \
+		$(if $(wildcard $(KERNEL_ELF)),--kernel $(KERNEL_ELF)) \
+		$(if $(wildcard $(BOOT_INITRD)),--initrd $(BOOT_INITRD)) \
+		$(if $(wildcard $(BOOTX64_EFI)),--loader $(BOOTX64_EFI)) \
+		$(if $(wildcard bootloader/bios/stage2.bin),--loader-bios bootloader/bios/stage2.bin)

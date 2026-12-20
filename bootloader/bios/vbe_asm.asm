@@ -6,6 +6,11 @@ global rm_vbe_set_mode
 
 extern gdt_desc
 
+; variables en memoria baja fija (DS=0 en modo real solo llega a < 64 KiB)
+saved_esp    equ 0x0590
+target_mode  equ 0x0594
+rm_idt_desc  equ 0x0596
+
 ; void rm_vbe_set_mode(uint16_t mode);
 rm_vbe_set_mode:
     push ebp
@@ -17,6 +22,8 @@ rm_vbe_set_mode:
     cli
 
     mov [saved_esp], esp
+    mov word  [rm_idt_desc], 0x03FF
+    mov dword [rm_idt_desc + 2], 0
 
     ; Guardar el modo que nos pasa C (en el primer argumento de la pila)
     mov ax, [ebp + 8]
@@ -95,15 +102,5 @@ pm32_ret:
     pop ebx
     pop ebp
     ret
-
-section .data
-align 4
-saved_esp:   dd 0
-target_mode: dw 0
-
-align 4
-rm_idt_desc:
-    dw 0x03FF
-    dd 0x00000000
 
 section .note.GNU-stack noalloc noexec nowrite progbits

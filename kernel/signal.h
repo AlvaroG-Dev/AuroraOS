@@ -107,6 +107,8 @@ int64_t k_pause(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 
 // Marca SIGPIPE como pendiente en el hilo actual (write sin lector).
 void signal_raise_sigpipe(void);
+// [S7] SIGSYS de seccomp con siginfo (SYS_SECCOMP).
+void signal_raise_sigsys(uint64_t call_addr, int nr, uint32_t data);
 
 // --- Senales por hilo -------------------------------------------------------
 // Pendientes que ve el hilo `t`: las suyas y las de su proceso.

@@ -23,6 +23,8 @@ typedef struct {
   uint32_t data_start_lba;
   uint32_t root_dir_sectors;
   uint32_t cluster_size;
+  int is32;               /* FAT32: raiz en cadena de clusters */
+  uint32_t root_cluster;
 } fat16_ctx_t;
 
 static fat16_ctx_t g_fat;
@@ -126,10 +128,19 @@ static int fat16_mount_common(void) {
   uint8_t nfats = vbr[16];
   uint16_t root_entries = *(uint16_t *)(vbr + 17);
   uint16_t ts16 = *(uint16_t *)(vbr + 19);
-  uint16_t fatsz = *(uint16_t *)(vbr + 22);
+  uint32_t fatsz = *(uint16_t *)(vbr + 22);
+  int is32 = 0;
+  uint32_t root_cluster = 0;
+  if (fatsz == 0 && root_entries == 0) { /* FAT32 */
+    fatsz = *(uint32_t *)(vbr + 36);
+    root_cluster = *(uint32_t *)(vbr + 44);
+    is32 = 1;
+  }
 
   if (bps != 512 || spc == 0 || fatsz == 0)
     return -1;
+  g_fat.is32 = is32;
+  g_fat.root_cluster = root_cluster;
 
   g_fat.bytes_per_sector = bps;
   g_fat.sectors_per_cluster = spc;
@@ -137,7 +148,7 @@ static int fat16_mount_common(void) {
   g_fat.num_fats = nfats;
   g_fat.root_entries = root_entries;
   g_fat.total_sectors_16 = ts16;
-  g_fat.fatsz16 = fatsz;
+  g_fat.fatsz16 = (uint16_t)fatsz;
   g_fat.fat_start_lba = rsvd;
   g_fat.root_dir_sectors = (root_entries * 32 + bps - 1) / bps;
   g_fat.root_start_lba = rsvd + nfats * fatsz;
@@ -168,12 +179,28 @@ int fat16_mount_disk(uint8_t drive, uint32_t part_lba_512,
 /* ---------------------------------------------------------------------
  * Navegación FAT
  * --------------------------------------------------------------------- */
-static uint16_t fat_next_cluster(uint16_t cluster) {
-  uint32_t fat_off = g_fat.fat_start_lba * 512u + (uint32_t)cluster * 2u;
+static uint32_t fat_next_cluster(uint32_t cluster) {
+  if (g_fat.is32) {
+    uint32_t fat_off = g_fat.fat_start_lba * 512u + cluster * 4u;
+    uint32_t next;
+    if (fat_blk_read(fat_off, 4, &next) != 0)
+      return 0x0FFFFFFF;
+    return next & 0x0FFFFFFF;
+  }
+  uint32_t fat_off = g_fat.fat_start_lba * 512u + cluster * 2u;
   uint16_t next;
   if (fat_blk_read(fat_off, 2, &next) != 0)
     return 0xFFFF;
   return next;
+}
+static int fat_is_eoc(uint32_t c) {
+  return g_fat.is32 ? (c >= 0x0FFFFFF8u) : (c >= 0xFFF8u);
+}
+static uint32_t ent_cluster(const uint8_t *e) {
+  uint32_t c = *(const uint16_t *)(e + 26);
+  if (g_fat.is32)
+    c |= (uint32_t)(*(const uint16_t *)(e + 20)) << 16;
+  return c;
 }
 
 /* Convierte "AURORA/KERNEL.ELF" o "/AURORA/KERNEL.ELF" a "AURORA  KERNEL  " */
@@ -288,115 +315,103 @@ static int fat_entry_match(const uint8_t *e, fat_lfn_t *l, const uint8_t want[11
   return lfn_ok && lfn_equals(lfn, comp, comp_len);
 }
 
-int fat16_find(const char *path_8_3, fat_file_t *out) {
-  if (!out || !path_8_3)
-    return -1;
-
-  while (*path_8_3 == '/' || *path_8_3 == '\\')
-    path_8_3++;
-  const char *slash = 0;
-  for (const char *p = path_8_3; *p; p++)
-    if (*p == '/')
-      slash = p;
-
-  uint16_t dir_cluster = 0;
-  uint8_t want[11], dir_want[11];
-  const char *comp = path_8_3, *dir_comp = path_8_3;
-  uint32_t comp_len, dir_len = 0;
-
-  if (slash) {
-    char dirname[32];
-    uint32_t dl = (uint32_t)(slash - path_8_3);
-    if (dl >= sizeof(dirname))
-      return -1;
-    copy_mem(dirname, path_8_3, dl);
-    dirname[dl] = 0;
-    fat_make_8_3(dirname, dir_want);
-    fat_make_8_3(slash + 1, want);
-    dir_len = dl;
-    comp = slash + 1;
-  } else {
-    fat_make_8_3(path_8_3, want);
-  }
-  comp_len = 0;
-  while (comp[comp_len])
-    comp_len++;
-
-  uint32_t root_bytes = g_fat.root_entries * 32u;
-  uint32_t root_byte_off = g_fat.root_start_lba * 512u;
-  uint8_t buf[512];
+/* Busca una entrada en el directorio `dc` (0 = raiz). Devuelve 0 si la encuentra. */
+static int dir_lookup(uint32_t dc, const uint8_t want[11], const char *comp,
+                      uint32_t comp_len, int want_dir, uint32_t *first,
+                      uint32_t *size) {
   fat_lfn_t lfn;
   lfn_reset(&lfn);
-
-  if (slash) {
-    uint32_t found_cluster = 0;
-    for (uint32_t off = 0; off < root_bytes && !found_cluster; off += 512) {
-      if (fat_blk_read(root_byte_off + off, 512, buf) != 0)
-        return -1;
-      for (int i = 0; i < 16; i++) {
-        uint8_t *e = buf + i * 32;
-        int m = fat_entry_match(e, &lfn, dir_want, dir_comp, dir_len, 1);
-        if (m < 0)
-          return -1;
-        if (m > 0) {
-          found_cluster = *(uint16_t *)(e + 26);
-          break;
-        }
-      }
-    }
-    if (found_cluster == 0)
-      return -1;
-    dir_cluster = (uint16_t)found_cluster;
-    lfn_reset(&lfn);
-  }
-
-  if (dir_cluster == 0) {
+  if (dc == 0 && !g_fat.is32) {
+    uint8_t buf[512];
+    uint32_t root_bytes = g_fat.root_entries * 32u;
+    uint32_t root_byte_off = g_fat.root_start_lba * 512u;
     for (uint32_t off = 0; off < root_bytes; off += 512) {
       if (fat_blk_read(root_byte_off + off, 512, buf) != 0)
         return -1;
       for (int i = 0; i < 16; i++) {
         uint8_t *e = buf + i * 32;
-        int m = fat_entry_match(e, &lfn, want, comp, comp_len, 0);
+        int m = fat_entry_match(e, &lfn, want, comp, comp_len, want_dir);
         if (m < 0)
           return -1;
         if (m > 0) {
-          out->first_cluster = *(uint16_t *)(e + 26);
-          out->size = *(uint32_t *)(e + 28);
+          *first = ent_cluster(e);
+          *size = *(uint32_t *)(e + 28);
           return 0;
         }
       }
     }
     return -1;
   }
-
-  uint32_t cur = dir_cluster;
+  uint32_t cur = dc ? dc : g_fat.root_cluster;
   uint32_t cluster_bytes = g_fat.cluster_size;
   uint8_t *cluster_buf = (uint8_t *)0x28000;
-
   for (int depth = 0; depth < 256; depth++) {
     uint32_t byte_off =
         g_fat.data_start_lba * 512u + (uint32_t)(cur - 2) * cluster_bytes;
     if (fat_blk_read(byte_off, cluster_bytes, cluster_buf) != 0)
       return -1;
-
     uint32_t entries = cluster_bytes / 32;
     for (uint32_t i = 0; i < entries; i++) {
       uint8_t *e = cluster_buf + i * 32;
-      int m = fat_entry_match(e, &lfn, want, comp, comp_len, 0);
+      int m = fat_entry_match(e, &lfn, want, comp, comp_len, want_dir);
       if (m < 0)
         return -1;
       if (m > 0) {
-        out->first_cluster = *(uint16_t *)(e + 26);
-        out->size = *(uint32_t *)(e + 28);
+        *first = ent_cluster(e);
+        *size = *(uint32_t *)(e + 28);
         return 0;
       }
     }
-
-    cur = fat_next_cluster((uint16_t)cur);
-    if (cur >= 0xFFF8)
+    cur = fat_next_cluster(cur);
+    if (fat_is_eoc(cur) || cur < 2)
       return -1;
   }
   return -1;
+}
+
+int fat16_find(const char *path_8_3, fat_file_t *out) {
+  if (!out || !path_8_3)
+    return -1;
+
+  while (*path_8_3 == '/' || *path_8_3 == '\\')
+    path_8_3++;
+
+  /* Ruta con cualquier numero de directorios separados por '/'. */
+  uint32_t dir_cluster = 0, first = 0, size = 0;
+  const char *p = path_8_3;
+  for (;;) {
+    const char *e = p;
+    while (*e && *e != '/')
+      e++;
+    uint32_t len = (uint32_t)(e - p);
+    if (len == 0 || len >= 64)
+      return -1;
+    char name[64];
+    copy_mem(name, p, len);
+    name[len] = 0;
+    uint8_t want[11];
+    fat_make_8_3(name, want);
+    int is_dir = (*e == '/');
+    if (dir_lookup(dir_cluster, want, p, len, is_dir, &first, &size) != 0)
+      return -1;
+    if (!is_dir)
+      break;
+    if (first == 0)
+      return -1;
+    dir_cluster = first;
+    p = e + 1;
+  }
+  out->first_cluster = first;
+  out->size = size;
+  return 0;
+}
+
+int fat16_write_first_sector(const fat_file_t *f, const void *buf512) {
+  if (!f || f->first_cluster < 2 || !g_part_lba_512 || g_reader != reader_disk)
+    return -1;
+  uint32_t lba = g_part_lba_512 + g_fat.data_start_lba +
+                 (f->first_cluster - 2) * (g_fat.cluster_size / 512);
+  return int13_write_512(g_drive, lba, 1, buf512);
 }
 
 int fat16_read(uint8_t drive, const fat_file_t *f, uint32_t off, uint32_t len,
@@ -411,10 +426,10 @@ int fat16_read(uint8_t drive, const fat_file_t *f, uint32_t off, uint32_t len,
   uint32_t cluster_idx = off / cluster_size;
   uint32_t intra = off % cluster_size;
 
-  uint16_t cur = (uint16_t)f->first_cluster;
+  uint32_t cur = f->first_cluster;
   for (uint32_t i = 0; i < cluster_idx; i++) {
     cur = fat_next_cluster(cur);
-    if (cur >= 0xFFF8)
+    if (fat_is_eoc(cur))
       return -1;
   }
 
@@ -439,7 +454,7 @@ int fat16_read(uint8_t drive, const fat_file_t *f, uint32_t off, uint32_t len,
 
     if (remaining > 0) {
       cur = fat_next_cluster(cur);
-      if (cur >= 0xFFF8)
+      if (fat_is_eoc(cur))
         return -1;
     }
   }

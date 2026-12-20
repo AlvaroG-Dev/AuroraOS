@@ -106,6 +106,10 @@ build/mbr_sig.*
 !/user/glibc/aurora-note.c
 !/user/glibc/apps
 kernel/ksyms_gen.h
+third_party/frotz/
+third_party/gnu-efi/
+third_party/tcc/
+/build/firefox/
 # Generados por make iso (prefijo de Wine y cache de la compilacion)
 build/.cache/
 build/wine-prefix/

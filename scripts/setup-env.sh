@@ -221,6 +221,40 @@ if [ "${WITH_LKPI:-1}" = "1" ]; then
     fi
 fi
 
+# La vista de cabeceras UAPI (build/linuxkpi/ext-inc) la genera Makefile al
+# leerse (por $(shell)), antes de que este script baje el arbol de Linux: en una
+# copia limpia, un unico `make iso` fallaba con "linux/if_arp.h: No such file".
+# Se regenera aqui, ya con el arbol presente (es idempotente y rapido).
+[ -d build/linuxkpi_src/linux/include/uapi ] && sh scripts/lkpi-ext-inc.sh >&2
+
+# --- El toolchain tiene que COMPILAR Y ENLAZAR, no solo existir ---------------
+# Comprobar que existe el gcc no basta: sin crt1.o, libc.a o libgcc el userland
+# falla horas despues. Se compila y enlaza (estatico, como user/glibc) un
+# programa que usa libc, libm y pthread.
+if [ "${SKIP_TOOLCHAIN_CHECK:-0}" != "1" ] && [ -x scripts/glibc-cc.sh ]; then
+    GCC_CMD="$(GLIBC_CC_NOFETCH=1 bash scripts/glibc-cc.sh 2>/dev/null)"
+    tc_tmp="$(mktemp -d)"
+    cat > "$tc_tmp/t.c" <<'EOT'
+#include <stdio.h>
+#include <math.h>
+#include <pthread.h>
+static void *f(void *a) { return a; }
+int main(int argc, char **argv) {
+    pthread_t t; pthread_create(&t, 0, f, 0); pthread_join(t, 0);
+    printf("%f\n", sqrt((double)argc));
+    return 0;
+}
+EOT
+    if [ -n "$GCC_CMD" ] && $GCC_CMD -static -no-pie -pthread -o "$tc_tmp/t" "$tc_tmp/t.c" -lm >"$tc_tmp/log" 2>&1; then
+        say "toolchain OK (compila y enlaza): $GCC_CMD"
+    else
+        cat "$tc_tmp/log" >&2 2>/dev/null
+        rm -rf "$tc_tmp"
+        die "el toolchain '$GCC_CMD' no puede compilar y enlazar un programa glibc estatico (faltan crt1.o/libc.a/libgcc?). Revisa scripts/glibc-cc.sh --info; SKIP_TOOLCHAIN_CHECK=1 se salta esta comprobacion"
+    fi
+    rm -rf "$tc_tmp"
+fi
+
 # --- Avisos de cosas que no se pueden regenerar solas --------------------------
 [ -x build/tcc_stage/usr/bin/tcc ]    || warn "falta build/tcc_stage (tcc): 'git checkout build/tcc_stage'"
 [ -f third_party/zork1.z3 ]           || warn "falta third_party/zork1.z3 (Zork no estara en la ISO)"

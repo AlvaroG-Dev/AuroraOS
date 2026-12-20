@@ -2,6 +2,7 @@
 // Scheduler preemptivo Round-Robin con soporte SMP
 
 #include "sched.h"
+#include "ksyms.h"
 #include "cpu.h"
 #include "gdt.h"
 #include "heap.h"
@@ -30,6 +31,20 @@ _Static_assert(offsetof(cpu_local_t, cpu_id) == CPU_LOCAL_CPU_ID_OFFSET,
 
 #define TASK_STACK_SIZE (32 * 1024)
 #define SCHED_INTERVAL 10
+
+// Quantum (ticks de 1 ms) de la tarea que corre, segun su nice (setpriority):
+// nice 0 = 10 ms (como siempre); -20 = 30 ms; +19 = 2 ms. Con round-robin el
+// reparto de CPU entre tareas listas es proporcional al quantum.
+static inline uint32_t sched_quantum(const task_t *t) {
+  if (!t || !t->proc)
+    return SCHED_INTERVAL;
+  int n = t->proc->nice_val;
+  if (n == 0)
+    return SCHED_INTERVAL;
+  if (n > 0)
+    return SCHED_INTERVAL - (uint32_t)((n * 8) / 19);
+  return SCHED_INTERVAL + (uint32_t)(-n);
+}
 
 static spinlock_t sched_lock;
 static task_t *task_list_head = NULL;
@@ -511,6 +526,35 @@ void sched_spin_check(registers_t *regs) {
 }
 
 uint64_t g_prof_sys_ticks[512];
+
+// Histograma de RIP del kernel en cada tick (solo CPUs que no estan en idle):
+// /proc/aurora-prof lo muestra como "kr <ticks> <funcion+off>".
+struct prof_rip { uint64_t key; uint64_t cnt; };
+struct prof_rip g_prof_rip[1024];
+void sched_prof_rip(const registers_t *regs) {
+  if (!regs || (regs->cs & 3) != 0)
+    return; // modo usuario
+  task_t *curr = (task_t *)this_cpu_current_task();
+  if (!curr || curr->is_idle)
+    return;
+  uint64_t key = regs->rip >> 6;
+  uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> 54) & 1023;
+  for (int n = 0; n < 1024; n++, h = (h + 1) & 1023) {
+    uint64_t k = __atomic_load_n(&g_prof_rip[h].key, __ATOMIC_ACQUIRE);
+    if (k == 0) {
+      uint64_t exp = 0;
+      if (!__atomic_compare_exchange_n(&g_prof_rip[h].key, &exp, key, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        k = exp;
+      else
+        k = key;
+    }
+    if (k == key) {
+      __atomic_fetch_add(&g_prof_rip[h].cnt, 1, __ATOMIC_RELAXED);
+      return;
+    }
+  }
+}
 uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle, g_prof_ticks_kthread;
 
 // Perfil (/proc/aurora-prof): solo desde el tick del temporizador (no desde
@@ -580,7 +624,7 @@ void sched_tick(void) {
   int force =
       __atomic_exchange_n((int *)&curr->need_resched, 0, __ATOMIC_ACQ_REL);
 
-  if (!force && this_cpu(ticks_since_resched) < SCHED_INTERVAL)
+  if (!force && this_cpu(ticks_since_resched) < sched_quantum(curr))
     return;
   this_cpu(ticks_since_resched) = 0;
 
@@ -659,6 +703,13 @@ void sched_tick(void) {
     this_cpu(kernel_stack) = kstack;
   }
 
+  // [RUSAGE] voluntario = la tarea se bloquea/duerme; involuntario = expulsada.
+  if (old->proc && !old->is_idle) {
+    if (old->state == TASK_READY)
+      __atomic_fetch_add(&old->proc->ru_nivcsw, 1, __ATOMIC_RELAXED);
+    else
+      __atomic_fetch_add(&old->proc->ru_nvcsw, 1, __ATOMIC_RELAXED);
+  }
   old->rseq_sw++; // rseq: la tarea sale de la CPU (preemption/migracion)
   vmx_sched_out(); // VMCLEAR del VMCS que aurora-vm dejo activo en esta CPU
   gdt_load_tls(next); // TLS de 32 bits (set_thread_area) de next en esta GDT
@@ -1412,6 +1463,15 @@ void sched_dump_tasks(void) {
                  t->proc ? t->proc->name : "(kthread)", (int)t->state,
                  (unsigned long)t->waiting_on, ra[0], ra[1], ra[2], ra[3],
                  ra[4], ra[5]);
+        if (t->proc) { // nombres de funcion de las 4 primeras direcciones (sin ELF)
+          char s0[48] = "", s1[48] = "", s2[48] = "", s3[48] = "";
+          if (ra[0]) kernel_symbolize(ra[0], s0, sizeof(s0));
+          if (ra[1]) kernel_symbolize(ra[1], s1, sizeof(s1));
+          if (ra[2]) kernel_symbolize(ra[2], s2, sizeof(s2));
+          if (ra[3]) kernel_symbolize(ra[3], s3, sizeof(s3));
+          LOG_INFO("[TASKS]   pid=%u tid=%u: %s < %s < %s < %s", t->proc->pid,
+                   t->tid, s0, s1, s2, s3);
+        }
         n++;
       }
       t = t->next;

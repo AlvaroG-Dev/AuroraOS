@@ -109,13 +109,14 @@ static int64_t elf_buf_read(void *ctx, uint64_t offset, size_t size,
 // ---- núcleo: elf_load_streaming ------------------------------------------
 #define ELF_PHDR_STACK 16
 
-int elf_load_streaming(elf_read_fn read, void *ctx, uint64_t file_size,
-                       uint64_t *pml4, uint64_t load_base, uint64_t *entry_out,
-                       uint64_t *vma_start_out, uint64_t *vma_end_out,
-                       uint64_t *phdr_vaddr_out, uint16_t *phnum_out,
-                       uint16_t *phent_out, char *interp_path,
-                       size_t interp_max, size_t *interp_len_out,
-                       elf_segment_t *segs_out, int *n_segs_out, int max_segs) {
+static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
+                         uint64_t *pml4, uint64_t load_base,
+                         uint64_t *entry_out, uint64_t *vma_start_out,
+                         uint64_t *vma_end_out, uint64_t *phdr_vaddr_out,
+                         uint16_t *phnum_out, uint16_t *phent_out,
+                         char *interp_path, size_t interp_max,
+                         size_t *interp_len_out, elf_segment_t *segs_out,
+                         int *n_segs_out, int max_segs, int allow_lazy) {
   if (!read || !pml4 || !entry_out || !vma_start_out || !vma_end_out)
     return -1;
 
@@ -303,7 +304,14 @@ int elf_load_streaming(elf_read_fn read, void *ctx, uint64_t file_size,
   }
 
   /* --- 6. Mapear y copiar cada PT_LOAD --- */
-  uint8_t *tmp = (uint8_t *)kmalloc(PAGE_SIZE);
+  // Buffer de 64 KiB: los segmentos con datos (.data.rel.ro de Electron: 6 MB)
+  // se leian de 4 en 4 KiB con el cerrojo global de execve tomado.
+  size_t tmp_sz = 16 * PAGE_SIZE;
+  uint8_t *tmp = (uint8_t *)kmalloc(tmp_sz);
+  if (!tmp) {
+    tmp_sz = PAGE_SIZE;
+    tmp = (uint8_t *)kmalloc(tmp_sz);
+  }
   if (!tmp) {
     rc = -ENOMEM;
     goto out;
@@ -342,6 +350,31 @@ int elf_load_streaming(elf_read_fn read, void *ctx, uint64_t file_size,
       segs_out[*n_segs_out].vaddr_start = start_page;
       segs_out[*n_segs_out].vaddr_end = end_page;
       segs_out[*n_segs_out].flags = ph->p_flags & (PF_R | PF_W | PF_X);
+      segs_out[*n_segs_out].lazy = 0;
+      segs_out[*n_segs_out].file_off = 0;
+      // Segmento grande de solo lectura, alineado y sin solaparse (en
+      // paginas) con otro PT_LOAD: no se copia, se comparte por demanda.
+      if (allow_lazy && !(ph->p_flags & PF_W) && filesz == memsz &&
+          filesz >= (256ULL << 10) && ((vaddr ^ offset) & 0xFFFULL) == 0 &&
+          (offset & ~0xFFFULL) + (end_page - start_page) <= file_size + 0xFFFULL) {
+        int clash = 0;
+        for (uint16_t k = 0; k < ehdr.e_phnum; k++) {
+          const Elf64_Phdr *o = &phdrs[k];
+          if (k == i || o->p_type != PT_LOAD || o->p_memsz == 0)
+            continue;
+          uint64_t ov = o->p_vaddr + (ehdr.e_type == ET_DYN ? load_base : 0);
+          uint64_t os = ov & ~0xFFFULL;
+          uint64_t oe = (ov + o->p_memsz + 0xFFFULL) & ~0xFFFULL;
+          if (os < end_page && start_page < oe)
+            clash = 1;
+        }
+        if (!clash) {
+          segs_out[*n_segs_out].lazy = 1;
+          segs_out[*n_segs_out].file_off = offset & ~0xFFFULL;
+          (*n_segs_out)++;
+          continue; // ni mapear ni copiar
+        }
+      }
       (*n_segs_out)++;
     }
 
@@ -376,29 +409,32 @@ int elf_load_streaming(elf_read_fn read, void *ctx, uint64_t file_size,
     }
 
     for (uint64_t off = 0; off < filesz;) {
-      uint64_t page_vaddr = (vaddr + off) & ~0xFFFULL;
-      uint64_t page_offset = (vaddr + off) & 0xFFFULL;
-      uint64_t chunk = PAGE_SIZE - page_offset;
-      if (chunk > filesz - off)
-        chunk = filesz - off;
-
-      uint64_t phys = paging_get_phys_in(pml4, page_vaddr);
-      if (!phys) {
-        LOG_ERR("[ELF] Física no encontrada: va=%p", (void *)page_vaddr);
-        kfree(tmp);
-        goto out;
-      }
-
-      if (read(ctx, offset + off, chunk, tmp) != (int64_t)chunk) {
+      uint64_t first_po = (vaddr + off) & 0xFFFULL;
+      uint64_t span = tmp_sz - first_po; // el primer trozo acaba en limite de pagina
+      if (span > filesz - off)
+        span = filesz - off;
+      if (read(ctx, offset + off, span, tmp) != (int64_t)span) {
         LOG_ERR("[ELF] Short read copiando segmento");
         kfree(tmp);
         rc = -EIO;
         goto out;
       }
-
-      uint8_t *dest = (uint8_t *)phys_to_virt(phys) + page_offset;
-      memcpy(dest, tmp, chunk);
-      off += chunk;
+      for (uint64_t done = 0; done < span;) {
+        uint64_t page_vaddr = (vaddr + off + done) & ~0xFFFULL;
+        uint64_t page_offset = (vaddr + off + done) & 0xFFFULL;
+        uint64_t chunk = PAGE_SIZE - page_offset;
+        if (chunk > span - done)
+          chunk = span - done;
+        uint64_t phys = paging_get_phys_in(pml4, page_vaddr);
+        if (!phys) {
+          LOG_ERR("[ELF] Física no encontrada: va=%p", (void *)page_vaddr);
+          kfree(tmp);
+          goto out;
+        }
+        memcpy((uint8_t *)phys_to_virt(phys) + page_offset, tmp + done, chunk);
+        done += chunk;
+      }
+      off += span;
     }
 
     if (memsz > filesz) {
@@ -441,6 +477,33 @@ out:
   if (phdrs_on_heap)
     kfree(phdrs);
   return rc;
+}
+
+int elf_load_streaming(elf_read_fn read, void *ctx, uint64_t file_size,
+                       uint64_t *pml4, uint64_t load_base, uint64_t *entry_out,
+                       uint64_t *vma_start_out, uint64_t *vma_end_out,
+                       uint64_t *phdr_vaddr_out, uint16_t *phnum_out,
+                       uint16_t *phent_out, char *interp_path,
+                       size_t interp_max, size_t *interp_len_out,
+                       elf_segment_t *segs_out, int *n_segs_out, int max_segs) {
+  return elf_load_impl(read, ctx, file_size, pml4, load_base, entry_out,
+                       vma_start_out, vma_end_out, phdr_vaddr_out, phnum_out,
+                       phent_out, interp_path, interp_max, interp_len_out,
+                       segs_out, n_segs_out, max_segs, 0);
+}
+
+int elf_load_streaming_lazy(elf_read_fn read, void *ctx, uint64_t file_size,
+                            uint64_t *pml4, uint64_t load_base,
+                            uint64_t *entry_out, uint64_t *vma_start_out,
+                            uint64_t *vma_end_out, uint64_t *phdr_vaddr_out,
+                            uint16_t *phnum_out, uint16_t *phent_out,
+                            char *interp_path, size_t interp_max,
+                            size_t *interp_len_out, elf_segment_t *segs_out,
+                            int *n_segs_out, int max_segs) {
+  return elf_load_impl(read, ctx, file_size, pml4, load_base, entry_out,
+                       vma_start_out, vma_end_out, phdr_vaddr_out, phnum_out,
+                       phent_out, interp_path, interp_max, interp_len_out,
+                       segs_out, n_segs_out, max_segs, 1);
 }
 
 // ---- wrapper de compatibilidad: buffer contiguo → streaming --------------

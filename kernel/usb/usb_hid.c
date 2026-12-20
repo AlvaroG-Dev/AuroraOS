@@ -450,6 +450,7 @@ static void usb_hid_process_mouse_full(usb_hid_dev_t *h, const uint8_t *data,
   int32_t dx = 0, dy = 0;
   int32_t abs_x = 0, abs_y = 0;
   int has_abs_x = 0, has_abs_y = 0;
+  int32_t wheel = 0;
   uint8_t buttons = 0;
 
   for (int i = 0; i < h->report.num_fields; i++) {
@@ -479,6 +480,10 @@ static void usb_hid_process_mouse_full(usb_hid_dev_t *h, const uint8_t *data,
           abs_y = hid_absolute_to_screen(f, raw, 1);
           has_abs_y = 1;
         }
+        break;
+      case 0x38: // Wheel (+ = alejándose del usuario = arriba, como evdev)
+        if (f->is_relative)
+          wheel = val;
         break;
       }
     }
@@ -510,6 +515,17 @@ static void usb_hid_process_mouse_full(usb_hid_dev_t *h, const uint8_t *data,
   // Muchos receptores 2.4G mandan informes sin cambios a ritmo fijo: no
   // despertar al compositor por un informe que no mueve nada ni cambia botones.
   memcpy(h->prev_data, data, len < 64 ? len : 64);
+  if (wheel) {
+    if (wheel > 127)
+      wheel = 127;
+    if (wheel < -127)
+      wheel = -127;
+    input_event_t wev = {.type = INPUT_EV_WHEEL,
+                         .value = (int16_t)wheel,
+                         .timestamp = (uint32_t)tick_count};
+    input_push(&wev);
+    evdev_mouse_wheel((int)wheel, 0);
+  }
   if (dx == 0 && dy == 0 && h->mouse_btn_valid && buttons == h->mouse_btn_last)
     return;
   h->mouse_btn_last = buttons;

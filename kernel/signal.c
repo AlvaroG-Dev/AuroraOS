@@ -354,6 +354,16 @@ static int deliver(process_t *proc, int sig, registers_t *regs) {
       process_exit_group_current(128 + sig);
   }
 
+  if (sig == SIGSYS && proc->sigsys.valid) {
+    uint64_t si = frame_va + SF_SIGINFO;
+    proc->sigsys.valid = 0;
+    if (w_u32(si + 0x04, proc->sigsys.data) < 0 || w_u32(si + 0x08, 1 /*SYS_SECCOMP*/) < 0 ||
+        w_u64(si + 0x10, proc->sigsys.addr) < 0 ||
+        w_u32(si + 0x18, (uint32_t)proc->sigsys.nr) < 0 ||
+        w_u32(si + 0x1c, 0xC000003Eu /*AUDIT_ARCH_X86_64*/) < 0)
+      process_exit_group_current(128 + sig);
+  }
+
   cur->sig_blocked = old_mask | act->mask | (1ULL << sig);
 
   regs->rip = (uint64_t)act->handler;
@@ -792,6 +802,29 @@ int64_t k_rt_sigpending(uint64_t set, uint64_t sigsetsize, uint64_t a3,
   if (!access_ok((void *)set, 8) || copy_to_user((void *)set, &u, 8) < 0)
     return -EFAULT;
   return 0;
+}
+
+// [S7] SIGSYS por seccomp (SECCOMP_RET_TRAP). Como force_sig_seccomp de Linux:
+// si el proceso no tiene manejador o la bloquea, muere con SIGSYS.
+void signal_raise_sigsys(uint64_t call_addr, int nr, uint32_t data) {
+  task_t *cur = sched_current();
+  process_t *proc = cur ? (process_t *)cur->proc : NULL;
+  if (!proc)
+    return;
+  k_sigaction_t *act = &proc->sigactions[SIGSYS];
+  if (act->handler == SIG_DFL || act->handler == SIG_IGN ||
+      (cur->sig_blocked & (1ULL << SIGSYS))) {
+    LOG_WARN("[SECCOMP] PID=%u syscall %d bloqueada (TRAP sin manejador): SIGSYS",
+             proc->pid, nr);
+    proc->term_signal = SIGSYS;
+    process_exit_group_current(128 + SIGSYS);
+    return;
+  }
+  proc->sigsys.valid = 1;
+  proc->sigsys.data = data;
+  proc->sigsys.nr = nr;
+  proc->sigsys.addr = call_addr;
+  __atomic_fetch_or(&cur->sig_pending, 1ULL << SIGSYS, __ATOMIC_RELEASE);
 }
 
 void signal_raise_sigpipe(void) {

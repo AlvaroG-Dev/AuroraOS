@@ -1380,7 +1380,7 @@ static int ahci_submit(block_device_t *bdev, bio_t *bio) {
     p->xfer_need_flush = 1;
   } else {
     p->xfer_left = bio->count;
-    p->xfer_need_flush = (bio->op == BIO_WRITE) ? 1 : 0;
+    p->xfer_need_flush = 0; // el FLUSH lo pide quien necesita la barrera (BIO_FLUSH)
   }
   spin_unlock_irqrestore(&p->irq_wq.lock, flags);
 

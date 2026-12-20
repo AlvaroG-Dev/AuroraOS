@@ -1,0 +1,28 @@
+#!/bin/sh
+# Diagnostico de procesos que sobreviven al cerrar una app (p. ej. VS Code).
+# Uso: cierra la app, espera 10 s y ejecuta `aurora-orphans`. Deja el informe en
+# /data/orphans.txt (o /tmp si /data no existe) y lo muestra.
+OUT=/data/orphans.txt; [ -w /data ] || OUT=/tmp/orphans.txt
+{
+  echo "== procesos (pid ppid estado comm) =="
+  for p in /proc/[0-9]*; do
+    n=${p#/proc/}
+    pp=$(grep -E '^PPid' $p/status 2>/dev/null | cut -f2)
+    st=$(grep -E '^State' $p/status 2>/dev/null | cut -f2 | cut -c1)
+    echo "$n $pp $st $(cat $p/comm 2>/dev/null)"
+  done
+  echo "== fds de los procesos code (primeros 12 por proceso) =="
+  for p in /proc/[0-9]*; do
+    [ "$(cat $p/comm 2>/dev/null)" = code ] || continue
+    echo "-- ${p#/proc/}"; ls -l $p/fd 2>/dev/null | head -12
+  done
+  echo "== donde duerme cada tarea =="
+  echo tasks > /dev/kmsg
+  sleep 1
+  dmesg | grep '\[TASKS\]' | tail -400
+  echo "== memoria =="
+  cat /proc/meminfo | head -12
+  echo "== aurora-prof (cabecera de logs) =="
+  grep klog_descartadas /proc/aurora-prof
+} > $OUT 2>&1
+echo "informe en $OUT ($(wc -l < $OUT) lineas)"

@@ -14,6 +14,7 @@
 #include "../include/persist_log.h"
 #include "efi_min.h"
 #include "splash.h"
+#include "../common/aurora_bootmenu.h"
 #include <stdarg.h>
 
 /* ---- Globals ---- */
@@ -258,6 +259,13 @@ typedef struct {
   BOOLEAN have_initrd;
   BOOLEAN have_cmdline;
   UINT32 timeout;
+  /* Otros sistemas: entry=Nombre|efi:\ruta\cargador.efi (se busca en todos los
+   * volumenes). Las entradas mbr:/pbr: son del cargador BIOS y se ignoran. */
+  UINTN nentries;
+  struct {
+    CHAR16 name[40];
+    CHAR16 path[160];
+  } entries[8];
 } boot_config_t;
 
 /* ---- ELF64 ---- */
@@ -614,8 +622,157 @@ static VOID load_boot_config(EFI_FILE *root, boot_config_t *cfg) {
         vs++;
       }
       cfg->timeout = t;
+    } else if (cfg_key_match(line, len, "entry") && cfg->nentries < 8) {
+      CHAR8 raw[256];
+      cfg_extract_raw_value(line, len, raw, sizeof(raw));
+      UINTN bar = 0;
+      while (raw[bar] && raw[bar] != '|')
+        bar++;
+      if (raw[bar] == '|' && raw[bar + 1] == 'e' && raw[bar + 2] == 'f' &&
+          raw[bar + 3] == 'i' && raw[bar + 4] == ':') {
+        UINTN n = cfg->nentries;
+        UINTN i;
+        for (i = 0; i < bar && i + 1 < 40; i++)
+          cfg->entries[n].name[i] = (CHAR16)raw[i];
+        cfg->entries[n].name[i] = 0;
+        UINTN o = 0;
+        for (i = bar + 5; raw[i] && o + 1 < 160; i++)
+          cfg->entries[n].path[o++] = (CHAR16)(raw[i] == '/' ? '\\' : raw[i]);
+        cfg->entries[n].path[o] = 0;
+        if (o > 0)
+          cfg->nentries++;
+      }
     }
   }
+}
+
+/* ===========================================================================
+ * Menu de arranque y arranque en cadena de otros cargadores EFI
+ * ===========================================================================
+ */
+static VOID menu_put(UINTN row, UINTN col, const CHAR16 *s) {
+  gST->ConOut->SetCursorPosition(gST->ConOut, col, row);
+  gST->ConOut->OutputString(gST->ConOut, (CHAR16 *)s);
+}
+
+/* 0 = AuroraOS, n = entrada n-1. */
+static UINTN boot_menu(const boot_config_t *cfg) {
+  UINTN total = 1 + cfg->nentries, sel = 0;
+  UINT32 secs = cfg->timeout, ticks = secs * 20;
+  BOOLEAN auto_on = secs > 0;
+  gST->ConOut->EnableCursor(gST->ConOut, 0);
+  for (;;) {
+    gST->ConOut->SetAttribute(gST->ConOut, 0x07);
+    gST->ConOut->ClearScreen(gST->ConOut);
+    gST->ConOut->SetAttribute(gST->ConOut, 0x2F);
+    menu_put(1, 2, L" AuroraOS - Gestor de arranque                      ");
+    gST->ConOut->SetAttribute(gST->ConOut, 0x07);
+    menu_put(3, 2, L"Elige el sistema que quieres iniciar:");
+    for (UINTN i = 0; i < total; i++) {
+      gST->ConOut->SetAttribute(gST->ConOut, i == sel ? 0x70 : 0x07);
+      menu_put(5 + i, 4, L"                                        ");
+      menu_put(5 + i, 6, i == 0 ? L"AuroraOS" : cfg->entries[i - 1].name);
+    }
+    gST->ConOut->SetAttribute(gST->ConOut, 0x08);
+    menu_put(22, 2, L"Flechas: elegir    Intro: iniciar");
+    if (auto_on) {
+      CHAR16 b[80];
+      UINT32 s = (ticks + 19) / 20;
+      const CHAR16 *pre = L"Arranque automatico de AuroraOS en ";
+      UINTN o = 0;
+      for (UINTN i = 0; pre[i]; i++)
+        b[o++] = pre[i];
+      if (s >= 10)
+        b[o++] = (CHAR16)(L'0' + (s / 10) % 10);
+      b[o++] = (CHAR16)(L'0' + s % 10);
+      b[o++] = L' ';
+      b[o++] = L's';
+      b[o] = 0;
+      menu_put(23, 2, b);
+    }
+    BOOLEAN redraw = FALSE;
+    while (!redraw) {
+      EFI_INPUT_KEY k;
+      if (!EFI_ERROR(gST->ConIn->ReadKeyStroke(gST->ConIn, &k))) {
+        auto_on = FALSE;
+        if (k.ScanCode == 1 && sel > 0) { sel--; redraw = TRUE; }
+        else if (k.ScanCode == 2 && sel + 1 < total) { sel++; redraw = TRUE; }
+        else if (k.UnicodeChar == 0x0D) goto done;
+        else redraw = TRUE;
+      } else if (auto_on) {
+        gBS->Stall(50000);
+        if (ticks == 0 || --ticks == 0) { sel = 0; goto done; }
+        if (ticks % 20 == 0) redraw = TRUE;
+      } else {
+        gBS->Stall(20000);
+      }
+    }
+  }
+done:
+  gST->ConOut->SetAttribute(gST->ConOut, 0x07);
+  gST->ConOut->ClearScreen(gST->ConOut);
+  return sel;
+}
+
+static EFI_STATUS find_file_in_any_volume(EFI_HANDLE image_handle,
+                                          const CHAR16 *path,
+                                          EFI_FILE **out_file,
+                                          EFI_FILE **out_root);
+
+/* Carga y ejecuta otro cargador EFI (Windows, GRUB...). Vuelve solo si falla
+ * o si ese cargador termina. */
+static EFI_STATUS chain_efi(EFI_HANDLE image_handle, const CHAR16 *path) {
+  EFI_FILE *f = NULL, *root = NULL;
+  if (EFI_ERROR(find_file_in_any_volume(image_handle, path, &f, &root)) || !f)
+    return EFI_NOT_FOUND;
+  EFI_HANDLE vol = g_kernel_volume_handle;
+  f->Close(f);
+  if (root)
+    root->Close(root);
+  UINT8 *dp = NULL;
+  EFI_STATUS s = gBS->OpenProtocol(vol, (EFI_GUID *)&gEfiDevicePathProtocolGuid,
+                                   (VOID **)&dp, image_handle, NULL,
+                                   EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+  if (EFI_ERROR(s) || !dp)
+    return s;
+  /* Ruta del volumen (sin el nodo final) + nodo de fichero + nodo final. */
+  UINTN dlen = 0;
+  for (;;) {
+    UINT8 type = dp[dlen], sub = dp[dlen + 1];
+    UINTN nl = dp[dlen + 2] | ((UINTN)dp[dlen + 3] << 8);
+    if (type == 0x7F && sub == 0xFF)
+      break;
+    if (nl < 4)
+      return EFI_LOAD_ERROR;
+    dlen += nl;
+  }
+  UINTN plen = 0;
+  while (path[plen])
+    plen++;
+  UINTN fnode = 4 + (plen + 1) * 2;
+  UINT8 *np = NULL;
+  s = gBS->AllocatePool(EfiLoaderData, dlen + fnode + 4, (VOID **)&np);
+  if (EFI_ERROR(s))
+    return s;
+  copy_mem(np, dp, dlen);
+  np[dlen] = 4;     /* MEDIA_DEVICE_PATH */
+  np[dlen + 1] = 4; /* MEDIA_FILEPATH */
+  np[dlen + 2] = (UINT8)(fnode & 0xFF);
+  np[dlen + 3] = (UINT8)(fnode >> 8);
+  for (UINTN i = 0; i <= plen; i++) {
+    np[dlen + 4 + 2 * i] = (UINT8)(path[i] & 0xFF);
+    np[dlen + 5 + 2 * i] = (UINT8)(path[i] >> 8);
+  }
+  np[dlen + fnode] = 0x7F;
+  np[dlen + fnode + 1] = 0xFF;
+  np[dlen + fnode + 2] = 4;
+  np[dlen + fnode + 3] = 0;
+  EFI_HANDLE img = NULL;
+  s = gBS->LoadImage(FALSE, image_handle, np, NULL, 0, &img);
+  gBS->FreePool(np);
+  if (EFI_ERROR(s))
+    return s;
+  return gBS->StartImage(img, NULL, NULL);
 }
 
 /* ===========================================================================
@@ -977,6 +1134,10 @@ static int edid_preferred(UINT32 *w, UINT32 *h) {
 }
 
 static EFI_STATUS setup_framebuffer(void) {
+  static int done;
+  if (done)
+    return gop ? EFI_SUCCESS : EFI_NOT_FOUND;
+  done = 1;
   read_edid();
   EFI_STATUS status = gBS->LocateProtocol(
       (EFI_GUID *)&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&gop);
@@ -1062,6 +1223,132 @@ static EFI_STATUS setup_framebuffer(void) {
             gop->Mode->Info->VerticalResolution, gop->Mode->FrameBufferBase,
             gop->Mode->FrameBufferSize, gop->Mode->Info->PixelsPerScanLine * 4);
   return EFI_SUCCESS;
+}
+
+
+/* ===========================================================================
+ * Menu de arranque grafico (bootloader/common/aurora_bootmenu.h)
+ * ===========================================================================
+ */
+static UINT8 *g_menu_fb;
+static UINT32 g_menu_pitch;
+static BOOLEAN g_menu_swap; /* formato RGBX en vez de BGRX */
+
+static UINT32 menu_gfx_key(void) {
+  EFI_INPUT_KEY k;
+  if (EFI_ERROR(gST->ConIn->ReadKeyStroke(gST->ConIn, &k)))
+    return 0;
+  switch (k.ScanCode) {
+  case 0x01: return ABM_K_UP;
+  case 0x02: return ABM_K_DOWN;
+  case 0x05: return ABM_K_HOME;
+  case 0x06: return ABM_K_END;
+  case 0x09: return ABM_K_PGUP;
+  case 0x0A: return ABM_K_PGDN;
+  case 0x17: return ABM_K_ESC;
+  default: break;
+  }
+  if (k.UnicodeChar == 0x0D)
+    return ABM_K_ENTER;
+  if (k.UnicodeChar >= 0x20 && k.UnicodeChar < 0x7F)
+    return k.UnicodeChar;
+  return ABM_K_OTHER;
+}
+
+static void menu_gfx_sleep(UINT32 ms) { gBS->Stall(ms * 1000); }
+
+static void menu_gfx_present(int y0, int y1) {
+  const UINT32 *src = g_abm_p.buf;
+  int w = g_abm_p.w;
+  for (int y = y0; y < y1; y++) {
+    UINT32 *d = (UINT32 *)(g_menu_fb + (UINT64)y * g_menu_pitch);
+    const UINT32 *s = src + (UINT64)y * w;
+    if (!g_menu_swap) {
+      for (int x = 0; x < w; x++)
+        d[x] = s[x];
+    } else {
+      for (int x = 0; x < w; x++) {
+        UINT32 c = s[x];
+        d[x] = (c & 0xFF00FF00u) | ((c & 0xFF) << 16) | ((c >> 16) & 0xFF);
+      }
+    }
+  }
+}
+
+static void menu_ascii(char *out, UINTN max, const CHAR16 *in) {
+  UINTN i = 0;
+  for (; in[i] && i + 1 < max; i++)
+    out[i] = (in[i] >= 0x20 && in[i] < 0x7F) ? (char)in[i] : '?';
+  out[i] = 0;
+}
+
+static void menu_hex(char *out, UINT64 v) {
+  static const char hx[] = "0123456789ABCDEF";
+  int n = 0;
+  char t[17];
+  do {
+    t[n++] = hx[v & 15];
+    v >>= 4;
+  } while (v && n < 16);
+  int o = 0;
+  out[o++] = '0';
+  out[o++] = 'x';
+  while (n)
+    out[o++] = t[--n];
+  out[o] = 0;
+}
+
+/* Muestra el menu grafico. Devuelve 0 = AuroraOS, n = entrada n-1.
+ * *gfx = 0 si no se pudo usar el modo grafico (el llamador usa el de texto). */
+static UINTN boot_menu_gfx(const boot_config_t *cfg, const char *notice,
+                           int *gfx, UINTN start) {
+  static abm_model_t model;
+  static UINT32 *buf;
+  static UINTN buf_bytes;
+  *gfx = 0;
+  setup_framebuffer();
+  if (!gop || !gop->Mode || !gop->Mode->Info)
+    return 0;
+  UINT32 w = gop->Mode->Info->HorizontalResolution;
+  UINT32 h = gop->Mode->Info->VerticalResolution;
+  if (gop->Mode->Info->PixelFormat > 1 || !gop->Mode->FrameBufferBase ||
+      w < 480 || h < 360)
+    return 0;
+  if (!buf) {
+    buf_bytes = (UINTN)w * h * 4;
+    VOID *mem = NULL;
+    if (EFI_ERROR(gBS->AllocatePool(EfiLoaderData, buf_bytes, &mem)) || !mem)
+      return 0;
+    buf = (UINT32 *)mem;
+  }
+  g_menu_fb = (UINT8 *)(UINTN)gop->Mode->FrameBufferBase;
+  g_menu_pitch = gop->Mode->Info->PixelsPerScanLine * 4;
+  g_menu_swap = gop->Mode->Info->PixelFormat == 0;
+
+  UINTN n = 1 + cfg->nentries;
+  if (n > ABM_MAX)
+    n = ABM_MAX;
+  model.count = (int)n;
+  model.def = 0;
+  model.timeout = (int)cfg->timeout;
+  model.mode = "UEFI";
+  model.kind[0] = ABM_KIND_AURORA;
+  abm_cpy(model.name[0], "AuroraOS", ABM_NAME_MAX);
+  abm_cpy(model.detail[0], "Sistema operativo Aurora", ABM_DETAIL_MAX);
+  for (UINTN i = 1; i < n; i++) {
+    menu_ascii(model.name[i], ABM_NAME_MAX, cfg->entries[i - 1].name);
+    menu_ascii(model.detail[i], ABM_DETAIL_MAX, cfg->entries[i - 1].path);
+    model.kind[i] = abm_kind_of(model.name[i]);
+  }
+  abm_plat_t plat = {menu_gfx_key, menu_gfx_sleep, menu_gfx_present, buf,
+                     (int)w, (int)h};
+  gST->ConOut->EnableCursor(gST->ConOut, 0);
+  *gfx = 1;
+  UINTN pick = (UINTN)abm_run(&plat, &model, notice, (int)start);
+  /* deja la pantalla limpia para el siguiente cargador / el splash */
+  gST->ConOut->SetAttribute(gST->ConOut, 0x07);
+  gST->ConOut->ClearScreen(gST->ConOut);
+  return pick;
 }
 
 /* ===========================================================================
@@ -1435,6 +1722,189 @@ static void persist_log_setup(EFI_FILE *root) {
   g_plog_base = addr;
 }
 
+
+/* ===========================================================================
+ * Slots A/B de kernel+initrd con contador de arranque (aurora-update, U1).
+ *
+ * \aurora\boot.state (256 bytes de texto, lo escribe aurora-update en el SO):
+ *   default=<slot>   slot confirmado (si falta, vale kernel=/initrd= de aurora.conf)
+ *   trial=<slot>     slot nuevo en prueba
+ *   tries=<n>        arranques ya intentados del slot en prueba
+ *   failed=<slot>    ultimo slot en prueba que no llego a confirmarse
+ * Un slot es \aurora\slots\<slot>\kernel.elf + initrd.tar. Con trial=, el
+ * cargador incrementa tries ANTES de saltar al kernel; si tries ya vale
+ * SLOT_TRIES_MAX, o los ficheros no estan, vuelve al slot por defecto y deja
+ * failed=. El SO confirma (default=<slot>, sin trial) cuando llega al escritorio.
+ * Al kernel se le pasa aur.slot=<slot|base> (y aur.trial=1 si es una prueba).
+ * =========================================================================== */
+#define STATE_PATH L"\\aurora\\boot.state"
+#define STATE_SIZE 256
+#define SLOT_TRIES_MAX 3
+#define SLOT_NAME_MAX 48
+__attribute__((used)) static const char g_slots_marker[] = "AURORA-SLOTS-1";
+typedef EFI_STATUS (*EFI_FILE_WRITE_FN)(EFI_FILE_PROTOCOL *This,
+                                        UINTN *BufferSize, VOID *Buffer);
+
+typedef struct {
+  CHAR8 def[SLOT_NAME_MAX], trial[SLOT_NAME_MAX], failed[SLOT_NAME_MAX];
+  UINT32 tries;
+} slot_state_t;
+
+static BOOLEAN slot_name_ok(const CHAR8 *n) {
+  if (!n[0]) return FALSE;
+  for (UINTN i = 0; n[i]; i++) {
+    CHAR8 c = n[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+          (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.'))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static VOID state_set(CHAR8 *dst, const CHAR8 *v, UINTN n) {
+  UINTN i = 0;
+  while (i < n && i + 1 < SLOT_NAME_MAX && v[i] && v[i] != '\r' && v[i] != ' ')
+    { dst[i] = v[i]; i++; }
+  dst[i] = 0;
+  if (!slot_name_ok(dst)) dst[0] = 0;
+}
+
+static VOID state_read(EFI_FILE *root, slot_state_t *st) {
+  zero_mem(st, sizeof(*st));
+  EFI_FILE *f = NULL;
+  if (!root || EFI_ERROR(root->Open(root, &f, (CHAR16 *)STATE_PATH, EFI_FILE_MODE_READ, 0)) || !f)
+    return;
+  static CHAR8 b[STATE_SIZE + 1];
+  UINTN n = STATE_SIZE;
+  if (EFI_ERROR(f->Read(f, &n, b))) n = 0;
+  f->Close(f);
+  b[n] = 0;
+  UINTN i = 0;
+  while (i < n) {
+    UINTN e = i;
+    while (e < n && b[e] != '\n') e++;
+    const CHAR8 *l = b + i; UINTN len = e - i;
+    if (cfg_key_match(l, len, (const CHAR8 *)"default")) state_set(st->def, l + 8, len > 8 ? len - 8 : 0);
+    else if (cfg_key_match(l, len, (const CHAR8 *)"trial")) state_set(st->trial, l + 6, len > 6 ? len - 6 : 0);
+    else if (cfg_key_match(l, len, (const CHAR8 *)"failed")) state_set(st->failed, l + 7, len > 7 ? len - 7 : 0);
+    else if (cfg_key_match(l, len, (const CHAR8 *)"tries")) {
+      UINT32 v = 0;
+      for (UINTN k = 6; k < len && l[k] >= '0' && l[k] <= '9'; k++) v = v * 10 + (l[k] - '0');
+      st->tries = v;
+    }
+    i = e + 1;
+  }
+}
+
+static UINTN state_put(CHAR8 *o, UINTN p, const char *k, const CHAR8 *v) {
+  while (*k) o[p++] = (CHAR8)*k++;
+  while (*v) o[p++] = *v++;
+  o[p++] = '\n';
+  return p;
+}
+
+static VOID state_write(EFI_FILE *root, const slot_state_t *st) {
+  EFI_FILE *f = NULL;
+  if (!root || EFI_ERROR(root->Open(root, &f, (CHAR16 *)STATE_PATH,
+        EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0)) || !f) {
+    efi_print(L"[BOOT] slots: no se pudo abrir boot.state para escribir\n");
+    return;
+  }
+  static CHAR8 o[STATE_SIZE];
+  for (UINTN i = 0; i < STATE_SIZE; i++) o[i] = '\n';
+  UINTN p = 0;
+  if (st->def[0]) p = state_put(o, p, "default=", st->def);
+  if (st->trial[0]) {
+    p = state_put(o, p, "trial=", st->trial);
+    CHAR8 num[12]; UINTN d = 0; UINT32 v = st->tries; CHAR8 t[12];
+    do { t[d++] = (CHAR8)('0' + v % 10); v /= 10; } while (v && d < 11);
+    for (UINTN k = 0; k < d; k++) num[k] = t[d - 1 - k];
+    num[d] = 0;
+    p = state_put(o, p, "tries=", num);
+  }
+  if (st->failed[0]) p = state_put(o, p, "failed=", st->failed);
+  UINTN n = STATE_SIZE;
+  f->SetPosition(f, 0);
+  ((EFI_FILE_WRITE_FN)f->Write)(f, &n, o);
+  ((EFI_STATUS (*)(EFI_FILE_PROTOCOL *))f->Flush)(f);
+  f->Close(f);
+}
+
+static BOOLEAN slot_files_exist(EFI_FILE *root, const CHAR8 *name) {
+  CHAR16 path[KERNEL_PATH_MAX];
+  static const CHAR16 *tail[2] = {L"\\kernel.elf", L"\\initrd.tar"};
+  for (int t = 0; t < 2; t++) {
+    UINTN i = 0;
+    const CHAR16 *pre = L"\\aurora\\slots\\";
+    while (pre[i]) { path[i] = pre[i]; i++; }
+    for (UINTN k = 0; name[k]; k++) path[i++] = name[k];
+    for (UINTN k = 0; tail[t][k]; k++) path[i++] = tail[t][k];
+    path[i] = 0;
+    EFI_FILE *f = NULL;
+    if (EFI_ERROR(root->Open(root, &f, path, EFI_FILE_MODE_READ, 0)) || !f) return FALSE;
+    f->Close(f);
+  }
+  return TRUE;
+}
+
+static const CHAR16 *slot_w(const CHAR8 *n, CHAR16 *b) {
+  UINTN i = 0;
+  while (n[i] && i + 1 < SLOT_NAME_MAX) { b[i] = n[i]; i++; }
+  b[i] = 0;
+  return b;
+}
+
+static VOID slot_select(EFI_FILE *root, boot_config_t *cfg) {
+  CHAR16 wb[SLOT_NAME_MAX];
+  slot_state_t st;
+  state_read(root, &st);
+  const CHAR8 *use = NULL; BOOLEAN is_trial = FALSE;
+  if (st.def[0] && slot_files_exist(root, st.def)) use = st.def;
+  if (st.trial[0]) {
+    if (st.tries < SLOT_TRIES_MAX && slot_files_exist(root, st.trial)) {
+      st.tries++;
+      state_write(root, &st);           /* contador ANTES de saltar al kernel */
+      use = st.trial; is_trial = TRUE;
+      efi_print(L"[BOOT] slots: prueba del slot %s (intento %u/%u)\n", slot_w(st.trial, wb),
+                (UINT64)st.tries, (UINT64)SLOT_TRIES_MAX);
+    } else {
+      efi_print(L"[BOOT] slots: el slot %s NO arranco bien (intentos=%u); vuelvo al anterior\n",
+                slot_w(st.trial, wb), (UINT64)st.tries);
+      for (UINTN i = 0; i < SLOT_NAME_MAX; i++) st.failed[i] = st.trial[i];
+      st.trial[0] = 0; st.tries = 0;
+      state_write(root, &st);
+    }
+  }
+  if (use) {
+    UINTN i = 0, j = 0;
+    const CHAR16 *pre = L"\\aurora\\slots\\";
+    while (pre[i]) { cfg->kernel_path[i] = pre[i]; cfg->initrd_path[i] = pre[i]; i++; }
+    j = i;
+    for (UINTN k = 0; use[k]; k++) { cfg->kernel_path[j] = use[k]; cfg->initrd_path[i + k] = use[k]; j++; }
+    UINTN ki = j, ii = i + (j - i);
+    const CHAR16 *kt = L"\\kernel.elf", *it = L"\\initrd.tar";
+    for (UINTN k = 0; kt[k]; k++) cfg->kernel_path[ki++] = kt[k];
+    cfg->kernel_path[ki] = 0;
+    for (UINTN k = 0; it[k]; k++) cfg->initrd_path[ii++] = it[k];
+    cfg->initrd_path[ii] = 0;
+    cfg->have_kernel = TRUE; cfg->have_initrd = TRUE;
+  }
+  /* aur.slot=... al final de la cmdline */
+  UINTN c = 0;
+  while (c < CMDLINE_MAX && cfg->cmdline[c]) c++;
+  const char *a = " aur.slot=";
+  CHAR8 *o = cfg->cmdline;
+  if (c + 1 < CMDLINE_MAX) {
+    for (UINTN k = 0; a[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = (CHAR8)a[k];
+    const CHAR8 *nm = use ? use : (const CHAR8 *)"base";
+    for (UINTN k = 0; nm[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = nm[k];
+    if (is_trial) { const char *t = " aur.trial=1"; for (UINTN k = 0; t[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = (CHAR8)t[k]; }
+    if (st.failed[0]) { const char *t = " aur.slotfailed=1"; for (UINTN k = 0; t[k] && c + 1 < CMDLINE_MAX; k++) o[c++] = (CHAR8)t[k]; }
+    o[c] = 0;
+    cfg->have_cmdline = TRUE;
+  }
+}
+
 EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
   gImageHandle = image_handle;
   gST = system_table;
@@ -1470,6 +1940,47 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
    * --------------------------------------------------------------------- */
   static boot_config_t cfg;
   load_boot_config(cfg_root, &cfg);
+  slot_select(cfg_root, &cfg);
+
+  /* Menu de arranque solo si hay otros sistemas registrados en aurora.conf.
+   * Grafico si hay GOP; si no, el de texto. Si la entrada elegida no arranca,
+   * vuelve al menu con un aviso en vez de caer en AuroraOS sin preguntar. */
+  if (cfg.nentries > 0) {
+    static char notice[ABM_DETAIL_MAX];
+    const char *nt = NULL;
+    UINTN start = 0;
+    for (;;) {
+      int gfx = 0;
+      UINTN pick = boot_menu_gfx(&cfg, nt, &gfx, start);
+      if (!gfx)
+        pick = boot_menu(&cfg);
+      if (pick == 0)
+        break;
+      efi_print(L"[BOOT] Arrancando %s (%s)\n", cfg.entries[pick - 1].name,
+                cfg.entries[pick - 1].path);
+      EFI_STATUS cs = chain_efi(image_handle, cfg.entries[pick - 1].path);
+      efi_print(L"[BOOT] La entrada no arranco (estado %lx)\n", (UINT64)cs);
+      if (!gfx)
+        break; /* texto: sigue con AuroraOS como antes */
+      char nm[ABM_NAME_MAX], hx[20];
+      menu_ascii(nm, sizeof(nm), cfg.entries[pick - 1].name);
+      menu_hex(hx, (UINT64)cs);
+      int o = 0;
+      const char *a = "No se pudo iniciar ", *b = " (estado ";
+      for (int i = 0; a[i]; i++) notice[o++] = a[i];
+      for (int i = 0; nm[i] && o < 60; i++) notice[o++] = nm[i];
+      for (int i = 0; b[i]; i++) notice[o++] = b[i];
+      for (int i = 0; hx[i]; i++) notice[o++] = hx[i];
+      notice[o++] = ')';
+      if (cs == EFI_NOT_FOUND) { /* causa mas habitual: el cargador ya no esta */
+        const char *c = ": no se encuentra el cargador";
+        for (int i = 0; c[i] && o < ABM_DETAIL_MAX - 1; i++) notice[o++] = c[i];
+      }
+      notice[o] = 0;
+      nt = notice;
+      start = pick;
+    }
+  }
 
   /* ---------------------------------------------------------------------
    * 3. Localizar el kernel: primero el path del .conf, después la lista
@@ -1670,6 +2181,17 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
              CMDLINE_MAX < sizeof(kinfo.cmdline) ? CMDLINE_MAX
                                                  : sizeof(kinfo.cmdline));
   kinfo.cmdline[sizeof(kinfo.cmdline) - 1] = 0;
+  {
+    /* El instalador elige UEFI o BIOS segun como se arranco. */
+    UINTN n = 0;
+    while (kinfo.cmdline[n])
+      n++;
+    const char *fw = " aur.fw=uefi";
+    if (n + 13 < sizeof(kinfo.cmdline))
+      for (UINTN i = 0; fw[i]; i++)
+        kinfo.cmdline[n++] = fw[i];
+    kinfo.cmdline[n] = 0;
+  }
 
   /* ---------------------------------------------------------------------
    * 9. Saltar al kernel. No retorna.

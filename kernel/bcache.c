@@ -11,7 +11,7 @@
 #define BC_HASH_BUCKETS 65536u
 #define BC_DEFAULT_LIMIT (16u * 1024u * 1024u)
 #define BC_MAX_BS 4096u
-#define BC_RA_MAX 64u // bloques por lectura anticipada
+#define BC_RA_MAX 128u // bloques por lectura anticipada
 #define BC_HEAP_CAP (512ULL << 20)
 
 struct bc_buf {
@@ -197,12 +197,59 @@ static void bc_free_locked(bc_buf_t *b) {
 // Expulsa búfers sin referencias, del más antiguo al más nuevo, hasta
 // que `g_bytes + extra <= g_limit`. Un sucio que no se puede escribir se
 // deja (la caché puede pasarse de la cota antes que perder datos).
+// Antes de expulsar un sucio, escribe junto con él a sus vecinos contiguos que
+// también están sucios y libres (hasta 64 bloques, 256 KiB): una petición en
+// vez de una por bloque. Con el cerrojo tomado, como bc_write_locked.
+#define BC_CLUSTER_MAX 64u
+static int bc_evictable_dirty(bc_buf_t *b) {
+  return b && b->dirty && b->refs == 0 && !b->loading &&
+         !(!b->datablk && bc_jnl_slot(b->bdev) >= 0);
+}
+static int bc_write_cluster_locked(bc_buf_t *b) {
+  uint32_t bs = b->bs, ss = b->bdev->sector_size;
+  uint64_t first = b->blk, last = b->blk;
+  while (last - first + 1 < BC_CLUSTER_MAX) {
+    bc_buf_t *n = hash_find(b->bdev, last + 1);
+    if (!n || n->bs != bs || !bc_evictable_dirty(n))
+      break;
+    last++;
+  }
+  while (last - first + 1 < BC_CLUSTER_MAX && first > 0) {
+    bc_buf_t *n = hash_find(b->bdev, first - 1);
+    if (!n || n->bs != bs || !bc_evictable_dirty(n))
+      break;
+    first--;
+  }
+  uint32_t run = (uint32_t)(last - first + 1);
+  if (run == 1)
+    return bc_write_locked(b);
+  uint8_t *tmp = kmalloc((size_t)run * bs);
+  if (!tmp)
+    return bc_write_locked(b);
+  for (uint32_t k = 0; k < run; k++)
+    memcpy(tmp + (size_t)k * bs, hash_find(b->bdev, first + k)->data, bs);
+  if (bdev_write(b->bdev, first * (uint64_t)(bs / ss), run * (bs / ss), tmp) != 0) {
+    kfree(tmp);
+    return bc_write_locked(b); // lo reintenta y registra el error
+  }
+  kfree(tmp);
+  for (uint32_t k = 0; k < run; k++) {
+    bc_buf_t *n = hash_find(b->bdev, first + k);
+    n->dirty = 0;
+    n->datablk = 0;
+    if (g_stats.dirty)
+      g_stats.dirty--;
+  }
+  g_stats.writes += run;
+  return 0;
+}
+
 static void bc_shrink_locked(size_t extra) {
   bc_buf_t *b = g_lru_tail;
   while (b && g_bytes + extra > g_limit) {
     bc_buf_t *prev = b->prev;
     if (b->refs == 0 && !(b->dirty && !b->datablk && bc_jnl_slot(b->bdev) >= 0)) {
-      if (!b->dirty || bc_write_locked(b) == 0) {
+      if (!b->dirty || bc_write_cluster_locked(b) == 0) {
         bc_free_locked(b);
         g_stats.evictions++;
       }
@@ -509,7 +556,11 @@ static void bc_sort_dirty(bc_buf_t **a, uint32_t n) {
     }
 }
 
+static int bc_sync_locked_ex(block_device_t *bdev, int data_only);
 static int bc_sync_locked(block_device_t *bdev) {
+  return bc_sync_locked_ex(bdev, 0);
+}
+static int bc_sync_locked_ex(block_device_t *bdev, int data_only) {
   int rc = 0;
   if (!g_stats.dirty)
     return 0;
@@ -525,7 +576,7 @@ static int bc_sync_locked(block_device_t *bdev) {
           rc = -EIO;
     return rc;
   }
-  for (int phase = 0; phase < 2; phase++) {
+  for (int phase = 0; phase < (data_only ? 1 : 2); phase++) {
    int wrote_data = 0;
    if (phase == 1)
      for (int ji = 0; ji < BC_MAX_JNL; ji++) {
@@ -648,6 +699,17 @@ static int bc_sync_locked(block_device_t *bdev) {
   return rc;
 }
 
+// Solo bloques de datos de ficheros (E/S sin g_bc_lock). Lo usa sync(2) antes
+// de tomar fs->lock para que el volcado grande no bloquee el sistema de ficheros.
+int bc_sync_data_dev(block_device_t *bdev) {
+  if (!g_bc_inited || !bdev)
+    return -EINVAL;
+  mutex_lock(&g_bc_lock);
+  int rc = bc_sync_locked_ex(bdev, 1);
+  mutex_unlock(&g_bc_lock);
+  return rc;
+}
+
 int bc_sync_dev(block_device_t *bdev) {
   if (!g_bc_inited || !bdev)
     return -EINVAL;
@@ -663,8 +725,23 @@ int bc_sync_all(void) {
   if (!g_bc_inited)
     return 0;
   mutex_lock(&g_bc_lock);
+  // Dispositivos con sucios: el driver ya no vacía su caché tras cada escritura,
+  // así que se les manda un FLUSH al terminar.
+  block_device_t *wd[4] = {0};
+  for (bc_buf_t *b = g_stats.dirty ? g_lru_tail : NULL; b; b = b->prev) {
+    if (!b->dirty)
+      continue;
+    int d = 0;
+    while (d < 4 && wd[d] && wd[d] != b->bdev)
+      d++;
+    if (d < 4 && !wd[d])
+      wd[d] = b->bdev;
+  }
   int rc = bc_sync_locked(NULL);
   mutex_unlock(&g_bc_lock);
+  for (int d = 0; d < 4; d++)
+    if (wd[d] && bdev_flush(wd[d]) != 0)
+      rc = -EIO;
   return rc;
 }
 
@@ -736,8 +813,27 @@ size_t bc_reclaim(size_t bytes) {
     b = prev;
   }
   mutex_unlock(&g_bc_lock);
+  // Con la cache llena de buferes sucios no se libera nada: se escriben (sin
+  // g_bc_lock durante la E/S) y se reintenta una vez.
+  if (freed < bytes / 2) {
+    bc_sync_all();
+    mutex_lock(&g_bc_lock);
+    b = g_lru_tail;
+    while (b && freed < bytes) {
+      bc_buf_t *prev = b->prev;
+      if (b->refs == 0 && !b->dirty) {
+        freed += b->bs;
+        bc_free_locked(b);
+        g_stats.evictions++;
+      }
+      b = prev;
+    }
+    mutex_unlock(&g_bc_lock);
+  }
   return freed;
 }
+
+size_t bc_cache_bytes(void) { return g_bytes; }
 
 void bc_get_stats(struct bc_stats *out) {
   if (!out)

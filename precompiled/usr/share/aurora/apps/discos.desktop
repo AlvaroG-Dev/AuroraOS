@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Discos
+Comment=Particiones y discos: crear, redimensionar, mover, formatear
+Exec=/usr/bin/discos
+Icon=/system/icons/app-generic.bmp
+X-Aurora-Color=4C8DFF
+X-Aurora-Order=70

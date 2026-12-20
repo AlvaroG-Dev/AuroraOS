@@ -28,6 +28,8 @@
 #include "bus.h"
 #include "completion.h"
 #include "cpu.h"
+#include "random.h"
+#include "sysctl.h"
 #include "driver.h"
 #include "elf.h"
 #include "bcache.h"
@@ -56,6 +58,7 @@
 #include "net/dhcp.h"
 #include "net/e1000e.h"
 #include "net/icmp.h"
+#include "net/filter.h"
 #include "net/ip.h"
 #include "net/loopback.h"
 #include "net/net_proxy.h"
@@ -110,6 +113,7 @@ static uint8_t syscall_kernel_stack[8192] __attribute__((aligned(16)));
 extern struct driver ata_pio_driver;
 extern struct driver atapi_driver;
 extern struct driver ahci_driver;
+extern struct driver nvme_driver;
 extern struct driver xhci_driver;
 
 extern uint8_t __text_start;
@@ -462,6 +466,7 @@ static int drivers_init_task(void *arg) {
   driver_register(&aur_bus_driver); // <-- AÑADIR ESTA LÍNEA
 
   driver_register(&ahci_driver); // NEW: va por bus_add_driver
+  driver_register(&nvme_driver);
   driver_register(&xhci_driver); // NEW
 
   LOG_INFO("[INIT] Drivers legacy...");
@@ -518,6 +523,7 @@ static int net_init_task(void *arg) {
   net_init();
   loopback_init();
   ip_init();
+  fw_init();
   arp_init();
   icmp_init();
   udp_init();
@@ -1192,6 +1198,10 @@ static void system_init_task(void) {
 
   // 5. Servicios permanentes del kernel.
   sched_create_task(ipc_echo_service);
+  {
+    extern void zombie_reaper_main(void);
+    sched_create_task(zombie_reaper_main); // zombis sin padre que espere
+  }
 
   // 6. Spawn workers en paralelo.
   klog_boot_step("[INIT] Arrancando subsistemas en paralelo...");
@@ -1337,6 +1347,8 @@ void kmain(struct kernel_boot_info *kinfo) {
   g_boot_info = boot;
   bootdev_init(&boot);
   cmdline_init(boot.cmdline);
+  random_init();
+  sysctl_init();
   {
     // Salida por UART: solo en VM por defecto (ver serial.c); serial=on|off fuerza.
     char sv[8];
@@ -1414,6 +1426,7 @@ void kmain(struct kernel_boot_info *kinfo) {
   uint64_t cr3;
   __asm__ volatile("movq %%cr3, %0" : "=r"(cr3));
   paging_init((uint64_t *)cr3, max_phys_addr);
+  cpu_harden_bsp();
   plog_attach(boot.plog_base, boot.plog_size);
 
   {
@@ -1453,6 +1466,15 @@ void kmain(struct kernel_boot_info *kinfo) {
     __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
     cr0 |= (1ULL << 16);
     __asm__ volatile("movq %0, %%cr0" : : "r"(cr0));
+  }
+  {
+    // [SEC] W^X del kernel (despues de uaccess_init, que parchea .text, y con
+    // CR0.WP ya activo). sec.wx=0 lo desactiva.
+    char wv[8] = {0};
+    if (cmdline_get("sec.wx", wv, sizeof(wv)) == 1 && wv[0] == '0')
+      LOG_WARN("[SEC] W^X del kernel desactivado (sec.wx=0)");
+    else
+      paging_protect_kernel_image();
   }
   heap_init();
   vmap_init(); // [LinuxKPI L4] antes del primer proceso

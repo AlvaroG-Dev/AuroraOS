@@ -406,8 +406,13 @@ static void process_mouse_byte(uint8_t data) {
     ev.timestamp = (uint32_t)tick_count;
     input_push(&ev);
     evdev_mouse_report(raw_x, raw_y, btn);
-    if (wheel)
+    if (wheel) {
       evdev_mouse_wheel(wheel, 0);
+      input_event_t wev = {.type = INPUT_EV_WHEEL,
+                           .value = (int16_t)wheel,
+                           .timestamp = (uint32_t)tick_count};
+      input_push(&wev); // compositor: rueda hacia las apps nativas
+    }
     break;
   }
   }
