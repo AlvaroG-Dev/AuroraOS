@@ -2,6 +2,7 @@
 # Prueba de la Tienda (QEMU): ventana de .deb con avance (aurora-pkg simulado), AppImage y tienda.
 export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/0
 echo "TND: inicio"
+echo 1 > /proc/sys/kernel/printk
 if [ ! -S /run/user/0/wayland-0 ]; then
   mkdir -p /run/user/0
   /usr/bin/aurora-wayland > /tmp/aw.log 2>&1 &

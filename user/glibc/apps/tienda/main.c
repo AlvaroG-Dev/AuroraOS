@@ -716,17 +716,25 @@ static int run_store(void) {
 #define PW 560
 #define PH 330
 
-static void field_of(const char *deb, const char *field, char *out, int cap) {
-  char buf[4096];
-  char *argv[] = {"dpkg-deb", "-f", (char *)deb, (char *)field, NULL};
-  out[0] = 0;
+// Lee los campos de control del .deb con una sola orden. Un campo ocupa su
+// línea ("Campo: valor"); las líneas de continuación empiezan por espacio.
+static void deb_fields(const char *deb, const char *names[], char *outs[], int caps[], int n) {
+  static char buf[8192];
+  char *argv[] = {"dpkg-deb", "-f", (char *)deb, NULL};
+  for (int i = 0; i < n; i++)
+    outs[i][0] = 0;
   if (run_capture(argv, buf, sizeof(buf)) != 0)
     return;
-  // El campo puede traer varias líneas (Description): se queda la primera.
-  char *nl = strchr(buf, '\n');
-  if (nl)
-    *nl = 0;
-  snprintf(out, (size_t)cap, "%s", buf);
+  for (char *s = NULL, *l = strtok_r(buf, "\n", &s); l; l = strtok_r(NULL, "\n", &s))
+    for (int i = 0; i < n; i++) {
+      int k = (int)strlen(names[i]);
+      if (!strncmp(l, names[i], (size_t)k) && l[k] == ':') {
+        const char *v = l + k + 1;
+        while (*v == ' ')
+          v++;
+        snprintf(outs[i], (size_t)caps[i], "%s", v);
+      }
+    }
 }
 
 static void fmt_size(long kb, char *out, int cap) {
@@ -738,12 +746,10 @@ static void fmt_size(long kb, char *out, int cap) {
 
 static int run_package(const char *file) {
   char pkg[96], ver[64], desc[200], arch[24], isz[24], maint[120];
-  field_of(file, "Package", pkg, sizeof(pkg));
-  field_of(file, "Version", ver, sizeof(ver));
-  field_of(file, "Description", desc, sizeof(desc));
-  field_of(file, "Architecture", arch, sizeof(arch));
-  field_of(file, "Installed-Size", isz, sizeof(isz));
-  field_of(file, "Maintainer", maint, sizeof(maint));
+  const char *names[] = {"Package", "Version", "Description", "Architecture", "Installed-Size", "Maintainer"};
+  char *outs[] = {pkg, ver, desc, arch, isz, maint};
+  int caps[] = {sizeof(pkg), sizeof(ver), sizeof(desc), sizeof(arch), sizeof(isz), sizeof(maint)};
+  deb_fields(file, names, outs, caps, 6);
 
   g_win = aui__create_fixed_window(PW, PH + AUI_TITLEBAR_H, "Instalar paquete");
   if (g_win < 0)
