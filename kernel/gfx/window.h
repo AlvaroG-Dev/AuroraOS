@@ -92,6 +92,7 @@ typedef struct window {
   uint32_t *surface; // Buffer offscreen precacheado
   int dirty;         // 1 = hay que redibujar TODO (sombra, chrome, contenido)
   int content_dirty; // 1 = solo cambió el contenido (camino barato)
+  int content_opaque; // 1 = el contenido es opaco (Firefox, Wine...): el cristal solo en la barra de título
 
   uint32_t flags;
   uint32_t menu_caps; /* MENU_CAP_* que declara la app (ASYS_WIN_SET_MENU) */

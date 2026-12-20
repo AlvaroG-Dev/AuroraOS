@@ -2442,6 +2442,9 @@ static rect_t glass_win_rect(const window_t *w) {
       w->anim_state != WIN_ANIM_NONE || w->anim_alpha < 255 ||
       w->anim_scale < 256)
     return (rect_t){0, 0, 0, 0};
+  if (w->content_opaque && !(w->flags & WIN_FLAGS_OVERLAY)) /* solo la barra de titulo */
+    return rect_clip((rect_t){w->x, w->y + w->anim_dy, w->width, window_titlebar_h(w)},
+                     screen_rect());
   return rect_clip((rect_t){w->x, w->y + w->anim_dy, w->width, w->height},
                    screen_rect());
 }

@@ -21,12 +21,15 @@
 // Sin raiz valida no hay init que ejecutar: se informa por /dev/kmsg y se
 // espera (el initrd no lleva shell).
 
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ftw.h>
+#include <pwd.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -370,6 +373,88 @@ static void fix_data(void) {
     say("[aurora-boot] no se pudo volver a montar /data (%s)", strerror(errno));
 }
 
+
+// ---- /home ----------------------------------------------------------------
+// Los datos de los usuarios viven en /data/home/<usuario> (la particion de datos), pero
+// la ruta de la casa es /home/<usuario> como en cualquier Linux: /data/home se enlaza en
+// /home, passwd se reescribe (/data/home/X -> /home/X) y la casa pasa a ser del usuario
+// (antes quedaba de root: el instalador la creaba desde un entorno sin chown efectivo).
+static uid_t g_fix_uid;
+static gid_t g_fix_gid;
+static int fix_owner_cb(const char *p, const struct stat *st, int flag, struct FTW *w) {
+  (void)flag;
+  (void)w;
+  if (st->st_uid != g_fix_uid || st->st_gid != g_fix_gid)
+    (void)lchown(p, g_fix_uid, g_fix_gid);
+  return 0;
+}
+
+static void setup_home(void) {
+  struct stat st;
+  if (stat("/data/home", &st) != 0 || !S_ISDIR(st.st_mode))
+    return;
+  // passwd: /data/home/X -> /home/X
+  FILE *f = fopen("/etc/passwd", "r");
+  if (f) {
+    char *out = malloc(65536);
+    size_t n = 0;
+    char ln[512];
+    int changed = 0;
+    while (out && fgets(ln, sizeof(ln), f)) {
+      char *q = strstr(ln, ":/data/home/");
+      if (q) {
+        char nl[512];
+        snprintf(nl, sizeof(nl), "%.*s:/home/%s", (int)(q - ln), ln, q + 12);
+        snprintf(ln, sizeof(ln), "%s", nl);
+        changed = 1;
+      }
+      size_t l = strlen(ln);
+      if (n + l < 65535) {
+        memcpy(out + n, ln, l);
+        n += l;
+      }
+    }
+    fclose(f);
+    if (changed && out) {
+      FILE *w = fopen("/etc/passwd", "w");
+      if (w) {
+        fwrite(out, 1, n, w);
+        fclose(w);
+      }
+    }
+    free(out);
+  }
+  mkdir("/home", 0755);
+  if (mount("/data/home", "/home", NULL, MS_BIND, NULL) != 0)
+    say("[aurora-boot] no pude enlazar /data/home en /home (%s)", strerror(errno));
+  // Cada casa de /home/<usuario> con uid >= 1000: dueno el usuario.
+  f = fopen("/etc/passwd", "r");
+  if (!f)
+    return;
+  char ln[512];
+  while (fgets(ln, sizeof(ln), f)) {
+    char *fld[7] = {0};
+    int k = 0;
+    for (char *p = strtok(ln, ":"); p && k < 7; p = strtok(NULL, ":"))
+      fld[k++] = p;
+    if (k < 6 || strncmp(fld[5], "/home/", 6) != 0)
+      continue;
+    unsigned uid = (unsigned)strtoul(fld[2], NULL, 10), gid = (unsigned)strtoul(fld[3], NULL, 10);
+    if (uid < 1000 || strstr(fld[5], ".."))
+      continue;
+    if (stat(fld[5], &st) != 0)
+      continue;
+    if (st.st_uid == uid && st.st_gid == gid)
+      continue; // ya es suyo (se comprueba solo la raiz de la casa)
+    g_fix_uid = uid;
+    g_fix_gid = gid;
+    nftw(fld[5], fix_owner_cb, 16, FTW_PHYS | FTW_MOUNT);
+    chmod(fld[5], 0700);
+    say("[aurora-boot] casa %s: propietario corregido", fld[5]);
+  }
+  fclose(f);
+}
+
 int main(void) {
   char spec[160] = "", dev[96] = "", wait_s[16] = "";
   int wait = 45;
@@ -457,6 +542,12 @@ int main(void) {
         copy_file(s, d, 1);
       }
     }
+    // Sesion con usuario: /home/<u> en vez de /data/home/<u>, y suya.
+    setup_home();
+    // sudo sin contrasena solo en el live: en un sistema instalado se quita (la imagen lo
+    // trae y copy_missing lo copiaba al instalar).
+    if (!live)
+      unlink("/etc/sudo-nopasswd");
     // Esqueleto FHS de /var (lo que antes creaba el kernel en el tmpfs).
     static const char *const vd[] = {"/var", "/var/tmp", "/var/log", "/var/lib", "/var/cache",
                                      "/var/spool", "/var/mail", "/var/opt", "/var/backups", NULL};

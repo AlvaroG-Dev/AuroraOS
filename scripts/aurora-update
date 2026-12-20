@@ -237,6 +237,14 @@ take_lock() {
   fi
   echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT
 }
+loader_stale() {   # el cargador de la ESP difiere del publicado? (0 = si; 1 = igual o no se sabe)
+  [ -s "$STAGE/BOOT.manifest" ] || return 1
+  esp_mount 2>/dev/null || return 1
+  local r=1
+  if loader_fetch >/dev/null 2>&1 && ! loader_same; then r=0; fi
+  esp_umount
+  return $r
+}
 case $cmd in check|apply|rollback|bootloader) take_lock ;; esac
 
 case $cmd in
@@ -248,11 +256,23 @@ case $cmd in
     fetch_meta; plan
     echo "instalada: $INST_VER   servidor: $NEW_VER"
     if [ "$NT" = 0 ] && [ "$ND" = 0 ]; then echo "al dia."; else echo "pendiente: $NF ficheros ($NT entradas), $ND a borrar."; fi
-    if boot_wanted; then echo "kernel/initrd nuevos disponibles (se instalan con 'apply' en un slot de prueba)."; fi ;;
+    if boot_wanted; then echo "kernel/initrd nuevos disponibles (se instalan con 'apply' en un slot de prueba)."
+    elif loader_stale; then echo "el cargador de arranque de la ESP no es el publicado ('apply' lo actualiza)."; fi ;;
   apply)
     fetch_meta; plan
     BOOTCHG=0; boot_wanted && BOOTCHG=1
-    [ "$NT" != 0 ] || [ "$ND" != 0 ] || [ "$BOOTCHG" = 1 ] || { say "al dia ($NEW_VER)."; exit 0; }
+    if [ "$NT" = 0 ] && [ "$ND" = 0 ] && [ "$BOOTCHG" = 0 ]; then
+      # Todo al dia segun los manifiestos, pero el cargador de la ESP puede ser mas viejo que el
+      # publicado (p. ej. instalado desde una ISO anterior): se compara con el disco de verdad.
+      if loader_stale; then
+        say "el cargador de arranque de la ESP no es el publicado: lo actualizo"
+        esp_mount && loader_fetch && install_loader && say "cargador actualizado (sirve desde el proximo reinicio)" \
+          || say "AVISO: no se pudo actualizar el cargador ('aurora-update bootloader' da mas detalles)"
+        esp_umount
+        exit 0
+      fi
+      say "al dia ($NEW_VER)."; exit 0
+    fi
     say "actualizando $INST_VER -> $NEW_VER: $NF ficheros, $ND a borrar"
     if [ "$YES" != 1 ] && [ -t 0 ]; then printf 'Continuar? [s/N] '; read -r a; [ "$a" = s ] || [ "$a" = S ] || die cancelado; fi
     # 1) descargar y verificar TODO junto a su destino (.aurora-new); aun no cambia nada
@@ -293,7 +313,7 @@ case $cmd in
     # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
     if [ "$BOOTCHG" = 1 ]; then
       if ! esp_mount; then say "AVISO: no se pudo montar la ESP; kernel/initrd no se actualizan"; BOOTCHG=0
-      elif ! { loader_fetch && { loader_same || { say "actualizo el cargador de arranque (menu de arranque nuevo)"; install_loader; }; }; } && ! loader_has_slots; then
+      elif ! { loader_fetch && { loader_same || { say "actualizo el cargador de arranque (menu de arranque nuevo)"; install_loader || say "AVISO: no se pudo escribir el cargador nuevo"; }; }; } && ! loader_has_slots; then
         say "AVISO: no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles); kernel/initrd no se actualizan"; esp_umount; BOOTCHG=0
       else
         boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }

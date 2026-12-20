@@ -562,7 +562,7 @@ int main(int argc, char **argv) {
   // int3 ("Running as root without --no-sandbox is not supported"), que es lo
   // que pasaba al reabrir VS Code desde el lanzador. Aurora corre todo como
   // root y no tiene sandbox de usuario: se anaden los flags que necesita.
-  if (k == K_LINUX && getuid() == 0 && is_electron(path)) {
+  if (k == K_LINUX && is_electron(path)) { // root y usuarios: el sandbox de Chromium no funciona aun (sin userns/seccomp completos)
     int has_sb = 0, has_ud = 0, has_gpu = 0;
     for (int j = i + 1; j < argc; j++) {
       if (!strcmp(argv[j], "--no-sandbox"))
@@ -576,7 +576,7 @@ int main(int argc, char **argv) {
       nargv[nc++] = "--no-sandbox";
     if (!has_gpu && nc < MAX_ARGS + 4)
       nargv[nc++] = "--disable-gpu";
-    if (!has_ud && nc < MAX_ARGS + 4 && access("/data", W_OK) == 0 &&
+    if (!has_ud && nc < MAX_ARGS + 4 && getuid() == 0 && access("/data", W_OK) == 0 &&
         strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
       nargv[nc++] = "--user-data-dir=/data/vsc";
   }

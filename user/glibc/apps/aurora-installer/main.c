@@ -77,7 +77,7 @@ static int g_step = S_WELCOME;
 static int g_confirm; // hoja "borrar el disco e instalar"
 static int g_user_touched;
 static int g_repair;              // reparar el arranque en vez de instalar
-static int g_autologin = 1;       // iniciar sesion sin pedir la contrasena
+static int g_autologin = 0;       // iniciar sesion sin pedir la contrasena
 static int g_show_pass;           // mostrar las contrasenas al escribirlas
 static char g_host[40] = "aurora"; // nombre del equipo
 // Reparto del disco (lo calcula el motor: aurora-install --plan). Tamanos en MiB.

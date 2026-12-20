@@ -328,7 +328,7 @@ static int sysstatus_thread(void *arg) {
     sys_status_t n;
     sysstatus_get(&n);
     n.eth_up = eth_up();
-    if (tick % 6 == 0) { /* batería cada 30 s */
+    if (tick % 2 == 0) { /* batería cada 2 s: el cargador se nota enseguida */
       int pct = 0, ch = 0;
       n.bat_present = read_battery(&pct, &ch);
       n.bat_percent = pct;
@@ -344,11 +344,12 @@ static int sysstatus_thread(void *arg) {
     }
     n.audio_present = 0; /* aún no hay driver de sonido */
     commit(&n);
-    /* Refresco de la lista de redes cada 30 s si el panel no lo pide. */
-    if (tick % 6 == 0 && !n.wifi_off)
+    /* Estado de la Wi-Fi cada 2 s (solo relee el estado, no escanea): el icono
+     * se ilumina al conectar en vez de esperar al refresco de 30 s. */
+    if (tick % 2 == 0 && !n.wifi_off)
       sysstatus_wifi_cmd("refresh");
     tick++;
-    wait_event_timeout(&g_wq, never, NULL, 5 * KERNEL_HZ);
+    wait_event_timeout(&g_wq, never, NULL, 1 * KERNEL_HZ);
   }
   return 0;
 }

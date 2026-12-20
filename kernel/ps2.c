@@ -5,6 +5,7 @@
 // circular. La tarea ps2_thread procesa los bytes, produce eventos de
 // input normalizados y (para teclado) traduce a ASCII para el TTY.
 
+#include "cmdline.h"
 #include "ps2.h"
 #include "idt.h"
 #include "evdev.h"
@@ -357,7 +358,240 @@ void ps2_set_mouse_wheel(int on) {
   mouse_cycle = 0;
 }
 
+// ===========================================================================
+// Touchpad Synaptics (PS/2): modo absoluto "W" para poder hacer scroll con dos
+// dedos y tocar para hacer clic. Un touchpad Synaptics en modo normal solo
+// manda movimiento y botones, por eso la rueda no funcionaba. Se detecta con
+// la consulta de identificacion (byte 2 = 0x47); cualquier otro raton sigue
+// por el camino de siempre. `ps2.synaptics=0` en la linea del kernel lo apaga.
+// ===========================================================================
+static int syn_mode;       // 1 = touchpad Synaptics en modo absoluto
+static uint8_t syn_buf[6];
+static int syn_idx;
+static int syn_touch;      // hay dedo apoyado (z suficiente)
+static int syn_fingers;    // 1 = un dedo, 2 = dos dedos
+static int syn_px, syn_py; // ultima posicion
+static int syn_acc_x, syn_acc_y; // resto de la conversion a pixeles (1/8)
+static int syn_scroll_x, syn_scroll_y; // acumulado de scroll
+static int syn_packets;    // paquetes desde que se apoyo el dedo
+static int syn_moved;      // movimiento total (para distinguir un toque)
+static int syn_maxfingers; // maximo de dedos durante el toque
+static int syn_tap_btn;    // 1 = hay que soltar el boton de un toque
+
+static int mouse_cmd(uint8_t b) {
+  for (int tries = 0; tries < 3; tries++) {
+    wait_input_buffer_empty();
+    outb(0x64, 0xD4);
+    wait_input_buffer_empty();
+    outb(0x60, b);
+    for (int t = 0; t < 20000; t++) {
+      uint8_t st = inb(0x64);
+      if (st & 0x01) {
+        uint8_t v = inb(0x60);
+        if (v == 0xFA)
+          return 1;
+        if (v == 0xFE)
+          break; // reenviar
+      }
+      io_wait();
+    }
+  }
+  return 0;
+}
+
+static int mouse_read_byte(uint8_t *out) {
+  for (int t = 0; t < 20000; t++) {
+    if (inb(0x64) & 0x01) {
+      *out = inb(0x60);
+      return 1;
+    }
+    io_wait();
+  }
+  return 0;
+}
+
+static int syn_sliced(uint8_t arg) {
+  if (!mouse_cmd(0xE6))
+    return 0;
+  for (int i = 6; i >= 0; i -= 2)
+    if (!mouse_cmd(0xE8) || !mouse_cmd((arg >> i) & 3))
+      return 0;
+  return 1;
+}
+
+static int syn_query(uint8_t q, uint8_t out[3]) {
+  if (!syn_sliced(q) || !mouse_cmd(0xE9))
+    return 0;
+  for (int i = 0; i < 3; i++)
+    if (!mouse_read_byte(&out[i]))
+      return 0;
+  return 1;
+}
+
+// Devuelve 1 si el touchpad es Synaptics y quedo en modo absoluto.
+static int syn_try_init(void) {
+  char v[8];
+  if (cmdline_get("ps2.synaptics", v, sizeof(v)) && v[0] == '0')
+    return 0;
+  uint8_t id[3] = {0, 0, 0};
+  if (!syn_query(0x00, id) || id[1] != 0x47)
+    return 0;
+  uint8_t caps[3] = {0, 0, 0};
+  int have_caps = syn_query(0x02, caps);
+  LOG_INFO("[PS2] Synaptics: id=%02x %02x %02x caps=%02x %02x %02x (%s)", id[0], id[1], id[2],
+           caps[0], caps[1], caps[2], have_caps ? "ok" : "sin caps");
+  // Modo: absoluto + W (ancho del dedo: distingue uno de dos dedos).
+  if (!syn_sliced(0x81) || !mouse_cmd(0xF3) || !mouse_cmd(20)) {
+    LOG_WARN("[PS2] Synaptics: no acepto el modo absoluto; sigo como raton normal");
+    mouse_cmd(0xF6); // valores por omision
+    return 0;
+  }
+  syn_mode = 1;
+  syn_idx = 0;
+  return 1;
+}
+
+static void mouse_emit(int dx, int dy, uint8_t btn, int wheel, int hwheel) {
+  input_event_t ev;
+  ev.type = INPUT_EV_MOUSE;
+  ev.code = btn;
+  ev.value = (int16_t)dx;
+  ev.value2 = (int16_t)dy;
+  ev.timestamp = (uint32_t)tick_count;
+  input_push(&ev);
+  evdev_mouse_report((int16_t)dx, (int16_t)dy, btn);
+  if (wheel || hwheel) {
+    evdev_mouse_wheel(wheel, hwheel);
+    if (wheel) {
+      input_event_t wev = {.type = INPUT_EV_WHEEL,
+                           .value = (int16_t)wheel,
+                           .timestamp = (uint32_t)tick_count};
+      input_push(&wev);
+    }
+  }
+}
+
+static int syn_abs(int v) { return v < 0 ? -v : v; }
+
+static void syn_packet(const uint8_t *b) {
+  int w = ((b[0] & 0x30) >> 2) | ((b[0] & 0x04) >> 1) | ((b[3] & 0x04) >> 2);
+  int x = b[4] | ((b[1] & 0x0F) << 8) | ((b[3] & 0x10) << 8);
+  int y = b[5] | ((b[1] & 0xF0) << 4) | ((b[3] & 0x20) << 7);
+  int z = b[2];
+  uint8_t btn = (uint8_t)((b[0] & 0x01) | ((b[0] & 0x02) ? 0x02 : 0));
+  int touching = z >= 25;
+  // w: 0 = dos dedos, 1 = tres o mas, 2 = otros usos; >= 4 un dedo (cuanto mas
+  // ancho mas grande). Los valores 1 y 2 se tratan como un dedo.
+  int fingers = (w == 0) ? 2 : 1;
+
+  if (!touching) {
+    if (syn_touch) { // se levanto el dedo: un toque corto = clic izquierdo
+      if (syn_maxfingers == 1 && syn_packets <= 30 && syn_moved < 200 && !btn) {
+        mouse_emit(0, 0, 1, 0, 0);
+        syn_tap_btn = 1;
+      }
+    }
+    syn_touch = 0;
+    syn_fingers = 0;
+    syn_scroll_x = syn_scroll_y = 0;
+    syn_acc_x = syn_acc_y = 0;
+    if (syn_tap_btn) { // soltar el boton en el paquete siguiente
+      syn_tap_btn = 0;
+      mouse_emit(0, 0, 0, 0, 0);
+    } else if (btn) {
+      mouse_emit(0, 0, btn, 0, 0);
+    } else {
+      mouse_emit(0, 0, 0, 0, 0);
+    }
+    return;
+  }
+  if (!syn_touch) {
+    syn_touch = 1;
+    syn_fingers = fingers;
+    syn_px = x;
+    syn_py = y;
+    syn_packets = 0;
+    syn_moved = 0;
+    syn_maxfingers = fingers;
+    syn_acc_x = syn_acc_y = 0;
+    syn_scroll_x = syn_scroll_y = 0;
+    mouse_emit(0, 0, btn, 0, 0);
+    return;
+  }
+  syn_packets++;
+  if (fingers != syn_fingers) { // cambio de dedos: la posicion salta; se reengancha
+    syn_fingers = fingers;
+    syn_px = x;
+    syn_py = y;
+    syn_scroll_x = syn_scroll_y = 0;
+    if (fingers > syn_maxfingers)
+      syn_maxfingers = fingers;
+    mouse_emit(0, 0, btn, 0, 0);
+    return;
+  }
+  int ddx = x - syn_px, ddy = y - syn_py;
+  syn_px = x;
+  syn_py = y;
+  if (syn_abs(ddx) > 800 || syn_abs(ddy) > 800) { // salto espurio
+    mouse_emit(0, 0, btn, 0, 0);
+    return;
+  }
+  syn_moved += syn_abs(ddx) + syn_abs(ddy);
+  if (fingers == 2) {
+    // Scroll: unos 250 puntos del touchpad por muesca. Dedos hacia arriba =
+    // contenido hacia abajo (como una rueda hacia el usuario).
+    syn_scroll_y += ddy;
+    syn_scroll_x += ddx;
+    int wheel = 0, hwheel = 0;
+    while (syn_scroll_y >= 250) {
+      wheel -= 1;
+      syn_scroll_y -= 250;
+    }
+    while (syn_scroll_y <= -250) {
+      wheel += 1;
+      syn_scroll_y += 250;
+    }
+    while (syn_scroll_x >= 250) {
+      hwheel += 1;
+      syn_scroll_x -= 250;
+    }
+    while (syn_scroll_x <= -250) {
+      hwheel -= 1;
+      syn_scroll_x += 250;
+    }
+    mouse_emit(0, 0, btn, wheel, hwheel);
+    return;
+  }
+  // Un dedo: movimiento (el eje Y del touchpad crece hacia arriba), 3/8 de pixel por punto.
+  syn_acc_x += ddx * 3;
+  syn_acc_y += -ddy * 3;
+  int dx = syn_acc_x / 8, dy = syn_acc_y / 8;
+  syn_acc_x -= dx * 8;
+  syn_acc_y -= dy * 8;
+  mouse_emit(dx, dy, btn, 0, 0);
+}
+
+static void syn_byte(uint8_t data) {
+  if (syn_idx == 0 && (data & 0xC8) != 0x80)
+    return; // fuera de sincronia
+  if (syn_idx == 3 && (data & 0xC8) != 0xC0) {
+    syn_idx = ((data & 0xC8) == 0x80) ? 1 : 0;
+    if (syn_idx)
+      syn_buf[0] = data;
+    return;
+  }
+  syn_buf[syn_idx++] = data;
+  if (syn_idx == 6) {
+    syn_idx = 0;
+    syn_packet(syn_buf);
+  }
+}
+
 static void process_mouse_byte(uint8_t data) {
+  if (syn_mode) {
+    syn_byte(data);
+    return;
+  }
   switch (mouse_cycle) {
   case 0:
     if (data & 0x08) {
@@ -476,9 +710,10 @@ static int ps2_init_impl(void) {
     outb(0x60, cmd);
   }
 
+  int synaptics = syn_try_init();
   // Secuencia magica del IntelliMouse (sample rate 200, 100, 80) y lectura del
   // ID: 3 = el raton tiene rueda y envia paquetes de 4 bytes.
-  {
+  if (!synaptics) {
     static const uint8_t magic[] = {0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2};
     int ok = 1;
     for (unsigned i = 0; i < sizeof(magic) && ok; i++) {

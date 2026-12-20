@@ -623,6 +623,21 @@ void window_redraw_surface(window_t *win) {
   win->content_dirty = 0;
   spin_unlock_irqrestore(&win->content_lock, fl);
 
+  /* Contenido opaco (apps de Linux/Wine con su propio fondo): el desenfoque de
+   * cristal solo hace falta tras la barra de título. Se mira una rejilla de
+   * puntos del contenido cuando cambia. */
+  if ((content || win->dirty) && win->content_buffer && win->content_w > 8 &&
+      win->content_h > 8) {
+    int opq = 1;
+    for (int yy = 2; yy < win->content_h && opq; yy += 20)
+      for (int xx = 2; xx < win->content_w; xx += 20)
+        if ((win->content_buffer[yy * win->content_w + xx] >> 24) != 0xFF) {
+          opq = 0;
+          break;
+        }
+    win->content_opaque = opq;
+  }
+
   /* Si la app cambió su color de fondo (modo claro/oscuro), la barra de título
    * y el cristal, que lo toman de ahí, se repintan enteros: un redibujado
    * parcial de contenido los dejaría con el color anterior. */
@@ -850,7 +865,9 @@ void window_render_frame(window_t *win, uint32_t *dst, int dst_stride,
     if (win->anim_alpha > 0)
       gfx_blit_scaled_alpha(dst, dst_stride, clip, r.x, r.y, r.w, r.h,
                             win->surface, win->surface_w, win->surface_h,
-                            GFX_FILTER_BILINEAR, (uint8_t)win->anim_alpha);
+                            ((long)win->width * win->height > 200000L) ? GFX_FILTER_NEAREST
+                                                                       : GFX_FILTER_BILINEAR,
+                            (uint8_t)win->anim_alpha);
     return;
   }
 
@@ -978,11 +995,23 @@ void win_update(window_t *win) {
 void window_start_open_animation(window_t *win) {
   if (!win)
     return;
+  // Ventanas grandes (Firefox, Wine...): reescalar con alfa 1,5 MP por fotograma
+  // en la CPU iba a saltos. Hasta ~0,35 MP animacion completa; hasta ~1 MP solo
+  // aparece con fundido (sin reescalar); mas grande, sin animacion.
+  long area = (long)win->width * win->height;
+  if (area > 1000000L) {
+    win->anim_state = WIN_ANIM_NONE;
+    win->anim_t = 256;
+    win->anim_alpha = 255;
+    win->anim_dy = 0;
+    win->anim_scale = 256;
+    return;
+  }
   win->anim_state = WIN_ANIM_OPENING;
   win->anim_t = 0;
   win->anim_alpha = 0;
   win->anim_dy = 0;
-  win->anim_scale = WIN_ANIM_OPEN_SCALE;
+  win->anim_scale = area > 350000L ? 256 : WIN_ANIM_OPEN_SCALE;
 }
 
 void window_start_close_animation(window_t *win) {
@@ -1055,6 +1084,8 @@ void window_advance_animation(window_t *win, int dt_ms) {
     win->anim_alpha = (e * 255 + 128) / 256;
     win->anim_scale =
         WIN_ANIM_OPEN_SCALE + ((256 - WIN_ANIM_OPEN_SCALE) * e) / 256;
+    if ((long)win->width * win->height > 350000L)
+      win->anim_scale = 256; /* ventana grande: solo fundido */
     if (win->anim_t >= 256) {
       win->anim_state = WIN_ANIM_NONE;
       win->anim_alpha = 255;
@@ -1067,6 +1098,8 @@ void window_advance_animation(window_t *win, int dt_ms) {
     int e = ease_out_cubic_fp(256 - win->anim_t);
     win->anim_alpha = 255 - (e * 255 + 128) / 256;
     win->anim_scale = 256 - ((256 - WIN_ANIM_CLOSE_SCALE) * e) / 256;
+    if ((long)win->width * win->height > 350000L)
+      win->anim_scale = 256;
     if (win->anim_t <= 0) {
       win->anim_state = WIN_ANIM_NONE;
       win->anim_alpha = 0;

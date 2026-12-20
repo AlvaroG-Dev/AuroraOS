@@ -568,9 +568,7 @@ static int cmd_useradd(int argc, char **argv) {
   }
   char homebuf[256];
   if (!home) {
-    struct stat st;
-    snprintf(homebuf, sizeof(homebuf), "%s/%s",
-             stat("/data", &st) == 0 ? "/data/home" : "/home", name);
+    snprintf(homebuf, sizeof(homebuf), "/home/%s", name);
     home = homebuf;
   }
   char line[512];
