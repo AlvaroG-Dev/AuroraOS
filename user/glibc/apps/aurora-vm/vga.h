@@ -127,6 +127,9 @@ static void vga_remap(void) {
   if ((g_vga_cmd & 2) && b >= g_ram_size && b >= 0x100000 && b + VGA_LFB_SIZE <= 0xFEC00000ULL &&
       b != g_vga_lfb_gpa) {
     struct avm_memory m = {.fd = g_vga_lfb_fd, .slot = 2, .gpa = b, .size = VGA_LFB_SIZE, .offset = 0};
+    if (g_vga_lfb_gpa) // con la VM en marcha: el kernel tira el EPT entero
+      fprintf(stderr, "aurora-vm: el huesped movio el LFB de la VGA de %llx a %llx\n",
+              (unsigned long long)g_vga_lfb_gpa, (unsigned long long)b);
     if (ioctl(g_vm, AVM_SET_MEMORY, &m) < 0)
       perror("aurora-vm: AVM_SET_MEMORY (LFB)");
     else
@@ -136,6 +139,9 @@ static void vga_remap(void) {
   if ((g_vga_rom & 1) && g_vrom && r >= g_ram_size && r >= 0x100000 &&
       r + VGA_ROM_SIZE <= 0xFEC00000ULL && r != g_vga_rom_gpa) {
     struct avm_memory m = {.fd = g_vga_rom_fd, .slot = 3, .gpa = r, .size = VGA_ROM_SIZE, .offset = 0};
+    if (g_vga_rom_gpa)
+      fprintf(stderr, "aurora-vm: el huesped movio la ROM de la VGA de %llx a %llx\n",
+              (unsigned long long)g_vga_rom_gpa, (unsigned long long)r);
     if (ioctl(g_vm, AVM_SET_MEMORY, &m) < 0)
       perror("aurora-vm: AVM_SET_MEMORY (ROM VGA)");
     else

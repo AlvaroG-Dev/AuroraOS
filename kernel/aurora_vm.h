@@ -29,7 +29,11 @@
 // Sin VPID (para descartar que la TLB etiquetada del huesped cause problemas):
 // cada entrada y salida vuelve a vaciar la TLB del huesped, como antes.
 #define AVM_VMF_NO_VPID (1u << 1)
-#define AVM_VMF_ALL (AVM_VMF_APIC | AVM_VMF_NO_VPID)
+// Con VPID (AURORA_VM_VPID=1): la TLB del huesped sobrevive a cada salida. Ya no
+// va por omision: con varios hipervisores anidados (log53) el huesped ejecuto
+// paginas que ya no eran las suyas; sin VPID cada entrada vacia su TLB.
+#define AVM_VMF_VPID (1u << 2)
+#define AVM_VMF_ALL (AVM_VMF_APIC | AVM_VMF_NO_VPID | AVM_VMF_VPID)
 
 // TPR del LAPIC (registro 0x80; CR8 = TPR >> 4). El kernel lo mantiene porque
 // MOV CR8 (Windows de 64 bits, en cada cambio de IRQL) se resuelve sin salir al VMM.
@@ -70,6 +74,12 @@ struct avm_stats {
   uint64_t mem_waits;  // fallos EPT sin RAM libre en el anfitrion (se libero cache y se reintento)
   uint64_t tsc_mem;    // liberando cache / esperando RAM
   uint64_t tsc_yield;  // cediendo la CPU a otras tareas del anfitrion dentro de AVM_RUN
+  // #UD/#GP del huesped: antes de entregarlos se vacian TLB y EPT cacheados y se
+  // repite la instruccion una vez (una traduccion vieja ejecuta bytes que no son
+  // los de la RAM). exc_retry_fail = los que volvieron a fallar (eran de verdad).
+  uint64_t exc_retry, exc_retry_fail, exc_retry_rip;
+  uint32_t exc_retry_vec, pad1;
+  uint64_t ept_resets; // EPT tirado entero (slot movido/quitado: LFB o ROM de la VGA, reinicio)
 };
 
 // Reinicio de la CPU virtual (tras AVM_SET_REGS con el estado de encendido):

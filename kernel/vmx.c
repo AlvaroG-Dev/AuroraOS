@@ -220,6 +220,8 @@ struct avm_vm {
   uint16_t vpid;    // etiqueta de la TLB del huesped (0 = sin VPID)
   uint64_t last_exc_rip, last_exc_qual;
   uint32_t last_exc_vec, exc_repeat;
+  uint64_t retry_rip; // #UD/#GP repetido tras vaciar la TLB (ver avm_stats.exc_retry)
+  uint32_t retry_vec;
   struct avm_fast fast; // atajos de dispositivos (ver aurora_vm.h)
   // IN pendiente de completar en el siguiente AVM_RUN
   bool pending_in;
@@ -493,17 +495,34 @@ static void invept_ctx(uint64_t eptp) {
   if (!(cap & (1ULL << 20)))
     return;
   struct { uint64_t eptp, rsvd; } desc = {eptp, 0};
+  // Todos los contextos si se puede: con varios hipervisores anidados es lo
+  // que menos depende de que cada capa siga bien a que EPTP pertenece cada
+  // traduccion (el de un solo contexto solo cubre el EPTP actual).
   uint64_t type;
-  if (cap & (1ULL << 25))
-    type = 1; // un contexto
-  else if (cap & (1ULL << 26))
+  if (cap & (1ULL << 26))
     type = 2; // todos
+  else if (cap & (1ULL << 25))
+    type = 1; // un contexto
   else
     return;
   __asm__ volatile("invept %0, %1" : : "m"(desc), "r"(type) : "cc", "memory");
 }
 
 static uint64_t vm_eptp(struct avm_vm *vm) { return vm->ept_pml4 | (3ULL << 3) | 6ULL; }
+
+// VPID en uso: lo permite la CPU y el VMM lo pidio (AVM_VMF_VPID, ya no va por
+// omision). Sin el, cada entrada y salida vacia la TLB del huesped.
+static bool vm_vpid_on(const struct avm_vm *vm) {
+  return (vm->procbased2 & PROC2_VPID) && (vm->vmflags & AVM_VMF_VPID) &&
+         !(vm->vmflags & AVM_VMF_NO_VPID);
+}
+
+// #BP (INT3 de anillo 0 sin depurador), #UD y #GP siempre (se repite la
+// instruccion una vez tras vaciar la TLB: ver avm_stats.exc_retry); con
+// depuracion tambien #DF y #PF.
+static uint32_t exc_bitmap(const struct avm_vm *vm) {
+  return (1u << 3) | (1u << 6) | (1u << 13) | (vm->debug ? ((1u << 8) | (1u << 14)) : 0);
+}
 
 static struct slot *find_slot(struct avm_vm *vm, uint64_t gpa) {
   for (int i = 0; i < AVM_MAX_SLOTS; i++) {
@@ -765,7 +784,7 @@ static void vmcs_write_controls_and_host(struct avm_vm *vm) {
   vmwrite(F_PIN, vm->pinbased);
   vmwrite(F_PROC, vm->procbased);
   uint32_t p2 = vm->procbased2;
-  if (vm->vmflags & AVM_VMF_NO_VPID)
+  if (!vm_vpid_on(vm))
     p2 &= ~PROC2_VPID;
   vmwrite(F_PROC2, p2);
   if (p2 & PROC2_VPID)
@@ -776,7 +795,7 @@ static void vmcs_write_controls_and_host(struct avm_vm *vm) {
     vmwrite(F_TPR_THRESHOLD, 0);
     vm->tpr_thr = 0;
   }
-  vmwrite(F_EXC_BITMAP, (1u << 3) | (vm->debug ? ((1u << 6) | (1u << 8) | (1u << 13) | (1u << 14)) : 0));
+  vmwrite(F_EXC_BITMAP, exc_bitmap(vm));
   vmwrite(F_PF_MASK, 0);
   vmwrite(F_PF_MATCH, 0);
   vmwrite(F_CR3_COUNT, 0);
@@ -1570,7 +1589,7 @@ static int emu_cr_access(struct avm_vm *vm, struct gregs *g) {
   // Una MOV a CR0/CR3/CR4 de verdad vacia la TLB; emulada aqui (escritura en
   // el VMCS) no lo hace, y con VPID la entrada siguiente tampoco: invalidar ya
   // (INVEPT de un contexto cubre todas las traducciones de este EPT).
-  if (vm->procbased2 & PROC2_VPID)
+  if (vm_vpid_on(vm))
     invept_ctx(vm_eptp(vm));
   skip_insn(vm);
   return 0;
@@ -1652,7 +1671,7 @@ static int run_window(struct avm_vm *vm, struct avm_exit *x, uint64_t deadline_t
       // escribir el estado del host para esta CPU); KERNEL_GS_BASE es de la tarea.
       vm->hmsr[4].value = rdmsr(MSR_KERNEL_GS_BASE);
       if (vm->ctl_debug != vm->debug) {
-        vmwrite(F_EXC_BITMAP, (1u << 3) | (vm->debug ? ((1u << 6) | (1u << 8) | (1u << 13) | (1u << 14)) : 0));
+        vmwrite(F_EXC_BITMAP, exc_bitmap(vm));
         vm->ctl_debug = vm->debug;
       }
     }
@@ -1870,6 +1889,33 @@ static int run_window(struct avm_vm *vm, struct avm_exit *x, uint64_t deadline_t
         continue;
       }
       uint64_t err = (info & (1u << 11)) ? vmread(0x4406) : 0;
+      // #UD/#GP sin depuracion: el huesped ejecuto algo que no puede ejecutar.
+      // Si lo que ejecuto no era lo que hay en su RAM (traduccion vieja en la
+      // TLB o en el EPT cacheado de algun hipervisor de debajo: log53), vaciar
+      // todo y repetir la instruccion lo arregla; si vuelve a fallar en el mismo
+      // sitio era de verdad y se entrega tal cual. Ademas cuenta para la traza.
+      if ((vec == 6 || vec == 13) && !vm->debug) {
+        uint64_t rip_x = vmread(F_GUEST_RIP);
+        if (!(idtv & (1u << 31)) && (rip_x != vm->retry_rip || vec != vm->retry_vec)) {
+          vm->retry_rip = rip_x;
+          vm->retry_vec = vec;
+          vm->st.exc_retry++;
+          vm->st.exc_retry_rip = rip_x;
+          vm->st.exc_retry_vec = vec;
+          if (info & (1u << 12)) // fallo dentro de un IRET que desbloqueo NMI: rehacer el bloqueo
+            vmwrite(F_GUEST_INTERRUPTIBILITY, vmread(F_GUEST_INTERRUPTIBILITY) | 8);
+          invept_ctx(vm_eptp(vm)); // sin VPID la entrada vacia ademas la TLB lineal
+          continue;
+        }
+        if (rip_x == vm->retry_rip && vec == vm->retry_vec)
+          vm->st.exc_retry_fail++;
+        vm->retry_rip = 0;
+        vm->retry_vec = 0;
+        vmwrite(F_ENTRY_INTR_INFO, info & ~(1u << 12));
+        if (info & (1u << 11))
+          vmwrite(F_ENTRY_ERRCODE, err);
+        continue;
+      }
       uint64_t q = vmread(F_EXIT_QUAL);
       if (vm->exc_logged < 16) {
         vm->exc_logged++;
@@ -1922,7 +1968,7 @@ static int run_window(struct avm_vm *vm, struct avm_exit *x, uint64_t deadline_t
     case XR_INVLPG: // solo si la CPU obliga a interceptarla (sin controles "true")
       // Sin VPID cada entrada vacia la TLB del huesped; con VPID hay que
       // hacerlo aqui (la pagina concreta o, mas simple, todo el contexto).
-      if (vm->procbased2 & PROC2_VPID)
+      if (vm_vpid_on(vm))
         invept_ctx(vm_eptp(vm));
       skip_insn(vm);
       continue;
@@ -2313,10 +2359,17 @@ static struct avm_vm *node_vm(vfs_node_t *node) {
 
 // Tira el EPT entero (se rellena por demanda). Las CPU con traducciones viejas
 // las invalidan al empezar la siguiente ventana (ept_dirty / cambio de CPU).
+// El PML4 nuevo es otra pagina: el EPTP del VMCS hay que reescribirlo (ctl_cpu =
+// -1 lo fuerza en la siguiente ventana). Antes solo se reescribia si ademas se
+// reescribia todo el VMCS (reinicio del huesped): si el VMM movia un slot con la
+// VM en marcha (LFB o ROM de la VGA), el huesped seguia con el EPT viejo, cuyas
+// tablas ya estaban liberadas y el kernel reutilizaba para otra cosa.
 static int ept_reset(struct avm_vm *vm) {
   ept_free_all(vm);
   vm->ept_pml4 = ept_new_table(vm);
   vm->ept_dirty = true;
+  vm->ctl_cpu = -1;
+  vm->st.ept_resets++;
   return vm->ept_pml4 ? 0 : -ENOMEM;
 }
 

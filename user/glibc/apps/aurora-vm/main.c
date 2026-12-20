@@ -1548,6 +1548,19 @@ static void traza(uint64_t tnow, const struct avm_exit *x) {
       fprintf(stderr, ") | con #GP: %llu (ultimo %s%x)\n", (unsigned long long)st.msr_gp,
               (st.msr_gp_last >> 31) ? "w" : "r", st.msr_gp_last & 0x7FFFFFFFu);
     }
+    if (st.exc_retry != ps.exc_retry || st.ept_resets != ps.ept_resets) {
+      // #UD/#GP repetidos tras vaciar TLB/EPT: si no vuelven a fallar, el huesped
+      // estaba ejecutando una traduccion vieja (no lo que hay en su RAM).
+      uint8_t cb[32];
+      int m = dbg_lin_read(&r, st.exc_retry_rip, cb, 16);
+      fprintf(stderr, "[traza] #UD/#GP repetidos tras vaciar la TLB: %llu (volvieron a fallar %llu; "
+                      "ultimo #%u en %llx:",
+              (unsigned long long)st.exc_retry, (unsigned long long)st.exc_retry_fail,
+              st.exc_retry_vec, (unsigned long long)st.exc_retry_rip);
+      for (int k = 0; k < m; k++)
+        fprintf(stderr, " %02x", cb[k]);
+      fprintf(stderr, ") | EPT reiniciado: %llu\n", (unsigned long long)st.ept_resets);
+    }
     if (st.bp_skipped != ps.bp_skipped) {
       // INT3 de anillo 0 que el kernel salto (Windows sin depurador): de donde
       // vienen, para reconocer la funcion.
@@ -2269,10 +2282,12 @@ static int run_bios(const struct bios_opts *o) {
     perror("AVM_SET_REGS");
     return 1;
   }
-  // AURORA_VM_SIN_VPID=1: la TLB del huesped se vacia en cada salida, como
-  // antes (por si el VPID diera problemas con algun hipervisor anfitrion).
-  const char *nv = getenv("AURORA_VM_SIN_VPID");
-  unsigned long vmf = (o->acpi ? AVM_VMF_APIC : 0) | (nv && *nv == '1' ? AVM_VMF_NO_VPID : 0);
+  // Sin VPID por omision: la TLB del huesped se vacia en cada entrada (en log53,
+  // con KVM anidado, Windows ejecuto paginas que ya no eran las suyas).
+  // AURORA_VM_VPID=1 lo activa (mas rapido); AURORA_VM_SIN_VPID=1 sigue valiendo.
+  const char *nv = getenv("AURORA_VM_SIN_VPID"), *wv = getenv("AURORA_VM_VPID");
+  unsigned long vmf = (o->acpi ? AVM_VMF_APIC : 0) | (nv && *nv == '1' ? AVM_VMF_NO_VPID : 0) |
+                      (wv && *wv == '1' ? AVM_VMF_VPID : 0);
   if (vmf && ioctl(g_vm, AVM_SET_FLAGS, vmf) < 0)
     perror("AVM_SET_FLAGS (kernel antiguo sin soporte de APIC?)");
   uint64_t deadline = o->timeout_s ? now_ns() + (uint64_t)o->timeout_s * 1000000000ULL : 0;
