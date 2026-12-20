@@ -28,8 +28,12 @@ while read -r maj min blocks name; do
     l=$($BLKID -s LABEL -o value "/dev/$name" 2>/dev/null)
     u=$($BLKID -s UUID -o value "/dev/$name" 2>/dev/null)
   fi
-  mp=${MPU[$u]:-${MPL[$l]:-}}
-  [ -z "$u" ] && mp=""
+  # Una clave vacia en un array asociativo da "bad array subscript".
+  mp=""
+  if [ -n "$u" ]; then
+    mp=${MPU[$u]:-}
+    [ -z "$mp" ] && [ -n "$l" ] && mp=${MPL[$l]:-}
+  fi
   printf '%-10s %-5s %-8s %7s  %-7s %-14s %s\n' "$name" "$ty" "$maj:$min" "$(human "$blocks")" "$t" "$l" "$mp"
 done < /proc/partitions
 [ -z "$BLKID" ] && echo "(sin permisos de lectura de discos: ejecuta 'sudo lsblk' para ver FSTYPE y LABEL)" >&2
