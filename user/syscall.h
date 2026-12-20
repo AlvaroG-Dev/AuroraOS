@@ -428,6 +428,11 @@ typedef struct {
 #define ASYS_WIN_SET_MENU (ASYS_BASE + 0x77)
 #define ASYS_CLIP_SET (ASYS_BASE + 0x78)
 #define ASYS_CLIP_GET (ASYS_BASE + 0x79)
+/* Forma del cursor sobre la ventana: 0 flecha, 5 mano, 7 texto (I-beam). */
+#define ASYS_WIN_SET_CURSOR (ASYS_BASE + 0x1F)
+static inline int sys_win_set_cursor(int win_id, int shape) {
+  return (int)syscall(ASYS_WIN_SET_CURSOR, (uint64_t)win_id, (uint64_t)shape, 0, 0, 0);
+}
 static inline int sys_win_set_menu(int win_id, unsigned caps) {
   return (int)syscall(ASYS_WIN_SET_MENU, (uint64_t)win_id, (uint64_t)caps, 0, 0, 0);
 }

@@ -32,6 +32,7 @@
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_dialogs.h"
+#include "../../../lib/image_dec.h"
 
 // Las cabeceras de userlib definen su propio open/read/...: de glibc solo se
 // declara lo que no tienen.
@@ -106,6 +107,8 @@ static const cat_t CATALOG[] = {
 typedef struct {
   char pkg[72], name[72], desc[160], cat[24];
   int inst;
+  int icon_tried;
+  uint32_t *icon; // 44x44 con alfa, o NULL (se dibuja el monograma)
 } item_t;
 #define MAX_ITEMS 80
 static item_t g_item[MAX_ITEMS];
@@ -337,6 +340,9 @@ static void load_catalog(void) {
   g_searching = 0;
   for (int i = 0; i < N_CAT && g_nitem < MAX_ITEMS; i++) {
     item_t *it = &g_item[g_nitem++];
+    free(it->icon);
+    it->icon = NULL;
+    it->icon_tried = 0;
     snprintf(it->pkg, sizeof(it->pkg), "%s", CATALOG[i].pkg);
     snprintf(it->name, sizeof(it->name), "%s", CATALOG[i].name);
     snprintf(it->desc, sizeof(it->desc), "%s", CATALOG[i].desc);
@@ -361,6 +367,9 @@ static void do_search(const char *q) {
       continue;
     *sep = 0;
     item_t *it = &g_item[g_nitem++];
+    free(it->icon);
+    it->icon = NULL;
+    it->icon_tried = 0;
     snprintf(it->pkg, sizeof(it->pkg), "%s", l);
     snprintf(it->name, sizeof(it->name), "%s", l);
     snprintf(it->desc, sizeof(it->desc), "%s", sep + 3);
@@ -447,6 +456,106 @@ static inline int inside(int px, int py, int x, int y, int w, int h) {
 // ---------------------------------------------------------------------------
 // Tienda
 // ---------------------------------------------------------------------------
+
+// ---- Icono real del paquete (si esta instalado y trae uno en el tema) ----
+#define TICON 44
+static int file_exists(const char *p) {
+  FILE *f = fopen(p, "rb");
+  if (!f)
+    return 0;
+  fclose(f);
+  return 1;
+}
+static uint32_t *tienda_load_icon(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return NULL;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n <= 0 || n > (8 << 20)) {
+    fclose(f);
+    return NULL;
+  }
+  uint8_t *d = malloc((size_t)n);
+  if (!d || fread(d, 1, (size_t)n, f) != (size_t)n) {
+    free(d);
+    fclose(f);
+    return NULL;
+  }
+  fclose(f);
+  int w = 0, h = 0;
+  uint32_t *px = img_decode(d, (size_t)n, &w, &h);
+  free(d);
+  if (!px)
+    return NULL;
+  uint32_t *o = (uint32_t *)calloc(TICON * TICON, 4);
+  if (!o) {
+    free(px);
+    return NULL;
+  }
+  int dw = TICON, dh = TICON;
+  if (w > h)
+    dh = TICON * h / w;
+  else if (h > w)
+    dw = TICON * w / h;
+  if (dw < 1) dw = 1;
+  if (dh < 1) dh = 1;
+  int ox = (TICON - dw) / 2, oy = (TICON - dh) / 2;
+  for (int y = 0; y < dh; y++)
+    for (int x = 0; x < dw; x++) {
+      int x0 = x * w / dw, x1 = (x + 1) * w / dw, y0 = y * h / dh, y1 = (y + 1) * h / dh;
+      if (x1 <= x0) x1 = x0 + 1;
+      if (y1 <= y0) y1 = y0 + 1;
+      uint64_t r = 0, g = 0, b = 0, al = 0, cnt = 0;
+      for (int yy = y0; yy < y1 && yy < h; yy++)
+        for (int xx = x0; xx < x1 && xx < w; xx++) {
+          uint32_t c = px[(size_t)yy * w + xx], a = c >> 24;
+          r += ((c >> 16) & 0xFF) * a;
+          g += ((c >> 8) & 0xFF) * a;
+          b += (c & 0xFF) * a;
+          al += a;
+          cnt++;
+        }
+      uint32_t A = cnt ? (uint32_t)(al / cnt) : 0;
+      uint32_t R = al ? (uint32_t)(r / al) : 0, G = al ? (uint32_t)(g / al) : 0,
+               B = al ? (uint32_t)(b / al) : 0;
+      o[(oy + y) * TICON + ox + x] = (A << 24) | (R << 16) | (G << 8) | B;
+    }
+  free(px);
+  return o;
+}
+
+static void tienda_find_icon(item_t *it) {
+  if (!it->inst)
+    return;
+  it->icon_tried = 1;
+  char p[300];
+  snprintf(p, sizeof(p), "/tmp/aurora-icons/app-%s.bmp", it->pkg);
+  if (file_exists(p) && (it->icon = tienda_load_icon(p)))
+    return;
+  static const char *const themes[] = {"hicolor", "Adwaita", "Humanity"};
+  static const char *const sizes[] = {"64x64", "48x48", "128x128", "256x256", "32x32"};
+  for (unsigned t = 0; t < 3; t++)
+    for (unsigned z = 0; z < 5; z++) {
+      snprintf(p, sizeof(p), "/usr/share/icons/%s/%s/apps/%s.png", themes[t], sizes[z], it->pkg);
+      if (file_exists(p) && (it->icon = tienda_load_icon(p)))
+        return;
+    }
+  snprintf(p, sizeof(p), "/usr/share/pixmaps/%s.png", it->pkg);
+  if (file_exists(p))
+    it->icon = tienda_load_icon(p);
+}
+
+static void tienda_draw_icon(int x, int y, const uint32_t *ic) {
+  for (int j = 0; j < TICON; j++)
+    for (int i = 0; i < TICON; i++) {
+      uint32_t c = ic[j * TICON + i];
+      if (c >> 24)
+        aui_blend(&g_cv, x + i, y + j, c & 0xFFFFFF, c >> 24);
+    }
+}
+
 #define SW 800
 #define SH 580
 #define ROW_H 68
@@ -511,10 +620,16 @@ static void draw_store(void) {
       h = h * 31 + (unsigned char)*c;
     static const uint32_t cols[] = {0xFF2E7CF6, 0xFFE5533A, 0xFF17A3A8, 0xFFE59A12,
                                     0xFF8B5CF6, 0xFF2DA66B, 0xFFEC4899, 0xFF64748B};
-    aui_fill_round(&g_cv, 28, y + 12, 44, 44, 11, cols[h % 8]);
-    char mono[8] = {0};
-    mono[0] = it->name[0] >= 'a' && it->name[0] <= 'z' ? (char)(it->name[0] - 32) : it->name[0];
-    aui_text_centered(&g_cv, 28, y + 12, 44, 44, mono, 0xFFFFFFFF, g_fb);
+    if (!it->icon_tried)
+      tienda_find_icon(it);
+    if (it->icon) {
+      tienda_draw_icon(28, y + 12, it->icon);
+    } else {
+      aui_fill_round(&g_cv, 28, y + 12, 44, 44, 11, cols[h % 8]);
+      char mono[8] = {0};
+      mono[0] = it->name[0] >= 'a' && it->name[0] <= 'z' ? (char)(it->name[0] - 32) : it->name[0];
+      aui_text_centered(&g_cv, 28, y + 12, 44, 44, mono, 0xFFFFFFFF, g_fb);
+    }
     int tx = 88, tw = SW - 24 - 112 - 16 - tx;
     text_fit(tx, y + 12, it->name, tw, P->text, 1);
     text_fit(tx, y + 12 + g_fb->height + 2, it->desc, tw, P->dim, 0);

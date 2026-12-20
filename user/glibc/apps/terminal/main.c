@@ -312,6 +312,7 @@ int main(int argc, char **argv) {
   sys_win_set_menu(win, MENU_CAP(MENU_CMD_PASTE) | MENU_CAP(MENU_CMD_COPY) |
                            MENU_CAP(MENU_CMD_SELALL));
 
+  sys_win_set_cursor(win, 7);
   g_win = win;
   g_cw = win_w;
   g_ch = win_h;
