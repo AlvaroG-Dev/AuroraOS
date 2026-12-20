@@ -6,6 +6,7 @@
     "DisablePocket": true,
     "DontCheckDefaultBrowser": true,
     "SkipTermsOfUse": true,
+    "Certificates": { "ImportEnterpriseRoots": true },
     "OverrideFirstRunPage": "",
     "OverridePostUpdatePage": "",
     "NoDefaultBookmarks": true,
