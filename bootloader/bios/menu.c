@@ -10,6 +10,18 @@
 #include "../common/aurora_bootmenu.h"
 #endif
 
+#ifdef BIOS_NO_GFXMENU
+/* Variante de la ISO (stage2-iso.bin): nunca hay menu ni arranque en cadena;
+ * asi cabe en los 31,5 KB que deja el descriptor ISO9660. */
+int bios_menu(const bios_config_t *cfg, const char *notice, int start) {
+  (void)cfg; (void)notice; (void)start;
+  return 0;
+}
+int bios_chain(uint8_t drive, const bios_entry_t *e, const uint8_t cur_mbr[512]) {
+  (void)drive; (void)e; (void)cur_mbr;
+  return -1;
+}
+#else
 extern uint32_t rm_intcall(uint32_t vec, uint32_t *regs);
 extern void rm_chain(uint32_t drive, uint32_t si);
 
@@ -281,3 +293,5 @@ int bios_chain(uint8_t drive, const bios_entry_t *e, const uint8_t cur_mbr[512])
   rm_chain(drive, si);
   return -1;
 }
+
+#endif /* BIOS_NO_GFXMENU */
