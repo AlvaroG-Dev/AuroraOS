@@ -11,6 +11,7 @@
 #include "cmdline.h"
 #include "plog.h"
 #include "procfs.h"
+#include "memfd.h"
 #include "bootdev.h"
 #include "block.h"
 #include "cpu.h"
@@ -1507,19 +1508,29 @@ static int gen_pid_statm_cb(process_t *p, void *arg) {
   return 1;
 }
 
-static char *gen_pid_file(uint32_t pid, size_t *out_len, process_iter_cb_t cb) {
-  const size_t CAP = 4096;
-  char *buf = (char *)kmalloc(CAP);
+static char *gen_pid_file_cap(uint32_t pid, size_t *out_len, process_iter_cb_t cb, size_t cap) {
+  char *buf = (char *)kmalloc(cap);
   if (!buf)
     return NULL;
-  struct pid_ctx c = {.target_pid = pid, .buf = buf, .cap = CAP};
+  struct pid_ctx c = {.target_pid = pid, .buf = buf, .cap = cap};
   process_for_each(cb, &c);
   if (!c.found) {
     kfree(buf);
     return NULL;
   }
   *out_len = c.len;
+  // Un maps/smaps grande (Firefox: miles de VMAs) se ajusta a lo usado: el nodo
+  // guarda el buffer hasta cerrarse.
+  if (cap > 8192 && c.len + 1 < cap) {
+    char *nb = (char *)krealloc(buf, c.len + 1);
+    if (nb)
+      buf = nb;
+  }
   return buf;
+}
+
+static char *gen_pid_file(uint32_t pid, size_t *out_len, process_iter_cb_t cb) {
+  return gen_pid_file_cap(pid, out_len, cb, 4096);
 }
 
 // ===========================================================================
@@ -3184,6 +3195,15 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       // nodo con el modo del original (Chromium hace fstatat a cada fd).
       if (target[0] != '/' || !vfs_lookup(target)) {
         vfs_node_t *src = proc->fds[fd_num]->node;
+        // memfd (nombre "memfd:x", no es un path): abrir /proc/self/fd/N en Linux
+        // reabre el MISMO fichero, p. ej. Firefox lo reabre de solo lectura y lo
+        // mapea. Nodo nuevo que comparte el contenido (vfs_lookup le pone el
+        // nombre y la ref); el stub de abajo solo sirve para stat.
+        if (memfd_is_node(src)) {
+          vfs_node_t *mn = memfd_reopen_node(src);
+          if (mn)
+            return mn;
+        }
         vfs_node_t *an = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
         if (!an)
           return NULL;
@@ -3385,11 +3405,13 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
       return buf ? make_file_node("cgroup", buf, len) : NULL;
     }
     if (strcmp(file, "maps") == 0) {
-      buf = gen_pid_file(pid, &len, gen_pid_maps_cb);
+      // glibc (pthread_getattr_np) busca [stack], que es la ultima linea: con 4 KiB
+      // Firefox (miles de VMAs) la perdia y abortaba al arrancar.
+      buf = gen_pid_file_cap(pid, &len, gen_pid_maps_cb, 2u << 20);
       return buf ? make_file_node("maps", buf, len) : NULL;
     }
     if (strcmp(file, "smaps") == 0) {
-      buf = gen_pid_file(pid, &len, gen_pid_smaps_cb);
+      buf = gen_pid_file_cap(pid, &len, gen_pid_smaps_cb, 8u << 20);
       return buf ? make_file_node("smaps", buf, len) : NULL;
     }
     // [FIX] /proc/<pid>/mountinfo — lo pide coreutils df, findmnt, mount.

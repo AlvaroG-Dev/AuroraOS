@@ -93,6 +93,8 @@ WITH_DEVTOOLS ?= 1
 WITH_APT ?= 1
 # Wine 11 (WoW64) para aplicaciones Windows: scripts/fetch-wine.sh (+680 MB).
 WITH_WINE ?= 1
+# WITH_FIREFOX=1 (por defecto) instala Firefox (navegador): scripts/fetch-firefox.sh. =0 lo omite.
+WITH_FIREFOX ?= 1
 export WITH_NVIDIA
 export WITH_MESA
 
@@ -605,6 +607,29 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		for f in installer/wine/*.desktop; do if [ -e "$$f" ]; then install -m 644 "$$f" sysroot/usr/share/applications/; fi; done; \
 		for f in installer/wine/aurora-wine installer/wine/aurora-wine-diag; do if [ -e "$$f" ]; then install -m 755 "$$f" sysroot/usr/bin/; fi; done; \
 		bash scripts/make-wine-prefix.sh sysroot; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Navegador web: Firefox oficial de Mozilla + libasound de Ubuntu 24.04
+# (scripts/fetch-firefox.sh). installer/firefox: envoltorio /usr/bin/firefox
+# (sin sandbox de usuario, Wayland), politicas, prefs por software y entrada en
+# Aplicaciones.
+# ---------------------------------------------------------------------------
+	@if [ "$(WITH_FIREFOX)" = "1" ]; then \
+		bash scripts/fetch-firefox.sh || exit 1; \
+		echo "[Makefile] Instalando Firefox..."; \
+		cp -a build/firefox/root/usr/. sysroot/usr/; \
+		install -m 755 installer/firefox/aurora-firefox sysroot/usr/bin/firefox; \
+		mkdir -p sysroot/usr/lib/firefox/distribution sysroot/usr/lib/firefox/browser/defaults/preferences; \
+		install -m 644 installer/firefox/policies.json sysroot/usr/lib/firefox/distribution/policies.json; \
+		install -m 644 installer/firefox/aurora.js sysroot/usr/lib/firefox/browser/defaults/preferences/aurora.js; \
+		mkdir -p sysroot/usr/share/applications; \
+		install -m 644 installer/firefox/firefox.desktop sysroot/usr/share/applications/firefox.desktop; \
+		mkdir -p sysroot/usr/share/aurora; grep -q '^Navegador|' sysroot/usr/share/aurora/dock.conf 2>/dev/null || echo 'Navegador|firefox|Fx|FF7139|/system/icons/app-firefox.bmp|/usr/bin/firefox' >> sysroot/usr/share/aurora/dock.conf; \
+		for s in 16 32 48 64 128; do \
+			mkdir -p sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps; \
+			install -m 644 build/firefox/root/usr/lib/firefox/browser/chrome/icons/default/default$$s.png sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps/firefox.png; \
+		done; \
 	fi
 
 # ---------------------------------------------------------------------------

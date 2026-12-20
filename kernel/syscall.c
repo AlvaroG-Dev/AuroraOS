@@ -731,6 +731,19 @@ static int64_t k_fstat(uint64_t fd, uint64_t statbuf, uint64_t a3, uint64_t a4,
 
   linux_stat_t ls;
   vfs_to_linux_stat(&vs, vs.size, dev, &ls);
+  // Un memfd es un fichero sin nombre: Linux da st_nlink = 0, y su tamano es el
+  // actual del objeto compartido (un nodo reabierto por /proc/self/fd/N guarda
+  // una copia vieja; Firefox compara st_size con lo que va a mapear y, si es
+  // menor, rechaza la memoria compartida: "PlatformHandle is not safe to map").
+  if ((int)fd >= 0 && (int)fd < MAX_PROCESS_FDS && proc->fds[fd] &&
+      memfd_is_node(proc->fds[fd]->node)) {
+    ls.st_nlink = 0;
+    int64_t msz = memfd_node_size(proc->fds[fd]->node);
+    if (msz >= 0) {
+      ls.st_size = msz;
+      ls.st_blocks = (msz + 511) / 512;
+    }
+  }
   if (copy_to_user((void *)statbuf, &ls, sizeof(ls)) < 0)
     return -EFAULT;
   return 0;

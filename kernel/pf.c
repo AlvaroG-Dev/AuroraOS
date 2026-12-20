@@ -923,6 +923,12 @@ static int handle_page_fault_inner(registers_t *regs) {
                  proc->pid, (void *)regs->rip, (void *)cr2,
                  (unsigned long)err, (void *)vma->start, (void *)vma->end,
                  (unsigned long)vma->flags);
+        LOG_WARN("[PF]   vma type=%d pad=%lx fd=%p node=%p name='%s' priv=%p off=%lx",
+                 (int)vma->type, (unsigned long)vma->pad, (void *)vma->file_fd,
+                 vma->file_fd ? (void *)vma->file_fd->node : NULL,
+                 (vma->file_fd && vma->file_fd->node) ? vma->file_fd->node->name : "-",
+                 (vma->file_fd && vma->file_fd->node) ? vma->file_fd->node->priv : NULL,
+                 (unsigned long)vma->file_offset);
         signal_force_fault(SIGSEGV, 2 /* SEGV_ACCERR */, cr2, regs);
       }
       return 1;
