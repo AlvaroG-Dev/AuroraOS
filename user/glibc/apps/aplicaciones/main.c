@@ -889,7 +889,50 @@ static void launch(const app_t *a) {
   }
   int pid;
   if (!a->linux_app) {
-    pid = spawn_args(path, argv, ac);
+    // App nativa (corre como root): HOME y USER son los del usuario de la sesion, no
+    // "HOME=/data" del arranque, para que Archivos, Notas... abran su casa.
+    char su_name0[48] = "";
+    unsigned su_uid0 = 0;
+    static char *nenv[160];
+    static char e_home[300], e_user[80], e_logn[80];
+    int nn = 0;
+    if (session_user(su_name0, sizeof(su_name0), &su_uid0)) {
+      FILE *pf = fopen("/etc/passwd", "r");
+      char ln[512], home[256] = "";
+      while (pf && fgets(ln, sizeof(ln), pf)) {
+        size_t l = strlen(su_name0);
+        if (strncmp(ln, su_name0, l) != 0 || ln[l] != ':')
+          continue;
+        char *f = ln;
+        for (int k = 0; k < 5 && f; k++) { // saltar a el campo 6 (home)
+          f = strchr(f, ':');
+          if (f)
+            f++;
+        }
+        if (f) {
+          char *e = strchr(f, ':');
+          if (e)
+            *e = 0;
+          snprintf(home, sizeof(home), "%s", f);
+        }
+        break;
+      }
+      if (pf)
+        fclose(pf);
+      if (home[0]) {
+        for (char **e = environ; e && *e && nn < 150; e++)
+          if (strncmp(*e, "HOME=", 5) && strncmp(*e, "USER=", 5) && strncmp(*e, "LOGNAME=", 8))
+            nenv[nn++] = *e;
+        snprintf(e_home, sizeof(e_home), "HOME=%s", home);
+        snprintf(e_user, sizeof(e_user), "USER=%s", su_name0);
+        snprintf(e_logn, sizeof(e_logn), "LOGNAME=%s", su_name0);
+        nenv[nn++] = e_home;
+        nenv[nn++] = e_user;
+        nenv[nn++] = e_logn;
+        nenv[nn] = NULL;
+      }
+    }
+    pid = nn ? spawn_args_env(path, argv, ac, nenv) : spawn_args(path, argv, ac);
   } else if (a->terminal) {
     // Terminal=true: dentro del Terminal de Aurora ("terminal -e orden").
     char *targv[20];

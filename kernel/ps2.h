@@ -15,5 +15,7 @@ int ps2_user_mode(void);
 void ps2_feed(int is_mouse, const uint8_t *data, size_t len);
 // El raton envia paquetes de 4 bytes (IntelliMouse, con rueda).
 void ps2_set_mouse_wheel(int on);
+// Touchpad Synaptics en modo absoluto (lo configura ps2.aur).
+void ps2_set_synaptics(int on);
 
 #endif

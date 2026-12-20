@@ -18,13 +18,23 @@ if [ "$1" = daemon ]; then
     i=0
     while [ ! -c "$D" ] && [ $i -lt 120 ]; do sleep 2; i=$((i+2)); done
     [ -c "$D" ] || exit 0
+    # Cada intento escanea (gasta bateria): si no logra conectar, la espera crece
+    # 20 -> 40 -> 80 -> 160 -> 300 s y vuelve a 20 s cuando hay conexion o una red
+    # guardada nueva. Con la red ya conectada no se hace nada.
+    delay=20
     while :; do
         if [ -s "$K" ] && [ ! -e "$R/pause" ]; then
             case "$(sed -n 's/^state //p' "$D")" in
-                idle|failed) "$0" auto >/dev/null 2>&1 ;;
+                idle|failed)
+                    "$0" auto >/dev/null 2>&1
+                    case "$(sed -n 's/^state //p' "$D")" in
+                        connected) delay=20 ;;
+                        *) delay=$((delay * 2)); [ $delay -le 300 ] || delay=300 ;;
+                    esac ;;
+                *) delay=20 ;;
             esac
         fi
-        sleep 20
+        sleep $delay
     done
 fi
 [ -c "$D" ] || { echo "aurora-wifi: no hay $D (no hay adaptador Wi-Fi con driver cargado)" >&2; exit 1; }

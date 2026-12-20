@@ -264,6 +264,15 @@ static void session_init(const char *name) {
     mkdir(own[i], 0755);
     chown(own[i], res->pw_uid, res->pw_gid);
   }
+  // Carpetas del usuario (Descargas, Documentos...): GTK, Firefox y Wine leen
+  // $XDG_CONFIG_HOME (/tmp/.config) /user-dirs.dirs; apunta al de la casa.
+  {
+    char uf[300];
+    snprintf(uf, sizeof(uf), "%s/.config/user-dirs.dirs", res->pw_dir);
+    unlink("/tmp/.config/user-dirs.dirs");
+    if (access(uf, R_OK) == 0)
+      (void)symlink(uf, "/tmp/.config/user-dirs.dirs");
+  }
   if (!strncmp(res->pw_dir, "/tmp/", 5)) { // HOME del live: en tmpfs
     mkdir(res->pw_dir, 0700);
     chown(res->pw_dir, res->pw_uid, res->pw_gid);

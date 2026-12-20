@@ -132,6 +132,68 @@ static int mouse_read_byte(void) {
 // Misma secuencia que el driver de kernel: habilita el puerto auxiliar,
 // activa IRQ de teclado y ratón, y manda "enable data reporting" (0xF4) al
 // ratón.
+static int mcmd(uint8_t b) {
+  for (int tries = 0; tries < 3; tries++) {
+    ctl_cmd(0xD4);
+    ctl_data(b);
+    for (int i = 0; i < 2000; i++) {
+      int s = port_in(PS2_STATUS);
+      if (s >= 0 && (s & ST_OBF)) {
+        int v = port_in(PS2_DATA);
+        if (v == 0xFA)
+          return 1;
+        if (v == 0xFE)
+          break;
+      }
+      usleep(20);
+    }
+  }
+  return 0;
+}
+
+static int syn_sliced(uint8_t arg) {
+  if (!mcmd(0xE6))
+    return 0;
+  for (int i = 6; i >= 0; i -= 2)
+    if (!mcmd(0xE8) || !mcmd((arg >> i) & 3))
+      return 0;
+  return 1;
+}
+
+static int syn_query(uint8_t q, int out[3]) {
+  if (!syn_sliced(q) || !mcmd(0xE9))
+    return 0;
+  for (int i = 0; i < 3; i++)
+    if ((out[i] = mouse_read_byte()) < 0)
+      return 0;
+  return 1;
+}
+
+// Touchpad Synaptics: modo absoluto con W para tener scroll de dos dedos y
+// toque = clic. `ps2.synaptics=0` en la linea del kernel lo desactiva.
+static int synaptics_init(void) {
+  FILE *f = fopen("/proc/cmdline", "r");
+  if (f) {
+    char line[2048];
+    int off = fgets(line, sizeof(line), f) && strstr(line, "ps2.synaptics=0");
+    fclose(f);
+    if (off)
+      return 0;
+  }
+  int id[3] = {0, 0, 0};
+  if (!syn_query(0x00, id) || id[1] != 0x47)
+    return 0;
+  int caps[3] = {0, 0, 0};
+  syn_query(0x02, caps);
+  fprintf(stderr, "ps2.aur: Synaptics id=%02x %02x %02x caps=%02x %02x %02x\n", id[0], id[1], id[2],
+          caps[0], caps[1], caps[2]);
+  if (!syn_sliced(0x81) || !mcmd(0xF3) || !mcmd(20)) {
+    mcmd(0xF6);
+    return 0;
+  }
+  return 1;
+}
+
 static void i8042_init(void) {
   ctl_cmd(0xA8); // habilitar puerto auxiliar
   drain_output();
@@ -151,6 +213,11 @@ static void i8042_init(void) {
   // ID: 3 = tiene rueda y los paquetes pasan a ser de 4 bytes.
   static const uint8_t magic[] = {0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2};
   int ok = 1;
+  int syn = synaptics_init();
+  if (syn) {
+    ioctl(g_io, INPUTP_MOUSE_WHEEL, 2);
+    ok = 0;
+  }
   for (unsigned i = 0; i < sizeof(magic) && ok; i++) {
     ctl_cmd(0xD4);
     ctl_data(magic[i]);

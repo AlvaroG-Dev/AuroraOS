@@ -117,11 +117,54 @@ static void flush_response(void) {
 // ---------------------------------------------------------------------------
 // [FIX #6] Convierte evento de ratón a celda del terminal y actúa.
 // ---------------------------------------------------------------------------
+static int g_sel_drag = 0;
+
+static void term_copy_selection(void) {
+  static char txt[65536];
+  int n = terminal_sel_text(&g_term, txt, (int)sizeof(txt));
+  if (n > 0)
+    sys_clip_set(txt, n);
+}
+
 static void handle_mouse_event(const winsrv_event_t *ev) {
   int col = (ev->x - PAD_X) / g_cell_w;
   int row = (ev->y - PAD_Y) / g_cell_h;
-  if (col < 0 || col >= COLS || row < 0 || row >= ROWS)
-    return;
+  if (col < 0)
+    col = 0;
+  if (col >= COLS)
+    col = COLS - 1;
+  if (row < 0)
+    row = 0;
+  if (row >= ROWS)
+    row = ROWS - 1;
+
+  // Seleccion con el raton (boton izquierdo; con Shift tambien si la app
+  // pidio mouse tracking).
+  {
+    int b = mouse_button(ev->data), pr = mouse_pressed(ev->data);
+    int mo = mouse_motion(ev->data);
+    int want = !g_term.mode_mouse || (mouse_mods(ev->data) & 1);
+    if (want && b == 0) {
+      if (pr && !mo) {
+        g_sel_drag = 1;
+        terminal_sel_clear(&g_term);
+        g_term.sel_ax = g_term.sel_bx = col;
+        g_term.sel_ay = g_term.sel_by = row;
+        return;
+      }
+      if (g_sel_drag && pr && mo) {
+        terminal_sel_set(&g_term, g_term.sel_ax, g_term.sel_ay, col, row);
+        return;
+      }
+      if (g_sel_drag && !pr) {
+        g_sel_drag = 0;
+        if (g_term.sel_on) {
+          term_copy_selection();
+        }
+        return;
+      }
+    }
+  }
 
   int button = mouse_button(ev->data);
   int pressed = mouse_pressed(ev->data);
@@ -266,7 +309,8 @@ int main(int argc, char **argv) {
     return 1;
   /* Mismo icono que el lanzador (baldosa oscura) en los dos modos. */
   sys_win_set_icon(win, "/system/icons/app-terminal.bmp");
-  sys_win_set_menu(win, MENU_CAP(MENU_CMD_PASTE));
+  sys_win_set_menu(win, MENU_CAP(MENU_CMD_PASTE) | MENU_CAP(MENU_CMD_COPY) |
+                           MENU_CAP(MENU_CMD_SELALL));
 
   g_win = win;
   g_cw = win_w;
@@ -448,7 +492,11 @@ int main(int argc, char **argv) {
         break;
 
       case WINSRV_EV_MENU:
-        if (ev.x == MENU_CMD_PASTE) {
+        if (ev.x == MENU_CMD_COPY) {
+          term_copy_selection();
+        } else if (ev.x == MENU_CMD_SELALL) {
+          terminal_sel_set(&g_term, 0, 0, COLS - 1, ROWS - 1);
+        } else if (ev.x == MENU_CMD_PASTE) {
           int n = sys_clip_get(NULL, 0);
           char *buf = n > 0 ? malloc((size_t)n) : NULL;
           if (buf) {
@@ -561,6 +609,8 @@ int main(int argc, char **argv) {
       int64_t n = read(g_master, buf, sizeof(buf));
       if (n <= 0)
         break;
+      if (g_term.sel_on)
+        terminal_sel_clear(&g_term);
       terminal_feed(&g_term, (const uint8_t *)buf, (size_t)n);
       flush_response();
     }

@@ -341,6 +341,9 @@ static void process_keyboard_byte(uint8_t sc) {
   if (c == 0)
     return;
 
+  if (tty_clip_shortcut(c, ctrl_pressed, shift_pressed))
+    return;
+
   // [Ctrl] Convención ASCII: Ctrl+letra → 0x01..0x1A.
   if (ctrl_pressed) {
     char lower = c;
@@ -449,6 +452,14 @@ static int syn_try_init(void) {
   syn_mode = 1;
   syn_idx = 0;
   return 1;
+}
+
+// ps2.aur (modo usuario) ya dejo el touchpad en modo absoluto: pasar a
+// interpretar paquetes de 6 bytes.
+void ps2_set_synaptics(int on) {
+  syn_mode = on;
+  syn_idx = 0;
+  mouse_cycle = 0;
 }
 
 static void mouse_emit(int dx, int dy, uint8_t btn, int wheel, int hwheel) {

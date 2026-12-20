@@ -106,7 +106,10 @@ static int64_t inputp_ioctl(vfs_node_t *node, unsigned long req,
     return 0;
   }
   case INPUTP_MOUSE_WHEEL:
-    ps2_set_mouse_wheel(arg != 0);
+    if (arg == 2)
+      ps2_set_synaptics(1);
+    else
+      ps2_set_mouse_wheel(arg != 0);
     return 0;
   default:
     return -ENOTTY;

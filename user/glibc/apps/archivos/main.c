@@ -1015,6 +1015,13 @@ static void new_folder(void) {
     aui_error("No se pudo crear la carpeta", "Puede que ya exista una con ese nombre o que no tengas permiso aquí.");
     return;
   }
+  {
+    // Archivos corre como root: lo nuevo es del dueño de la carpeta donde se crea
+    // (si no, quedaba de root dentro de la casa del usuario).
+    stat_t ps;
+    if (stat_path(g_cwd, &ps) == 0 && ps.st_uid != 0)
+      syscall(92 /* chown */, (uint64_t)full, (uint64_t)ps.st_uid, (uint64_t)ps.st_gid, 0, 0);
+  }
   reload();
   select_name(name);
   snprintf(g_msg, sizeof(g_msg), "Carpeta «%.100s» creada", name);

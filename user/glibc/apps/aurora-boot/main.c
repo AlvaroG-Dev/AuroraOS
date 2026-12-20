@@ -444,6 +444,34 @@ static void setup_home(void) {
       continue;
     if (stat(fld[5], &st) != 0)
       continue;
+    // Carpetas de siempre (las usan Firefox, Archivos, GTK/Qt y Wine via user-dirs.dirs).
+    {
+      static const char *const dirs[] = {"Escritorio", "Descargas", "Documentos", "Imágenes",
+                                         "Música", "Vídeos", "Público", "Plantillas", NULL};
+      for (int d = 0; dirs[d]; d++) {
+        char dp[400];
+        snprintf(dp, sizeof(dp), "%s/%s", fld[5], dirs[d]);
+        if (mkdir(dp, 0755) == 0)
+          (void)chown(dp, uid, gid);
+      }
+      char cd[400], uf[420];
+      snprintf(cd, sizeof(cd), "%s/.config", fld[5]);
+      if (mkdir(cd, 0755) == 0)
+        (void)chown(cd, uid, gid);
+      snprintf(uf, sizeof(uf), "%s/user-dirs.dirs", cd);
+      if (access(uf, F_OK) != 0) {
+        FILE *o = fopen(uf, "w");
+        if (o) {
+          fprintf(o,
+                  "XDG_DESKTOP_DIR=\"$HOME/Escritorio\"\nXDG_DOWNLOAD_DIR=\"$HOME/Descargas\"\n"
+                  "XDG_TEMPLATES_DIR=\"$HOME/Plantillas\"\nXDG_PUBLICSHARE_DIR=\"$HOME/Público\"\n"
+                  "XDG_DOCUMENTS_DIR=\"$HOME/Documentos\"\nXDG_MUSIC_DIR=\"$HOME/Música\"\n"
+                  "XDG_PICTURES_DIR=\"$HOME/Imágenes\"\nXDG_VIDEOS_DIR=\"$HOME/Vídeos\"\n");
+          fclose(o);
+          (void)chown(uf, uid, gid);
+        }
+      }
+    }
     if (st.st_uid == uid && st.st_gid == gid)
       continue; // ya es suyo (se comprueba solo la raiz de la casa)
     g_fix_uid = uid;

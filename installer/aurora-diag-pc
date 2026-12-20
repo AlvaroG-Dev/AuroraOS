@@ -1,0 +1,29 @@
+#!/bin/bash
+# aurora-diag-pc: reune en UN fichero (/data/aurora-diag.txt, o /tmp si /data no se puede escribir) lo
+# necesario para diagnosticar el PC: Bluetooth, touchpad, Wi-Fi, red, rendimiento, Firefox/Code, home.
+# Uso: aurora-diag-pc        (tarda unos 20 s; luego manda ese fichero)
+OUT=/data/aurora-diag.txt
+: > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag.txt
+exec > "$OUT" 2>&1
+sec() { echo; echo "=== $* ==="; }
+sec sistema; uname -a; id; cat /proc/cmdline; date
+sec "dispositivos USB (vendor:product y nombre; el Bluetooth suele estar aqui)"
+for d in /sys/bus/usb/devices/*; do
+  [ -f "$d/idVendor" ] && printf '%s %s:%s %s %s\n' "$(basename $d)" "$(cat $d/idVendor)" "$(cat $d/idProduct)" "$(cat $d/manufacturer 2>/dev/null)" "$(cat $d/product 2>/dev/null)"
+done
+sec "PCI"; for d in /sys/bus/pci/devices/*; do printf '%s %s:%s class %s drv=%s\n' "$(basename $d)" "$(cat $d/vendor)" "$(cat $d/device)" "$(cat $d/class)" "$(basename $(readlink $d/driver 2>/dev/null) 2>/dev/null)"; done
+sec "modulos cargados"; cat /proc/modules
+sec "Bluetooth: /dev/hci*, servicio y mensajes"; ls -l /dev/hci* 2>&1; ps | grep -i "aurora-bt"; cat /run/aurora-bt/state 2>&1
+dmesg | grep -i "bluetooth\|btusb\|hci\|btintel\|btrtl\|btbcm\|ibt-" | tail -n 40
+sec "touchpad / raton (lineas [PS2] y entradas)"; dmesg | grep -i "ps2\|synaptics\|i2c.hid\|hid-multitouch\|touchpad\|alps\|elantech" | tail -n 30
+cat /proc/bus/input/devices 2>&1 | head -n 60
+sec "Wi-Fi"; cat /dev/aurora-wifi 2>&1 | head -n 25; ps | grep -i "aurora-wifi"; dmesg | grep -i "aurora-wifi\|iwlwifi" | tail -n 25
+sec "red"; ip addr 2>&1 | head -n 30; ip route 2>&1; cat /etc/resolv.conf
+sec "rendimiento (CPU, memoria, procesos)"; head -n 5 /proc/loadavg; head -n 6 /proc/meminfo; cat /proc/aurora-prof 2>&1 | head -n 40
+ps 2>&1 | head -n 40
+sec "bateria / AC"; ls /sys/class/power_supply 2>&1; for f in /sys/class/power_supply/*/uevent; do echo "-- $f"; cat $f; done 2>&1 | head -n 40
+sec "usuario y home"; grep -E "^(root|aurora|alvaro|[a-z]+:x:1[0-9]{3})" /etc/passwd; ls -ld /home /home/* /data /data/home /data/home/* 2>&1; ls -la /home/* 2>&1 | head -n 40; grep -E " /home | /data " /proc/mounts; ls -l /etc/sudo-nopasswd 2>&1
+sec "clipboard / sesion"; ls -l /run/user/* /tmp/.X11-unix 2>&1; cat /run/aurora-session 2>&1; echo; cat /tmp/aurora-wine-launch.log 2>&1 | tail -n 5
+sec "Firefox / Code (ultimos registros)"; tail -n 30 /data/aurora-firefox.log 2>&1; tail -n 30 /tmp/aurora-diag-code.log 2>&1
+sec "registro del kernel (ultimas 150 lineas)"; dmesg | tail -n 150
+echo; echo "FIN: $OUT" >&2

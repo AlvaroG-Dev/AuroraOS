@@ -280,6 +280,9 @@ static void usb_hid_kbd_emit_key(usb_hid_dev_t *h, uint32_t usage) {
   if (c == 0)
     return;
 
+  if (tty_clip_shortcut(c, hid_mods_ctrl(h), hid_mods_shift(h)))
+    return;
+
   if (hid_mods_ctrl(h)) {
     char lower = c;
     if (lower >= 'A' && lower <= 'Z')
