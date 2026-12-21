@@ -15,6 +15,36 @@ else
          MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
 fi
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DBUS_REMOTE=0
+# Modo iGPU (prueba): `firefox-gpu`, `firefox --aurora-gpu` o AURORA_FIREFOX_GPU=1.
+# Por omision Firefox dibuja por software (aurora.js). El modo se fija en el
+# user.js de cada perfil, que Firefox aplica en cada arranque: asi al volver al
+# modo normal no quedan restos del de iGPU en prefs.js.
+gpu=${AURORA_FIREFOX_GPU:-0}
+if [ "$1" = "--aurora-gpu" ]; then gpu=1; shift; fi
+if [ "$gpu" = 1 ] && ! grep -qsE 'DRIVER=(i915|xe)' /sys/class/drm/card0/device/uevent; then
+  echo "firefox: no hay driver i915 cargado; sigo por software" >&2
+  gpu=0
+fi
+if [ "$gpu" = 1 ]; then sw=false; else sw=true; fi
+for base in "$HOME/.mozilla/firefox" "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox"; do
+  [ -f "$base/profiles.ini" ] || continue
+  sed -n 's/^Path=//p' "$base/profiles.ini" | while IFS= read -r prof; do
+    case "$prof" in /*) d=$prof ;; *) d=$base/$prof ;; esac
+    [ -d "$d" ] || continue
+    cat > "$d/user.js" <<EOF2
+// Escrito por /usr/bin/firefox en cada arranque (modo iGPU = $gpu). No editar.
+user_pref("gfx.webrender.software", $sw);
+user_pref("layers.acceleration.disabled", $sw);
+user_pref("gfx.webrender.all", $( [ "$gpu" = 1 ] && echo true || echo false ));
+EOF2
+  done
+done
+if [ "$gpu" = 1 ]; then
+  # Mesa crocus (HD 4600) por EGL sobre Wayland. Errores en /tmp/firefox-gpu.log.
+  unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE
+  export MOZ_WEBRENDER=1 MOZ_ACCELERATED=1
+  exec /usr/lib/firefox/firefox "$@" 2>>/tmp/firefox-gpu.log
+fi
 # Firefox dibuja por software (gfx.webrender.software en aurora.js); sin esto
 # igualmente lanzaba gfxtest al abrir, que con el driver de la iGPU cargado
 # inicializa Mesa (crocus/llvmpipe) y retrasaba la primera ventana varios segundos.

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Firefox con la iGPU de Intel (prueba). Si no abre o se cuelga, usa `firefox`.
+exec /usr/bin/firefox --aurora-gpu "$@"

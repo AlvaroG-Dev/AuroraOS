@@ -632,6 +632,8 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 644 installer/firefox/aurora.js sysroot/usr/lib/firefox/browser/defaults/preferences/aurora.js; \
 		mkdir -p sysroot/usr/share/applications; \
 		install -m 644 installer/firefox/firefox.desktop sysroot/usr/share/applications/firefox.desktop; \
+		install -m 755 installer/firefox/firefox-gpu sysroot/usr/bin/firefox-gpu; \
+		install -m 644 installer/firefox/firefox-gpu.desktop sysroot/usr/share/applications/firefox-gpu.desktop; \
 		mkdir -p sysroot/usr/share/aurora; grep -q '^Navegador|' sysroot/usr/share/aurora/dock.conf 2>/dev/null || echo 'Navegador|firefox|Fx|FF7139|/system/icons/app-firefox.bmp|/usr/bin/firefox' >> sysroot/usr/share/aurora/dock.conf; \
 		for s in 16 32 48 64 128; do \
 			mkdir -p sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps; \
