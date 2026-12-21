@@ -435,8 +435,23 @@ static void alps_report(struct aur_input_feed *f, int x, int y, int xmax, int ym
 }
 
 static void alps_packet_v7(struct aur_input_feed *f, const uint8_t *p) {
-  if (p[0] == 0x48 && (p[4] & 0x47) == 0x06)
-    return; // palanca (trackstick): este pad no la tiene
+  if (p[0] == 0x48 && (p[4] & 0x47) == 0x06) {
+    // Palanca (trackstick) y sus botones (los de encima del touchpad). Se
+    // manda como paquete Synaptics "pass-through" (w = 3) con el paquete
+    // PS/2 relativo dentro: botones en b[1], dx/dy en b[4]/b[5].
+    int x = (int)(signed char)((p[2] & 0xbf) | ((p[3] & 0x10) << 2));
+    int y = (int)(signed char)((p[3] & 0x07) | (p[4] & 0xb8) | ((p[3] & 0x20) << 1));
+    uint8_t b[6];
+    b[0] = 0x84; // w = 3
+    b[1] = (uint8_t)(0x08 | (p[1] & 0x07) | (x < 0 ? 0x10 : 0) | (y < 0 ? 0x20 : 0));
+    b[2] = 0;
+    b[3] = 0xc4;
+    b[4] = (uint8_t)x;
+    b[5] = (uint8_t)y;
+    for (int i = 0; i < 6 && f->len < AUR_INPUT_MAX_FEED; i++)
+      f->data[f->len++] = b[i];
+    return;
+  }
   int id;
   if (p[4] & 0x40)
     id = 1; // TWO

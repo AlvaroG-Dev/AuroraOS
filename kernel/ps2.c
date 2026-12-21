@@ -383,6 +383,7 @@ static int syn_tap_btn;    // 1 = hay que soltar el boton de un toque
 static int syn_clickpad;   // pad sin botones fisicos: el clic derecho es una zona inferior derecha
 static int syn_multi;      // el pad informa de dos dedos (W=0)
 static int syn_edge;       // el dedo empezo en el borde derecho: scroll de un dedo
+static uint8_t syn_stick_btn; // botones de la palanca (pass-through)
 static int syn_held;       // boton mantenido (se decide al pulsar y no cambia)
 
 static int mouse_cmd(uint8_t b) {
@@ -496,6 +497,15 @@ static void syn_packet(const uint8_t *b) {
   int x = b[4] | ((b[1] & 0x0F) << 8) | ((b[3] & 0x10) << 8);
   int y = b[5] | ((b[1] & 0xF0) << 4) | ((b[3] & 0x20) << 7);
   int z = b[2];
+  if (w == 3) {
+    // Pass-through: paquete PS/2 de la palanca (o raton externo) dentro del
+    // Synaptics. Sus botones se mantienen hasta el siguiente paquete suyo.
+    int dx = b[4] - ((b[1] & 0x10) ? 256 : 0);
+    int dy = b[5] - ((b[1] & 0x20) ? 256 : 0);
+    syn_stick_btn = (uint8_t)(b[1] & 0x07);
+    mouse_emit(dx, -dy, syn_stick_btn, 0, 0);
+    return;
+  }
   uint8_t btn = (uint8_t)((b[0] & 0x01) | ((b[0] & 0x02) ? 0x02 : 0));
   if (syn_clickpad && ((b[0] ^ b[3]) & 0x01))
     btn |= 0x01; // el clic fisico de un ClickPad llega como XOR de los bits izquierdos
@@ -516,6 +526,7 @@ static void syn_packet(const uint8_t *b) {
   } else {
     syn_held = 0;
   }
+  btn |= syn_stick_btn;
   int touching = z >= 25;
   // w: 0 = dos dedos, 1 = tres o mas, 2 = otros usos; >= 4 un dedo (cuanto mas
   // ancho mas grande). Los valores 1 y 2 se tratan como un dedo.

@@ -40,9 +40,9 @@ fi
 [ -c "$D" ] || { echo "aurora-wifi: no hay $D (no hay adaptador Wi-Fi con driver cargado)" >&2; exit 1; }
 
 state() { sed -n 's/^state //p' "$D"; }
-wait_not() { # espera a que el estado deje de ser "$1", maximo $2 s
+wait_not() { # espera a que el estado deje de ser "$1", maximo $2 s (mira cada 0,2 s)
     i=0
-    while [ "$(state)" = "$1" ] && [ $i -lt "$2" ]; do sleep 1; i=$((i+1)); done
+    while [ "$(state)" = "$1" ] && [ $i -lt $(($2 * 5)) ]; do sleep 0.2; i=$((i+1)); done
 }
 
 case "$1" in
@@ -56,9 +56,8 @@ scan)
         fi
         exit 1
     fi
-    sleep 1
+    sleep 0.3
     wait_not scanning 15
-    sleep 1
     sed -n 's/^bss //p' "$D" | sort -k3 -n -r | while read bssid freq sig sec ssid; do
         printf '%-8s %5s MHz %4s dBm  %s\n' "$sec" "$freq" "$sig" "$ssid"
     done
@@ -119,7 +118,7 @@ forget)
 auto)
     [ -s "$K" ] || exit 1
     printf 'scan\n' > "$D" 2>/dev/null || exit 1
-    sleep 1; wait_not scanning 15; sleep 1
+    sleep 0.3; wait_not scanning 15
     # la guardada con mejor senal entre las vistas
     best=$(sed -n 's/^bss //p' "$D" | sort -k3 -n -r | while read b f sg sc n; do
         if cut -f1 "$K" | grep -qxF "$n"; then echo "$n"; break; fi; done)

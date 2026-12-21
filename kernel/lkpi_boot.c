@@ -178,7 +178,7 @@ static int lkpi_autodetect_nics(char *list, size_t cap) {
                func, dev.vendor_id, dev.device_id, lkpi_nic_ids[i].module);
       if (!list_has_module(list, "linuxkpi")) {
         // la capa va siempre la primera
-        char tmp[320];
+        char tmp[512];
         snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
         snprintf(list, cap, "%s", tmp);
       }
@@ -230,7 +230,7 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
     LOG_INFO("[LKPI] %s USB %04x:%04x: driver de Linux", nic ? "NIC" : "dispositivo",
              u->vendor_id, u->product_id);
     if (!list_has_module(list, "linuxkpi")) {
-      char tmp[320];
+      char tmp[512];
       snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
       snprintf(list, cap, "%s", tmp);
     }
@@ -322,7 +322,7 @@ char *lkpi_boot_proc_text(size_t *len) {
 int lkpi_boot_loaded(void) { return boot_loaded; }
 
 int lkpi_boot_load(void) {
-  char list[320];
+  char list[512];
   if (!cmdline_get("lkpi.load", list, sizeof(list)) || !list[0]) {
     const char *auto_list = drm_native_only() ? NULL : lkpi_autodetect();
     list[0] = '\0';
@@ -335,6 +335,14 @@ int lkpi_boot_load(void) {
   }
   lkpi_autodetect_nics(list, sizeof(list));
   lkpi_autodetect_usb(list, sizeof(list));
+  // Las tarjetas Wi-Fi de Intel llevan el Bluetooth en un puerto USB interno
+  // que a veces aparece despues de este escaneo (Portege R30-A, AC 3160): se
+  // carga btusb igualmente y se engancha al dispositivo cuando aparezca.
+  if (list_has_module(list, "lkpi_iwlwifi") && !list_has_module(list, "lkpi_btusb")) {
+    list_add_module(list, sizeof(list), "lkpi_usbcore");
+    list_add_module(list, sizeof(list), "lkpi_bt");
+    list_add_module(list, sizeof(list), "lkpi_btusb");
+  }
   if (!list[0])
     return 0;
   report_add("lista: %s\n", list, 0);
