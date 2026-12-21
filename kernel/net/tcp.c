@@ -9,6 +9,7 @@
 #include "../klog.h"
 #include "../sched.h"
 #include "../spinlock.h"
+#include "loopback.h"
 #include "../string.h"
 #include "../time.h"
 #include "../uaccess.h"
@@ -392,7 +393,9 @@ void tcp_conn_free(tcp_conn_t *c) {
 }
 
 int tcp_conn_insert(tcp_conn_t *c) {
-  if (!c || c->local_ip == 0 || c->local_port == 0)
+  if (!c || c->local_port == 0)
+    return -EINVAL;
+  if (c->local_ip == 0 && !c->is_listener) // solo un oyente va en 0.0.0.0
     return -EINVAL;
   if (!c->is_listener && (c->remote_ip == 0 || c->remote_port == 0))
     return -EINVAL;
@@ -469,17 +472,52 @@ tcp_conn_t *tcp_conn_lookup(uint32_t lip, uint16_t lp, uint32_t rip,
 }
 
 static tcp_conn_t *tcp_listener_lookup(uint32_t lip, uint16_t lp) {
-  unsigned h = tcp_hash(lip, lp, 0, 0);
   unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
   tcp_conn_t *found = NULL;
-  for (tcp_conn_t *p = g_tcp_buckets[h]; p; p = p->next) {
-    if (p->is_listener && p->local_ip == lip && p->local_port == lp) {
-      found = p;
+  // Primero el oyente atado a esa IP; si no hay, el de 0.0.0.0 (cualquiera).
+  for (int pass = 0; pass < 2 && !found; pass++) {
+    uint32_t want = pass == 0 ? lip : 0;
+    if (pass == 1 && lip == 0)
       break;
+    unsigned h = tcp_hash(want, lp, 0, 0);
+    for (tcp_conn_t *p = g_tcp_buckets[h]; p; p = p->next) {
+      if (p->is_listener && p->local_ip == want && p->local_port == lp) {
+        found = p;
+        break;
+      }
     }
   }
   spin_unlock_irqrestore(&g_tcp_lock, flags);
   return found;
+}
+
+// /proc/net/tcp con el formato de Linux (IP en hexadecimal tal y como esta en
+// memoria en orden de red, puerto en orden de host). ss/netstat y los scripts
+// que esperan un puerto en escucha (estado 0A) lo leen.
+size_t tcp_proc_format(char *buf, size_t cap) {
+  static const uint8_t lst[] = {7, 0x0A, 2, 3, 1, 4, 5, 8, 0x0B, 9, 6};
+  size_t o = 0;
+  int sl = 0;
+  if (!buf || cap < 2)
+    return 0;
+  o += (size_t)snprintf(buf, cap,
+                        "  sl  local_address rem_address   st tx_queue rx_queue tr "
+                        "tm->when retrnsmt   uid  timeout inode\n");
+  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+  for (int i = 0; i < TCP_HASH_BUCKETS && o + 160 < cap; i++) {
+    for (tcp_conn_t *p = g_tcp_buckets[i]; p && o + 160 < cap; p = p->next) {
+      unsigned st = (unsigned)p->state < sizeof(lst) ? lst[p->state] : 7;
+      uint32_t l = __builtin_bswap32(p->local_ip), r = __builtin_bswap32(p->remote_ip);
+      o += (size_t)snprintf(buf + o, cap - o,
+                            "%s%d: %08X:%04X %08X:%04X %02X 00000000:00000000 00:00000000 "
+                            "00000000     0        0 0\n",
+                            sl < 10 ? "   " : sl < 100 ? "  " : " ", sl, l, p->local_port, r,
+                            p->remote_port, st);
+      sl++;
+    }
+  }
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  return o < cap ? o : cap - 1;
 }
 
 void tcp_flush(void) {
@@ -998,7 +1036,8 @@ static unsigned tcp_count_embryonic(const tcp_conn_t *listener) {
 }
 
 static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
-                              const tcp_hdr_t *h, uint32_t src_ip) {
+                              const tcp_hdr_t *h, uint32_t src_ip,
+                              uint32_t dst_ip) {
   if (tcp_count_embryonic(listener) >= TCP_SYN_RCVD_MAX) {
     skb_free(skb); // se descarta el SYN: el cliente reintenta
     return;
@@ -1009,7 +1048,8 @@ static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
     return;
   }
 
-  child->local_ip = listener->local_ip;
+  // Oyente en 0.0.0.0: la conexion usa la IP a la que llego el SYN.
+  child->local_ip = listener->local_ip ? listener->local_ip : dst_ip;
   child->local_port = listener->local_port;
   child->remote_ip = src_ip;
   child->remote_port = h->sport;
@@ -1274,7 +1314,7 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
   if (!c) {
     tcp_conn_t *lis = tcp_listener_lookup(dst_ip, hdr.dport);
     if (lis && (hdr.flags & TCP_SYN) && !(hdr.flags & TCP_ACK)) {
-      tcp_handle_listen(lis, skb, &hdr, src_ip);
+      tcp_handle_listen(lis, skb, &hdr, src_ip, dst_ip);
       return;
     }
     skb_free(skb);
@@ -1628,17 +1668,8 @@ int tcp_listen(tcp_conn_t *c, uint32_t local_ip, uint16_t local_port) {
   if (c->state != TCP_STATE_CLOSED)
     return -EINVAL;
 
-  if (local_ip == 0) {
-    for (netif_t *n = netif_first(); n; n = n->next) {
-      if (n->ip != 0) {
-        local_ip = n->ip;
-        break;
-      }
-    }
-    if (local_ip == 0)
-      return -EINVAL;
-  }
-
+  // local_ip 0 = escuchar en todas las IP (tcp_listener_lookup lo usa de
+  // comodin).
   c->local_ip = local_ip;
   c->local_port = local_port;
   c->remote_ip = 0;
@@ -1932,6 +1963,14 @@ int tcp_recv_nonblock(tcp_conn_t *c, void *buf, size_t len) {
 int tcp_is_readable(tcp_conn_t *c) {
   if (!c)
     return 0;
+  // Oyente: "legible" = hay una conexion esperando accept() (asi lo ven
+  // select/poll/epoll; sin esto `python3 -m http.server` nunca aceptaba).
+  if (c->is_listener) {
+    unsigned long gf = spin_lock_irqsave(&g_tcp_lock);
+    int pend = c->accept_head != NULL;
+    spin_unlock_irqrestore(&g_tcp_lock, gf);
+    return pend;
+  }
   unsigned long flags = spin_lock_irqsave(&c->rx_lock);
   int readable =
       c->rx_count > 0 || c->peer_closed || c->state == TCP_STATE_CLOSED;
@@ -1976,6 +2015,7 @@ void tcp_timer_tick(void) {
 
   for (int i = 0; i < TCP_HASH_BUCKETS; i++) {
     unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+    loopback_defer_begin(); // lo que se mande a 127.0.0.1 no puede entrar aqui dentro
     tcp_conn_t *c = g_tcp_buckets[i];
     while (c) {
       tcp_conn_t *next = c->next;
@@ -2067,6 +2107,7 @@ void tcp_timer_tick(void) {
       }
       c = next;
     }
+    loopback_defer_end();
     spin_unlock_irqrestore(&g_tcp_lock, flags);
   }
 }

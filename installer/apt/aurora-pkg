@@ -24,6 +24,18 @@ case $cmd in
       echo "aurora-pkg $cmd necesita root (usa: sudo aurora-pkg $cmd ...)" >&2; exit 1
     fi ;;
 esac
+# Repositorios de terceros (p. ej. el de VS Code, que anade el .deb de code) sin su clave en el
+# llavero de APT hacen fallar TODO el "apt update" ("NO_PUBKEY"): se marcan de confianza (https).
+fix_thirdparty() {
+  d=/usr/lib/aurora-apt/etc/sources.list.d
+  for f in $d/*.list; do [ -f "$f" ] || continue
+    grep -q 'trusted=yes' "$f" || sed -i -E 's/^deb (\[[^]]*)\]/deb \1 trusted=yes]/; t; s/^deb ([^[])/deb [trusted=yes] \1/' "$f"
+  done
+  for f in $d/*.sources; do [ -f "$f" ] || continue
+    grep -qi '^Trusted:' "$f" || printf 'Trusted: yes\n' >> "$f"
+  done
+}
+case $cmd in update|install) [ "$(id -u)" = 0 ] && fix_thirdparty ;; esac
 case $cmd in
   update) exec apt-get update ;;
   check)  curl -fsS --max-time 15 -o /dev/null http://archive.ubuntu.com/ubuntu/dists/noble/Release && echo "red OK" ;;

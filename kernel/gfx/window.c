@@ -1,9 +1,11 @@
 // kernel/gfx/window.c
+#include "uiprefs.h"
 #include "window.h"
 #include "../bmp.h"
 #include "../heap.h"
 #include "../klog.h"
 #include "../simd.h"
+#include "../string.h"
 #include "compositor.h"
 #include "font_manager.h"
 #include "gfx_filter.h"
@@ -19,6 +21,13 @@ static inline float win_sqrtf(float x) {
 
 #define SH AURORA_SHADOW_SIZE
 #define R AURORA_CORNER_RADIUS
+/* Opacidad minima del fondo de cristal (0x66 oscuro / 0x88 claro), escalada
+ * por el pre-ajuste de apariencia: Cristal la baja, Grafito la sube. */
+static inline int mica_alpha(void) {
+  int k = g_theme->light ? 0x88 : 0x66;
+  k = 255 - (255 - k) * uiprefs_preset()->glass_alpha_pct / 100;
+  return k < 0x30 ? 0x30 : (k > 255 ? 255 : k);
+}
 
 static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
@@ -400,7 +409,8 @@ static void draw_window(window_t *win, rect_t s_clip) {
 
   /* 2. Cuerpo opaco con esquinas redondeadas. Con Mica la barra de título es
    * translúcida: el cuerpo empieza debajo de ella. */
-  const int mica = 1; /* cuerpo y barra de cristal (desenfoque en vivo) */
+  /* cuerpo y barra de cristal (desenfoque en vivo); el pre-ajuste Solido lo quita */
+  const int mica = uiprefs_preset()->glass_alpha_pct > 0;
   if (mica) {
     /* La sombra se queda solo FUERA de la ventana: dentro se multiplica por
      * (1 - cobertura) de la forma redondeada, así el antialiasing del contorno
@@ -469,7 +479,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
       if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
         tbc = win->content_buffer[win->content_w + 1];
       win->bar_ref = tbc;
-      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x88 : 0x66) << 24);
+      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)mica_alpha() << 24);
     }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
                               tbc);
@@ -520,8 +530,9 @@ static void draw_window(window_t *win, rect_t s_clip) {
    * poco saturado en modo claro. Texto, iconos y controles (con contraste o
    * color) se quedan opacos; el antialiasing del texto pasa suave de uno a
    * otro. */
-  if (mica && win->content_buffer && win->content_w > 2 && win->content_h > 2) {
-    const int k = g_theme->light ? 0x88 : 0x66;
+  if (mica && !win->content_opaque && win->content_buffer && win->content_w > 2 &&
+      win->content_h > 2) {
+    const int k = mica_alpha();
     /* Colores de fondo de la app: se muestrean en el margen izquierdo del
      * contenido (arriba, centro y abajo). Solo los píxeles casi iguales a uno
      * de ellos se vuelven translúcidos; un icono oscuro sobre fondo oscuro
@@ -626,7 +637,16 @@ void window_redraw_surface(window_t *win) {
   /* Contenido opaco (apps de Linux/Wine con su propio fondo): el desenfoque de
    * cristal solo hace falta tras la barra de título. Se mira una rejilla de
    * puntos del contenido cuando cambia. */
-  if ((content || win->dirty) && win->content_buffer && win->content_w > 8 &&
+  /* Solo apps ajenas (Linux/Wine: su app_id no empieza por "aurora."): las nativas
+   * pintan su fondo opaco y es el compositor quien lo vuelve cristal (6b), asi que
+   * un contenido "opaco" en ellas NO significa que no haya que desenfocar. */
+  int foreign = win->taskbar_item && win->taskbar_item->app_id[0] &&
+                strncmp(win->taskbar_item->app_id, "aurora.", 7) != 0;
+  if (!foreign && win->content_opaque) {
+    win->content_opaque = 0;
+    win->dirty = 1;
+  }
+  if (foreign && (content || win->dirty) && win->content_buffer && win->content_w > 8 &&
       win->content_h > 8) {
     int opq = 1;
     for (int yy = 2; yy < win->content_h && opq; yy += 20)
@@ -635,6 +655,8 @@ void window_redraw_surface(window_t *win) {
           opq = 0;
           break;
         }
+    if (opq != win->content_opaque)
+      win->dirty = 1; /* cambia cristal <-> opaco: se repinta el cuerpo entero */
     win->content_opaque = opq;
   }
 

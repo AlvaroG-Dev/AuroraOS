@@ -21,6 +21,12 @@ static int64_t g_epoch_offset_ns = 0;
 // tiempo real deben coincidir (futex LOCK_PI convierte plazos absolutos).
 int64_t vdso_realtime_offset_ms(void) { return g_epoch_offset_ns / 1000000LL; }
 
+void vdso_set_epoch(int64_t sec) {
+  g_epoch_offset_ns = sec * 1000000000LL - (int64_t)tick_count * 1000000LL;
+  if (g_vvar)
+    g_vvar->clock_mode = 1;
+}
+
 void vdso_init(void) {
   if (g_vdso_ready)
     return;

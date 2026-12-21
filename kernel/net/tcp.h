@@ -267,4 +267,6 @@ typedef struct {
 } tcp_stats_t;
 extern tcp_stats_t g_tcp_stats;
 
+size_t tcp_proc_format(char *buf, size_t cap);
+
 #endif

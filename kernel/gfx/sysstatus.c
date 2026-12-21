@@ -9,6 +9,20 @@
 #include "../string.h"
 #include "../time.h"
 #include "../wait.h"
+#include "../sysfs_dyn.h"
+#include "uiprefs.h"
+
+extern int snprintf(char *buf, size_t size, const char *fmt, ...);
+
+/* Datos de la bateria para /sys/class/power_supply/BAT0 (Configuracion >
+ * Bateria, upower...). Unidades de ACPI: mWh/mW o mAh/mA segun `unit`. */
+typedef struct {
+  uint32_t unit; /* 0 = mWh, 1 = mAh */
+  uint32_t design, full, rem, rate, volt, design_volt, cycles, state;
+  int valid;
+} bat_info_t;
+static bat_info_t g_bi;
+static int g_bat_sysfs;
 
 static spinlock_t g_lock;
 static sys_status_t g_st;
@@ -279,7 +293,10 @@ static int read_battery_locked(int *pct, int *charging) {
   aml_object_t **e;
   uint32_t cnt;
   uint64_t full = 0;
-  /* _BIX: [3] = última carga completa; _BIF: [2] */
+  bat_info_t bi = {0};
+  /* _BIX: [1] unidad, [2] diseño, [3] última carga completa, [5] voltaje de
+   * diseño, [8] ciclos. _BIF: [0] unidad, [1] diseño, [2] carga completa,
+   * [4] voltaje. */
   for (int k = 0; k < 2 && !full; k++) {
     const char *m = k == 0 ? "._BIX" : "._BIF";
     for (int j = 0; j < 6; j++)
@@ -288,6 +305,16 @@ static int read_battery_locked(int *pct, int *charging) {
       uint32_t idx = k == 0 ? 3 : 2;
       if (cnt > idx)
         full = aml_to_integer(e[idx]);
+      if (k == 0 && cnt > 8) {
+        bi.unit = (uint32_t)aml_to_integer(e[1]);
+        bi.design = (uint32_t)aml_to_integer(e[2]);
+        bi.design_volt = (uint32_t)aml_to_integer(e[5]);
+        bi.cycles = (uint32_t)aml_to_integer(e[8]);
+      } else if (k == 1 && cnt > 4) {
+        bi.unit = (uint32_t)aml_to_integer(e[0]);
+        bi.design = (uint32_t)aml_to_integer(e[1]);
+        bi.design_volt = (uint32_t)aml_to_integer(e[4]);
+      }
     }
   }
   const char *b = "._BST";
@@ -299,6 +326,25 @@ static int read_battery_locked(int *pct, int *charging) {
   uint64_t rem = aml_to_integer(e[2]);
   if (!full || full == 0xFFFFFFFFu || rem == 0xFFFFFFFFu || rem > full * 2)
     return 0; /* sin datos fiables (p. ej. campos del EC aún sin soporte) */
+  bi.state = (uint32_t)state;
+  bi.rate = (uint32_t)aml_to_integer(e[1]);
+  bi.volt = cnt > 3 ? (uint32_t)aml_to_integer(e[3]) : 0;
+  bi.full = (uint32_t)full;
+  bi.rem = (uint32_t)rem;
+  bi.valid = 1;
+  if (bi.rate == 0xFFFFFFFFu)
+    bi.rate = 0;
+  if (bi.volt == 0xFFFFFFFFu)
+    bi.volt = 0;
+  if (bi.design == 0xFFFFFFFFu)
+    bi.design = 0;
+  if (bi.cycles == 0xFFFFFFFFu)
+    bi.cycles = 0;
+  {
+    unsigned long f = spin_lock_irqsave(&g_lock);
+    g_bi = bi;
+    spin_unlock_irqrestore(&g_lock, f);
+  }
   int v = (int)(rem * 100 / full);
   *pct = v > 100 ? 100 : v;
   *charging = (state & 2) ? 1 : 0;
@@ -312,6 +358,75 @@ static int read_battery(int *pct, int *charging) {
   int r = read_battery_locked(pct, charging);
   aml_scratch_end();
   return r;
+}
+
+/* ---------------- /sys/class/power_supply ---------------- */
+enum { PS_STATUS, PS_CAPACITY, PS_EN_NOW, PS_EN_FULL, PS_EN_DESIGN, PS_POWER, PS_VOLT,
+       PS_CYCLES, PS_UEVENT, PS_AC_ONLINE, PS_TYPE_BAT, PS_TYPE_AC, PS_PRESENT };
+
+static long ps_show(void *ctx, char *buf, size_t size) {
+  bat_info_t b;
+  sys_status_t st;
+  unsigned long f = spin_lock_irqsave(&g_lock);
+  b = g_bi;
+  st = g_st;
+  spin_unlock_irqrestore(&g_lock, f);
+  /* En Linux: energia en uWh, potencia en uW, voltaje en uV. Si la bateria
+   * cuenta en mAh se pasa a mWh con el voltaje de diseño. */
+  uint64_t k = 1000;
+  uint64_t dv = b.design_volt ? b.design_volt : (b.volt ? b.volt : 11100);
+  uint64_t mul = b.unit == 1 ? dv : 1000; /* mAh * mV = uWh */
+  uint64_t en_now = (uint64_t)b.rem * mul, en_full = (uint64_t)b.full * mul,
+           en_des = (uint64_t)b.design * mul, pw = (uint64_t)b.rate * mul;
+  (void)k;
+  const char *status = (b.state & 2) ? "Charging"
+                       : (b.state & 1) ? "Discharging"
+                       : (st.bat_percent >= 98 ? "Full" : "Not charging");
+  switch ((int)(intptr_t)ctx) {
+  case PS_STATUS: return snprintf(buf, size, "%s\n", status);
+  case PS_CAPACITY: return snprintf(buf, size, "%d\n", st.bat_percent);
+  case PS_EN_NOW: return snprintf(buf, size, "%llu\n", (unsigned long long)en_now);
+  case PS_EN_FULL: return snprintf(buf, size, "%llu\n", (unsigned long long)en_full);
+  case PS_EN_DESIGN: return snprintf(buf, size, "%llu\n", (unsigned long long)en_des);
+  case PS_POWER: return snprintf(buf, size, "%llu\n", (unsigned long long)pw);
+  case PS_VOLT: return snprintf(buf, size, "%llu\n", (unsigned long long)b.volt * 1000ULL);
+  case PS_CYCLES: return snprintf(buf, size, "%u\n", b.cycles);
+  case PS_PRESENT: return snprintf(buf, size, "1\n");
+  case PS_TYPE_BAT: return snprintf(buf, size, "Battery\n");
+  case PS_TYPE_AC: return snprintf(buf, size, "Mains\n");
+  case PS_AC_ONLINE: return snprintf(buf, size, "%d\n", (b.state & 1) ? 0 : 1);
+  case PS_UEVENT:
+    return snprintf(buf, size,
+                    "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_PRESENT=1\n"
+                    "POWER_SUPPLY_STATUS=%s\nPOWER_SUPPLY_CAPACITY=%d\n"
+                    "POWER_SUPPLY_ENERGY_NOW=%llu\nPOWER_SUPPLY_ENERGY_FULL=%llu\n"
+                    "POWER_SUPPLY_ENERGY_FULL_DESIGN=%llu\nPOWER_SUPPLY_POWER_NOW=%llu\n"
+                    "POWER_SUPPLY_VOLTAGE_NOW=%llu\nPOWER_SUPPLY_CYCLE_COUNT=%u\n",
+                    status, st.bat_percent, (unsigned long long)en_now,
+                    (unsigned long long)en_full, (unsigned long long)en_des,
+                    (unsigned long long)pw, (unsigned long long)b.volt * 1000ULL, b.cycles);
+  }
+  return -22;
+}
+static const sysfs_dyn_attr_ops_t ps_ops = {.show = ps_show, .store = NULL};
+
+static void ps_register(void) {
+  static const struct {
+    const char *n;
+    int id;
+  } bat[] = {{"status", PS_STATUS},         {"capacity", PS_CAPACITY},
+             {"energy_now", PS_EN_NOW},      {"energy_full", PS_EN_FULL},
+             {"energy_full_design", PS_EN_DESIGN}, {"power_now", PS_POWER},
+             {"voltage_now", PS_VOLT},       {"cycle_count", PS_CYCLES},
+             {"uevent", PS_UEVENT},          {"type", PS_TYPE_BAT},
+             {"present", PS_PRESENT}};
+  char p[96];
+  for (unsigned i = 0; i < sizeof(bat) / sizeof(bat[0]); i++) {
+    snprintf(p, sizeof(p), "class/power_supply/BAT0/%s", bat[i].n);
+    sysfs_dyn_add_attr(p, &ps_ops, (void *)(intptr_t)bat[i].id, 0444);
+  }
+  sysfs_dyn_add_attr("class/power_supply/AC/online", &ps_ops, (void *)(intptr_t)PS_AC_ONLINE, 0444);
+  sysfs_dyn_add_attr("class/power_supply/AC/type", &ps_ops, (void *)(intptr_t)PS_TYPE_AC, 0444);
 }
 
 /* ---------------- Hilo ---------------- */
@@ -333,6 +448,10 @@ static int sysstatus_thread(void *arg) {
       n.bat_present = read_battery(&pct, &ch);
       n.bat_percent = pct;
       n.bat_charging = ch;
+      if (n.bat_present && !g_bat_sysfs) {
+        g_bat_sysfs = 1;
+        ps_register();
+      }
       char fb[8]; /* aur.fakebat=NN: batería simulada (pruebas de la barra en QEMU) */
       if (!n.bat_present && cmdline_get("aur.fakebat", fb, sizeof(fb)) > 0) {
         int v = 0;
@@ -340,6 +459,23 @@ static int sysstatus_thread(void *arg) {
           v = v * 10 + (*q - '0');
         n.bat_present = 1;
         n.bat_percent = v > 100 ? 100 : v;
+        /* Datos de ejemplo para la pagina de Bateria (45 Wh, 11,4 V). */
+        unsigned long fl = spin_lock_irqsave(&g_lock);
+        g_bi.unit = 0;
+        g_bi.design = 45000;
+        g_bi.full = 41200;
+        g_bi.rem = (uint32_t)(41200ULL * (uint32_t)n.bat_percent / 100);
+        g_bi.rate = 7800;
+        g_bi.volt = 11400;
+        g_bi.design_volt = 11100;
+        g_bi.cycles = 132;
+        g_bi.state = 1;
+        g_bi.valid = 1;
+        spin_unlock_irqrestore(&g_lock, fl);
+        if (!g_bat_sysfs) {
+          g_bat_sysfs = 1;
+          ps_register();
+        }
       }
     }
     n.audio_present = 0; /* aún no hay driver de sonido */
@@ -349,7 +485,8 @@ static int sysstatus_thread(void *arg) {
     if (tick % 2 == 0 && !n.wifi_off)
       sysstatus_wifi_cmd("refresh");
     tick++;
-    wait_event_timeout(&g_wq, never, NULL, 1 * KERNEL_HZ);
+    /* Ahorro de energia: el estado (bateria, red) se mira cada 3 s, no cada 1. */
+    wait_event_timeout(&g_wq, never, NULL, (g_uip_power_save ? 3 : 1) * KERNEL_HZ);
   }
   return 0;
 }

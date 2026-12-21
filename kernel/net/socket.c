@@ -349,19 +349,10 @@ int socket_bind(socket_t *s, uint32_t ip, uint16_t port) {
     return -EINVAL;
 
   if (s->is_tcp) {
-    if (ip == SOCK_ADDR_ANY) {
-      netif_t *n = netif_lookup("eth0");
-      if (n && n->ip != 0)
-        ip = n->ip;
-      else {
-        for (n = netif_first(); n; n = n->next) {
-          if (n->ip != 0) {
-            ip = n->ip;
-            break;
-          }
-        }
-      }
-    }
+    // TCP: bind(0.0.0.0) se queda en "cualquier IP" (como Linux). Un servidor
+    // atado asi acepta conexiones a 127.0.0.1 y a la IP de red; antes se
+    // fijaba la IP de eth0 y `python3 -m http.server` no respondia en
+    // localhost. La IP de origen de un cliente se elige en connect().
     if (port == 0) {
       port = udp_alloc_ephemeral();
       if (port == 0)
@@ -429,7 +420,24 @@ int socket_connect(socket_t *s, uint32_t ip, uint16_t port) {
       if (rc != 0)
         return rc;
     }
-    s->tcp->local_ip = s->local_ip;
+    uint32_t lip = s->local_ip;
+    if (lip == SOCK_ADDR_ANY) {
+      if ((ip >> 24) == 127) {
+        lip = ip; // lazo local: origen = destino (127.0.0.1)
+      } else {
+        netif_t *n = netif_lookup("eth0");
+        if (n && n->ip != 0)
+          lip = n->ip;
+        else
+          for (n = netif_first(); n; n = n->next)
+            if (n->ip != 0 && (n->ip >> 24) != 127) {
+              lip = n->ip;
+              break;
+            }
+      }
+      s->local_ip = lip;
+    }
+    s->tcp->local_ip = lip;
     s->tcp->local_port = s->local_port;
     int rc = tcp_connect(s->tcp, ip, port, 10000); // 10 s
     if (rc != 0)
@@ -753,7 +761,7 @@ wait_queue_t *socket_rx_wq(socket_t *s) {
   // duerme en &c->rx_wq. Si devolviéramos &s->rx_wq, el poll del
   // syscall se suscribiría a una queue que nunca se despierta.
   if (s->is_tcp && s->tcp)
-    return &s->tcp->rx_wq;
+    return s->tcp->is_listener ? &s->tcp->accept_wq : &s->tcp->rx_wq;
   return &s->rx_wq;
 }
 

@@ -6,8 +6,11 @@ OUT=/data/aurora-diag.txt
 : > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag.txt
 exec > "$OUT" 2>&1
 sec() { echo; echo "=== $* ==="; }
+# Sin `ps` en la ISO: lista de procesos desde /proc.
+ps() { for p in /proc/[0-9]*; do printf '%s %s\n' "${p#/proc/}" "$(tr '\0' ' ' < $p/cmdline 2>/dev/null | cut -c1-90)"; done; }
 sec sistema; uname -a; id; cat /proc/cmdline; date
 sec "dispositivos USB (vendor:product y nombre; el Bluetooth suele estar aqui)"
+ls /sys/bus/usb/devices 2>&1 | head -n 20; lsusb 2>&1 | head -n 20; dmesg | grep -i "xhci\|ehci\|usb " | tail -n 15
 for d in /sys/bus/usb/devices/*; do
   [ -f "$d/idVendor" ] && printf '%s %s:%s %s %s\n' "$(basename $d)" "$(cat $d/idVendor)" "$(cat $d/idProduct)" "$(cat $d/manufacturer 2>/dev/null)" "$(cat $d/product 2>/dev/null)"
 done
@@ -17,12 +20,18 @@ sec "Bluetooth: /dev/hci*, servicio y mensajes"; ls -l /dev/hci* 2>&1; ps | grep
 dmesg | grep -i "bluetooth\|btusb\|hci\|btintel\|btrtl\|btbcm\|ibt-" | tail -n 40
 sec "touchpad / raton (lineas [PS2] y entradas)"; dmesg | grep -i "ps2\|synaptics\|i2c.hid\|hid-multitouch\|touchpad\|alps\|elantech" | tail -n 30
 cat /proc/bus/input/devices 2>&1 | head -n 60
+sec "driver PS/2 (ps2.aur: Synaptics, ClickPad, multidedo)"; cat /run/ps2-aur.log /tmp/ps2-aur.log 2>&1; ls /dev/input /sys/class/input 2>&1 | head -n 20
 sec "Wi-Fi"; cat /dev/aurora-wifi 2>&1 | head -n 25; ps | grep -i "aurora-wifi"; dmesg | grep -i "aurora-wifi\|iwlwifi" | tail -n 25
 sec "red"; ip addr 2>&1 | head -n 30; ip route 2>&1; cat /etc/resolv.conf
 sec "rendimiento (CPU, memoria, procesos)"; head -n 5 /proc/loadavg; head -n 6 /proc/meminfo; cat /proc/aurora-prof 2>&1 | head -n 40
 ps 2>&1 | head -n 40
+sec "discos (lsblk / blkid / particiones)"; cat /proc/partitions 2>&1 | head -n 20; lsblk 2>&1 | head -n 20; blkid 2>&1 | head -n 10; ls /sys/block /sys/dev/block 2>&1 | head -n 20
+sec "servidor local (puerto 8000)"; cat /proc/net/tcp 2>&1 | awk 'NR==1 || $4=="0A"' | head -n 10; curl -sS -m 3 -I http://127.0.0.1:8000/ 2>&1 | head -n 3
 sec "bateria / AC"; ls /sys/class/power_supply 2>&1; for f in /sys/class/power_supply/*/uevent; do echo "-- $f"; cat $f; done 2>&1 | head -n 40
+sec "memoria (desglose)"; cat /proc/meminfo 2>&1 | head -n 30; echo "-- procesos por memoria (VmRSS kB)"; for d in /proc/[0-9]*; do r=$(awk '/^VmRSS/ {print $2}' $d/status 2>/dev/null); [ -n "$r" ] && echo "$r $(cat $d/comm 2>/dev/null)"; done | sort -rn | head -n 20; cat /proc/aurora-mem 2>/dev/null | head -n 30
 sec "usuario y home"; grep -E "^(root|aurora|alvaro|[a-z]+:x:1[0-9]{3})" /etc/passwd; ls -ld /home /home/* /data /data/home /data/home/* 2>&1; ls -la /home/* 2>&1 | head -n 40; grep -E " /home | /data " /proc/mounts; ls -l /etc/sudo-nopasswd 2>&1
+sec "cuentas (estado de la clave; sin mostrar hashes)"; for u in $(awk -F: '$3>=1000 && $3<60000 {print $1}' /etc/passwd); do h=$(awk -F: -v u="$u" '$1==u {print $2}' /etc/shadow 2>/dev/null); case "$h" in "") st="VACIA (sin clave)";; \*|\!*|x) st=bloqueada;; *) st="con clave (tipo $(echo "$h" | cut -d'$' -f2), $(printf %s "$h" | wc -c) car.)";; esac; echo "$u: $st"; done; ls -l /usr/bin/sudo /bin/sudo /usr/local/bin/sudo /usr/bin/su 2>&1; dpkg-query -S /usr/bin/sudo 2>&1 | head -n 2; dmesg | grep -i "sudo FALLIDO" | tail -n 5
+sec "apt (paquetes base y repos)"; ls -l /usr/lib/aurora-apt/fake-packages 2>&1; ls /usr/lib/aurora-apt/etc/sources.list.d 2>&1; head -c 600 /data/aurora-tienda.log 2>&1
 sec "clipboard / sesion"; ls -l /run/user/* /tmp/.X11-unix 2>&1; cat /run/aurora-session 2>&1; echo; cat /tmp/aurora-wine-launch.log 2>&1 | tail -n 5
 sec "Firefox / Code (ultimos registros)"; tail -n 30 /data/aurora-firefox.log 2>&1; tail -n 30 /tmp/aurora-diag-code.log 2>&1
 sec "linea de tiempo del arranque (pantalla)"; dmesg | grep -i "COMPOSITOR\|splash\|LKPI\|i915\|KMS\|kms_present\|bloqueo\|WINSRV\] Inicializado\|Cargando /usr/bin/init" | head -n 60

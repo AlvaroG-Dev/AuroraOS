@@ -1262,7 +1262,7 @@ static void system_init_task(void) {
   if (fb_ptr) {
     if (g_boot_splash_enabled && boot_splash_active()) {
       compositor_init();
-      boot_splash_begin_reveal(NULL);
+      boot_splash_begin_reveal(compositor_render_boot_desktop);
       while (boot_splash_tick_reveal())
         __asm__ volatile("pause");
       boot_splash_finish();

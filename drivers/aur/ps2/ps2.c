@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -169,6 +170,25 @@ static int syn_query(uint8_t q, int out[3]) {
   return 1;
 }
 
+static int g_syn_flags = 2;
+// Mensaje a stderr y a /run/ps2-aur.log (el registro del kernel se llena enseguida y las
+// lineas de arranque se pierden: aurora-diag-pc lee este fichero).
+static void plog(const char *fmt, ...) {
+  char b[300];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(b, sizeof(b), fmt, ap);
+  va_end(ap);
+  fprintf(stderr, "%s\n", b);
+  FILE *f = fopen("/run/ps2-aur.log", "a");
+  if (!f)
+    f = fopen("/tmp/ps2-aur.log", "a");
+  if (f) {
+    fprintf(f, "%s\n", b);
+    fclose(f);
+  }
+}
+
 // Touchpad Synaptics: modo absoluto con W para tener scroll de dos dedos y
 // toque = clic. `ps2.synaptics=0` en la linea del kernel lo desactiva.
 static int synaptics_init(void) {
@@ -181,12 +201,23 @@ static int synaptics_init(void) {
       return 0;
   }
   int id[3] = {0, 0, 0};
-  if (!syn_query(0x00, id) || id[1] != 0x47)
+  if (!syn_query(0x00, id) || id[1] != 0x47) {
+    plog("ps2.aur: el raton no es Synaptics (id=%02x %02x %02x): modo PS/2 normal", id[0], id[1], id[2]);
     return 0;
+  }
   int caps[3] = {0, 0, 0};
   syn_query(0x02, caps);
-  fprintf(stderr, "ps2.aur: Synaptics id=%02x %02x %02x caps=%02x %02x %02x\n", id[0], id[1], id[2],
-          caps[0], caps[1], caps[2]);
+  // Capacidades extendidas: la 0x0C dice si es un ClickPad (sin botones fisicos).
+  int ex0c[3] = {0, 0, 0};
+  int nreq = (caps[0] >> 4) & 7;
+  if ((caps[0] & 0x80) && nreq >= 4)
+    syn_query(0x0C, ex0c);
+  int clickpad = (ex0c[0] & 0x10) != 0;
+  int multi = (caps[1] & 0x20) != 0;
+  plog("ps2.aur: Synaptics id=%02x %02x %02x caps=%02x %02x %02x ex0c=%02x %02x %02x clickpad=%d multidedo=%d",
+       id[0], id[1], id[2], caps[0], caps[1], caps[2], ex0c[0], ex0c[1], ex0c[2], clickpad,
+       multi);
+  g_syn_flags = 2 | (clickpad ? 4 : 0) | (multi ? 8 : 0);
   if (!syn_sliced(0x81) || !mcmd(0xF3) || !mcmd(20)) {
     mcmd(0xF6);
     return 0;
@@ -215,7 +246,7 @@ static void i8042_init(void) {
   int ok = 1;
   int syn = synaptics_init();
   if (syn) {
-    ioctl(g_io, INPUTP_MOUSE_WHEEL, 2);
+    ioctl(g_io, INPUTP_MOUSE_WHEEL, g_syn_flags);
     ok = 0;
   }
   for (unsigned i = 0; i < sizeof(magic) && ok; i++) {
@@ -225,7 +256,7 @@ static void i8042_init(void) {
   }
   if (ok && mouse_read_byte() == 3) {
     ioctl(g_io, INPUTP_MOUSE_WHEEL, 1);
-    fprintf(stderr, "ps2.aur: IntelliMouse detectado (rueda)\n");
+    plog("ps2.aur: IntelliMouse detectado (rueda)");
   }
 
   int ack = 0;
@@ -243,7 +274,7 @@ static void i8042_init(void) {
       usleep(20);
     }
   }
-  fprintf(stderr, "ps2.aur: ratón %s\n", ack ? "habilitado (ACK 0xF4)" : "sin ACK");
+  plog("ps2.aur: raton %s", ack ? "habilitado (ACK 0xF4)" : "sin ACK");
 }
 
 // Vacía el controlador entregando al kernel lo que haya. Los bytes de teclado

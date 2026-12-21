@@ -40,7 +40,8 @@ uint32_t theme_generation(void); /* sube con cada cambio de modo */
 // ============================================================================
 
 // --- Acento único ---
-#define AURORA_ACCENT 0xFF3EE89B /* verde aurora (docs/Diseno_Identidad_Grafica.md) */
+#define AURORA_ACCENT_BASE 0xFF3EE89B
+#define AURORA_ACCENT (uip_accent()) /* verde aurora (docs/Diseno_Identidad_Grafica.md) */
 #define AURORA_ACCENT_HOVER 0xFF6BF083
 #define AURORA_ACCENT_DIM 0x553EE89B
 #define AURORA_ACCENT_TEXT 0xFF04261A /* texto sobre el acento */
@@ -117,7 +118,7 @@ int aurora_locked(void); /* hay una pantalla de bloqueo (WIN_FLAGS_LOCK) */
 #define AURORA_MENUBAR_PILL (g_theme->menubar_pill)
 
 // --- Cristal líquido ---
-#define AURORA_GLASS_BLUR 12              /* radio del box-blur (2 pasadas) */
+#define AURORA_GLASS_BLUR (uip_glass_blur(12))             /* radio del box-blur (2 pasadas) */
 #define AURORA_GLASS_SAT 300              /* saturación del fondo, 256 = igual */
 #define AURORA_DOCK_TINT (g_theme->dock_tint)
 #define AURORA_MENU_TINT (g_theme->menu_tint)
@@ -133,7 +134,11 @@ int aurora_locked(void); /* hay una pantalla de bloqueo (WIN_FLAGS_LOCK) */
 #define AURORA_TASKBAR_INDICATOR AURORA_ACCENT
 
 // --- Geometría ---
-#define AURORA_CORNER_RADIUS 16
+int uip_corner_radius(void); /* 16 px o lo que diga el pre-ajuste */
+int uip_glass_blur(int base);
+uint32_t uip_accent(void);
+void theme_restyle(void); /* recalcula tintes tras cambiar el pre-ajuste */
+#define AURORA_CORNER_RADIUS (uip_corner_radius())
 #define AURORA_CORNER_RADIUS_SM 8
 #define AURORA_CORNER_RADIUS_LG 26
 #define AURORA_TITLEBAR_HEIGHT 38

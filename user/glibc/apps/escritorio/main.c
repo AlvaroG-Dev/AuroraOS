@@ -26,6 +26,7 @@
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/image_dec.h"
+#include "../../../lib/aurora_uiprefs.h"
 
 #define CELL_W 96
 #define CELL_H 104
@@ -488,7 +489,471 @@ static int hit(int px, int py) {
   return -1;
 }
 
+/* ---- Peticiones de Configuracion (que corre como el usuario de la sesion) ----
+ * Configuracion deja en /run/aurora-ui/request lo que quiere cambiar (las
+ * mismas claves de aurora-ui.conf, y settime=EPOCH o sync=1 para la hora). Este
+ * servicio es root: comprueba que el fichero sea de root o de alguien del grupo
+ * wheel (como sudo), lo aplica y responde en /run/aurora-ui/result. */
+#define UIR_DIR "/run/aurora-ui"
+static uip_conf_t g_uip;
+static uint64_t g_uip_next;
+static int uid_in_wheel(uint32_t uid) {
+  if (uid == 0)
+    return 1;
+  char name[64] = "", ln[512];
+  FILE *f = fopen("/etc/passwd", "r");
+  if (!f)
+    return 0;
+  while (fgets(ln, sizeof(ln), f)) {
+    char *c1 = strchr(ln, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+    if (c2 && (uint32_t)strtoul(c2 + 1, NULL, 10) == uid) {
+      size_t n = (size_t)(c1 - ln);
+      if (n < sizeof(name)) {
+        memcpy(name, ln, n);
+        name[n] = 0;
+      }
+      break;
+    }
+  }
+  fclose(f);
+  if (!name[0])
+    return 0;
+  int ok = 0;
+  f = fopen("/etc/group", "r");
+  if (!f)
+    return 0;
+  while (!ok && fgets(ln, sizeof(ln), f)) {
+    if (strncmp(ln, "wheel:", 6) && strncmp(ln, "sudo:", 5))
+      continue;
+    char *m = strrchr(ln, ':');
+    if (!m)
+      continue;
+    m++;
+    char *nl = strchr(m, '\n');
+    if (nl)
+      *nl = 0;
+    for (char *t = strtok(m, ","); t && !ok; t = strtok(NULL, ","))
+      ok = !strcmp(t, name);
+  }
+  fclose(f);
+  return ok;
+}
+
+static void uir_result(const char *msg) {
+  FILE *f = fopen(UIR_DIR "/result", "w");
+  if (f) {
+    fprintf(f, "%s\n", msg);
+    fclose(f);
+  }
+}
+
+static void time_sync_spawn(void) {
+  char *argv[] = {"configuracion", "--hora-internet", NULL};
+  spawn_args("/usr/bin/configuracion", argv, 2);
+}
+
+/* ---- Unidades extraibles (pendrives, discos USB, tarjetas) ----
+ * Cada 2 s se mira /proc/partitions. Las particiones de discos que no son del
+ * sistema (ni /, ni /data, ni el medio de arranque) se publican en
+ * /run/aurora-ui/drives para Archivos ("dev|etiqueta|tipo|bytes|montaje").
+ * Al conectar una se avisa con una notificacion; se monta al pulsarla en
+ * Archivos (peticion mount=DEV) en /media/<etiqueta>, con el usuario de la
+ * sesion como dueño (FAT). umount=DEV la expulsa. */
+#define MAX_DRV 16
+typedef struct {
+  char dev[24], label[40], type[16], mnt[96];
+  unsigned long long bytes;
+  int seen;
+} drive_t;
+static drive_t g_drv[MAX_DRV];
+static int g_ndrv, g_drv_init;
+
+static void disk_of(const char *part, char *out, size_t cap) {
+  snprintf(out, cap, "%s", part);
+  size_t n = strlen(out);
+  if (!strncmp(out, "nvme", 4) || !strncmp(out, "mmcblk", 6)) {
+    char *p = strrchr(out, 'p');
+    if (p && p > out + 4 && p[1] >= '0' && p[1] <= '9')
+      *p = 0;
+    return;
+  }
+  while (n > 0 && out[n - 1] >= '0' && out[n - 1] <= '9')
+    out[--n] = 0;
+}
+
+static int mounted_at(const char *dev, char *mnt, size_t cap) {
+  FILE *f = fopen("/proc/mounts", "r");
+  if (!f)
+    return 0;
+  char ln[400], d[160], m[160];
+  int ok = 0;
+  while (!ok && fgets(ln, sizeof(ln), f)) {
+    if (sscanf(ln, "%159s %159s", d, m) != 2)
+      continue;
+    const char *b = strrchr(d, '/');
+    b = b ? b + 1 : d;
+    if (!strcmp(b, dev) || (!strncmp(b, dev, strlen(dev)) && !strcmp(b + strlen(dev), "cow"))) {
+      snprintf(mnt, cap, "%s", m);
+      ok = 1;
+    }
+  }
+  fclose(f);
+  return ok;
+}
+
+static void blkid_val(const char *dev, const char *tag, char *out, size_t cap) {
+  char cmd[128];
+  out[0] = 0;
+  snprintf(cmd, sizeof(cmd), "/usr/sbin/blkid -s %s -o value /dev/%s 2>/dev/null", tag, dev);
+  FILE *p = popen(cmd, "r");
+  if (!p)
+    return;
+  if (fgets(out, (int)cap, p)) {
+    char *nl = strchr(out, '\n');
+    if (nl)
+      *nl = 0;
+  }
+  pclose(p);
+}
+
+static void drives_publish(void) {
+  FILE *f = fopen(UIR_DIR "/drives.tmp", "w");
+  if (!f)
+    return;
+  for (int i = 0; i < g_ndrv; i++)
+    fprintf(f, "%s|%s|%s|%llu|%s\n", g_drv[i].dev, g_drv[i].label, g_drv[i].type, g_drv[i].bytes,
+            g_drv[i].mnt);
+  fclose(f);
+  rename(UIR_DIR "/drives.tmp", UIR_DIR "/drives");
+}
+
+static void fmt_size(char *o, size_t cap, unsigned long long b) {
+  if (b >= 1000000000ULL)
+    snprintf(o, cap, "%llu GB", (b + 500000000ULL) / 1000000000ULL);
+  else
+    snprintf(o, cap, "%llu MB", (b + 500000ULL) / 1000000ULL);
+}
+
+static void drives_scan(void) {
+  static uint64_t next;
+  uint64_t t = now_ms();
+  if (t < next)
+    return;
+  next = t + 2000;
+  FILE *f = fopen("/proc/partitions", "r");
+  if (!f)
+    return;
+  /* discos del sistema: los de las particiones montadas en / , /data, /cdrom... */
+  char sys[8][24];
+  int nsys = 0;
+  char ln[200];
+  struct {
+    char name[24];
+    unsigned long long kb;
+  } parts[48];
+  int np = 0;
+  while (fgets(ln, sizeof(ln), f) && np < 48) {
+    unsigned ma, mi;
+    unsigned long long kb;
+    char name[32];
+    if (sscanf(ln, " %u %u %llu %31s", &ma, &mi, &kb, name) != 4)
+      continue;
+    snprintf(parts[np].name, sizeof(parts[np].name), "%s", name);
+    parts[np].kb = kb;
+    np++;
+  }
+  fclose(f);
+  for (int i = 0; i < np; i++) {
+    char m[96];
+    const char *n = parts[i].name;
+    if (!strncmp(n, "sr", 2) || !strncmp(n, "ram", 3) || !strncmp(n, "loop", 4) || strstr(n, "cow") ||
+        !strncmp(n, "zram", 4)) {
+      continue;
+    }
+    if (mounted_at(n, m, sizeof(m)) &&
+        (!strcmp(m, "/") || !strncmp(m, "/data", 5) || !strcmp(m, "/cdrom") || !strncmp(m, "/boot", 5) ||
+         !strncmp(m, "/run/aurora", 11) || !strncmp(m, "/sysroot", 8)) &&
+        nsys < 8)
+      disk_of(n, sys[nsys++], sizeof(sys[0]));
+  }
+  /* el disco de arranque aunque no tenga nada montado (p. ej. instalado) */
+  char bd[64];
+  FILE *b = fopen("/proc/bootdev", "r");
+  if (b) {
+    while (fgets(bd, sizeof(bd), b) && nsys < 8) {
+      char k[16], v[40];
+      if (sscanf(bd, "%15[^=]=%39s", k, v) == 2 && (!strcmp(k, "disk") || !strcmp(k, "part")))
+        disk_of(v, sys[nsys++], sizeof(sys[0]));
+    }
+    fclose(b);
+  }
+  for (int i = 0; i < g_ndrv; i++)
+    g_drv[i].seen = 0;
+  int changed = 0;
+  for (int i = 0; i < np; i++) {
+    const char *n = parts[i].name;
+    if (!strncmp(n, "sr", 2) || !strncmp(n, "ram", 3) || !strncmp(n, "loop", 4) || strstr(n, "cow") ||
+        !strncmp(n, "zram", 4) || parts[i].kb < 1024)
+      continue;
+    char dk[24];
+    disk_of(n, dk, sizeof(dk));
+    int is_sys = 0;
+    for (int k = 0; k < nsys; k++)
+      is_sys |= !strcmp(sys[k], dk);
+    if (is_sys)
+      continue;
+    /* un disco entero solo si no tiene particiones */
+    if (!strcmp(dk, n)) {
+      int has_parts = 0;
+      for (int j = 0; j < np; j++)
+        if (j != i) {
+          char d2[24];
+          disk_of(parts[j].name, d2, sizeof(d2));
+          has_parts |= !strcmp(d2, n) && strcmp(parts[j].name, n);
+        }
+      if (has_parts)
+        continue;
+    }
+    int idx = -1;
+    for (int k = 0; k < g_ndrv; k++)
+      if (!strcmp(g_drv[k].dev, n))
+        idx = k;
+    if (idx < 0 && g_ndrv < MAX_DRV) {
+      idx = g_ndrv++;
+      drive_t *d = &g_drv[idx];
+      memset(d, 0, sizeof(*d));
+      snprintf(d->dev, sizeof(d->dev), "%s", n);
+      d->bytes = parts[i].kb * 1024ULL;
+      blkid_val(n, "TYPE", d->type, sizeof(d->type));
+      blkid_val(n, "LABEL", d->label, sizeof(d->label));
+      changed = 1;
+      if (g_drv_init) {
+        char sz[24], body[128];
+        fmt_size(sz, sizeof(sz), d->bytes);
+        int ok = !strcmp(d->type, "vfat") || !strncmp(d->type, "ext", 3) || !strcmp(d->type, "iso9660");
+        snprintf(body, sizeof(body), ok ? "%s (%s): pulsa en ella en Archivos para abrirla"
+                                         : "%s (%s): formato %s, aún no compatible",
+                 d->label[0] ? d->label : "Unidad USB", sz, d->type[0] ? d->type : "desconocido");
+        sys_notify("Unidad conectada", body, NULL, "Archivos");
+      }
+    }
+    if (idx >= 0) {
+      drive_t *d = &g_drv[idx];
+      d->seen = 1;
+      char m[96] = "";
+      mounted_at(n, m, sizeof(m));
+      if (strcmp(m, d->mnt)) {
+        snprintf(d->mnt, sizeof(d->mnt), "%s", m);
+        changed = 1;
+      }
+    }
+  }
+  for (int i = 0; i < g_ndrv; i++)
+    if (!g_drv[i].seen) {
+      if (g_drv[i].mnt[0]) /* la sacaron sin expulsar: soltar el montaje */
+        syscall(166 /* umount2 */, (uint64_t)g_drv[i].mnt, 2, 0, 0, 0);
+      g_drv[i] = g_drv[--g_ndrv];
+      i--;
+      changed = 1;
+    }
+  if (changed || !g_drv_init)
+    drives_publish();
+  g_drv_init = 1;
+}
+
+static int drive_mount(const char *dev, char *msg, size_t cap) {
+  drive_t *d = NULL;
+  for (int i = 0; i < g_ndrv; i++)
+    if (!strcmp(g_drv[i].dev, dev))
+      d = &g_drv[i];
+  if (!d) {
+    snprintf(msg, cap, "error: la unidad %s ya no está", dev);
+    return -1;
+  }
+  if (d->mnt[0]) {
+    snprintf(msg, cap, "ok %s", d->mnt);
+    return 0;
+  }
+  const char *ty = d->type;
+  if (strcmp(ty, "vfat") && strncmp(ty, "ext", 3) && strcmp(ty, "iso9660")) {
+    snprintf(msg, cap, "error: el formato %s de la unidad aún no es compatible", ty[0] ? ty : "desconocido");
+    return -1;
+  }
+  char name[40];
+  size_t k = 0;
+  for (const char *q = d->label[0] ? d->label : d->dev; *q && k < sizeof(name) - 1; q++)
+    name[k++] = (*q == '/' || *q == ' ') ? '_' : *q;
+  name[k] = 0;
+  char mp[96];
+  mkdir("/media");
+  syscall(90 /* chmod */, (uint64_t)"/media", 0755, 0, 0, 0); // el usuario tiene que poder entrar
+  snprintf(mp, sizeof(mp), "/media/%s", name);
+  mkdir(mp);
+  syscall(90 /* chmod */, (uint64_t)mp, 0755, 0, 0, 0);
+  char src[48], data[48] = "";
+  snprintf(src, sizeof(src), "/dev/%s", d->dev);
+  if (!strcmp(ty, "vfat"))
+    snprintf(data, sizeof(data), "uid=%u,gid=%u", g_uid, g_uid);
+  long r = syscall(165 /* mount */, (uint64_t)src, (uint64_t)mp, (uint64_t)ty, 0,
+                   data[0] ? (uint64_t)data : 0);
+  if (r != 0) {
+    snprintf(msg, cap, "error: no se pudo montar %s (%ld)", d->dev, r);
+    return -1;
+  }
+  if (g_uid && strncmp(ty, "ext", 3))
+    syscall(92, (uint64_t)mp, g_uid, g_uid, 0, 0);
+  snprintf(d->mnt, sizeof(d->mnt), "%s", mp);
+  drives_publish();
+  snprintf(msg, cap, "ok %s", mp);
+  return 0;
+}
+
+static int drive_umount(const char *dev, char *msg, size_t cap) {
+  for (int i = 0; i < g_ndrv; i++)
+    if (!strcmp(g_drv[i].dev, dev) && g_drv[i].mnt[0]) {
+      syscall(162 /* sync */, 0, 0, 0, 0, 0);
+      long r = syscall(166 /* umount2 */, (uint64_t)g_drv[i].mnt, 0, 0, 0, 0);
+      if (r != 0) {
+        snprintf(msg, cap, "error: no se pudo expulsar (¿hay algo abierto en la unidad?)");
+        return -1;
+      }
+      g_drv[i].mnt[0] = 0;
+      drives_publish();
+      snprintf(msg, cap, "ok");
+      return 0;
+    }
+  snprintf(msg, cap, "ok");
+  return 0;
+}
+
+static void uiprefs_tick(int force);
+static void uir_poll(void) {
+  static uint64_t next;
+  uint64_t t = now_ms();
+  if (t < next)
+    return;
+  next = t + 400;
+  syscall(61, (uint64_t)-1, 0, 1 /* WNOHANG */, 0, 0); /* hijos (--hora-internet) */
+  stat_t st;
+  if (stat_path(UIR_DIR "/request", &st) != 0)
+    return;
+  uint32_t uid = st.st_uid;
+  FILE *f = fopen(UIR_DIR "/request", "r");
+  char buf[1024];
+  size_t n = f ? fread(buf, 1, sizeof(buf) - 1, f) : 0;
+  if (f)
+    fclose(f);
+  buf[n] = 0;
+  unlink(UIR_DIR "/request");
+  /* Montar/expulsar una unidad extraible: vale para el usuario de la sesion
+   * (como en cualquier escritorio), no hace falta ser administrador. */
+  if (!strncmp(buf, "mount=", 6) || !strncmp(buf, "umount=", 7)) {
+    int um = buf[0] == 'u';
+    char dev[32], msg[160];
+    snprintf(dev, sizeof(dev), "%s", buf + (um ? 7 : 6));
+    char *nl = strchr(dev, '\n');
+    if (nl)
+      *nl = 0;
+    if (uid != 0 && uid != g_uid && !uid_in_wheel(uid))
+      snprintf(msg, sizeof(msg), "error: solo el usuario de la sesión puede montar unidades");
+    else if (um)
+      drive_umount(dev, msg, sizeof(msg));
+    else
+      drive_mount(dev, msg, sizeof(msg));
+    uir_result(msg);
+    return;
+  }
+  if (!uid_in_wheel(uid)) {
+    uir_result("error: solo un administrador (grupo wheel) puede cambiar esto");
+    return;
+  }
+  uip_conf_t c;
+  uip_load(&c);
+  long long settime = 0;
+  int sync = 0;
+  for (char *ln = strtok(buf, "\n"); ln; ln = strtok(NULL, "\n")) {
+    char *eq = strchr(ln, '=');
+    if (!eq)
+      continue;
+    *eq = 0;
+    const char *k = ln, *v = eq + 1;
+    if (!strcmp(k, "tz")) {
+      if (!v[0] || uip_zone_valid(v))
+        snprintf(c.tz, sizeof(c.tz), "%s", v);
+    } else if (!strcmp(k, "menubar"))
+      c.menubar = (unsigned)strtoul(v, NULL, 0);
+    else if (!strcmp(k, "preset"))
+      c.preset = atoi(v);
+    else if (!strcmp(k, "power_save"))
+      c.power_save = atoi(v) ? 1 : 0;
+    else if (!strcmp(k, "bat_limit"))
+      c.bat_limit = atoi(v);
+    else if (!strcmp(k, "auto_time"))
+      c.auto_time = atoi(v) ? 1 : 0;
+    else if (!strcmp(k, "settime"))
+      settime = strtoll(v, NULL, 10);
+    else if (!strcmp(k, "sync"))
+      sync = atoi(v);
+  }
+  if (uip_save(&c) != 0) {
+    uir_result("error: no se pudo guardar /data/aurora-ui.conf");
+    return;
+  }
+  uip_apply_all(&c);
+  if (c.tz[0])
+    uip_install_localtime(c.tz);
+  g_uip = c;
+  if (settime > 1000000000LL) {
+    struct {
+      int64_t s, us;
+    } tv = {settime, 0};
+    long r = syscall(164 /* settimeofday */, (uint64_t)&tv, 0, 0, 0, 0);
+    if (r != 0) {
+      uir_result("error: el sistema no acepto la hora");
+      return;
+    }
+    uip_apply_tz(&c);
+  }
+  if (sync)
+    time_sync_spawn();
+  uir_result("ok");
+}
+
+/* Preferencias del escritorio (/data/aurora-ui.conf): se aplican al arrancar
+ * el servicio (antes de que haya sesion) y la zona horaria se recalcula cada
+ * minuto, asi el reloj de la barra sigue el cambio de hora de verano. */
+static void uiprefs_tick(int force) {
+  uint64_t t = now_ms();
+  if (!force && t < g_uip_next)
+    return;
+  g_uip_next = t + 60000;
+  uip_conf_t c;
+  uip_load(&c);
+  if (force) {
+    uip_apply_all(&c);
+    if (c.tz[0])
+      uip_install_localtime(c.tz);
+    mkdir(UIR_DIR);
+    syscall(90 /* chmod */, (uint64_t)UIR_DIR, 01777, 0, 0, 0);
+  } else {
+    uip_apply_tz(&c);
+  }
+  g_uip = c;
+  /* Hora por internet: a los 20 s de arrancar (hay red), luego cada 10 min
+   * hasta conseguirlo y despues cada 6 h. */
+  static uint64_t sync_at;
+  if (force)
+    sync_at = t + 20000;
+  else if (c.auto_time && sync_at && t >= sync_at) {
+    stat_t st;
+    int done = stat_path(UIR_DIR "/sync-ok", &st) == 0;
+    sync_at = t + (done ? 6ULL * 3600 * 1000 : 600000);
+    time_sync_spawn();
+  }
+}
+
 int main(void) {
+  uiprefs_tick(1);
   g_font = font_system_ui();
   if (!g_font)
     return 1;
@@ -539,6 +1004,9 @@ int main(void) {
       }
     }
     uint64_t t = now_ms();
+    uiprefs_tick(0);
+    uir_poll();
+    drives_scan();
     if (t - last_scan > 2000) {
       last_scan = t;
       if (sys_theme_get() != theme_seen) {

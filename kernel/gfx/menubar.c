@@ -1,4 +1,5 @@
 // kernel/gfx/menubar.c
+#include "uiprefs.h"
 #include "menubar.h"
 #include "brand.h"
 #include "../heap.h"
@@ -8,6 +9,9 @@
 #include "sysstatus.h"
 #include "notify.h"
 #include "../rtc.h"
+#include "../sched.h"
+#include "../pmm.h"
+#include "../smp_boot.h"
 #include <stddef.h>
 
 #define ORB_X 16
@@ -182,7 +186,7 @@ static void fade_apply(uint32_t *d, int st) {
  * fecha/hora, con sus paneles de cristal (red, centro de control,
  * calendario, batería).
  * =================================================================== */
-enum { IT_NONE = -1, IT_CLOCK, IT_CC, IT_DND, IT_NET, IT_BAT, IT_VOL, IT_COUNT };
+enum { IT_NONE = -1, IT_CLOCK, IT_CC, IT_DND, IT_NET, IT_BAT, IT_VOL, IT_CPU, IT_RAM, IT_COUNT };
 enum { POP_NONE = 0, POP_NET, POP_CC, POP_CAL, POP_BAT };
 
 #define SLOT_W 30
@@ -421,8 +425,60 @@ static int bat_text(char *p) {
   return gfx_text_width(p, FONT_ID_MENUBAR);
 }
 
+/* Uso de CPU (%) desde la llamada anterior (una por segundo) y memoria usada,
+ * para los elementos opcionales de la barra (Configuracion > Barra superior). */
+static int g_cpu_pct;
+static char g_cpu_txt[16], g_ram_txt[24];
+static void sample_load(void) {
+  static uint64_t pb, pi, last;
+  uint64_t now = sched_get_ticks();
+  if (last && now - last < 900)
+    return; /* status_layout tambien se llama al pulsar: no rehacer la media */
+  last = now;
+  uint64_t b = 0, i = 0;
+  int n = smp_online_cpus();
+  for (int c = 0; c < n && c < 64; c++) {
+    b += sched_cpu_busy_ticks(c);
+    i += sched_cpu_idle_ticks(c);
+  }
+  uint64_t db = b - pb, di = i - pi;
+  pb = b;
+  pi = i;
+  if (db + di)
+    g_cpu_pct = (int)(db * 100 / (db + di));
+  int v = g_cpu_pct, k = 0;
+  char *t = g_cpu_txt;
+  t[k++] = 'C', t[k++] = 'P', t[k++] = 'U', t[k++] = ' ';
+  if (v >= 100)
+    t[k++] = '1', t[k++] = '0', t[k++] = '0';
+  else {
+    if (v >= 10)
+      t[k++] = (char)('0' + v / 10);
+    t[k++] = (char)('0' + v % 10);
+  }
+  t[k++] = '%';
+  t[k] = 0;
+  /* Memoria de verdad en uso: sin la cache de disco, que se devuelve sola. */
+  extern size_t bc_cache_bytes(void);
+  uint64_t tot = pmm_total_usable_pages(), fr = pmm_free_pages_count() + bc_cache_bytes() / 4096;
+  uint64_t used10 = tot > fr ? (tot - fr) * 4096ULL * 10 / (1024ULL * 1024 * 1024) : 0;
+  k = 0;
+  t = g_ram_txt;
+  t[k++] = 'R', t[k++] = 'A', t[k++] = 'M', t[k++] = ' ';
+  if (used10 >= 100)
+    t[k++] = (char)('0' + used10 / 100 % 10);
+  t[k++] = (char)('0' + used10 / 10 % 10);
+  t[k++] = ',';
+  t[k++] = (char)('0' + used10 % 10);
+  t[k++] = ' ', t[k++] = 'G', t[k++] = 'B';
+  t[k] = 0;
+}
+
 static void status_layout(void) {
   sysstatus_get(&S.st);
+  uint32_t fl = g_uip_bar;
+  if (fl & (UIP_BAR_CPU | UIP_BAR_RAM))
+    sample_load();
   for (int i = 0; i < IT_COUNT; i++)
     S.item_r[i] = (rect_t){0, 0, 0, 0};
   char buf[48];
@@ -437,17 +493,31 @@ static void status_layout(void) {
     x -= ITEM_GAP + SLOT_W;
     S.item_r[IT_DND] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
   }
-  x -= ITEM_GAP + SLOT_W;
-  S.item_r[IT_NET] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
-  if (S.st.bat_present) {
+  if (fl & UIP_BAR_NET) {
+    x -= ITEM_GAP + SLOT_W;
+    S.item_r[IT_NET] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+  }
+  if (S.st.bat_present && (fl & UIP_BAR_BAT)) {
     char tmp[12];
-    int bw = 2 * BAT_PAD + bat_text(tmp) + BAT_TXT_GAP + BAT_ICON_W;
+    int bw = 2 * BAT_PAD + BAT_ICON_W;
+    if (fl & UIP_BAR_BATPCT)
+      bw += bat_text(tmp) + BAT_TXT_GAP;
     x -= ITEM_GAP + bw;
     S.item_r[IT_BAT] = (rect_t){x, 3, bw, MENUBAR_H - 6};
   }
-  if (S.st.audio_present) {
+  if (S.st.audio_present && (fl & UIP_BAR_VOL)) {
     x -= ITEM_GAP + SLOT_W;
     S.item_r[IT_VOL] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+  }
+  if (fl & UIP_BAR_RAM) {
+    int w2 = gfx_text_width(g_ram_txt, FONT_ID_MENUBAR) + 16;
+    x -= ITEM_GAP + w2;
+    S.item_r[IT_RAM] = (rect_t){x, 3, w2, MENUBAR_H - 6};
+  }
+  if (fl & UIP_BAR_CPU) {
+    int w2 = gfx_text_width("CPU 100%", FONT_ID_MENUBAR) + 16; /* ancho fijo: no baila */
+    x -= ITEM_GAP + w2;
+    S.item_r[IT_CPU] = (rect_t){x, 3, w2, MENUBAR_H - 6};
   }
 }
 
@@ -592,7 +662,7 @@ static void pop_open(int p) {
   S.hover_row = -1;
   if (p == POP_CAL) {
     rtc_datetime_t now;
-    if (rtc_read_datetime(&now) && now.month >= 1 && now.month <= 12) {
+    if (local_read_datetime(&now) && now.month >= 1 && now.month <= 12) {
       S.cal_y = now.year;
       S.cal_m = now.month;
     } else if (!S.cal_y) {
@@ -873,15 +943,26 @@ static void status_render(uint32_t *d, int st, rect_t c) {
     case IT_BAT: {
       char p[12];
       int v = S.st.bat_percent;
-      int tw = bat_text(p);
-      text_at(d, st, c, r.x + BAT_PAD, 0, MENUBAR_H, p, AURORA_TEXT_PRIMARY,
-              FONT_ID_MENUBAR);
-      icon_battery(d, st, c, r.x + BAT_PAD + tw + BAT_TXT_GAP, iy, v,
-                   S.st.bat_charging, col);
+      int bx = r.x + BAT_PAD;
+      if (g_uip_bar & UIP_BAR_BATPCT) {
+        int tw = bat_text(p);
+        text_at(d, st, c, r.x + BAT_PAD, 0, MENUBAR_H, p, AURORA_TEXT_PRIMARY,
+                FONT_ID_MENUBAR);
+        bx += tw + BAT_TXT_GAP;
+      }
+      icon_battery(d, st, c, bx, iy, v, S.st.bat_charging, col);
       break;
     }
     case IT_VOL:
       icon_speaker(d, st, c, ix, iy, 2, col);
+      break;
+    case IT_CPU:
+      text_at(d, st, c, r.x + 8, 0, MENUBAR_H, g_cpu_txt, AURORA_TEXT_PRIMARY,
+              FONT_ID_MENUBAR);
+      break;
+    case IT_RAM:
+      text_at(d, st, c, r.x + 8, 0, MENUBAR_H, g_ram_txt, AURORA_TEXT_PRIMARY,
+              FONT_ID_MENUBAR);
       break;
     }
   }
@@ -1140,7 +1221,7 @@ static void render_cal(uint32_t *d, int st, rect_t c, rect_t p) {
   y += 22;
   rtc_datetime_t now;
   int td = 0;
-  if (rtc_read_datetime(&now) && now.year == S.cal_y && now.month == S.cal_m)
+  if (local_read_datetime(&now) && now.year == S.cal_y && now.month == S.cal_m)
     td = now.day;
   int first = weekday_mon0(S.cal_y, S.cal_m, 1);
   int nd = days_in_month(S.cal_y, S.cal_m);
@@ -1475,11 +1556,11 @@ void menubar_set_app_name(const char *name) {
 
 void menubar_clock_changed(void) {
   uint32_t g = sysstatus_generation();
-  if (g != S.gen) {
-    S.gen = g;
-    status_mark(); /* zona/panel anteriores */
-    status_layout();
-  }
+  /* Se recoloca cada segundo: el ancho del reloj cambia con los segundos, la
+   * CPU/RAM y las opciones de la barra (Configuracion). */
+  S.gen = g;
+  status_mark(); /* zona/panel anteriores */
+  status_layout();
   status_mark();
 }
 

@@ -58,5 +58,7 @@ vfs_fs_ops_t *fat32_get_vfs_ops(void);
 // Si el vfs_mount falla, libera el fs_priv automáticamente.
 // Devuelve 0 si OK.
 int fat32_mount_bdev(const char *bdev_name, const char *mount_path);
+// Dueño de los ficheros sin metadatos propios (mount -o uid=N,gid=N).
+int fat32_set_owner(const char *mount_path, uint32_t uid, uint32_t gid);
 
 #endif

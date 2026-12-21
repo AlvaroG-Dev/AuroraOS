@@ -517,8 +517,59 @@ static int64_t k_close(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
 
 // ---------- open / openat ----------
 // [glibc] Núcleo reutilizable: toma un path ABSOLUTO ya resuelto.
+static int64_t k_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a4,
+                       uint64_t a5);
+
+// "/proc/self/fd/N", "/proc/<pid propio>/fd/N", "/dev/fd/N", "/dev/stdin"...:
+// devuelve N o -1. Sirve para reabrir tuberias como hace Linux (bash usa
+// /dev/fd/63 en `cmd < <(...)` y `diff <(a) <(b)`).
+static int proc_self_fd_num(process_t *proc, const char *p) {
+  const char *q = 0;
+  if (strncmp(p, "/dev/fd/", 8) == 0)
+    q = p + 8;
+  else if (strcmp(p, "/dev/stdin") == 0)
+    return 0;
+  else if (strcmp(p, "/dev/stdout") == 0)
+    return 1;
+  else if (strcmp(p, "/dev/stderr") == 0)
+    return 2;
+  else if (strncmp(p, "/proc/self/fd/", 14) == 0)
+    q = p + 14;
+  else if (strncmp(p, "/proc/thread-self/fd/", 21) == 0)
+    q = p + 21;
+  else if (strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
+    const char *r = p + 6;
+    uint32_t pid = 0;
+    while (*r >= '0' && *r <= '9')
+      pid = pid * 10 + (uint32_t)(*r++ - '0');
+    if (pid != proc->pid || strncmp(r, "/fd/", 4) != 0)
+      return -1;
+    q = r + 4;
+  }
+  if (!q || !*q)
+    return -1;
+  int n = 0;
+  while (*q >= '0' && *q <= '9') {
+    n = n * 10 + (*q++ - '0');
+    if (n >= MAX_PROCESS_FDS)
+      return -1;
+  }
+  return *q ? -1 : n;
+}
+
 static int64_t do_open_resolved(process_t *proc, const char *kpath,
                                 int linux_flags) {
+  // open() de /dev/fd/N o /proc/self/fd/N de una tuberia: en Linux abre el
+  // mismo pipe. Aqui equivale a dup(N) (mismo extremo). Antes el nodo de
+  // procfs era un stub de solo stat y fallaba con EPERM.
+  {
+    int pfd = proc_self_fd_num(proc, kpath);
+    if (pfd >= 0 && proc->fds[pfd] && proc->fds[pfd]->node &&
+        vfs_node_is_pipe(proc->fds[pfd]->node))
+      return k_fcntl((uint64_t)pfd,
+                     (linux_flags & LINUX_O_CLOEXEC) ? 1030 : 0 /* F_DUPFD */,
+                     0, 0, 0);
+  }
   // [fix] O_TMPFILE = __O_TMPFILE (0x400000) | O_DIRECTORY (0x10000).
   // Hay que comprobar AMBOS bits: O_DIRECTORY solo (0x10000) es un
   // flag válido que `ls .` y `ls /` pasan en cada invocación, y un
@@ -3825,6 +3876,16 @@ static int64_t g_realtime_offset_ms = 0;
 static int64_t realtime_now_ms(void);
 int64_t kernel_realtime_ms(void) { return realtime_now_ms(); }
 
+/* clock_settime/settimeofday: ademas del RTC, mueve ya el reloj del sistema
+ * (antes solo cambiaba tras reiniciar) y el del vDSO. */
+extern void vdso_set_epoch(int64_t sec);
+static void realtime_set_epoch(int64_t sec) {
+  (void)realtime_now_ms(); /* asegura que el ancla ya esta inicializada */
+  g_realtime_offset_ms = sec * 1000LL - (int64_t)sched_get_ticks();
+  vdso_set_epoch(sec);
+  compositor_notify_clock_tick();
+}
+
 static int64_t realtime_now_ms(void) {
   uint32_t state = __atomic_load_n(&g_realtime_offset_state, __ATOMIC_ACQUIRE);
   if (state != 2) {
@@ -4208,6 +4269,7 @@ static int64_t k_clock_settime(uint64_t clockid, uint64_t tp, uint64_t a3,
     return -EINVAL;
   if (!rtc_set_epoch(ts.tv_sec))
     return -EIO;
+  realtime_set_epoch(ts.tv_sec);
   return 0;
 }
 
@@ -4229,6 +4291,7 @@ static int64_t k_settimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a3,
       return -EINVAL;
     if (!rtc_set_epoch(tv.tv_sec))
       return -EIO;
+    realtime_set_epoch(tv.tv_sec);
   }
   return 0;
 }
@@ -7763,11 +7826,21 @@ static int64_t do_accept(process_t *proc, int fd, uint64_t addr,
   if (!listener)
     return -ENOTSOCK;
 
-  // accept bloqueante, sin timeout. En 7e no soportamos select sobre
-  // el listener; el proceso se queda dormido hasta que llega algo.
+  // accept: sin O_NONBLOCK espera a que llegue una conexion (antes volvia
+  // con EAGAIN en el acto y un servidor bloqueante fallaba al arrancar).
+  int nonblock = proc->fds[fd] && (proc->fds[fd]->flags & LINUX_O_NONBLOCK);
   socket_t *child = socket_accept(listener, 0);
-  if (!child)
-    return -EAGAIN;
+  while (!child) {
+    if (nonblock)
+      return -EAGAIN;
+    child = socket_accept(listener, 250);
+    if (!child) {
+      wait_queue_t iwq; // solo para saber si una senal corta la espera
+      wait_queue_init(&iwq);
+      if (wait_event_interruptible_timeout(&iwq, sleep_never_true, NULL, 1) < 0)
+        return -EINTR;
+    }
+  }
 
   int64_t newfd = inet_socket_wrap(proc, child);
   if (newfd < 0) {
@@ -8317,11 +8390,27 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     return -EPERM;
   // data "cow": ext2 en lectura-escritura con las escrituras desviadas a RAM.
   int want_cow = 0;
+  long own_uid = -1, own_gid = -1; // vfat: uid=N,gid=N (dueño de los ficheros)
   if (data_ptr) {
-    char dat[32];
+    char dat[64];
     long dn = strncpy_from_user(dat, (const char *)data_ptr, sizeof(dat));
-    if (dn > 0 && (size_t)dn < sizeof(dat))
+    if (dn > 0 && (size_t)dn < sizeof(dat)) {
       want_cow = strcmp(dat, "cow") == 0;
+      for (const char *q = dat; *q;) {
+        long *dst = !strncmp(q, "uid=", 4) ? &own_uid : !strncmp(q, "gid=", 4) ? &own_gid : NULL;
+        if (dst) {
+          long v = 0;
+          q += 4;
+          while (*q >= '0' && *q <= '9')
+            v = v * 10 + (*q++ - '0');
+          *dst = v;
+        }
+        while (*q && *q != ',')
+          q++;
+        if (*q == ',')
+          q++;
+      }
+    }
   }
 
   char target[VFS_PATH_MAX];
@@ -8431,6 +8520,9 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     if (is_iso)
       keep |= VFS_MS_RDONLY;
     vfs_set_mount_flags(target, keep);
+    if (is_vfat && (own_uid >= 0 || own_gid >= 0))
+      fat32_set_owner(target, (uint32_t)(own_uid < 0 ? 0 : own_uid),
+                      (uint32_t)(own_gid < 0 ? 0 : own_gid));
   }
   return rc;
 }

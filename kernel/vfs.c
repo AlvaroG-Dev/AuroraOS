@@ -2958,6 +2958,43 @@ static vfs_node_t *devfs_lookup(void *fs_priv, const char *path) {
 
   const char *name = path + 1;
 
+  // /dev/fd, /dev/fd/N, /dev/std{in,out,err}: enlaces a /proc/self/fd como en
+  // Linux. Sin ellos bash no podia hacer sustitucion de procesos (<(...)) y
+  // lsblk fallaba con "/dev/fd/63: No such file or directory".
+  {
+    const char *tgt = NULL;
+    char tb[48];
+    if (strcmp(name, "fd") == 0)
+      tgt = "/proc/self/fd";
+    else if (strcmp(name, "stdin") == 0)
+      tgt = "/proc/self/fd/0";
+    else if (strcmp(name, "stdout") == 0)
+      tgt = "/proc/self/fd/1";
+    else if (strcmp(name, "stderr") == 0)
+      tgt = "/proc/self/fd/2";
+    else if (strncmp(name, "fd/", 3) == 0 && name[3] >= '0' && name[3] <= '9' &&
+             strlen(name) < 16) {
+      snprintf(tb, sizeof(tb), "/proc/self/fd/%s", name + 3);
+      tgt = tb;
+    }
+    if (tgt) {
+      vfs_node_t *n = kzalloc(sizeof(vfs_node_t));
+      if (!n)
+        return NULL;
+      size_t nl = strlen(name);
+      if (nl >= sizeof(n->name))
+        nl = sizeof(n->name) - 1;
+      memcpy(n->name, name, nl);
+      n->name[nl] = '\0';
+      n->flags = VFS_FILE;
+      n->is_symlink = 1;
+      size_t tl = strlen(tgt);
+      memcpy(n->link_target, tgt, tl + 1);
+      n->mode = S_IFLNK | 0777;
+      return n;
+    }
+  }
+
   // /pts/N
   if (strncmp(name, "pts/", 4) == 0) {
     const char *num = name + 4;

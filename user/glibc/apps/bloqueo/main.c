@@ -40,6 +40,8 @@
 #include <stdio.h>
 #include <math.h>
 extern char *crypt(const char *, const char *);
+extern int fchmod(int, unsigned);
+extern int fsync(int);
 
 #include "lock_fonts.h"
 
@@ -62,6 +64,7 @@ typedef struct {
   unsigned uid;
   char hash[256];
   int nopass;
+  int setpw; // sistema instalado y cuenta sin clave: se pide crear una
 } user_t;
 
 enum { ST_LOCK = 0, ST_LOGIN = 1, ST_WAIT = 2 };
@@ -522,6 +525,11 @@ static void load_users(void) {
     u->nopass = u->hash[0] == 0;
     if (is_root && u->nopass)
       continue; // root sin clave: es el modo "sin usuarios"
+    // Instalado (no live) y sin clave: no se deja entrar sin contrasena; se pide crear una.
+    if (u->nopass && uid >= 1000 && access("/etc/sudo-nopasswd", F_OK) != 0) {
+      u->setpw = 1;
+      u->nopass = 0;
+    }
     char gecos[96];
     snprintf(gecos, sizeof(gecos), "%s", fld[4]);
     gecos[strcspn(gecos, ",")] = 0;
@@ -534,6 +542,73 @@ static void load_users(void) {
       g_sel = i;
       break;
     }
+}
+
+static int g_set_stage;               // 0 = clave nueva, 1 = repetirla
+static char g_set_first[PASS_MAX + 1];
+
+// Guarda la clave nueva de `name` en /etc/shadow (sha512-crypt, reescritura atomica).
+static int set_shadow_hash(const char *name, const char *plain, char *hash_out, size_t cap) {
+  static const char al[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  unsigned char rnd[16];
+  FILE *r = fopen("/dev/urandom", "r");
+  if (!r || fread(rnd, 1, sizeof(rnd), r) != sizeof(rnd)) {
+    if (r)
+      fclose(r);
+    return -1;
+  }
+  fclose(r);
+  char salt[24] = "$6$";
+  for (int i = 0; i < 16; i++)
+    salt[3 + i] = al[rnd[i] & 63];
+  salt[19] = '$';
+  salt[20] = 0;
+  char *h = crypt(plain, salt);
+  if (!h || h[0] != '$')
+    return -1;
+  FILE *f = fopen("/etc/shadow", "r");
+  if (!f)
+    return -1;
+  char *out = malloc(65536);
+  if (!out) {
+    fclose(f);
+    return -1;
+  }
+  size_t n = 0, nl = strlen(name);
+  char line[1024];
+  int done = 0;
+  while (fgets(line, sizeof(line), f)) {
+    if (!done && strncmp(line, name, nl) == 0 && line[nl] == ':') {
+      char *rest = strchr(line + nl + 1, ':'); // tras el campo de la clave
+      n += (size_t)snprintf(out + n, 65536 - n, "%s:%s%s", name, h, rest ? rest : ":19000:0:99999:7:::\n");
+      done = 1;
+    } else {
+      size_t l = strlen(line);
+      if (n + l < 65535) {
+        memcpy(out + n, line, l);
+        n += l;
+      }
+    }
+  }
+  fclose(f);
+  int rc = -1;
+  if (done) {
+    FILE *w = fopen("/etc/shadow.new", "w");
+    if (w) {
+      fchmod(fileno(w), 0600);
+      if (fwrite(out, 1, n, w) == n && fflush(w) == 0 && fsync(fileno(w)) == 0) {
+        fclose(w);
+        if (rename("/etc/shadow.new", "/etc/shadow") == 0)
+          rc = 0;
+      } else {
+        fclose(w);
+      }
+    }
+  }
+  free(out);
+  if (rc == 0)
+    snprintf(hash_out, cap, "%s", h);
+  return rc;
 }
 
 static int check_password(const user_t *u, const char *pw) {
@@ -716,15 +791,23 @@ static void draw_login(int alpha, uint64_t t) {
                mul255(alpha, 54));
     round_rect(field_x + off, field_y, field_w, 1, 0, 0xFFFFFF, 0); // (reservado)
     if (g_plen == 0) {
-      text_draw(&lk_ui, field_x + 22 + off, field_y + 30, "Contrase\xC3\xB1" "a", 0xFFFFFF,
-                mul255(alpha, 150));
+      text_draw(&lk_ui, field_x + 22 + off, field_y + 30,
+                u->setpw ? (g_set_stage ? "Repite la contrase\xC3\xB1" "a" : "Crea una contrase\xC3\xB1" "a")
+                         : "Contrase\xC3\xB1" "a",
+                0xFFFFFF, mul255(alpha, 150));
     } else {
-      int shown = g_plen > 18 ? 18 : g_plen;
+      int nch = 0; /* caracteres, no bytes (ñ = 2 bytes UTF-8, 1 punto) */
+      for (int i = 0; i < g_plen; i++)
+        nch += ((unsigned char)g_pass[i] & 0xC0) != 0x80;
+      int shown = nch > 18 ? 18 : nch;
       for (int i = 0; i < shown; i++)
         circle((float)(field_x + 30 + i * 15 + off), (float)btn_cy, 4.6f, 0xFFFFFF, alpha);
     }
-    if (g_caret && g_plen < 18) {
-      int cxp = field_x + 22 + off + (g_plen ? (g_plen - 1) * 15 + 18 : 0);
+    int nchc = 0;
+    for (int i = 0; i < g_plen; i++)
+      nchc += ((unsigned char)g_pass[i] & 0xC0) != 0x80;
+    if (g_caret && nchc < 18) {
+      int cxp = field_x + 22 + off + (nchc ? (nchc - 1) * 15 + 18 : 0);
       fill_rect_a(cxp, field_y + 13, 2, field_h - 26, 0xFFFFFF, mul255(alpha, 220));
     }
     // boton de entrar
@@ -832,8 +915,35 @@ static void submit(void) {
   uint64_t t = now_ms();
   if (t < g_lockout_until || g_state != ST_LOGIN || !g_nusers)
     return;
-  const user_t *u = &g_users[g_sel];
-  if (!check_password(u, g_pass)) {
+  user_t *u = &g_users[g_sel];
+  if (u->setpw) {
+    if (g_plen < 4) {
+      fail(t, "M\xC3\xADnimo 4 caracteres");
+      return;
+    }
+    if (g_set_stage == 0) {
+      memcpy(g_set_first, g_pass, sizeof(g_set_first));
+      g_set_stage = 1;
+      g_plen = 0;
+      g_pass[0] = 0;
+      g_err = NULL;
+      g_dirty = 1;
+      return;
+    }
+    int same = strcmp(g_set_first, g_pass) == 0;
+    memset(g_set_first, 0, sizeof(g_set_first));
+    g_set_stage = 0;
+    if (!same) {
+      fail(t, "No coinciden");
+      return;
+    }
+    if (set_shadow_hash(u->name, g_pass, u->hash, sizeof(u->hash)) != 0) {
+      fail(t, "No se pudo guardar la clave");
+      return;
+    }
+    u->setpw = 0;
+    audit("clave creada para", u->name);
+  } else if (!check_password(u, g_pass)) {
     audit("clave incorrecta de", u->name);
     fail(t, "Contrase\xC3\xB1" "a incorrecta");
     return;
@@ -916,7 +1026,7 @@ static void on_char(int c) {
   if (g_state == ST_LOCK) {
     if (c == '\r' || c == '\n' || c == ' ') {
       goto_login();
-    } else if (c >= 0x20 && c < 0x7F) { // la primera tecla ya es parte de la clave
+    } else if ((c >= 0x20 && c < 0x7F) || (c >= 0x80 && c <= 0xFF)) { // la primera tecla ya es parte de la clave
       goto_login();
       if (g_state == ST_LOGIN && !g_users[g_sel].nopass && g_plen < PASS_MAX) {
         g_pass[g_plen++] = (char)c;
@@ -929,6 +1039,8 @@ static void on_char(int c) {
   if (c == '\r' || c == '\n') {
     submit();
   } else if (c == 0x7F || c == 0x08) {
+    while (g_plen > 0 && ((unsigned char)g_pass[g_plen - 1] & 0xC0) == 0x80)
+      g_pass[--g_plen] = 0;
     if (g_plen > 0)
       g_pass[--g_plen] = 0;
     g_dirty = 1;
@@ -939,7 +1051,9 @@ static void on_char(int c) {
   } else if (c == '\t') {
     if (g_nusers > 1)
       select_user((g_sel + 1) % g_nusers);
-  } else if (c >= 0x20 && c < 0x7F && g_plen < PASS_MAX && !g_users[g_sel].nopass) {
+  } else if (((c >= 0x20 && c < 0x7F) || (c >= 0x80 && c <= 0xFF)) && g_plen < PASS_MAX &&
+             !g_users[g_sel].nopass) {
+    /* bytes UTF-8 (ñ, ¿, º...): la Terminal y sudo los pasan tal cual */
     g_pass[g_plen++] = (char)c;
     g_pass[g_plen] = 0;
     g_err = NULL;

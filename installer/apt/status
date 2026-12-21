@@ -788,3 +788,13 @@ Architecture: amd64
 Version: 2023.11.28.1
 Description: parte de la base de AuroraOS (no gestionado por dpkg)
 
+
+Package: sudo
+Status: hold ok installed
+Priority: optional
+Section: admin
+Installed-Size: 1
+Maintainer: AuroraOS <noreply@aurora.invalid>
+Architecture: amd64
+Version: 1.9.15p5-3ubuntu5
+Description: parte de la base de AuroraOS (sudo propio, aurora-users)

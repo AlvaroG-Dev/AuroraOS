@@ -3056,7 +3056,15 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     }
     return make_file_node("tcpstats", b, o);
   }
-  // /proc/net/tcp y /proc/net/udp: contenido vacío por ahora (solo cabecera).
+  if (strcmp(name, "net/tcp") == 0) {
+    char *b = (char *)kmalloc(32768);
+    if (!b)
+      return NULL;
+    size_t n = tcp_proc_format(b, 32768);
+    b[n] = '\0';
+    return make_file_node("tcp", b, n);
+  }
+  // /proc/net/udp: contenido vacío por ahora (solo cabecera).
   if (strcmp(name, "net/tcp") == 0 || strcmp(name, "net/udp") == 0) {
     const char *hdr =
         "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when "

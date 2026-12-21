@@ -16,6 +16,7 @@
 // la hay), se pintan Dock y barra de menús encima y se vuelca a VRAM con el
 // cursor mezclado. El volcado se hace con la preempción desactivada para que
 // una ventana en movimiento nunca se quede a medio copiar en pantalla.
+#include "uiprefs.h"
 #include "compositor.h"
 #include "../bmp.h"
 #include "../drm/kms_present.h"
@@ -70,7 +71,7 @@ extern void fb_flush_rect(const uint32_t *src, uint32_t src_pitch, uint32_t x,
 static uint32_t *backbuffer = NULL;
 /* Cristal de ventanas y barra de menús: desenfoque en vivo de lo que hay
  * debajo (dos pasadas de box blur ~ gaussiana). */
-#define GLASS_WIN_BLUR 14
+#define GLASS_WIN_BLUR (uip_glass_blur(14))
 #define GLASS_WIN_PASSES 3
 #define GLASS_WIN_SAT 330
 static uint32_t *glass_tmp = NULL;
@@ -234,6 +235,7 @@ typedef enum {
   CMD_WIN_RESIZE, /* win + value = (ancho << 16) | alto exteriores (peticion del
                      cliente) */
   CMD_WIN_CURSOR, /* win + value = cursor_shape_t sobre el area de cliente */
+  CMD_RESTYLE,    /* cambio de pre-ajuste de apariencia o de la barra */
   CMD_THEME_SET,  /* value: 1 = claro, 0 = oscuro (restaurado de /data) */
   CMD_WALLPAPER   /* node: BMP en memoria (kmalloc, lo libera el compositor) o
                      NULL = el del modo; title: ruta (para recordarla) */
@@ -1765,6 +1767,10 @@ static void exec_cmd(const comp_cmd_t *c) {
   case CMD_DOCK_PIN:
     do_dock_pin(c);
     break;
+  case CMD_RESTYLE:
+    theme_restyle();
+    apply_theme_change();
+    break;
   case CMD_THEME_SET:
     if (!!(c->value & 1) != theme_is_light()) {
       theme_set_light(c->value & 1);
@@ -1887,6 +1893,10 @@ void compositor_dock_pin(const char *name, const char *app_id,
   strncpy(c.title, name, sizeof(c.title) - 1);
   strncpy(c.app_id, app_id, sizeof(c.app_id) - 1);
   strncpy(c.symbol, symbol, sizeof(c.symbol) - 1);
+  cmd_post(&c);
+}
+void compositor_restyle(void) {
+  comp_cmd_t c = {.type = CMD_RESTYLE};
   cmd_post(&c);
 }
 void compositor_request_theme(int light) {
@@ -2530,6 +2540,8 @@ static rect_t glass_win_rect(const window_t *w) {
       w->anim_state != WIN_ANIM_NONE || w->anim_alpha < 255 ||
       w->anim_scale < 256)
     return (rect_t){0, 0, 0, 0};
+  if (uiprefs_preset()->glass_alpha_pct <= 0) /* pre-ajuste Solido: sin cristal */
+    return (rect_t){0, 0, 0, 0};
   if (w->content_opaque && !(w->flags & WIN_FLAGS_OVERLAY)) /* solo la barra de titulo */
     return rect_clip((rect_t){w->x, w->y + w->anim_dy, w->width, window_titlebar_h(w)},
                      screen_rect());
@@ -2961,10 +2973,30 @@ void compositor_notify_clock_tick(void) {
 void compositor_frame_tick(void) {
   if (!compositor_animating)
     return;
-  if (tick_count & 15) /* cada 16 ms ≈ 62 fps */
+  if (tick_count & (g_uip_power_save ? 31 : 15)) /* 62 fps (31 con ahorro de energia) */
     return;
   compositor_frame_due = 1;
   wake_up_all(&compositor_wq);
+}
+
+/* Fondo que el splash descubre al terminar (reveal): el mismo que pinta la cortina de
+ * arranque (fondo oscurecido como la pantalla de bloqueo), para que no haya un paso
+ * intermedio de color plano entre el splash y el escritorio. */
+void compositor_render_boot_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t pitch) {
+  if (!fb || !wallpaper_cache)
+    return;
+  for (uint32_t y = 0; y < h; y++) {
+    uint32_t *dp = fb + (size_t)y * pitch;
+    for (uint32_t x = 0; x < w; x++) {
+      uint32_t c = (x < fb_width && y < fb_height) ? wallpaper_cache[y * fb_width + x] : 0xFF000000u;
+      if (g_curtain) {
+        uint32_t r = (((c >> 16) & 255) * 185) >> 8, g = (((c >> 8) & 255) * 185) >> 8,
+                 b = ((c & 255) * 185) >> 8;
+        c = 0xFF000000u | (r << 16) | (g << 8) | b;
+      }
+      dp[x] = c;
+    }
+  }
 }
 
 void compositor_init(void) {

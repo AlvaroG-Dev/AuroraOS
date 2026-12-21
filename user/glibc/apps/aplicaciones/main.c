@@ -134,6 +134,7 @@ static void flash(const char *m) {
 // ---- Ficheros ----
 static int g_modal;          // 1 mientras hay un diálogo abierto (no cerrar al perder el foco)
 static uint64_t g_t0;        // arranque del panel
+static int g_only_search;    // el repintado es solo el parpadeo del cursor de la busqueda
 static uint64_t g_esc_ms;    // instante del último Esc
 static void close_panel(void);
 
@@ -1509,7 +1510,14 @@ static void redraw(void) {
     int y = top + 2 + (vh - 4 - h) * g_scroll / (ch - vh);
     fill_round(g_cw - 8, y, 4, h, 2, P->line);
   }
-  sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_px);
+  if (g_only_search) {
+    int sw = g_cw / 2 < 280 ? 280 : g_cw / 2 > 420 ? 420 : g_cw / 2;
+    int sx = (g_cw - sw) / 2, sy = (TOP_H - 40) / 2 + 4;
+    sys_win_blit(g_win, sx, sy, sw, 40, sx, sy, g_cw, g_px);
+  } else {
+    sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_px);
+  }
+  g_only_search = 0;
   g_dirty = 0;
 }
 
@@ -1806,13 +1814,19 @@ int main(int argc, char **argv) {
       }
       g_dirty = 1;
     }
+    int pre = g_dirty;
     int b = (int)((now_ms() / 500) & 1);
     if (b != blink) { // cursor de la búsqueda
       blink = b;
       g_dirty = 1;
     }
-    if (g_msg[0] && now_ms() >= g_msg_until)
+    // Solo el parpadeo del cursor: se manda al compositor el recuadro de la búsqueda y no
+    // el panel entero (que obliga a desenfocar toda la pantalla dos veces por segundo).
+    g_only_search = !pre && g_dirty;
+    if (g_msg[0] && now_ms() >= g_msg_until) {
       g_dirty = 1;
+      g_only_search = 0;
+    }
     // Iconos: con presupuesto de ~8 ms por vuelta y repintando entre medias, para que el
     // panel salga de inmediato y la animacion de apertura no espere a decodificarlos todos.
     int more = 0;
@@ -1821,8 +1835,10 @@ int main(int argc, char **argv) {
       int did = 0;
       while (now_ms() < t1 && (more = icon_step()))
         did = 1;
-      if (did)
+      if (did) {
         g_dirty = 1;
+        g_only_search = 0;
+      }
     }
     if (g_dirty)
       redraw();

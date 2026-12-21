@@ -611,11 +611,13 @@ struct statfs_s {
   int32_t fsid[2];
   int64_t namelen, frsize, flags, spare[4];
 };
-#define MAX_DISKS 8
+#define MAX_DISKS 12
 typedef struct {
   char dir[64], label[40];
   const char *icon;
   uint64_t total, used;
+  char dev[24];  // unidad extraible (de /run/aurora-ui/drives)
+  int unmounted; // conectada pero sin montar: se monta al pulsarla
 } disk_t;
 static disk_t g_disks[MAX_DISKS];
 static int g_ndisks;
@@ -688,6 +690,80 @@ static void disks_refresh(void) {
     }
   }
   fclose(f);
+  /* Unidades extraibles que publica el servicio escritorio */
+  f = fopen("/run/aurora-ui/drives", "r");
+  if (!f)
+    return;
+  while (fgets(line, sizeof(line), f)) {
+    char *fl[5] = {0};
+    int nf = 0;
+    char *q = line;
+    fl[nf++] = q;
+    for (; *q && nf < 5; q++)
+      if (*q == '|') {
+        *q = 0;
+        fl[nf++] = q + 1;
+      }
+    if (nf < 5)
+      continue;
+    char *nl = strchr(fl[4], '\n');
+    if (nl)
+      *nl = 0;
+    disk_t *d = NULL;
+    if (fl[4][0]) {
+      for (int i = 0; i < g_ndisks; i++)
+        if (!strcmp(g_disks[i].dir, fl[4]))
+          d = &g_disks[i];
+      if (!d)
+        continue;
+    } else {
+      if (g_ndisks >= MAX_DISKS)
+        continue;
+      d = &g_disks[g_ndisks++];
+      memset(d, 0, sizeof(*d));
+      d->unmounted = 1;
+      d->total = strtoull(fl[3], NULL, 10);
+    }
+    snprintf(d->dev, sizeof(d->dev), "%s", fl[0]);
+    if (fl[1][0])
+      snprintf(d->label, sizeof(d->label), "%.39s", fl[1]);
+    else if (d->unmounted || !d->label[0])
+      snprintf(d->label, sizeof(d->label), "Unidad USB");
+    d->icon = "sim-drive-removable-media";
+  }
+  fclose(f);
+}
+
+/* Pide al servicio escritorio (root) montar o expulsar una unidad y espera la
+ * respuesta (unos segundos como mucho). Devuelve la linea de resultado. */
+static int drive_request(const char *what, const char *dev, char *res, size_t cap) {
+  FILE *f = fopen("/run/aurora-ui/request.tmp", "w");
+  if (!f) {
+    snprintf(res, cap, "error: el servicio del escritorio no está disponible");
+    return -1;
+  }
+  fprintf(f, "%s=%s\n", what, dev);
+  fclose(f);
+  unlink("/run/aurora-ui/result");
+  rename("/run/aurora-ui/request.tmp", "/run/aurora-ui/request");
+  for (int i = 0; i < 80; i++) {
+    struct pollfd pw = {-1, 0, 0};
+    poll(&pw, 1, 100);
+    FILE *r = fopen("/run/aurora-ui/result", "r");
+    if (r) {
+      res[0] = 0;
+      if (fgets(res, (int)cap, r)) {
+        char *nl = strchr(res, '\n');
+        if (nl)
+          *nl = 0;
+      }
+      fclose(r);
+      g_disks_ms = 0; // releer la lista
+      return strncmp(res, "ok", 2) ? -1 : 0;
+    }
+  }
+  snprintf(res, cap, "error: el servicio del escritorio no respondió");
+  return -1;
 }
 
 static void fmt_bytes(char *out, size_t cap, uint64_t b) {
@@ -710,6 +786,8 @@ static int disk_active(void) {
   int best = -1;
   size_t bl = 0;
   for (int i = 0; i < g_ndisks; i++) {
+    if (g_disks[i].unmounted)
+      continue;
     size_t l = strlen(g_disks[i].dir);
     if (!strncmp(g_cwd, g_disks[i].dir, l) &&
         (g_cwd[l] == '/' || g_cwd[l] == 0 || l == 1) && l >= bl) {
@@ -764,6 +842,21 @@ static void redraw(void) {
       fill_round(10, sy - 5, SIDE_W - 20, DISK_H - 4, 9, P->hover);
     aic_draw(&cv, d->icon, 22, sy + 2, 16, on ? P->sel_text : P->dim);
     text(50, sy + (20 - fh) / 2, d->label, on ? P->sel_text : P->text);
+    if (d->unmounted) {
+      char l[64], a[32];
+      fmt_bytes(a, sizeof(a), d->total);
+      snprintf(l, sizeof(l), "%s - pulsa para abrir", a);
+      text(22, sy + 34, l, P->dim);
+      sy += DISK_H;
+      continue;
+    }
+    if (d->dev[0]) { // extraible montada: boton de expulsar
+      int ex = SIDE_W - 40, ey = sy + 1;
+      uint32_t ec = g_hover == 600 + i ? P->text : (on ? P->sel_text : P->dim);
+      for (int r = 0; r < 6; r++) // triangulo
+        fill(ex + 6 - r, ey + 2 + r, 2 * r + 2, 1, ec);
+      fill(ex, ey + 10, 14, 2, ec);
+    }
     float frac = d->total ? (float)((double)d->used / (double)d->total) : 0;
     uint32_t col = frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent;
     int bx = 22, bw = SIDE_W - 44, by = sy + 26;
@@ -1120,8 +1213,11 @@ static int hit_test(int x, int y) {
     }
     sy += 10 + g_font->height + 12;
     for (int i = 0; i < g_ndisks; i++) {
-      if (y >= sy - 5 && y < sy - 5 + DISK_H - 4)
+      if (y >= sy - 5 && y < sy - 5 + DISK_H - 4) {
+        if (g_disks[i].dev[0] && !g_disks[i].unmounted && x >= SIDE_W - 46 && y < sy + 18)
+          return 600 + i; // expulsar
         return 500 + i;
+      }
       sy += DISK_H;
     }
     return -1;
@@ -1188,7 +1284,28 @@ static void on_click(int x, int y) {
   if (h < 0) {
     return;
   }
-  if (h >= 500 && h < 500 + g_ndisks) {
+  if (h >= 600 && h < 600 + g_ndisks) {
+    disk_t *d = &g_disks[h - 600];
+    char res[160], dir[64], lab[40];
+    snprintf(dir, sizeof(dir), "%s", d->dir);
+    snprintf(lab, sizeof(lab), "%s", d->label);
+    if (!strncmp(g_cwd, dir, strlen(dir)))
+      go(getenv("HOME") ? getenv("HOME") : "/", 1); // salir de la unidad antes
+    if (drive_request("umount", d->dev, res, sizeof(res)) == 0) {
+      char m[120];
+      snprintf(m, sizeof(m), "Ya puedes desconectar %s.", lab);
+      sys_notify("Unidad expulsada", m, NULL, "Archivos");
+    } else
+      aui_error("No se pudo expulsar la unidad", res[0] == 'e' ? res + 7 : res);
+    g_dirty = 1;
+  } else if (h >= 500 && h < 500 + g_ndisks && g_disks[h - 500].unmounted) {
+    char res[160];
+    if (drive_request("mount", g_disks[h - 500].dev, res, sizeof(res)) == 0 && res[2] == ' ')
+      go(res + 3, 1);
+    else
+      aui_error("No se pudo abrir la unidad", res[0] == 'e' ? res + 7 : res);
+    g_dirty = 1;
+  } else if (h >= 500 && h < 500 + g_ndisks) {
     go(g_disks[h - 500].dir, 1);
   } else if (h >= 200 && h < 200 + NPLACES) {
     if (g_places[h - 200].path[0])

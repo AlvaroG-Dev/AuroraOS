@@ -106,8 +106,8 @@ static int64_t inputp_ioctl(vfs_node_t *node, unsigned long req,
     return 0;
   }
   case INPUTP_MOUSE_WHEEL:
-    if (arg == 2)
-      ps2_set_synaptics(1);
+    if (arg & 2) // bit1 Synaptics; bit2 ClickPad; bit3 multitoque
+      ps2_set_synaptics(1 | ((arg & 4) ? 2 : 0) | ((arg & 8) ? 4 : 0));
     else
       ps2_set_mouse_wheel(arg != 0);
     return 0;

@@ -380,6 +380,10 @@ static int syn_packets;    // paquetes desde que se apoyo el dedo
 static int syn_moved;      // movimiento total (para distinguir un toque)
 static int syn_maxfingers; // maximo de dedos durante el toque
 static int syn_tap_btn;    // 1 = hay que soltar el boton de un toque
+static int syn_clickpad;   // pad sin botones fisicos: el clic derecho es una zona inferior derecha
+static int syn_multi;      // el pad informa de dos dedos (W=0)
+static int syn_edge;       // el dedo empezo en el borde derecho: scroll de un dedo
+static int syn_held;       // boton mantenido (se decide al pulsar y no cambia)
 
 static int mouse_cmd(uint8_t b) {
   for (int tries = 0; tries < 3; tries++) {
@@ -457,7 +461,10 @@ static int syn_try_init(void) {
 // ps2.aur (modo usuario) ya dejo el touchpad en modo absoluto: pasar a
 // interpretar paquetes de 6 bytes.
 void ps2_set_synaptics(int on) {
-  syn_mode = on;
+  syn_clickpad = (on & 2) != 0;
+  syn_multi = (on & 4) != 0;
+  syn_held = 0;
+  syn_mode = on ? 1 : 0;
   syn_idx = 0;
   mouse_cycle = 0;
 }
@@ -490,10 +497,29 @@ static void syn_packet(const uint8_t *b) {
   int y = b[5] | ((b[1] & 0xF0) << 4) | ((b[3] & 0x20) << 7);
   int z = b[2];
   uint8_t btn = (uint8_t)((b[0] & 0x01) | ((b[0] & 0x02) ? 0x02 : 0));
+  if (syn_clickpad && ((b[0] ^ b[3]) & 0x01))
+    btn |= 0x01; // el clic fisico de un ClickPad llega como XOR de los bits izquierdos
+  if (btn & 0x01) {
+    // ClickPad: no hay boton derecho; se decide por la zona donde esta el dedo al pulsar
+    // (esquina inferior derecha = derecho, parte baja central = medio). Ejes tipicos de
+    // Synaptics: x 1472..5472, y 1408..4448 (y crece hacia arriba).
+    if (syn_clickpad && !syn_held) {
+      if (y < 2000 && x > 4000)
+        syn_held = 0x02;
+      else if (y < 2000 && x > 3000)
+        syn_held = 0x04;
+      else
+        syn_held = 0x01;
+    }
+    if (syn_clickpad)
+      btn = (uint8_t)((btn & ~0x01) | syn_held);
+  } else {
+    syn_held = 0;
+  }
   int touching = z >= 25;
   // w: 0 = dos dedos, 1 = tres o mas, 2 = otros usos; >= 4 un dedo (cuanto mas
   // ancho mas grande). Los valores 1 y 2 se tratan como un dedo.
-  int fingers = (w == 0) ? 2 : 1;
+  int fingers = (w == 0 && syn_multi) ? 2 : 1;
 
   if (!touching) {
     if (syn_touch) { // se levanto el dedo: un toque corto = clic izquierdo
@@ -503,6 +529,7 @@ static void syn_packet(const uint8_t *b) {
       }
     }
     syn_touch = 0;
+    syn_edge = 0;
     syn_fingers = 0;
     syn_scroll_x = syn_scroll_y = 0;
     syn_acc_x = syn_acc_y = 0;
@@ -526,6 +553,7 @@ static void syn_packet(const uint8_t *b) {
     syn_maxfingers = fingers;
     syn_acc_x = syn_acc_y = 0;
     syn_scroll_x = syn_scroll_y = 0;
+    syn_edge = !syn_multi && x > 5000 && y > 1900; // sin multitoque: borde derecho = scroll
     mouse_emit(0, 0, btn, 0, 0);
     return;
   }
@@ -548,7 +576,7 @@ static void syn_packet(const uint8_t *b) {
     return;
   }
   syn_moved += syn_abs(ddx) + syn_abs(ddy);
-  if (fingers == 2) {
+  if (fingers == 2 || syn_edge) {
     // Scroll: unos 250 puntos del touchpad por muesca. Dedos hacia arriba =
     // contenido hacia abajo (como una rueda hacia el usuario).
     syn_scroll_y += ddy;

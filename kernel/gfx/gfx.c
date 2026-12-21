@@ -95,7 +95,7 @@ static inline uint32_t smooth_ring_alpha(int diff_fp, uint32_t base_alpha) {
  * el alpha es máximo: con desplazamiento > 0 la forma asoma por debajo de la
  * ventana y si fuera 0 quedaría una franja sin sombra pegada al borde. El
  * cuerpo de la ventana tapa el resto. */
-#define AURORA_SHADOW_RADIUS AURORA_CORNER_RADIUS
+#define AURORA_SHADOW_RADIUS 16 /* LUT fija (el radio de las ventanas puede variar) */
 #define SHADOW_AMB_D2_MAX                                                      \
   ((AURORA_SHADOW_RADIUS + AURORA_SHADOW_BLUR) *                               \
        (AURORA_SHADOW_RADIUS + AURORA_SHADOW_BLUR) +                           \

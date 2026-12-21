@@ -635,17 +635,35 @@ static int cmd_sudo(int argc, char **argv) {
     if (!in_group(&me_copy, "wheel"))
       die("sudo: %s no pertenece al grupo wheel", me_name);
     if (access("/etc/sudo-nopasswd", F_OK) != 0) {
-      char pass[256];
-      if (read_secret("Password: ", pass, sizeof(pass)) != 0)
-        return 1;
+      if (geteuid() != 0)
+        die("sudo: /usr/bin/sudo no tiene el bit setuid de root (no puede leer /etc/shadow)");
       struct passwd *again = getpwnam(me_name);
-      int bad = !again || check_password(again, pass);
-      memset(pass, 0, sizeof(pass));
-      if (bad) {
-        klog("[AUDIT] sudo FALLIDO uid=%u", getuid());
-        sleep(2);
-        die("sudo: autenticacion fallida");
+      if (!again)
+        die("sudo: usuario desconocido %s", me_name);
+      if (account_locked(again)) {
+        struct spwd *sp = getspnam(me_name);
+        klog("[AUDIT] sudo: cuenta %s sin clave valida en /etc/shadow (%s)", me_name,
+             sp ? "bloqueada" : "sin entrada");
+        die("sudo: la cuenta %s no tiene contrasena en /etc/shadow; ponla con 'passwd'", me_name);
       }
+      int ok = 0;
+      for (int tries = 0; tries < 3 && !ok; tries++) {
+        char pass[256];
+        if (read_secret(tries ? "Lo siento, prueba otra vez.\nPassword: " : "Password: ", pass,
+                        sizeof(pass)) != 0)
+          return 1;
+        again = getpwnam(me_name);
+        ok = again && check_password(again, pass) == 0;
+        memset(pass, 0, sizeof(pass));
+        if (!ok) {
+          const char *h = again ? stored_hash(again) : NULL;
+          klog("[AUDIT] sudo FALLIDO uid=%u (hash %.3s, len %d)", getuid(), h ? h : "-",
+               h ? (int)strlen(h) : -1);
+          sleep(1);
+        }
+      }
+      if (!ok)
+        die("sudo: 3 intentos de contrasena incorrectos");
     }
   }
   struct passwd *pw = getpwnam(target);

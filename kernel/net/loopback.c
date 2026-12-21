@@ -16,8 +16,54 @@
 #include "../uaccess.h" // errno
 #include "netif.h"
 #include "skb.h"
+#include "../cpu.h"
+#include "../kthread.h"
+#include "../spinlock.h"
+#include "../wait.h"
 
 netif_t g_lo_netif;
+
+// Entrega diferida. Normalmente lo que sale por 'lo' entra en el acto
+// (netif_rx en la misma pila). Pero si quien envia tiene cogido un cerrojo que
+// la entrada tambien necesita (tcp_timer_tick manda el ACK retrasado con el
+// cerrojo global de TCP), entrar en el acto lo bloquea consigo mismo: el
+// sistema se quedaba colgado al servir `python3 -m http.server` a 127.0.0.1.
+// En ese caso el paquete se encola y lo entrega un hilo propio.
+static volatile int g_lo_defer_cpu; // CPU+1 que pide diferir, 0 = nadie
+static spinlock_t g_lo_q_lock;
+static skb_t *g_lo_q_head, *g_lo_q_tail;
+static wait_queue_t g_lo_wq;
+static int g_lo_worker;
+
+void loopback_defer_begin(void) { g_lo_defer_cpu = smp_processor_id() + 1; }
+void loopback_defer_end(void) { g_lo_defer_cpu = 0; }
+
+static bool lo_q_ready(void *a) {
+  (void)a;
+  return g_lo_q_head != NULL;
+}
+
+static int lo_worker(void *arg) {
+  (void)arg;
+  for (;;) {
+    wait_event(&g_lo_wq, lo_q_ready, NULL);
+    for (;;) {
+      unsigned long f = spin_lock_irqsave(&g_lo_q_lock);
+      skb_t *skb = g_lo_q_head;
+      if (skb) {
+        g_lo_q_head = skb->next;
+        if (!g_lo_q_head)
+          g_lo_q_tail = NULL;
+        skb->next = NULL;
+      }
+      spin_unlock_irqrestore(&g_lo_q_lock, f);
+      if (!skb)
+        break;
+      netif_rx(skb);
+    }
+  }
+  return 0;
+}
 
 static int lo_transmit(netif_t *netif, skb_t *skb) {
   if (!netif || !skb)
@@ -27,6 +73,18 @@ static int lo_transmit(netif_t *netif, skb_t *skb) {
   // Reinyectamos tal cual. Antes fijamos skb->netif = netif para que
   // netif_rx() cuente las stats en 'lo' y no en otra interfaz.
   skb->netif = netif;
+  if (g_lo_worker && g_lo_defer_cpu == smp_processor_id() + 1) {
+    unsigned long f = spin_lock_irqsave(&g_lo_q_lock);
+    skb->next = NULL;
+    if (g_lo_q_tail)
+      g_lo_q_tail->next = skb;
+    else
+      g_lo_q_head = skb;
+    g_lo_q_tail = skb;
+    spin_unlock_irqrestore(&g_lo_q_lock, f);
+    wake_up_all(&g_lo_wq);
+    return 0;
+  }
   netif_rx(skb);
   return 0;
 }
@@ -63,6 +121,10 @@ void loopback_init(void) {
   g_lo_netif.ops = &g_lo_ops;
 
   netif_register(&g_lo_netif);
+  spin_init(&g_lo_q_lock);
+  wait_queue_init(&g_lo_wq);
+  if (kthread_run(lo_worker, NULL, "lo-rx"))
+    g_lo_worker = 1;
   LOG_INFO("[LO] loopback registrado: lo (127.0.0.1/8)");
 }
 

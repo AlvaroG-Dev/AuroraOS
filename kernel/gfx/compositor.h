@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 void compositor_init(void);
+void compositor_render_boot_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t pitch);
 
 // Seguras desde cualquier contexto/CPU.
 void compositor_invalidate_rect(rect_t damage);
@@ -36,6 +37,7 @@ void compositor_dock_pin(const char *name, const char *app_id,
 void compositor_set_app_id(window_t *win, const char *app_id);
 // Cambia el modo claro (1) / oscuro (0) y lo guarda en /data (ASYS_THEME_SET).
 void compositor_request_theme(int light);
+void compositor_restyle(void); /* repinta todo con el pre-ajuste actual */
 // Fondo de escritorio: ruta de un BMP 24/32 bits ("" o NULL = el del modo).
 // Se recuerda en /data/aurora-wallpaper. Contexto de proceso.
 int compositor_set_wallpaper(const char *path);

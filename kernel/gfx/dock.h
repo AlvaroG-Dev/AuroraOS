@@ -8,8 +8,9 @@
 #include "taskbar.h"
 #include <stdint.h>
 
-#define DOCK_ICON_BASE 60   /* tamaño de reposo del icono */
-#define DOCK_ICON_MAX 84    /* tamaño máximo con magnificación (+50 %) */
+int dock_icon_base(void); /* 60 px o menos segun el pre-ajuste */
+#define DOCK_ICON_BASE (dock_icon_base()) /* tamaño de reposo del icono */
+#define DOCK_ICON_MAX (DOCK_ICON_BASE * 7 / 5) /* tamaño máximo con magnificación */
 #define DOCK_ICON_SRC 96    /* lado de la caché de icono (ARGB) */
 /* Proporciones: el icono lleva ~2/72 de margen transparente propio, así que
  * el hueco visible entre iconos es DOCK_GAP + ~3 px. El relleno lateral es

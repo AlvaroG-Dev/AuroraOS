@@ -401,6 +401,30 @@ static void setup_home(void) {
     char ln[512];
     int changed = 0;
     while (out && fgets(ln, sizeof(ln), f)) {
+      // Cuentas de instalaciones antiguas: home "/data" (o vacio): pasan a /home/<usuario>.
+      {
+        char cp[512];
+        snprintf(cp, sizeof(cp), "%s", ln);
+        char *fl[7] = {0};
+        int nf = 0;
+        char *sv = NULL;
+        for (char *t = strtok_r(cp, ":", &sv); t && nf < 7; t = strtok_r(NULL, ":", &sv))
+          fl[nf++] = t;
+        unsigned u = nf >= 3 ? (unsigned)strtoul(fl[2], NULL, 10) : 0;
+        if (nf >= 7 && u >= 1000 && u < 60000 && fl[0][0] &&
+            (!strcmp(fl[5], "/data") || !strcmp(fl[5], "/data/") || !strcmp(fl[5], "/"))) {
+          char hd[300];
+          snprintf(hd, sizeof(hd), "/data/home/%s", fl[0]);
+          mkdir(hd, 0700);
+          (void)chown(hd, u, (unsigned)strtoul(fl[3], NULL, 10));
+          size_t pre = (size_t)(fl[5] - cp); // posicion del campo home dentro de la linea
+          char nl[512];
+          snprintf(nl, sizeof(nl), "%.*s/home/%s:%s", (int)pre, ln, fl[0], fl[6]);
+          snprintf(ln, sizeof(ln), "%s", nl);
+          changed = 1;
+          say("[aurora-boot] cuenta %s: home /data -> /home", fl[0]);
+        }
+      }
       char *q = strstr(ln, ":/data/home/");
       if (q) {
         char nl[512];
@@ -481,6 +505,48 @@ static void setup_home(void) {
     say("[aurora-boot] casa %s: propietario corregido", fld[5]);
   }
   fclose(f);
+}
+
+// sudo/su/passwd/login son aurora-users (sin PAM). Si apt (la Tienda) los
+// sustituye por los de Ubuntu, que usan PAM, sudo dice "contrasena incorrecta"
+// aunque este bien: se restauran desde la copia /usr/bin/aurora-<nombre>.
+static void heal_account_tools(void) {
+  static const char *const t[] = {"sudo", "su", "passwd", "login", NULL};
+  for (int i = 0; t[i]; i++) {
+    char good[64], cur[64];
+    snprintf(good, sizeof(good), "/usr/bin/aurora-%s", t[i]);
+    snprintf(cur, sizeof(cur), "/usr/bin/%s", t[i]);
+    struct stat sg, sc;
+    if (stat(good, &sg) != 0)
+      continue;
+    int same = stat(cur, &sc) == 0 && sc.st_size == sg.st_size && (sc.st_mode & 04000);
+    if (same) {
+      FILE *a = fopen(good, "rb"), *b = fopen(cur, "rb");
+      if (!a || !b)
+        same = 0;
+      while (same) {
+        char x[4096], y[4096];
+        size_t na = fread(x, 1, sizeof(x), a), nb = fread(y, 1, sizeof(y), b);
+        if (na != nb || memcmp(x, y, na))
+          same = 0;
+        if (na == 0)
+          break;
+      }
+      if (a)
+        fclose(a);
+      if (b)
+        fclose(b);
+    }
+    if (same)
+      continue;
+    char tmp[96];
+    snprintf(tmp, sizeof(tmp), "%s.aurora-new", cur);
+    if (copy_file(good, tmp, 1) == 0 && chown(tmp, 0, 0) == 0 && chmod(tmp, 04755) == 0 &&
+        rename(tmp, cur) == 0)
+      say("[aurora-boot] %s restaurado (lo habia cambiado apt)", cur);
+    else
+      unlink(tmp);
+  }
 }
 
 int main(void) {
@@ -576,6 +642,7 @@ int main(void) {
     // trae y copy_missing lo copiaba al instalar).
     if (!live)
       unlink("/etc/sudo-nopasswd");
+    heal_account_tools();
     // Esqueleto FHS de /var (lo que antes creaba el kernel en el tmpfs).
     static const char *const vd[] = {"/var", "/var/tmp", "/var/log", "/var/lib", "/var/cache",
                                      "/var/spool", "/var/mail", "/var/opt", "/var/backups", NULL};

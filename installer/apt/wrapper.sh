@@ -41,8 +41,15 @@ fi
 # (libgnutls30t64...) tambien "proveen" su nombre antiguo (libgnutls30 (= version)): los .deb
 # de terceros (code -> libcurl4 -> librtmp1) dependen del nombre sin t64.
 case "$n" in apt|apt-get)
-  if [ -s $B/fake-packages ] && [ -f $S/dpkg/status ]; then
-    $B/bin/apt-cache policy $(cat $B/fake-packages) 2>/dev/null | awk '/^[^ ].*:$/ {p=$0; sub(/:$/,"",p)} /^  Candidate: / && $2!="(none)" {print p, $2}' > $S/fake-cand
+  # La lista de paquetes base se saca del propio status (Status: hold): no depende de que
+  # exista el fichero fake-packages (en un sistema actualizado puede faltar).
+  if [ -f $S/dpkg/status ]; then
+    awk '/^Package: / {p=substr($0,10)} /^Status: hold / {print p}' $S/dpkg/status > $S/fake-packages.now
+    [ -s $S/fake-packages.now ] && cp -f $S/fake-packages.now $B/fake-packages 2>/dev/null
+  fi
+  if [ -s $S/fake-packages.now ] && [ -f $S/dpkg/status ]; then
+    $B/bin/apt-cache policy $(cat $S/fake-packages.now) 2>/dev/null | awk '/^[^ ].*:$/ {p=$0; sub(/:$/,"",p)} /^  Candidate: / && $2!="(none)" {print p, $2}' > $S/fake-cand
+    echo "AuroraOS: apt: $(wc -l < $S/fake-packages.now) paquetes base, $(wc -l < $S/fake-cand) con version candidata" >&2
     if [ -s $S/fake-cand ]; then
       # Provides reales del repositorio para esos paquetes (perl-base -> perlapi-5.38.2,
       # debconf -> debconf-2.0, mawk -> awk...): sin ellos fallan dependencias de otros paquetes.

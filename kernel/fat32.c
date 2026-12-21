@@ -210,6 +210,9 @@ typedef struct {
   // persistimos cuando pasamos el umbral o el intervalo.
   uint64_t dirty_bytes;
   uint64_t last_sync_tick;
+  // Dueño por omision de lo que no tiene metadatos (mount -o uid=N,gid=N):
+  // un pendrive montado para el usuario de la sesion se puede escribir.
+  uint32_t def_uid, def_gid;
 } fat32_fs_t;
 
 typedef struct {
@@ -3527,8 +3530,8 @@ static vfs_node_t *fat32_make_node(fat32_fs_t *fs, uint32_t cluster,
     n->gid = me->gid;
   } else {
     n->mode = is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644);
-    n->uid = 0;
-    n->gid = 0;
+    n->uid = fs->def_uid;
+    n->gid = fs->def_gid;
   }
   return n;
 }
@@ -4149,6 +4152,18 @@ void fat32_umount(void *fs_priv) {
 
   fat32_mutex_unlock(&fs->lock);
   kfree(fs);
+}
+
+int fat32_set_owner(const char *mount_path, uint32_t uid, uint32_t gid) {
+  struct vfs_fs_ops *o = vfs_get_mount_ops(mount_path);
+  if (!o || o != &fat32_fs_ops)
+    return -EINVAL;
+  fat32_fs_t *fs = (fat32_fs_t *)vfs_get_mount_priv(mount_path);
+  if (!fs)
+    return -EINVAL;
+  fs->def_uid = uid;
+  fs->def_gid = gid;
+  return 0;
 }
 
 int fat32_mount_bdev(const char *bdev_name, const char *mount_path) {
