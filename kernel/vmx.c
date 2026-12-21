@@ -1298,14 +1298,16 @@ static void emu_cpuid(struct avm_vm *vm, struct gregs *g) {
     break;
   case 7:
     if (sub == 0) {
-      uint32_t invpcid = b & (1u << 10);
       // Sin XSAVE/AVX no puede haber nada con prefijo VEX (BMI1/BMI2 lo son: el
       // huesped las usaria y daria #UD). FSGSBASE tampoco (CR4.FSGSBASE no se deja).
+      // INVPCID tampoco se anuncia: Windows vacia la TLB con MOV CR3/CR4 e INVLPG,
+      // lo mas comun y lo que mejor siguen los hipervisores anidados (log53/54:
+      // el huesped leia y ejecutaba paginas que ya no eran las suyas).
       b &= (1u << 7) | (1u << 9) | (1u << 18) | (1u << 19);
-      if (vm->procbased2 & PROC2_INVPCID)
-        b |= invpcid; // solo si el host lo tiene
       c = 0;
-      d = 0;
+      // IA32_ARCH_CAPABILITIES con RDCL_NO (ver emu_msr 0x10A): Windows no activa
+      // la sombra de KVA (cambiar CR3 en cada llamada al sistema e interrupcion).
+      d = 1u << 29;
     } else {
       a = b = c = d = 0;
     }
@@ -1401,6 +1403,10 @@ static bool emu_msr(struct avm_vm *vm, struct gregs *g, bool write) {
     // quedaba a medias (base 0x8000 = 0x800 << 4) y leia el IRR en la direccion
     // 0x8210 con IF=0 (IRQL_NOT_LESS_OR_EQUAL 0xA en vm18/vm19).
     ok = false;
+    break;
+  case 0x10A: // ARCH_CAPABILITIES: RDCL_NO | MDS_NO (sin sombra de KVA ni VERW)
+    if (write) { ok = false; break; }
+    out = (1ULL << 0) | (1ULL << 5);
     break;
   case 0x3A:  // FEATURE_CONTROL: bloqueado, sin VMX/SMX
     out = 1;
