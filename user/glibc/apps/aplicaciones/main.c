@@ -1788,6 +1788,8 @@ int main(int argc, char **argv) {
     }
     reap();
     static uint64_t next_scan;
+    if (!next_scan)
+      next_scan = now_ms() + 1500; // no escanear durante la animacion de apertura
     if (now_ms() >= next_scan) {
       next_scan = now_ms() + 2000;
       rescan();
@@ -1811,12 +1813,21 @@ int main(int argc, char **argv) {
     }
     if (g_msg[0] && now_ms() >= g_msg_until)
       g_dirty = 1;
-    if (icon_step()) {
-      g_dirty = 1;
-      continue;
+    // Iconos: con presupuesto de ~8 ms por vuelta y repintando entre medias, para que el
+    // panel salga de inmediato y la animacion de apertura no espere a decodificarlos todos.
+    int more = 0;
+    {
+      uint64_t t1 = now_ms() + 8;
+      int did = 0;
+      while (now_ms() < t1 && (more = icon_step()))
+        did = 1;
+      if (did)
+        g_dirty = 1;
     }
     if (g_dirty)
       redraw();
+    if (more)
+      continue;
     struct pollfd pfd = {-1, 0, 0};
     poll(&pfd, 1, 30);
   }
