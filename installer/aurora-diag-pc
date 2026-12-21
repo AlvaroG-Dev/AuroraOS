@@ -34,6 +34,8 @@ sec "cuentas (estado de la clave; sin mostrar hashes)"; for u in $(awk -F: '$3>=
 sec "apt (paquetes base y repos)"; ls -l /usr/lib/aurora-apt/fake-packages 2>&1; ls /usr/lib/aurora-apt/etc/sources.list.d 2>&1; head -c 600 /data/aurora-tienda.log 2>&1
 sec "clipboard / sesion"; ls -l /run/user/* /tmp/.X11-unix 2>&1; cat /run/aurora-session 2>&1; echo; cat /tmp/aurora-wine-launch.log 2>&1 | tail -n 5
 sec "Firefox / Code (ultimos registros)"; tail -n 30 /data/aurora-firefox.log 2>&1; tail -n 30 /tmp/aurora-diag-code.log 2>&1
+sec "modulos del kernel al arrancar ([LKPI]/[KUR], del registro completo)"; ls -l /lib/modules/linuxkpi/ 2>&1 | head -n 40; grep -a "\[LKPI\]\|\[KUR\]" /data/aurora.log 2>/dev/null | tail -n 80; dmesg | grep -a "\[LKPI\]\|\[KUR\]" | head -n 60
+sec "usb/input sysfs"; ls /sys/bus 2>&1; ls /sys/class 2>&1; cat /proc/bus/input/devices 2>&1 | head -n 40; dmesg | grep -i "PS2\|ps2.aur\|raton\|mouse" | head -n 30
 sec "linea de tiempo del arranque (pantalla)"; dmesg | grep -i "COMPOSITOR\|splash\|LKPI\|i915\|KMS\|kms_present\|bloqueo\|WINSRV\] Inicializado\|Cargando /usr/bin/init" | head -n 60
 sec "registro del kernel (ultimas 150 lineas)"; dmesg | tail -n 150
 echo; echo "FIN: $OUT" >&2

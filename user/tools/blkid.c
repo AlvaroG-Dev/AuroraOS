@@ -8,7 +8,11 @@
 #include <glob.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 
 struct info { char type[16], label[80], uuid[48]; };
@@ -90,6 +94,71 @@ static int probe(const char *path, struct info *in) {
   return ok ? 0 : 1;
 }
 
+// Cache como la de util-linux (/run/blkid/blkid.tab): root la escribe al recorrer
+// todos los discos y un usuario normal, que no puede abrir los dispositivos, la lee.
+static const char *cache_path = "/run/blkid/blkid.tab";
+static void tag_get(const char *ln, const char *tag, char *out, size_t n) {
+  char key[24];
+  snprintf(key, sizeof(key), " %s=\"", tag);
+  const char *p = strstr(ln, key);
+  out[0] = 0;
+  if (!p) return;
+  p += strlen(key);
+  size_t k = 0;
+  while (*p && *p != '"' && k + 1 < n) out[k++] = *p++;
+  out[k] = 0;
+}
+static int cache_lookup(const char *dev, struct info *in) {
+  FILE *f = fopen(cache_path, "r");
+  if (!f) return -1;
+  char ln[512];
+  int ok = -1;
+  while (fgets(ln, sizeof(ln), f)) {
+    char *e = strstr(ln, "</device>");
+    char *s = e ? e : NULL;
+    if (!e) continue;
+    while (s > ln && s[-1] != '>') s--;
+    *e = 0;
+    if (strcmp(s, dev)) continue;
+    memset(in, 0, sizeof(*in));
+    tag_get(ln, "TYPE", in->type, sizeof(in->type));
+    tag_get(ln, "LABEL", in->label, sizeof(in->label));
+    tag_get(ln, "UUID", in->uuid, sizeof(in->uuid));
+    ok = in->type[0] ? 0 : 1;
+    break;
+  }
+  fclose(f);
+  return ok;
+}
+static FILE *cache_out;
+static char cache_tmp[300];
+static void cache_begin(void) {
+  if (geteuid() != 0 || !strcmp(cache_path, "/dev/null")) return;
+  char dir[256];
+  snprintf(dir, sizeof(dir), "%s", cache_path);
+  char *sl = strrchr(dir, '/');
+  if (sl && sl != dir) { *sl = 0; mkdir(dir, 0755); chmod(dir, 0755); }
+  snprintf(cache_tmp, sizeof(cache_tmp), "%s.%d", cache_path, (int)getpid());
+  cache_out = fopen(cache_tmp, "w");
+}
+static void cache_add(const char *dev, const struct info *in) {
+  if (!cache_out) return;
+  struct stat st;
+  unsigned dn = 0;
+  if (stat(dev, &st) == 0) dn = (major(st.st_rdev) << 8) | (minor(st.st_rdev) & 0xff);
+  fprintf(cache_out, "<device DEVNO=\"0x%04x\" TIME=\"%lld.0\"", dn, (long long)time(NULL));
+  if (in->label[0]) fprintf(cache_out, " LABEL=\"%s\"", in->label);
+  if (in->uuid[0]) fprintf(cache_out, " UUID=\"%s\"", in->uuid);
+  fprintf(cache_out, " TYPE=\"%s\">%s</device>\n", in->type, dev);
+}
+static void cache_end(void) {
+  if (!cache_out) return;
+  fchmod(fileno(cache_out), 0644);
+  if (fclose(cache_out) == 0) rename(cache_tmp, cache_path);
+  else unlink(cache_tmp);
+  cache_out = NULL;
+}
+
 static const char *only_tag; static const char *outfmt = "full";
 static void show(const char *dev, const struct info *in) {
   const char *tags[3] = {"LABEL", "UUID", "TYPE"};
@@ -116,6 +185,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "-o") && i + 1 < argc) outfmt = argv[++i];
     else if (!strcmp(argv[i], "-L") && i + 1 < argc) want_label = argv[++i];
     else if (!strcmp(argv[i], "-U") && i + 1 < argc) want_uuid = argv[++i];
+    else if (!strcmp(argv[i], "-c") && i + 1 < argc) cache_path = argv[++i];
+    else if (!strncmp(argv[i], "-c", 2) && argv[i][2]) cache_path = argv[i] + 2;
+    else if (!strcmp(argv[i], "-p") || !strcmp(argv[i], "-g") || !strcmp(argv[i], "-l") ||
+             !strcmp(argv[i], "-w") || !strcmp(argv[i], "-d")) { if (!strcmp(argv[i], "-w") && i + 1 < argc) i++; }
     else if (!strcmp(argv[i], "--")) { i++; break; }
     else { fprintf(stderr, "uso: blkid [-s TAG] [-o value|full|device] [-L etiqueta] [-U uuid] [dispositivo...]\n"); return 4; }
   }
@@ -128,15 +201,22 @@ int main(int argc, char **argv) {
     for (size_t k = 0; k < g.gl_pathc && nd < 255; k++) dflt[nd++] = g.gl_pathv[k];
   }
   int found = 0, n = i < argc ? argc - i : nd;
+  if (i >= argc) cache_begin();
   for (int k = 0; k < n; k++) {
     const char *dev = i < argc ? argv[i + k] : dflt[k];
     struct info in;
-    int r = probe(dev, &in);
-    if (r != 0) { if (i < argc && r < 0) perror(dev); continue; }
+    int r = probe(dev, &in), e = errno;
+    if (r < 0 && (e == EACCES || e == EPERM) && strcmp(cache_path, "/dev/null")) {
+      int c = cache_lookup(dev, &in); // sin permiso: lo que dejo root en la cache
+      if (c >= 0) r = c;
+    }
+    if (r == 0) cache_add(dev, &in);
+    if (r != 0) { if (i < argc && r < 0) { errno = e; perror(dev); } continue; }
     if (want_label && strcmp(want_label, in.label)) continue;
     if (want_uuid && strcasecmp(want_uuid, in.uuid)) continue;
     show(dev, &in);
     found = 1;
   }
+  cache_end();
   return found ? 0 : 2;
 }

@@ -49,11 +49,29 @@ case "$n" in apt|apt-get)
   fi
   if [ -s $S/fake-packages.now ] && [ -f $S/dpkg/status ]; then
     $B/bin/apt-cache policy $(cat $S/fake-packages.now) 2>/dev/null | awk '/^[^ ].*:$/ {p=$0; sub(/:$/,"",p)} /^  Candidate: / && $2!="(none)" {print p, $2}' > $S/fake-cand
+    PROV_DONE=
+    if [ ! -s $S/fake-cand ]; then
+      # Sin apt-cache (en el PC devolvia 0 candidatas): se leen las listas descargadas
+      # directamente. noble-updates manda sobre noble-security, y esta sobre noble.
+      LISTS=$(ls $S/state/lists/*_Packages 2>/dev/null)
+      if [ -n "$LISTS" ]; then
+        awk -v CAND=$S/fake-cand -v PROV=$S/fake-prov 'FNR==1 { r = (FILENAME ~ /-updates_/) ? 3 : (FILENAME ~ /-security_/) ? 2 : 1 }
+             FILENAME==ARGV[1] { want[$0]=1; next }
+             FNR==1 { ok=0 }
+             /^Package: / { p=substr($0,10); ok=(p in want); v=""; pv=""; next }
+             ok && /^Version: / { v=substr($0,10); next }
+             ok && /^Provides: / { pv=substr($0,11); next }
+             ok && /^$/ { if (v != "" && r > rank[p]) { rank[p]=r; ver[p]=v; prov[p]=pv } ok=0 }
+             END { for (p in ver) { print p, ver[p] > CAND; if (prov[p] != "") print p "\t" prov[p] > PROV } }' \
+             $S/fake-packages.now $LISTS 2>/dev/null
+        PROV_DONE=1
+      fi
+    fi
     echo "AuroraOS: apt: $(wc -l < $S/fake-packages.now) paquetes base, $(wc -l < $S/fake-cand) con version candidata" >&2
     if [ -s $S/fake-cand ]; then
       # Provides reales del repositorio para esos paquetes (perl-base -> perlapi-5.38.2,
       # debconf -> debconf-2.0, mawk -> awk...): sin ellos fallan dependencias de otros paquetes.
-      $B/bin/apt-cache show $(cut -d' ' -f1 $S/fake-cand) 2>/dev/null | awk '/^Package: / {p=substr($0,10); n[p]++} /^Provides: / && n[p]==1 {print p "\t" substr($0,11)}' > $S/fake-prov
+      [ -z "$PROV_DONE" ] && $B/bin/apt-cache show $(cut -d' ' -f1 $S/fake-cand) 2>/dev/null | awk '/^Package: / {p=substr($0,10); n[p]++} /^Provides: / && n[p]==1 {print p "\t" substr($0,11)}' > $S/fake-prov
       : >> $S/fake-prov
       awk -F'\t' 'FILENAME==ARGV[1] {split($0,a," "); c[a[1]]=a[2]; next} FILENAME==ARGV[2] {pr[$1]=$2; next} /^Package: / {p=substr($0,10)} /^Provides: / && (p in c) {next} /^Version: / && (p in c) {print "Version: " c[p]; pv = pr[p]; if (p ~ /t64$/) { old = substr(p, 1, length(p) - 3); if (index(pv, old " (") == 0) pv = (pv == "" ? "" : pv ", ") old " (= " c[p] ")" } if (pv != "") print "Provides: " pv; next} {print}' $S/fake-cand $S/fake-prov $S/dpkg/status > $S/dpkg/status.new 2>/dev/null && [ -s $S/dpkg/status.new ] && mv -f $S/dpkg/status.new $S/dpkg/status || echo "AuroraOS: aviso: no se pudieron igualar las versiones de los paquetes base" >&2
     fi

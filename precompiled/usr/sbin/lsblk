@@ -1,10 +1,24 @@
 #!/bin/bash
 # lsblk simple: NAME TYPE MAJ:MIN SIZE FSTYPE LABEL MOUNTPOINT, desde /proc/partitions
 # y blkid. Leer el tipo de FS y la etiqueta exige abrir el dispositivo en bruto, que
-# solo puede root: sin serlo se intenta con `sudo -n` y, si no se puede, quedan en blanco.
+# solo puede root. Sin serlo se usa la cache /run/blkid/blkid.tab que mantiene el
+# servicio escritorio (root) cada vez que cambian los discos; nunca se llama a sudo
+# (con una contrasena pendiente lsblk se quedaba colgado).
 BLKID=/usr/sbin/blkid
+declare -A CT CL CU # tipo / etiqueta / UUID por nombre, desde la cache
 if [ "$(id -u)" != 0 ]; then
-  if sudo -n true 2>/dev/null; then BLKID="sudo -n /usr/sbin/blkid"; else BLKID=""; fi
+  if [ -r /run/blkid/blkid.tab ]; then
+    while IFS= read -r ln; do
+      case "$ln" in "<device "*"</device>") ;; *) continue ;; esac
+      d=${ln%</device>}; d=${d##*>}; d=${d#/dev/}
+      for k in TYPE LABEL UUID; do
+        v=""
+        case "$ln" in *" $k=\""*) v=${ln#*" $k=\""}; v=${v%%\"*} ;; esac
+        case $k in TYPE) CT[$d]=$v ;; LABEL) CL[$d]=$v ;; UUID) CU[$d]=$v ;; esac
+      done
+    done < /run/blkid/blkid.tab
+    CACHE=1
+  fi
 fi
 declare -A MPU MPL # punto de montaje por UUID / etiqueta (de /etc/fstab)
 # Sin sustitucion de procesos (<(...)): no depende de /dev/fd.
@@ -42,10 +56,14 @@ while read -r maj min blocks name; do
     l=$($BLKID -s LABEL -o value "/dev/$name" 2>/dev/null)
     u=$($BLKID -s UUID -o value "/dev/$name" 2>/dev/null)
   fi
+  if [ -z "$t" ] && [ -n "$CACHE" ]; then
+    t=${CT[$name]:-}; l=${CL[$name]:-}; u=${CU[$name]:-}
+  fi
+  [ -n "$t" ] && ANY=1
   mp=${MPD[$name]:-}
   if [ -z "$mp" ] && [ -n "$u" ]; then mp=${MPU[$u]:-}; fi
   if [ -z "$mp" ] && [ -n "$l" ]; then mp=${MPL[$l]:-}; fi
   printf '%-10s %-5s %-8s %7s  %-7s %-14s %s\n' "$name" "$ty" "$maj:$min" "$(human "$blocks")" "$t" "$l" "$mp"
 done < /proc/partitions
-[ -z "$BLKID" ] && echo "(sin permisos de lectura de discos: ejecuta 'sudo lsblk' para ver FSTYPE y LABEL)" >&2
+[ "$(id -u)" != 0 ] && [ -z "$CACHE" ] && [ -z "$ANY" ] && echo "(sin permisos de lectura de discos: ejecuta 'sudo lsblk' para ver FSTYPE y LABEL)" >&2
 exit 0

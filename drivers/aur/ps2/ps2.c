@@ -189,6 +189,36 @@ static void plog(const char *fmt, ...) {
   }
 }
 
+// Identifica touchpads ALPS / Elantech (aun sin protocolo absoluto propio: van en modo
+// PS/2 normal). Informes E6 y E7 como hace Linux (alps_detect / elantech_detect): queda
+// en /run/ps2-aur.log para saber que modelo es.
+static void rep3(uint8_t cmd, int out[3]) {
+  out[0] = out[1] = out[2] = -1;
+  mcmd(0xE8);
+  mcmd(0x00);
+  for (int i = 0; i < 3; i++)
+    if (!mcmd(cmd))
+      return;
+  if (!mcmd(0xE9))
+    return;
+  for (int i = 0; i < 3; i++)
+    out[i] = mouse_read_byte();
+}
+
+static void other_touchpad_id(void) {
+  int e6[3], e7[3];
+  rep3(0xE6, e6);
+  rep3(0xE7, e7);
+  const char *kind = "desconocido";
+  if (e7[0] == 0x3c && e7[1] == 0x03)
+    kind = "Elantech";
+  else if (e7[0] == 0x73 || (e7[0] >= 0 && (e6[0] & 0xf8) == 0 && e6[1] == 0 && (e6[2] == 0x0a || e6[2] == 0x64) && e7[0] != e6[0]))
+    kind = "ALPS";
+  plog("ps2.aur: touchpad %s (E6=%02x %02x %02x E7=%02x %02x %02x)", kind, e6[0] & 0xff, e6[1] & 0xff,
+       e6[2] & 0xff, e7[0] & 0xff, e7[1] & 0xff, e7[2] & 0xff);
+  mcmd(0xF6); // valores por defecto otra vez
+}
+
 // Touchpad Synaptics: modo absoluto con W para tener scroll de dos dedos y
 // toque = clic. `ps2.synaptics=0` en la linea del kernel lo desactiva.
 static int synaptics_init(void) {
@@ -203,6 +233,7 @@ static int synaptics_init(void) {
   int id[3] = {0, 0, 0};
   if (!syn_query(0x00, id) || id[1] != 0x47) {
     plog("ps2.aur: el raton no es Synaptics (id=%02x %02x %02x): modo PS/2 normal", id[0], id[1], id[2]);
+    other_touchpad_id();
     return 0;
   }
   int caps[3] = {0, 0, 0};

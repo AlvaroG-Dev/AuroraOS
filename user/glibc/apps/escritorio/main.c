@@ -634,12 +634,36 @@ static void fmt_size(char *o, size_t cap, unsigned long long b) {
     snprintf(o, cap, "%llu MB", (b + 500000ULL) / 1000000ULL);
 }
 
+/* blkid sin ser root no puede leer los discos y no saca nada (y lsblk no ve el
+ * tipo ni la etiqueta). Como en Linux, root deja la cache /run/blkid/blkid.tab y
+ * el blkid de un usuario la usa: se rehace cuando cambia /proc/partitions. */
+static void blkid_cache_refresh(void) {
+  static unsigned long long last_sig = 1;
+  FILE *f = fopen("/proc/partitions", "r");
+  if (!f)
+    return;
+  unsigned long long sig = 1469598103934665603ULL;
+  int c;
+  while ((c = fgetc(f)) != EOF)
+    sig = (sig ^ (unsigned)c) * 1099511628211ULL;
+  fclose(f);
+  if (sig == last_sig)
+    return;
+  last_sig = sig;
+  /* popen (fork+exec de /bin/sh): spawn_args no arranca un bash dinamico. Se manda
+   * al fondo para no esperar a blkid; pclose solo espera al sh exterior. */
+  FILE *p = popen("/usr/sbin/aurora-blkid-cache >/dev/null 2>&1 &", "r");
+  if (p)
+    pclose(p);
+}
+
 static void drives_scan(void) {
   static uint64_t next;
   uint64_t t = now_ms();
   if (t < next)
     return;
   next = t + 2000;
+  blkid_cache_refresh();
   FILE *f = fopen("/proc/partitions", "r");
   if (!f)
     return;
