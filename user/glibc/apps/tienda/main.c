@@ -526,10 +526,120 @@ static uint32_t *tienda_load_icon(const char *path) {
   return o;
 }
 
-static void tienda_find_icon(item_t *it) {
-  if (!it->inst)
+// Iconos bajados por aurora-store-icons (<paquete>_<icono>.png): indice de nombres.
+struct t_dirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[];
+};
+static int g_dirty;
+static char *g_sicons;  // nombres separados por '\n'
+static size_t g_sicons_len;
+static char g_sdir[64];
+static int g_sicons_ready;      // 1 = existe el marcador .listo
+static uint64_t g_sicons_check; // ms del ultimo vistazo
+static int g_sicons_started;
+
+static void sicons_load_index(void) {
+  free(g_sicons);
+  g_sicons = NULL;
+  g_sicons_len = 0;
+  int fd = (int)syscall(SYS_OPENAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)g_sdir,
+                        (uint64_t)(O_RDONLY | 0x10000), 0, 0);
+  if (fd < 0)
     return;
+  size_t cap = 1 << 16;
+  g_sicons = (char *)malloc(cap);
+  static char buf[16384];
+  for (;;) {
+    long n = syscall(SYS_GETDENTS64, (uint64_t)fd, (uint64_t)buf, sizeof(buf), 0, 0);
+    if (n <= 0)
+      break;
+    for (long off = 0; off < n;) {
+      struct t_dirent64 *d = (struct t_dirent64 *)(buf + off);
+      off += d->d_reclen;
+      size_t l = strlen(d->d_name);
+      if (l < 5 || strcmp(d->d_name + l - 4, ".png"))
+        continue;
+      if (g_sicons_len + l + 2 > cap) {
+        cap *= 2;
+        char *nb = (char *)realloc(g_sicons, cap);
+        if (!nb)
+          break;
+        g_sicons = nb;
+      }
+      memcpy(g_sicons + g_sicons_len, d->d_name, l);
+      g_sicons_len += l;
+      g_sicons[g_sicons_len++] = '\n';
+    }
+  }
+  close(fd);
+}
+
+// Arranca la descarga una vez y vigila cuando termina para releer el indice.
+static void sicons_tick(void) {
+  uint64_t now = aui__now_ms();
+  if (!g_sdir[0]) {
+    snprintf(g_sdir, sizeof(g_sdir), "%s",
+             file_exists("/data/aurora-store-icons/.listo") || file_exists("/data") ? "/data/aurora-store-icons"
+                                                                                     : "/tmp/aurora-store-icons");
+    char m[96];
+    snprintf(m, sizeof(m), "%s/.listo", g_sdir);
+    g_sicons_ready = file_exists(m);
+    sicons_load_index();
+  }
+  if (g_sicons_ready || now - g_sicons_check < 4000)
+    return;
+  g_sicons_check = now;
+  char m[96];
+  snprintf(m, sizeof(m), "%s/.listo", g_sdir);
+  if (file_exists(m)) {
+    g_sicons_ready = 1;
+    sicons_load_index();
+    for (int i = 0; i < g_nitem; i++)
+      if (!g_item[i].icon) // reintentar los que no tenian icono
+        g_item[i].icon_tried = 0;
+    g_dirty = 1;
+    return;
+  }
+  if (!g_sicons_started && file_exists("/usr/bin/aurora-store-icons")) {
+    g_sicons_started = 1;
+    char *argv[] = {"/bin/sh", "-c", "exec /usr/bin/aurora-store-icons >/dev/null 2>&1", NULL};
+    spawn_args("/bin/sh", argv, 3);
+  }
+}
+
+static uint32_t *sicons_find(const char *pkg) {
+  if (!g_sicons)
+    return NULL;
+  size_t pl = strlen(pkg);
+  for (char *p = g_sicons; p < g_sicons + g_sicons_len;) {
+    char *e = memchr(p, '\n', (size_t)(g_sicons + g_sicons_len - p));
+    if (!e)
+      break;
+    if ((size_t)(e - p) > pl && !strncmp(p, pkg, pl) && p[pl] == '_') {
+      char name[200], path[300];
+      size_t l = (size_t)(e - p);
+      if (l >= sizeof(name))
+        l = sizeof(name) - 1;
+      memcpy(name, p, l);
+      name[l] = 0;
+      snprintf(path, sizeof(path), "%s/%s", g_sdir, name);
+      return tienda_load_icon(path);
+    }
+    p = e + 1;
+  }
+  return NULL;
+}
+
+static void tienda_find_icon(item_t *it) {
   it->icon_tried = 1;
+  if (!it->inst) {
+    it->icon = sicons_find(it->pkg);
+    return;
+  }
   char p[300];
   snprintf(p, sizeof(p), "/tmp/aurora-icons/app-%s.bmp", it->pkg);
   if (file_exists(p) && (it->icon = tienda_load_icon(p)))
@@ -545,6 +655,8 @@ static void tienda_find_icon(item_t *it) {
   snprintf(p, sizeof(p), "/usr/share/pixmaps/%s.png", it->pkg);
   if (file_exists(p))
     it->icon = tienda_load_icon(p);
+  if (!it->icon)
+    it->icon = sicons_find(it->pkg);
 }
 
 static void tienda_draw_icon(int x, int y, const uint32_t *ic) {
@@ -854,6 +966,7 @@ static int run_store(void) {
       g_theme_seen = th;
       g_dirty = 1;
     }
+    sicons_tick();
     if (g_focus_search)
       g_dirty = 1;
     if (g_dirty) {

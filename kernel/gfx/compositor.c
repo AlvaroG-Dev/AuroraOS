@@ -2559,7 +2559,21 @@ static void compose_scene(rect_t e) {
 
   window_t *curr = cover;
   if (!curr) {
-    if (wallpaper_cache) {
+    if (wallpaper_cache && g_curtain && !g_lock_win) {
+      /* Cortina de arranque: el fondo ya oscurecido como lo deja la pantalla de
+       * bloqueo (28 %), para que al aparecer esta solo se sumen el reloj y los
+       * textos y no haya un salto de brillo. */
+      for (int y = e.y; y < e.y + e.h; y++) {
+        const uint32_t *sp = &wallpaper_cache[y * fb_width + e.x];
+        uint32_t *dp = &backbuffer[y * fb_width + e.x];
+        for (int x = 0; x < e.w; x++) {
+          uint32_t c = sp[x];
+          uint32_t r = (((c >> 16) & 255) * 185) >> 8, g = (((c >> 8) & 255) * 185) >> 8,
+                   b = ((c & 255) * 185) >> 8;
+          dp[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+      }
+    } else if (wallpaper_cache) {
       for (int y = e.y; y < e.y + e.h; y++)
         simd_copy_normal(&backbuffer[y * fb_width + e.x],
                          &wallpaper_cache[y * fb_width + e.x], e.w);

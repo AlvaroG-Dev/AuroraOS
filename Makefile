@@ -563,6 +563,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 755 installer/apt/aurora-pkg sysroot/usr/bin/aurora-pkg; \
 		install -m 755 installer/apt/aurora-diag-code sysroot/usr/bin/aurora-diag-code; \
 		install -m 755 installer/aurora-diag-pc sysroot/usr/bin/aurora-diag-pc; \
+		install -m 755 installer/aurora-store-icons sysroot/usr/bin/aurora-store-icons; \
 		mkdir -p sysroot/usr/share/debconf; install -m 644 installer/apt/stubs/confmodule sysroot/usr/share/debconf/confmodule; \
 		install -m 755 installer/apt/stubs/deb-systemd-helper sysroot/usr/bin/deb-systemd-helper; \
 		for n in deb-systemd-invoke invoke-rc.d update-rc.d; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
