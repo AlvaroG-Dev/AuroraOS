@@ -38,3 +38,26 @@ pref("browser.newtabpage.activity-stream.showSponsoredTopSites", false);
 pref("network.captive-portal-service.enabled", false);
 pref("network.connectivity-service.enabled", false);
 pref("browser.search.update", false);
+// --- Velocidad y memoria (2026-12-21) ---
+// La red de AuroraOS es solo IPv4: sin esto cada conexion espera primero al AAAA / IPv6.
+pref("network.dns.disableIPv6", true);
+pref("network.trr.mode", 5);
+// Aislamiento por sitio (Fission): un proceso por web; sin sandbox no aporta y
+// multiplica la RAM. Con 2 procesos de contenido basta.
+pref("fission.autostart", false);
+pref("dom.ipc.processCount.webIsolated", 1);
+pref("browser.tabs.unloadOnLowMemory", true);
+pref("browser.cache.memory.capacity", 131072);
+pref("browser.sessionhistory.max_total_viewers", 2);
+// Video por software: AV1 cuesta mucha mas CPU que VP9/H.264 (YouTube elige el
+// formato segun lo que anuncia el navegador).
+pref("media.av1.enabled", false);
+pref("media.ffvpx.enabled", true);
+// Menos trabajo de dibujo: sin animaciones decorativas ni lienzo acelerado (no hay GPU).
+pref("ui.prefersReducedMotion", 1);
+pref("gfx.canvas.accelerated", false);
+pref("browser.ml.enable", false);
+pref("browser.ml.chat.enabled", false);
+pref("extensions.screenshots.disabled", true);
+pref("browser.discovery.enabled", false);
+pref("browser.urlbar.quicksuggest.enabled", false);

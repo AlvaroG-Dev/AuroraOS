@@ -22,6 +22,7 @@
 #include "usb/usb_core.h"
 #include "kur_loader.h"
 #include "string.h"
+#include "heap.h"
 
 #include "lkpi_nic_ids.h" // PCI ID de NIC -> modulo (scripts/gen-lkpi-nic-ids.py)
 #include "lkpi_usb_ids.h" // USB vendor:product -> modulos (scripts/gen-lkpi-usb-ids.py)
@@ -254,6 +255,70 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
 
 static int boot_loaded;
 
+#define LKPI_REPORT_CAP 8192
+static char g_report[LKPI_REPORT_CAP];
+static size_t g_report_len;
+static void report_add(const char *fmt, const char *a, int rc) {
+  if (g_report_len + 200 >= LKPI_REPORT_CAP)
+    return;
+  g_report_len += snprintf(g_report + g_report_len, LKPI_REPORT_CAP - g_report_len, fmt, a, rc);
+}
+
+static int has_sub(const char *s, const char *sub) {
+  size_t n = strlen(sub);
+  for (; *s; s++)
+    if (!strncmp(s, sub, n))
+      return 1;
+  return 0;
+}
+
+// Copia las ultimas lineas [KUR] del registro (las del fallo que acaba de pasar).
+static void report_kur_tail(void) {
+  char *snap = kmalloc(16384 + 1);
+  if (!snap)
+    return;
+  size_t n = klog_snapshot(snap, 16384 + 1);
+  // Desde el final hacia atras, hasta 6 lineas que contengan "[KUR]".
+  const char *lines[6];
+  int nl = 0;
+  size_t end = n;
+  while (end > 0 && nl < 6) {
+    size_t st = end;
+    while (st > 0 && snap[st - 1] != '\n')
+      st--;
+    snap[end] = 0;
+    const char *ln = snap + st;
+    for (const char *q = ln; *q; q++)
+      if (q[0] == '[' && !strncmp(q, "[KUR]", 5) && (has_sub(ln, "ERROR") || has_sub(ln, "WARN"))) {
+        lines[nl++] = ln;
+        break;
+      }
+    if (st == 0)
+      break;
+    end = st - 1;
+    if (n - end > 6000) // solo lo reciente
+      break;
+  }
+  for (int i = nl - 1; i >= 0; i--)
+    report_add("    %s\n", lines[i], 0);
+  kfree(snap);
+}
+
+char *lkpi_boot_proc_text(size_t *len) {
+  char *b = kmalloc(g_report_len + 64);
+  if (!b) {
+    *len = 0;
+    return NULL;
+  }
+  if (!g_report_len)
+    *len = snprintf(b, 64, "lkpi: no se cargo nada al arrancar\n");
+  else {
+    memcpy(b, g_report, g_report_len);
+    *len = g_report_len;
+  }
+  return b;
+}
+
 int lkpi_boot_loaded(void) { return boot_loaded; }
 
 int lkpi_boot_load(void) {
@@ -272,6 +337,7 @@ int lkpi_boot_load(void) {
   lkpi_autodetect_usb(list, sizeof(list));
   if (!list[0])
     return 0;
+  report_add("lista: %s\n", list, 0);
 
   int loaded = 0;
   for (char *p = list; *p;) {
@@ -290,9 +356,12 @@ int lkpi_boot_load(void) {
       if (rc == 0) {
         m->boot = 1; // /proc/modules lo marca (B): lkpi_test no lo descarga
         LOG_INFO("[LKPI] %s cargado", p);
+        report_add("%s: cargado\n", p, 0);
         loaded++;
       } else {
         LOG_ERR("[LKPI] %s no carga (rc=%d)", p, rc);
+        report_add("%s: NO CARGA rc=%d\n", p, rc);
+        report_kur_tail();
       }
     }
     p = sep ? e + 1 : e;

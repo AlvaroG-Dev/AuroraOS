@@ -13,6 +13,7 @@
 #include "procfs.h"
 #include "memfd.h"
 #include "bootdev.h"
+#include "lkpi_boot.h"
 #include "block.h"
 #include "cpu.h"
 #include "bcache.h"
@@ -2571,7 +2572,7 @@ static const char *procfs_root_entries[] = {
     "uptime", "version", "cpuinfo", "meminfo",     "stat",       "self",
     "mounts", "loadavg", "bus",         "partitions", "swaps",
     "sys",    "vmstat",  "filesystems", "net", // ← AÑADIR
-    "modules", "cmdline", "last_kmsg", "aurora-prof", "bootdev",
+    "modules", "cmdline", "last_kmsg", "aurora-prof", "bootdev", "lkpi_boot",
 };
 #define PROCFS_N_ROOT_ENTRIES                                                  \
   (sizeof(procfs_root_entries) / sizeof(procfs_root_entries[0]))
@@ -3623,6 +3624,11 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     size_t len = 0;
     char *b = gen_partitions(&len);
     return make_file_node("partitions", b, len);
+  }
+  if (strcmp(name, "lkpi_boot") == 0) {
+    size_t len = 0;
+    char *b = lkpi_boot_proc_text(&len);
+    return make_file_node("lkpi_boot", b, len);
   }
   if (strcmp(name, "bootdev") == 0) {
     size_t len = 0;
