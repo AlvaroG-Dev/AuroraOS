@@ -700,8 +700,14 @@ static uint64_t fixed_cr0(struct avm_vm *vm, uint64_t want) {
   f0 &= ~((1ULL << 0) | (1ULL << 31)); // unrestricted guest: PE y PG libres
   return (want | f0) & f1;
 }
+// CR4.PGE nunca llega al hardware (el huesped lo ve puesto en la sombra): sin
+// paginas globales, cada MOV CR3 del huesped vacia toda su TLB y sus cambios de
+// PGE para vaciar las globales salen al kernel. Con WSL2 debajo (3 hipervisores)
+// el huesped seguia usando traducciones viejas: log53-55, peor sin la sombra de
+// KVA (Windows marca entonces su kernel como global).
+#define CR4_PGE (1ULL << 7)
 static uint64_t fixed_cr4(uint64_t want) {
-  return (want | g_c4f0) & g_c4f1;
+  return ((want | g_c4f0) & g_c4f1) & ~CR4_PGE;
 }
 // Bits que el huesped no controla (los fuerza VMX): el huesped ve la sombra.
 static uint64_t cr0_owned(void) {
@@ -712,7 +718,7 @@ static uint64_t cr0_owned(void) {
   return f0 | ~f1 | (1ULL << 0) | (1ULL << 31);
 }
 static uint64_t cr4_owned(void) {
-  return g_c4f0 | ~g_c4f1;
+  return g_c4f0 | ~g_c4f1 | CR4_PGE;
 }
 
 static void write_seg(uint64_t sel_f, uint64_t base_f, uint64_t lim_f,
@@ -1305,9 +1311,9 @@ static void emu_cpuid(struct avm_vm *vm, struct gregs *g) {
       // el huesped leia y ejecutaba paginas que ya no eran las suyas).
       b &= (1u << 7) | (1u << 9) | (1u << 18) | (1u << 19);
       c = 0;
-      // IA32_ARCH_CAPABILITIES con RDCL_NO (ver emu_msr 0x10A): Windows no activa
-      // la sombra de KVA (cambiar CR3 en cada llamada al sistema e interrupcion).
-      d = 1u << 29;
+      // Sin IA32_ARCH_CAPABILITIES: con RDCL_NO Windows apaga la sombra de KVA y
+      // marca su kernel como global, y en log55 (WSL2) cayo 3 veces en 30 min.
+      d = 0;
     } else {
       a = b = c = d = 0;
     }
@@ -1403,10 +1409,6 @@ static bool emu_msr(struct avm_vm *vm, struct gregs *g, bool write) {
     // quedaba a medias (base 0x8000 = 0x800 << 4) y leia el IRR en la direccion
     // 0x8210 con IF=0 (IRQL_NOT_LESS_OR_EQUAL 0xA en vm18/vm19).
     ok = false;
-    break;
-  case 0x10A: // ARCH_CAPABILITIES: RDCL_NO | MDS_NO (sin sombra de KVA ni VERW)
-    if (write) { ok = false; break; }
-    out = (1ULL << 0) | (1ULL << 5);
     break;
   case 0x3A:  // FEATURE_CONTROL: bloqueado, sin VMX/SMX
     out = 1;
