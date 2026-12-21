@@ -298,7 +298,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@# Zonas horarias (Configuracion > Fecha y hora): toda la base tzdata (~2 MB).
 	@if [ -d /usr/share/zoneinfo ]; then \
 		mkdir -p sysroot/usr/share/zoneinfo; \
-		cp -aL /usr/share/zoneinfo/. sysroot/usr/share/zoneinfo/ 2>/dev/null || true; \
+		cp -rL --preserve=mode,timestamps /usr/share/zoneinfo/. sysroot/usr/share/zoneinfo/ 2>/dev/null || true; \
 	else echo "[Makefile]   AVISO: el host no tiene /usr/share/zoneinfo (instala tzdata): Fecha y hora solo tendra UTC"; fi
 
 	@echo "[Makefile] Generando /etc/resolv.conf..."
