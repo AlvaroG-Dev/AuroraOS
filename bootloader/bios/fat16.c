@@ -33,6 +33,9 @@ static uint8_t g_drive;
 /* Reader activo. */
 static int (*g_reader)(uint32_t byte_off, uint32_t len, void *buf) = NULL;
 
+static uint8_t g_fatc[512] __attribute__((aligned(16)));
+static uint32_t g_fatc_off = 0xFFFFFFFFu;
+
 /* Estado para el reader ISO. */
 static iso_file_t g_efi_img;
 
@@ -115,6 +118,7 @@ static int fat_blk_read(uint32_t byte_off, uint32_t len, void *buf) {
  * Mount
  * --------------------------------------------------------------------- */
 static int fat16_mount_common(void) {
+  g_fatc_off = 0xFFFFFFFFu;
   uint8_t vbr[512];
   if (fat_blk_read(0, 512, vbr) != 0)
     return -1;
@@ -179,17 +183,33 @@ int fat16_mount_disk(uint8_t drive, uint32_t part_lba_512,
 /* ---------------------------------------------------------------------
  * Navegación FAT
  * --------------------------------------------------------------------- */
+/* Cache de un sector de la FAT: recorrer la cadena de un initrd de 240 MB
+ * pide decenas de miles de entradas seguidas. */
+
+static int fat_entry_read(uint32_t fat_off, void *out, uint32_t n) {
+  uint32_t sec = fat_off & ~511u;
+  if (sec != g_fatc_off) {
+    if (fat_blk_read(sec, 512, g_fatc) != 0) {
+      g_fatc_off = 0xFFFFFFFFu;
+      return -1;
+    }
+    g_fatc_off = sec;
+  }
+  copy_mem(out, g_fatc + (fat_off & 511u), n);
+  return 0;
+}
+
 static uint32_t fat_next_cluster(uint32_t cluster) {
   if (g_fat.is32) {
     uint32_t fat_off = g_fat.fat_start_lba * 512u + cluster * 4u;
     uint32_t next;
-    if (fat_blk_read(fat_off, 4, &next) != 0)
+    if (fat_entry_read(fat_off, &next, 4) != 0)
       return 0x0FFFFFFF;
     return next & 0x0FFFFFFF;
   }
   uint32_t fat_off = g_fat.fat_start_lba * 512u + cluster * 2u;
   uint16_t next;
-  if (fat_blk_read(fat_off, 2, &next) != 0)
+  if (fat_entry_read(fat_off, &next, 2) != 0)
     return 0xFFFF;
   return next;
 }
@@ -459,6 +479,45 @@ int fat16_read(uint8_t drive, const fat_file_t *f, uint32_t off, uint32_t len,
     }
   }
   return (int)len;
+}
+
+/* Tramos contiguos de la cadena de clusters de un fichero. Devuelve 1 con
+ * un tramo (offset en el FS y longitud, recortada al tamano del fichero),
+ * 0 al terminar y -1 si la cadena esta rota. */
+void fat16_run_begin(const fat_file_t *f, fat_run_it_t *it) {
+  it->cur = f->first_cluster;
+  it->left = f->size;
+}
+
+int fat16_run_next(fat_run_it_t *it, uint32_t *byte_off, uint32_t *len) {
+  if (it->left == 0)
+    return 0;
+  uint32_t cs = g_fat.cluster_size;
+  if (it->cur < 2 || fat_is_eoc(it->cur))
+    return -1;
+  uint32_t start = it->cur, n = 1;
+  for (;;) {
+    if ((uint64_t)n * cs >= it->left)
+      break;
+    uint32_t nx = fat_next_cluster(it->cur);
+    if (fat_is_eoc(nx) || nx < 2) {
+      it->cur = nx;
+      break;
+    }
+    it->cur = nx;
+    if (nx != start + n)
+      break;
+    n++;
+  }
+  uint32_t bytes = n * cs;
+  if (bytes > it->left)
+    bytes = it->left;
+  *byte_off = g_fat.data_start_lba * 512u + (start - 2) * cs;
+  *len = bytes;
+  it->left -= bytes;
+  if (it->left && (it->cur == start + n - 1 || fat_is_eoc(it->cur)))
+    return -1; /* la cadena acaba antes que el fichero */
+  return 1;
 }
 
 uint32_t fat16_data_start_lba(void) { return g_fat.data_start_lba; }
