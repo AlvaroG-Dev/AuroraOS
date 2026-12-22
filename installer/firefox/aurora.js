@@ -10,6 +10,10 @@ pref("media.ffmpeg.vaapi.enabled", false);
 pref("media.rdd-process.enabled", false);
 // Sin aislamiento del sistema (ver /usr/bin/firefox): que Firefox no lo intente.
 pref("security.sandbox.content.level", 0);
+// El proceso de red (socket) no se desactiva con MOZ_DISABLE_*: en Firefox 162 solo
+// con esta pref. Con el sandbox puesto moria en bucle en Aurora (senal 64 y luego
+// "exited with status 1") y YouTube decia que no podia reproducir.
+pref("security.sandbox.socket.process.level", 0);
 pref("dom.ipc.processCount", 2);
 // Sin servicios de segundo plano que no tienen sentido en un sistema recien instalado.
 pref("browser.shell.checkDefaultBrowser", false);
