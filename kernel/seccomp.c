@@ -291,10 +291,6 @@ int seccomp_install_filter(process_t *p, uint64_t uprog, uint32_t flags) {
   if (flags & ~(SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_LOG |
                 SECCOMP_FILTER_FLAG_SPEC_ALLOW | SECCOMP_FILTER_FLAG_TSYNC_ESRCH))
     return (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) ? -EINVAL : -EINVAL;
-  if (!cap_ok_for_filter(p))
-    return -EACCES;
-  if (p->seccomp_mode == SECCOMP_MODE_STRICT)
-    return -EINVAL;
   struct {
     uint16_t len;
     uint16_t pad[3];
@@ -303,6 +299,14 @@ int seccomp_install_filter(process_t *p, uint64_t uprog, uint32_t flags) {
   if (!uprog || copy_from_user(&prog, (const void *)uprog, sizeof(prog)) != 0)
     return -EFAULT;
   if (prog.len == 0 || prog.len > BPF_MAXINSNS)
+    return -EINVAL;
+  // Mismo orden que Linux: EFAULT (copia del programa) y EINVAL antes que
+  // EACCES. Firefox detecta TSYNC con seccomp(FILTER, TSYNC, NULL) esperando
+  // EFAULT; con EACCES creia que no habia TSYNC, repartia el filtro hilo a
+  // hilo con la senal 64 (que aqui no existe) y el proceso de video moria.
+  if (!cap_ok_for_filter(p))
+    return -EACCES;
+  if (p->seccomp_mode == SECCOMP_MODE_STRICT)
     return -EINVAL;
   uint32_t prev_total = p->seccomp ? p->seccomp->total : 0;
   if (prev_total + prog.len > SECCOMP_MAX_TOTAL_INSNS)
