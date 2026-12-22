@@ -15,6 +15,13 @@ else
          MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
 fi
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DBUS_REMOTE=0
+# Memoria compartida entre procesos: Firefox exige memfd con sellos (F_SEAL_*) y
+# sin esto cada pestana moria con "Shared memory PlatformHandle is not safe to
+# map" (tambien en modo iGPU: firefox-gpu fallaba al abrir pestanas
+# porque salia antes de llegar aqui). Hasta que el kernel de Aurora cumpla esa comprobacion, se salta.
+export MOZ_SHM_NO_SEALS=1
+# Sin bus de sesion ni accesibilidad (no hay dbus): evita avisos y esperas.
+export GTK_A11Y=none NO_AT_BRIDGE=1
 # Modo iGPU (prueba): `firefox-gpu`, `firefox --aurora-gpu` o AURORA_FIREFOX_GPU=1.
 # Por omision Firefox dibuja por software (aurora.js). El modo se fija en el
 # user.js de cada perfil, que Firefox aplica en cada arranque: asi al volver al
@@ -49,10 +56,4 @@ fi
 # igualmente lanzaba gfxtest al abrir, que con el driver de la iGPU cargado
 # inicializa Mesa (crocus/llvmpipe) y retrasaba la primera ventana varios segundos.
 export MOZ_AVOID_OPENGL_ALTOGETHER=1
-# Memoria compartida entre procesos: Firefox exige memfd con sellos (F_SEAL_*) y
-# sin esto cada pestana moria con "Shared memory PlatformHandle is not safe to
-# map". Hasta que el kernel de Aurora cumpla esa comprobacion, se salta.
-export MOZ_SHM_NO_SEALS=1
-# Sin bus de sesion ni accesibilidad (no hay dbus): evita avisos y esperas.
-export GTK_A11Y=none NO_AT_BRIDGE=1
 exec /usr/lib/firefox/firefox "$@"
