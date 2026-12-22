@@ -917,6 +917,30 @@ static const CHAR16 *efi_status_name(EFI_STATUS st) {
  * 1.er GiB-4 GiB está lleno de MMIO/PCI y de reservas del firmware), se
  * reintenta en cualquier dirección: la ventana física del kernel
  * (PHYS_MAP_BASE, hasta 512 GiB) cubre toda la RAM, no hace falta <4 GiB. */
+static UINTN g_initrd_rereads;
+/* Recorre las cabeceras ustar del initrd. Devuelve el offset de la primera
+ * cabecera rota (ni ustar ni bloque de ceros) o (UINTN)-1 si llega bien al
+ * final. En el Portege el final del initrd llego danado una vez y el kernel
+ * no veia el ultimo modulo (lkpi_ttm -> sin i915). */
+static UINTN initrd_tar_bad_offset(const UINT8 *p, UINTN size) {
+  UINTN off = 0;
+  while (off + 512 <= size) {
+    const UINT8 *h = p + off;
+    int zero = 1;
+    for (int i = 0; i < 512 && zero; i++)
+      zero = h[i] == 0;
+    if (zero)
+      return (UINTN)-1;
+    if (h[257] != 'u' || h[258] != 's' || h[259] != 't' || h[260] != 'a' || h[261] != 'r')
+      return off;
+    UINT64 fsz = 0;
+    for (int i = 124; i < 136 && h[i] >= '0' && h[i] <= '7'; i++)
+      fsz = fsz * 8 + (UINT64)(h[i] - '0');
+    off += 512 + (UINTN)((fsz + 511) / 512) * 512;
+  }
+  return (UINTN)-1;
+}
+
 static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
                                         EFI_PHYSICAL_ADDRESS *out_addr,
                                         UINTN *out_size) {
@@ -1007,6 +1031,26 @@ static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
 
     // Animar mientras carga
     efi_splash_tick();
+
+    /* Leido entero: comprobar que el tar llega bien al final. Si no, se
+     * vuelve a leer todo con trozos menores (hasta 2 veces): una lectura
+     * fallida del firmware no debe dejar el sistema sin modulos. */
+    if (total_read == fsize) {
+      UINTN bad = initrd_tar_bad_offset((const UINT8 *)addr, fsize);
+      if (bad != (UINTN)-1) {
+        efi_print(L"[BOOT] initrd: DANADO en offset %lu de %lu (trozos de %lu KiB)\n",
+                  (UINT64)bad, (UINT64)fsize, (UINT64)(chunk_size / 1024));
+        if (g_initrd_rereads < 2 && !EFI_ERROR(file->SetPosition(file, 0))) {
+          g_initrd_rereads++;
+          chunk_size = chunk_size > 64 * 1024 ? 64 * 1024 : 16 * 1024;
+          total_read = 0;
+          efi_print(L"[BOOT] initrd: lo leo otra vez (trozos de %lu KiB)\n",
+                    (UINT64)(chunk_size / 1024));
+        }
+      } else if (g_initrd_rereads) {
+        efi_print(L"[BOOT] initrd: correcto tras %lu relecturas\n", (UINT64)g_initrd_rereads);
+      }
+    }
   }
 
   file->Close(file);

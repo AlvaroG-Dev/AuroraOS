@@ -345,6 +345,11 @@ int lkpi_boot_load(void) {
   }
   if (!list[0])
     return 0;
+  {
+    extern char g_tarfs_status[];
+    if (g_tarfs_status[0])
+      report_add("%s", g_tarfs_status, 0);
+  }
   report_add("lista: %s\n", list, 0);
 
   int loaded = 0;

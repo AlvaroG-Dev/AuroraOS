@@ -342,6 +342,8 @@ static tar_node_t *find_by_name(const char *name) {
 // ===========================================================================
 // Init y utilidades públicas
 // ===========================================================================
+char g_tarfs_status[192]; // vacio = initrd integro (/proc/lkpi_boot lo muestra)
+
 void tarfs_init(const void *tar_addr, size_t tar_size) {
   if (dir_child_offsets) {
     kfree(dir_child_offsets);
@@ -369,13 +371,27 @@ void tarfs_init(const void *tar_addr, size_t tar_size) {
   LOG_INFO("[TARFS] Analizando Initramfs en %p (%lu bytes)...", tar_addr,
            (unsigned long)tar_size);
 
+  g_tarfs_status[0] = '\0';
   while (ptr + 512 <= end) {
     ustar_header_t *hdr = (ustar_header_t *)ptr;
 
-    if (hdr->filename[0] == '\0')
+    if (hdr->filename[0] == '\0' || strncmp(hdr->magic, "ustar", 5) != 0) {
+      // Fin normal: bloque de ceros. Otra cosa = initrd danado o cortado (al
+      // leerlo el cargador o pisado en memoria): lo que haya detras no existe.
+      size_t off = (size_t)(ptr - (uint8_t *)tar_addr), nz = 0;
+      for (int i = 0; i < 512; i++)
+        nz += ptr[i] != 0;
+      if (nz && !(hdr->filename[0] == '\0' && strncmp(hdr->magic, "ustar", 5) == 0)) {
+        const uint8_t *b = ptr;
+        snprintf(g_tarfs_status, sizeof(g_tarfs_status),
+                 "initrd DANADO en offset %lu de %lu (%lu bytes no nulos en la cabecera: "
+                 "%02x %02x %02x %02x %02x %02x %02x %02x); lo que hay detras no se ve\n",
+                 (unsigned long)off, (unsigned long)tar_size, (unsigned long)nz, b[0], b[1],
+                 b[2], b[3], b[4], b[5], b[6], b[7]);
+        LOG_ERR("[TARFS] %s", g_tarfs_status);
+      }
       break;
-    if (strncmp(hdr->magic, "ustar", 5) != 0)
-      break;
+    }
 
     size_t file_size = parse_octal(hdr->size, sizeof(hdr->size));
     int is_dir = (hdr->typeflag == '5');
