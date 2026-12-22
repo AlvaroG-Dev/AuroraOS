@@ -322,4 +322,22 @@ case "$1" in
     *.msi|*.MSI) exec wine msiexec /i "$@" ;;
     *.lnk|*.LNK|*.bat|*.BAT|*.cmd|*.CMD) exec wine start /unix "$@" ;;
 esac
+# Apps Electron/Chromium de Windows (VS Code, Discord...): su sandbox necesita
+# tokens restringidos y trabajos de Windows que Wine no da, y el proceso de la GPU
+# cae sin DirectX real: el principal moria al arrancar (winedbg "error 299").
+# Se reconocen por los ficheros de Chromium junto al .exe.
+case "$1" in
+    *.exe|*.EXE)
+        d=$(dirname "$1")
+        if [ -f "$d/resources/app.asar" ] || [ -f "$d/chrome_100_percent.pak" ] || [ -f "$d/v8_context_snapshot.bin" ]; then
+            extra=""
+            for f in --no-sandbox --disable-gpu --disable-gpu-sandbox --disable-features=RendererCodeIntegrity; do
+                case " $* " in *" $f "*) ;; *) extra="$extra $f" ;; esac
+            done
+            log "electron/chromium: anado$extra"
+            exe=$1; shift
+            # shellcheck disable=SC2086
+            exec wine "$exe" $extra "$@"
+        fi ;;
+esac
 exec wine "$@"
