@@ -1,0 +1,12 @@
+# Apps que usan la GPU (lo lee aurora-run). Una por linea, por el nombre del
+# ejecutable. "!nombre" fuerza software. AURORA_GPU=1/0 al lanzar manda sobre esto.
+# Si una app de la lista cae en sus primeros 10 s, aurora-run la relanza por
+# software y lo anota en /data/aurora-gpu.log.
+# Sin entrada: como siempre (GTK4/Qt eligen solas; VS Code y Electron sin GPU;
+# Wine siempre por software).
+#
+# Los buffers de la GPU se leen sin copia por EGL (LINEAR); para volver a la
+# lectura antigua: crear /usr/share/aurora/gpu-readback.
+firefox
+#code
+#gimp

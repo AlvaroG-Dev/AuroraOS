@@ -26,6 +26,8 @@ PKGS=(
     libxcb-dri2-0 libxcb-glx0 libxshmfence1 libexpat1 libzstd1 libstdc++6
     libxxf86vm1 libxext6 libxfixes3 libx11-6 libxcb1 libxau6 libxdmcp6
     libedit2 libbsd0 libmd0 libtinfo6 libxml2 libicu74 liblzma5
+    # Video por hardware (VA-API): i965 para Intel Gen4-Gen9 (Haswell...), vainfo para comprobarlo
+    i965-va-driver libva2 libva-drm2 libva-wayland2 libva-x11-2 vainfo
     "$@"
 )
 mkdir -p "$DEBS" "$X" "$LIBDIR" "$PRE/$MULTI"
@@ -57,6 +59,8 @@ done
 # Los .so DRI.
 mkdir -p "$PRE/$MULTI/dri"
 [ -d "$X/$MULTI/dri" ] && cp -a "$X/$MULTI/dri/." "$PRE/$MULTI/dri/" || true
+# vainfo (comprobar VA-API en el equipo).
+[ -x "$X/usr/bin/vainfo" ] && mkdir -p "$PRE/usr/bin" && cp -a "$X/usr/bin/vainfo" "$PRE/usr/bin/" || true
 # EGL/vendor de glvnd y plugins de GBM.
 for d in usr/share/glvnd usr/share/drirc.d "$MULTI/gbm"; do
     [ -d "$X/$d" ] && mkdir -p "$PRE/$d" && cp -a "$X/$d/." "$PRE/$d/" || true

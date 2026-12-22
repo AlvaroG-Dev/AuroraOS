@@ -1574,9 +1574,13 @@ static struct wl_resource *dmabuf_make_buffer(struct wl_client *c,
     b->modifier = p->modifier;
     b->gpu = p->modifier != DRM_MOD_LINEAR;
     if (!b->gpu && !dmabuf_buf_map(b)) {
-      close(b->fd);
-      free(b);
-      b = NULL;
+      if (*gpuimp_driver()) {
+        b->gpu = 1; /* sin mmap: se lee por EGL como un tiled */
+      } else {
+        close(b->fd);
+        free(b);
+        b = NULL;
+      }
     }
   }
   if (!b) {
@@ -1690,6 +1694,25 @@ static int g_gpu_mods_n;
 static int g_dmabuf_tab_built;
 static int g_dmabuf_tab_fd = -1;
 
+/* Sin lectura de vuelta (iGPU Intel con LLC, memoria compartida con la CPU): solo se
+ * anuncia LINEAR, asi Mesa (crocus/iris) y glamor dibujan en buffers que la CPU lee
+ * tal cual por mmap del dma-buf. Se copia solo el dano, sin import EGL ni glReadPixels
+ * ni glFinish por fotograma. Los tiled que algun cliente mande igualmente se siguen
+ * aceptando (lectura por EGL). Se desactiva con /usr/share/aurora/gpu-readback o
+ * AW_GPU_READBACK=1. */
+static int g_gpu_direct = -1;
+static int gpu_direct(void) {
+  if (g_gpu_direct < 0) {
+    const char *d = gpuimp_driver();
+    g_gpu_direct = (!strcmp(d, "i915") || !strcmp(d, "xe")) && !getenv("AW_GPU_READBACK") &&
+                   access("/usr/share/aurora/gpu-readback", F_OK) != 0;
+    fprintf(stderr, "[aurora-wayland] GPU %s: %s\n", *d ? d : "?",
+            g_gpu_direct ? "buffers LINEAR leidos directamente (sin lectura de vuelta)"
+                         : "lectura de vuelta por EGL");
+  }
+  return g_gpu_direct;
+}
+
 static void dmabuf_tab_build(void) {
   if (g_dmabuf_tab_built)
     return;
@@ -1699,7 +1722,7 @@ static void dmabuf_tab_build(void) {
   for (int f = 0; f < 2; f++) {
     g_dmabuf_tab[g_dmabuf_tab_n].fmt = fmts[f];
     g_dmabuf_tab[g_dmabuf_tab_n++].mod = DRM_MOD_LINEAR;
-    for (int m = 0; m < g_gpu_mods_n; m++) {
+    for (int m = 0; m < g_gpu_mods_n && !gpu_direct(); m++) {
       if (g_gpu_mods[m] == DRM_MOD_LINEAR)
         continue;
       g_dmabuf_tab[g_dmabuf_tab_n].fmt = fmts[f];
@@ -1713,6 +1736,9 @@ static int dmabuf_mod_ok(uint64_t mod) {
   dmabuf_tab_build();
   for (int i = 0; i < g_dmabuf_tab_n; i++)
     if (g_dmabuf_tab[i].mod == mod)
+      return 1;
+  for (int i = 0; i < g_gpu_mods_n; i++) /* no anunciados, pero legibles por EGL */
+    if (g_gpu_mods[i] == mod)
       return 1;
   return 0;
 }
@@ -2137,8 +2163,13 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
         if (poll(&pf, 1, 0) == 0)
           n_wait++;
         int dmg_cli = s->dmg_x1 > s->dmg_x0 && s->dmg_y1 > s->dmg_y0;
+        static uint64_t rd_ns;
+        struct timespec r0, r1;
+        clock_gettime(CLOCK_MONOTONIC, &r0);
         const uint8_t *px = gpuimp_read(&db->gh, db->fd, db->w, db->h, (uint32_t)db->stride,
                                         (uint32_t)db->offset, db->format, db->modifier);
+        clock_gettime(CLOCK_MONOTONIC, &r1);
+        rd_ns += (uint64_t)((r1.tv_sec - r0.tv_sec) * 1000000000ll + (r1.tv_nsec - r0.tv_nsec));
         if (px) {
           /* Diagnostico: el cliente dice que cambio algo y leemos lo mismo que
            * la vez anterior = lectura desfasada (cache del import o sin sync). */
@@ -2159,12 +2190,34 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
           ingested = 1;
         }
         if (n_rd && n_rd % 300 == 0)
-          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas, %d con la GPU aun escribiendo, "
-                          "%d iguales a la anterior\n", n_rd, n_wait, n_same);
+          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas (media %.2f ms), %d con la GPU aun "
+                          "escribiendo, %d iguales a la anterior\n", n_rd, rd_ns / 1e6 / n_rd, n_wait, n_same);
       } else if (db && tree_member && dmabuf_buf_map(db)) {
+        /* Buffer LINEAR de la GPU: hay que esperar a que acabe de dibujarlo (fence
+         * implicito del dma-buf, POLLIN) antes de leerlo con la CPU. Tope 20 ms. */
+        static int n_lin, n_lwait;
+        static uint64_t lin_ns, lin_wait_ns;
+        struct timespec t0, t1, t2;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (*gpuimp_driver()) {
+          struct pollfd pf = {.fd = db->fd, .events = POLLIN};
+          if (poll(&pf, 1, 0) == 0) {
+            n_lwait++;
+            poll(&pf, 1, 20);
+          }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
         ingest_dmg = surface_ingest(s, db->map + db->offset, db->w, db->h,
                                     db->stride, db->format == DRM_FMT_ARGB8888);
         ingested = 1;
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        lin_wait_ns += (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec));
+        lin_ns += (uint64_t)((t2.tv_sec - t1.tv_sec) * 1000000000ll + (t2.tv_nsec - t1.tv_nsec));
+        if (++n_lin % 300 == 0) {
+          fprintf(stderr, "[aurora-wayland] directo: %d fotogramas, copia media %.2f ms, espera GPU "
+                          "media %.2f ms (%d esperaron)\n", n_lin, lin_ns / 1e6 / n_lin,
+                  lin_wait_ns / 1e6 / n_lin, n_lwait);
+        }
       }
       if (db) {
         static int dbg_c;

@@ -31,6 +31,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -421,6 +422,79 @@ static int is_electron(const char *path) {
   return is_file(f);
 }
 
+// ---- GPU por app ----
+// /usr/share/aurora/gpu-apps: una app por linea (nombre del ejecutable). "nombre"
+// = con GPU, "!nombre" = forzar software. AURORA_GPU=1/0 manda sobre la lista.
+// Sin entrada, como siempre (las apps GL eligen solas; Electron sin GPU).
+#define GPU_LIST "/usr/share/aurora/gpu-apps"
+#define GPU_LOG "/data/aurora-gpu.log"
+static int gpu_pref(const char *path) {
+  const char *e = getenv("AURORA_GPU");
+  if (e && *e)
+    return atoi(e) ? 1 : 0;
+  FILE *f = fopen(GPU_LIST, "r");
+  if (!f)
+    return -1;
+  const char *b = base_name(path);
+  char l[256];
+  int r = -1;
+  while (fgets(l, sizeof(l), f)) {
+    char *p = l;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    p[strcspn(p, " \t\r\n#")] = 0;
+    if (!*p)
+      continue;
+    if (*p == '!' && !strcmp(p + 1, b))
+      r = 0;
+    else if (!strcmp(p, b))
+      r = 1;
+  }
+  fclose(f);
+  return r;
+}
+static int gpu_hw_present(void) {
+  FILE *f = fopen("/sys/class/drm/card0/device/uevent", "r");
+  char l[128];
+  int ok = 0;
+  while (f && fgets(l, sizeof(l), f))
+    if (!strncmp(l, "DRIVER=", 7))
+      ok = strstr(l, "i915") || strstr(l, "xe") || strstr(l, "amdgpu") || strstr(l, "radeon") ||
+           strstr(l, "nouveau") || strstr(l, "nvidia");
+  if (f)
+    fclose(f);
+  return ok;
+}
+static void gpu_env(int on) {
+  if (on) {
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
+    unsetenv("GSK_RENDERER");
+    unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+    unsetenv("QT_QUICK_BACKEND");
+    setenv("AURORA_FIREFOX_GPU", "1", 1);
+  } else {
+    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+    setenv("GSK_RENDERER", "cairo", 1);
+    setenv("QT_QUICK_BACKEND", "software", 1);
+    setenv("AURORA_FIREFOX_GPU", "0", 1);
+  }
+}
+static void gpu_log(const char *path, int st, long secs) {
+  FILE *f = fopen(GPU_LOG, "a");
+  if (!f)
+    return;
+  time_t now = time(NULL);
+  char ts[32];
+  strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", localtime(&now));
+  if (WIFSIGNALED(st))
+    fprintf(f, "%s %s: murio con GPU (senal %d, %ld s); relanzada por software\n", ts, path,
+            WTERMSIG(st), secs);
+  else
+    fprintf(f, "%s %s: salio con GPU (codigo %d, %ld s); relanzada por software\n", ts, path,
+            WEXITSTATUS(st), secs);
+  fclose(f);
+}
+
 int main(int argc, char **argv) {
   int que = 0, terminal = 0, binfmt = 0;
   enum kind force = K_NONE;
@@ -519,6 +593,32 @@ int main(int argc, char **argv) {
       return k == K_NONE ? 1 : 0;
   }
 
+  // GPU por app (lista blanca). Con GPU y sin terminal se vigila el arranque: si la app
+  // cae en los primeros 10 s, se anota y se relanza por software.
+  int gpu = (k == K_LINUX) ? gpu_pref(path) : -1;
+  if (gpu == 1 && !gpu_hw_present())
+    gpu = -1;
+  if (gpu == 1 && !terminal) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    gpu_env(1);
+    pid_t c = fork();
+    if (c > 0) {
+      int st = 0;
+      while (waitpid(c, &st, 0) < 0 && errno == EINTR) {
+      }
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      long secs = (long)(b.tv_sec - a.tv_sec);
+      int bad = WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
+      if (!bad || secs >= 10)
+        return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+      gpu_log(path, st, secs);
+      gpu = 0;
+    }
+  }
+  if (gpu >= 0)
+    gpu_env(gpu);
+
   static char *nargv[MAX_ARGS + 8];
   int nc = 0;
   if (terminal) {
@@ -574,7 +674,7 @@ int main(int argc, char **argv) {
     }
     if (!has_sb && nc < MAX_ARGS + 4)
       nargv[nc++] = "--no-sandbox";
-    if (!has_gpu && nc < MAX_ARGS + 4)
+    if (!has_gpu && gpu != 1 && nc < MAX_ARGS + 4) // con GPU solo si esta en la lista
       nargv[nc++] = "--disable-gpu";
     if (!has_ud && nc < MAX_ARGS + 4 && getuid() == 0 && access("/data", W_OK) == 0 &&
         strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
