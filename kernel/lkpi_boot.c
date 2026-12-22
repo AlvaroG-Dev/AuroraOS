@@ -23,6 +23,9 @@
 #include "kur_loader.h"
 #include "string.h"
 #include "heap.h"
+#include "completion.h"
+#include "kthread.h"
+#include "vfs.h"
 
 #include "lkpi_nic_ids.h" // PCI ID de NIC -> modulo (scripts/gen-lkpi-nic-ids.py)
 #include "lkpi_usb_ids.h" // USB vendor:product -> modulos (scripts/gen-lkpi-usb-ids.py)
@@ -321,6 +324,60 @@ char *lkpi_boot_proc_text(size_t *len) {
 
 int lkpi_boot_loaded(void) { return boot_loaded; }
 
+// Modulos que no cargaron al arrancar (p. ej. initrd danado al leerlo el
+// firmware: Portege R30-A). Se reintentan, en el mismo orden, en cuanto el
+// primero se puede abrir (tras montar la raiz), hasta 3 minutos.
+static char g_retry[512];
+static size_t g_retry_len;
+
+static int lkpi_retry_thread(void *arg) {
+  (void)arg;
+  completion_t never;
+  completion_init(&never);
+  char first[64], path[128];
+  size_t n = 0;
+  while (g_retry[n] && g_retry[n] != ',' && n < sizeof(first) - 1) {
+    first[n] = g_retry[n];
+    n++;
+  }
+  first[n] = 0;
+  snprintf(path, sizeof(path), LKPI_BOOT_DIR "%s.kur", first);
+  for (int t = 0; t < 180; t++) {
+    wait_for_completion_timeout(&never, 1000);
+    vfs_node_t *nd = vfs_lookup(path);
+    if (!nd)
+      continue;
+    vfs_node_free(nd);
+    LOG_INFO("[LKPI] reintento tras %d s: %s", t + 1, g_retry);
+    char list[512];
+    snprintf(list, sizeof(list), "%s", g_retry);
+    for (char *p = list; *p;) {
+      char *e = p;
+      while (*e && *e != ',')
+        e++;
+      char sep = *e;
+      *e = '\0';
+      char mp[128];
+      snprintf(mp, sizeof(mp), LKPI_BOOT_DIR "%s.kur", p);
+      struct kur_module *m = NULL;
+      int rc = kur_loader_load_file(mp, &m);
+      if (rc == 0) {
+        m->boot = 1;
+        LOG_INFO("[LKPI] %s cargado (reintento, desde la raiz)", p);
+        report_add("%s: cargado en el reintento (desde la raiz)\n", p, 0);
+      } else {
+        LOG_ERR("[LKPI] %s no carga en el reintento (rc=%d)", p, rc);
+        report_add("%s: NO CARGA en el reintento rc=%d\n", p, rc);
+        report_kur_tail();
+      }
+      p = sep ? e + 1 : e;
+    }
+    return 0;
+  }
+  report_add("reintento: %s sigue sin aparecer tras 3 min\n", first, 0);
+  return 0;
+}
+
 int lkpi_boot_load(void) {
   char list[512];
   if (!cmdline_get("lkpi.load", list, sizeof(list)) || !list[0]) {
@@ -377,10 +434,21 @@ int lkpi_boot_load(void) {
         LOG_ERR("[LKPI] %s no carga (rc=%d)", p, rc);
         report_add("%s: NO CARGA rc=%d\n", p, rc);
         report_kur_tail();
+        // Se reintenta cuando este montada la raiz (que tambien trae
+        // /lib/modules/linuxkpi): el initrd puede llegar sin su final.
+        if (g_retry_len + strlen(p) + 2 < sizeof(g_retry)) {
+          if (g_retry_len)
+            g_retry[g_retry_len++] = ',';
+          memcpy(g_retry + g_retry_len, p, strlen(p));
+          g_retry_len += strlen(p);
+          g_retry[g_retry_len] = 0;
+        }
       }
     }
     p = sep ? e + 1 : e;
   }
   boot_loaded = loaded > 0;
+  if (g_retry_len && !kthread_run(lkpi_retry_thread, NULL, "lkpi-retry"))
+    LOG_WARN("[LKPI] no se pudo lanzar el reintento de modulos");
   return loaded;
 }
