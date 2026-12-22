@@ -46,14 +46,11 @@ for base in "$HOME/.mozilla/firefox" "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/
 user_pref("gfx.webrender.software", $sw);
 user_pref("layers.acceleration.disabled", $sw);
 user_pref("gfx.webrender.all", $( [ "$gpu" = 1 ] && echo true || echo false ));
-// OpenH264 (gmpopenh264) se cae en Aurora.
+// OpenH264 (gmpopenh264) se cae en Aurora: H.264 va por el FFmpeg del sistema.
 user_pref("media.gmp-gmpopenh264.enabled", false);
 user_pref("media.gmp-gmpopenh264.autoupdate", false);
 user_pref("media.gmp-gmpopenh264.visible", false);
-// El FFmpeg del sistema (libavcodec60) tumba el proceso de decodificacion en Aurora
-// (SIGSEGV tras "Sandbox: handler for signal 64", Portege 2026-12-22): YouTube decia
-// "no puede reproducir". Se usa el ffvpx que trae Firefox (VP9/AV1/Opus).
-user_pref("media.ffmpeg.enabled", false);
+user_pref("media.ffmpeg.enabled", true);
 // Video por hardware (VA-API, i965) solo en modo iGPU.
 user_pref("media.ffmpeg.vaapi.enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
 user_pref("media.hardware-video-decoding.force-enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
