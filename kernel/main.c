@@ -870,12 +870,8 @@ static void boot_media_diag(const char *why, uint64_t secs) {
     LOG_WARN("[DIAG]  ningun block device: el USB no se enumero como disco "
              "(buscar [xHCI]/[USB-STG] en el log)");
   boot_usb_diag();
-  { /* quiosco (instalador): sin overlay de logs sobre la UI; F12 lo muestra */
-    extern int aurora_kiosk(void);
-    if (!aurora_kiosk())
-      boot_console_overlay_enable(1);
-  }
-  compositor_invalidate_rect((rect_t){0, 0, 16384, 16384});
+  /* El overlay de logs solo sale con F12 (antes saltaba solo a los 20/60/120 s
+   * sin /data, y en un sistema instalado con /data dentro de la raiz siempre). */
 }
 
 // Al arrancar solo se monta el USB (y volumenes etiquetados AURORADATA, que son
@@ -1058,8 +1054,29 @@ static int klog_file_task(void *arg) {
       }
     }
   }
-  for (int i = 1; i <= 120 && !g_data_mounted; i++) {
+  // /data puede no ser un volumen que monte el kernel: en un sistema instalado
+  // (BIOS/MBR con 2 primarias) es una carpeta de la raiz ext4, que aparece al
+  // hacer pivot_root. Se espera sin limite a poder crear el fichero; los
+  // reintentos de montaje y el diagnostico, solo los primeros 120 s.
+  // El log del arranque anterior se guarda como <fichero>.anterior.
+  char prev[160];
+  snprintf(prev, sizeof(prev), "%s.anterior", g_klog_file_path);
+  int data_ok = 0;
+  for (int i = 1; !g_data_mounted; i++) {
     klog_file_sleep(1000);
+    if (i >= 3) {
+      vfs_node_t *dn = vfs_lookup("/data");
+      if (dn) {
+        vfs_node_free(dn);
+        vfs_rename(g_klog_file_path, prev);
+        if (vfs_create(g_klog_file_path, 0644) == 0) {
+          data_ok = 1;
+          break;
+        }
+      }
+    }
+    if (i > 120)
+      continue;
     int n = blk_count();
     // Reintento ante un block device nuevo, y ademas cada 10 s: un pendrive
     // real puede fallar la primera lectura de la tabla de particiones
@@ -1072,7 +1089,7 @@ static int klog_file_task(void *arg) {
       part_scan_all();
       mount_boot_media();
     }
-    if (!g_data_mounted && (i == 20 || i == 60))
+    if (!g_data_mounted && (i == 20 || i == 60 || i == 120))
       boot_media_diag("esperando /data", (uint64_t)i);
     if (!g_data_mounted && reboot_s && (uint64_t)i >= reboot_s) {
       LOG_WARN("[DIAG] reinicio en caliente forzado (klog.reboot=%llu): el "
@@ -1082,14 +1099,11 @@ static int klog_file_task(void *arg) {
       acpi_pm_reboot();
     }
   }
-  if (!g_data_mounted) {
-    boot_media_diag("sin /data tras 120 s", 120);
-    LOG_WARN("[KLOG] sin /data montado tras 120 s (%d block devices): no se "
-             "escribe %s", last_blk, g_klog_file_path);
-    return 0;
+  if (!data_ok) {
+    vfs_rename(g_klog_file_path, prev);
+    vfs_unlink(g_klog_file_path);
   }
-  vfs_unlink(g_klog_file_path);
-  if (vfs_create(g_klog_file_path, 0644) != 0) {
+  if (!data_ok && vfs_create(g_klog_file_path, 0644) != 0) {
     LOG_WARN("[KLOG] no se pudo crear %s", g_klog_file_path);
     return 0;
   }
@@ -1101,7 +1115,7 @@ static int klog_file_task(void *arg) {
     int wrote = 0;
     klog_io_init();
     mutex_lock(&g_klog_io);
-    while (!g_klog_paused && (n = plog_cur_read(&pos, chunk, sizeof(chunk))) > 0) {
+    while (!g_klog_paused && (n = plog_spool_read(&pos, chunk, sizeof(chunk))) > 0) {
       vfs_node_t *node = vfs_lookup(g_klog_file_path);
       if (!node)
         break;

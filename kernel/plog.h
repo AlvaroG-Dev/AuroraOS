@@ -21,6 +21,7 @@ int plog_ensure_buffer(void);
 // Lee bytes nuevos del log actual desde *pos (contador absoluto de bytes).
 // Si el buffer circular ya piso esos bytes, salta a lo mas antiguo que queda.
 size_t plog_cur_read(uint64_t *pos, char *out, size_t max);
+size_t plog_spool_read(uint64_t *pos, char *out, size_t max);
 
 // Longitud y copia (cronologica) del log del arranque ANTERIOR.
 size_t plog_prev_len(void);

@@ -58,9 +58,35 @@ void plog_attach(uint64_t base, uint64_t size) {
     plog_putc(tmp[i]);
 }
 
+// Copia completa del log del arranque en RAM (4 MiB, desde el primer byte que
+// sale por la serie): la region persistente solo guarda 128 KiB, y el fichero
+// /data/aurora.log se empieza a escribir cuando hay /data (decenas de segundos
+// despues). El escritor del fichero lee de aqui y no pierde el principio.
+#define PLOG_SPOOL_SIZE (4u << 20)
+static char g_spool[PLOG_SPOOL_SIZE];
+static volatile uint64_t g_spool_total;
+
+size_t plog_spool_read(uint64_t *pos, char *out, size_t max) {
+  uint64_t total = g_spool_total;
+  if (total > PLOG_SPOOL_SIZE && *pos < total - PLOG_SPOOL_SIZE)
+    *pos = total - PLOG_SPOOL_SIZE;
+  if (*pos >= total)
+    return 0;
+  uint64_t avail = total - *pos;
+  size_t n = avail < max ? (size_t)avail : max;
+  for (size_t i = 0; i < n; i++)
+    out[i] = g_spool[(*pos + i) % PLOG_SPOOL_SIZE];
+  *pos += n;
+  return n;
+}
+
 void plog_putc(char c) {
   struct plog_header *h = g_cur;
-  if (!h || c == '\r')
+  if (c == '\r')
+    return;
+  g_spool[g_spool_total % PLOG_SPOOL_SIZE] = c;
+  g_spool_total++;
+  if (!h)
     return;
   plog_data(h)[h->head] = (uint8_t)c;
   uint32_t nh = h->head + 1;
