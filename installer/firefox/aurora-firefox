@@ -15,6 +15,9 @@ else
          MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
 fi
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DBUS_REMOTE=0
+# El Dock lanza con XDG_CONFIG_HOME=/tmp/.config: Firefox (perfiles XDG) creaba alli
+# un perfil nuevo en cada arranque, distinto del de la terminal. Mismo perfil siempre.
+case "${XDG_CONFIG_HOME:-}" in /tmp/*) [ -n "$HOME" ] && [ -d "$HOME" ] && export XDG_CONFIG_HOME="$HOME/.config" ;; esac
 # Memoria compartida entre procesos: Firefox exige memfd con sellos (F_SEAL_*) y
 # sin esto cada pestana moria con "Shared memory PlatformHandle is not safe to
 # map" (tambien en modo iGPU: firefox-gpu fallaba al abrir pestanas
@@ -43,6 +46,11 @@ for base in "$HOME/.mozilla/firefox" "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/
 user_pref("gfx.webrender.software", $sw);
 user_pref("layers.acceleration.disabled", $sw);
 user_pref("gfx.webrender.all", $( [ "$gpu" = 1 ] && echo true || echo false ));
+// OpenH264 (gmpopenh264) se cae en Aurora: H.264 va por el FFmpeg del sistema.
+user_pref("media.gmp-gmpopenh264.enabled", false);
+user_pref("media.gmp-gmpopenh264.autoupdate", false);
+user_pref("media.gmp-gmpopenh264.visible", false);
+user_pref("media.ffmpeg.enabled", true);
 // Video por hardware (VA-API, i965) solo en modo iGPU.
 user_pref("media.ffmpeg.vaapi.enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
 user_pref("media.hardware-video-decoding.force-enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));

@@ -28,6 +28,15 @@ PKGS=(
     libedit2 libbsd0 libmd0 libtinfo6 libxml2 libicu74 liblzma5
     # Video por hardware (VA-API): i965 para Intel Gen4-Gen9 (Haswell...), vainfo para comprobarlo
     i965-va-driver libva2 libva-drm2 libva-wayland2 libva-x11-2 vainfo
+    # FFmpeg del sistema para Firefox (H.264/AAC de YouTube y VA-API por H.264 en
+    # Haswell); sin el, Firefox tiraba de OpenH264 (gmpopenh264), que se cae.
+    libavcodec60 libavutil58 libswresample4 libaom3 libcodec2-1.2 libdav1d7 libgsm1
+    libhwy1t64 libjxl0.7 liblcms2-2 libmp3lame0 libnuma1 libogg0 libopenjp2-7 libopus0
+    librav1e0 libshine3 libsnappy1v5 libsoxr0 libspeex1 libsvtav1enc1d1 libtheora0
+    libtwolame0 libvorbis0a libvorbisenc2 libvpl2 libvpx9 libwebp7 libwebpmux3
+    libx264-164 libx265-199 libxvidcore4 libzvbi0t64 libzvbi-common libgomp1
+    libsharpyuv0 libdeflate0 libjbig0 libjpeg-turbo8 libjpeg8 liblerc4 libtiff6
+    libcairo-gobject2 libgdk-pixbuf-2.0-0 librsvg2-2 ocl-icd-libopencl1 libvdpau1 libbrotli1
     "$@"
 )
 mkdir -p "$DEBS" "$X" "$LIBDIR" "$PRE/$MULTI"
