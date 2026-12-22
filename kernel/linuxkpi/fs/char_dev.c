@@ -351,6 +351,7 @@ int lkpi_devnode_add(struct device *dev)
 	char *tmp = NULL;
 	umode_t mode = 0;
 	struct lkpi_devnode *dn;
+	unsigned int gid;
 	int rc;
 
 	if (dev->type && dev->type->devnode)
@@ -373,7 +374,18 @@ int lkpi_devnode_add(struct device *dev)
 	dn->mode = mode & 0777;
 	strscpy(dn->path, name, sizeof(dn->path));
 	kfree(tmp);
-	rc = aurora_devtmpfs_register(dn->path, lkpi_encode_dev(dn->devt), dn->mode, 0, 0,
+	/* Lo que hace udev en Linux: la GPU es de los grupos video/render, no
+	 * solo de root (sin esto Mesa, VA-API y aurora-wayland del usuario de la
+	 * sesion no abrian /dev/dri con i915). Mismos valores que el backend nativo. */
+	gid = 0;
+	if (!strncmp(dn->path, "dri/renderD", 11)) {
+		dn->mode = 0666;
+		gid = 105;
+	} else if (!strncmp(dn->path, "dri/card", 8)) {
+		dn->mode = 0660;
+		gid = 44;
+	}
+	rc = aurora_devtmpfs_register(dn->path, lkpi_encode_dev(dn->devt), dn->mode, 0, gid,
 				      &lkpi_file_vops, &dn->src);
 	if (rc) {
 		dev_warn(dev, "no se pudo crear /dev/%s: %d\n", dn->path, rc);
