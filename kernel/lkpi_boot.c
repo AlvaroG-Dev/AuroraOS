@@ -346,7 +346,9 @@ int lkpi_boot_load(void) {
   if (!list[0])
     return 0;
   {
-    extern char g_tarfs_status[];
+    extern char g_tarfs_status[], g_loader_initrd[];
+    if (g_loader_initrd[0])
+      report_add("%s", g_loader_initrd, 0);
     if (g_tarfs_status[0])
       report_add("%s", g_tarfs_status, 0);
   }

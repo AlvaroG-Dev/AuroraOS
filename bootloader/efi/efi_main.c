@@ -1059,9 +1059,14 @@ static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
       if (bad != (UINTN)-1) {
         efi_print(L"[BOOT] initrd: DANADO en offset %lu de %lu (trozos de %lu KiB)\n",
                   (UINT64)bad, (UINT64)fsize, (UINT64)(chunk_size / 1024));
-        if (g_initrd_rereads < 2 && !EFI_ERROR(file->SetPosition(file, 0))) {
+        if (g_initrd_rereads < 1 && !EFI_ERROR(file->SetPosition(file, 0))) {
           g_initrd_rereads++;
-          chunk_size = chunk_size > 64 * 1024 ? 64 * 1024 : 16 * 1024;
+          /* Trozos de un cluster (4 KiB) y luego de un sector: el firmware del
+           * Portege devolvia datos de OTRO sitio del disco (codigo del kernel,
+           * otra parte del initrd) en el trozo que cruzaba un salto de la
+           * cadena de clusters del fichero. Leyendo de cluster en cluster no
+           * hay salto dentro de una lectura. */
+          chunk_size = chunk_size > 4 * 1024 ? 4 * 1024 : 512;
           total_read = 0;
           efi_print(L"[BOOT] initrd: lo leo otra vez (trozos de %lu KiB)\n",
                     (UINT64)(chunk_size / 1024));

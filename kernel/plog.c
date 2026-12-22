@@ -8,6 +8,7 @@
 
 static struct plog_header *g_cur;
 static struct plog_header *g_prev;
+char g_loader_initrd[1024]; // lineas "[BOOT] initrd:" del cargador en este arranque
 
 void plog_attach(uint64_t base, uint64_t size) {
   if (!base || size < 2 * PLOG_SLOT_SIZE)
@@ -23,6 +24,29 @@ void plog_attach(uint64_t base, uint64_t size) {
   LOG_INFO("[PLOG] region %p (boot #%lu), log anterior: %lu bytes",
            (void *)base, (unsigned long)cur->boot_seq,
            (unsigned long)(g_prev ? plog_len(g_prev) : 0));
+
+  // Lineas del cargador UEFI sobre el initrd de ESTE arranque (relecturas,
+  // danos): /proc/lkpi_boot las muestra.
+  {
+    static uint8_t lin[PLOG_SLOT_SIZE];
+    uint32_t n = plog_linear(cur, lin, sizeof(lin));
+    size_t o = 0;
+    for (uint32_t i = 0; i < n;) {
+      uint32_t e = i;
+      while (e < n && lin[e] != '\n')
+        e++;
+      int hit = 0;
+      for (uint32_t k = i; k + 14 <= e && !hit; k++)
+        hit = !memcmp(lin + k, "[BOOT] initrd:", 14);
+      if (hit && o + (e - i) + 2 < sizeof(g_loader_initrd)) {
+        memcpy(g_loader_initrd + o, lin + i, e - i);
+        o += e - i;
+        g_loader_initrd[o++] = '\n';
+      }
+      i = e + 1;
+    }
+    g_loader_initrd[o] = 0;
+  }
 
   // Volcar lo que klog ya tiene (todo lo anterior a este punto).
   static char tmp[16384]; // >= KLOG_RING_SIZE
