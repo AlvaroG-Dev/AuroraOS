@@ -1919,6 +1919,8 @@ static int run_window(struct avm_vm *vm, struct avm_exit *x, uint64_t deadline_t
           vm->st.exc_retry_fail++;
         vm->retry_rip = 0;
         vm->retry_vec = 0;
+        if (info & (1u << 12)) // el IRET que fallo habia desbloqueado NMI: vuelve a estar bloqueado
+          vmwrite(F_GUEST_INTERRUPTIBILITY, vmread(F_GUEST_INTERRUPTIBILITY) | 8);
         vmwrite(F_ENTRY_INTR_INFO, info & ~(1u << 12));
         if (info & (1u << 11))
           vmwrite(F_ENTRY_ERRCODE, err);
