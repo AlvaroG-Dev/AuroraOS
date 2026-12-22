@@ -31,5 +31,10 @@ for d in modules firmware; do [ -d "$SYS/lib/$d" ] && cp -a "$SYS/lib/$d" "$T/li
 (cd "$SYS" && tar --exclude='system/wallpapers/*' -cf - system) | tar -xf - -C "$T"
 mkdir -p "$T/system/wallpapers"
 cp -a "$SYS"/system/wallpapers/aurora-sereno.bmp "$SYS"/system/wallpapers/aurora-claro.bmp "$T/system/wallpapers/" 2>/dev/null || true
-tar --format=ustar --owner=0 --group=0 -cf "$OUT" -C "$T" .
+# Relleno de 1 MiB al FINAL del tar: si el ultimo trozo del fichero no llega bien
+# al disco (visto en el Portege: el ultimo fichero, lkpi_ttm.kur, desaparecia y con
+# el i915 no cargaba), solo se pierde esto. El kernel para de leer al no ver "ustar".
+head -c 1048576 /dev/zero > "$T/.aurora-pad"
+tar --format=ustar --owner=0 --group=0 --exclude=./.aurora-pad -cf "$OUT" -C "$T" .
+tar --format=ustar --owner=0 --group=0 -rf "$OUT" -C "$T" ./.aurora-pad
 ls -lh "$OUT"

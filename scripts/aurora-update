@@ -223,6 +223,19 @@ boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del s
     mv -f "$d/$f.new" "$d/$f"
   done
 }
+boot_slot_verify() {   # desmonta y vuelve a montar la ESP para releer el slot del DISCO, no de la cache
+  [ -n "${AURORA_UPDATE_ESP:-}" ] && return 0
+  local d f
+  sync; umount "$ESPDIR" 2>/dev/null || return 0   # sin desmontar no se puede saltar la cache: se da por bueno
+  esp_mount || return 1
+  d=$ESPDIR/aurora/slots/$SLOT
+  for f in kernel.elf initrd.tar; do
+    if [ "$(sha256sum "$d/$f" 2>/dev/null | cut -d' ' -f1)" != "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ]; then
+      say "ERROR: $f del slot $SLOT no coincide al releerlo (tamano en ESP: $(wc -c < "$d/$f" 2>/dev/null), esperado: $(wc -c < "$STAGE/boot/$f"))"
+      [ "$SLOT" = "$(st_get default)" ] || rm -rf "$d"; return 1
+    fi
+  done
+}
 boot_arm() {   # deja el slot en prueba: trial=<slot> tries=0, conservando default
   st_write "$(st_get default)" "$SLOT" 0 ""
 }
@@ -318,6 +331,7 @@ case $cmd in
       else
         boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }
         boot_slot_copy || { cleanup_new; esp_umount; die "no se pudo escribir el slot en la ESP; no se ha cambiado nada"; }
+        boot_slot_verify || { cleanup_new; esp_umount; die "el slot $SLOT de la ESP no coincide al releerlo del disco; no se ha cambiado nada"; }
       fi
     fi
     # 2) copia de seguridad de lo que se reemplaza/borra (y lista de lo nuevo)
