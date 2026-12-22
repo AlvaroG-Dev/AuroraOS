@@ -918,6 +918,7 @@ static const CHAR16 *efi_status_name(EFI_STATUS st) {
  * reintenta en cualquier dirección: la ventana física del kernel
  * (PHYS_MAP_BASE, hasta 512 GiB) cubre toda la RAM, no hace falta <4 GiB. */
 static UINTN g_initrd_rereads;
+static UINTN g_initrd_posfix; // trozos cuya posicion no cuadraba
 /* Recorre las cabeceras ustar del initrd. Devuelve el offset de la primera
  * cabecera rota (ni ustar ni bloque de ceros) o (UINTN)-1 si llega bien al
  * final. En el Portege el final del initrd llego danado una vez y el kernel
@@ -1005,7 +1006,25 @@ static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
       to_read = chunk_size;
     UINTN read_size = to_read;
 
+    /* Posicion explicita en cada trozo y comprobacion despues: el firmware
+     * del Portege R30-A devolvio un trozo como leido entero sin avanzar la
+     * posicion lo mismo (76 KiB repetidos; todo lo de detras quedo
+     * desplazado y el kernel no veia el ultimo modulo, lkpi_ttm). */
+    file->SetPosition(file, total_read);
     st = file->Read(file, &read_size, (VOID *)(addr + total_read));
+    if (!EFI_ERROR(st) && read_size > 0 && file->GetPosition) {
+      UINT64 pos = 0;
+      if (!EFI_ERROR(((EFI_STATUS(*)(EFI_FILE *, UINT64 *))file->GetPosition)(file, &pos)) &&
+          pos != (UINT64)(total_read + read_size)) {
+        g_initrd_posfix++;
+        efi_print(L"[BOOT] initrd: posicion %lu tras leer %lu en %lu (trozo %lu KiB)\n", pos,
+                  (UINT64)read_size, (UINT64)total_read, (UINT64)(chunk_size / 1024));
+        if (chunk_size > 4 * 1024) {
+          chunk_size /= 4;
+          continue; // se repite este trozo, mas pequeno, desde total_read
+        }
+      }
+    }
     if (EFI_ERROR(st) || read_size == 0) {
       efi_print(L"[BOOT] initrd: Read fallo (%s, %r) en offset %lu/%lu "
                 L"(trozo %lu, leido %lu)\n",
@@ -1047,8 +1066,9 @@ static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
           efi_print(L"[BOOT] initrd: lo leo otra vez (trozos de %lu KiB)\n",
                     (UINT64)(chunk_size / 1024));
         }
-      } else if (g_initrd_rereads) {
-        efi_print(L"[BOOT] initrd: correcto tras %lu relecturas\n", (UINT64)g_initrd_rereads);
+      } else if (g_initrd_rereads || g_initrd_posfix) {
+        efi_print(L"[BOOT] initrd: correcto tras %lu relecturas y %lu trozos corregidos\n",
+                  (UINT64)g_initrd_rereads, (UINT64)g_initrd_posfix);
       }
     }
   }
