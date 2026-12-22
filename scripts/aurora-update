@@ -363,6 +363,13 @@ case $cmd in
         || say "AVISO: no se pudo activar el slot de prueba"
       esp_umount
     fi
+    # Sin kernel/initrd nuevos el cargador tambien puede haber cambiado (p. ej. un arreglo de lectura).
+    if [ "$BOOTCHG" = 0 ] && loader_stale; then
+      say "el cargador de arranque de la ESP no es el publicado: lo actualizo"
+      esp_mount && loader_fetch && install_loader && say "cargador actualizado (sirve desde el proximo reinicio)" \
+        || say "AVISO: no se pudo actualizar el cargador ('aurora-update bootloader' da mas detalles)"
+      esp_umount
+    fi
     say "actualizado a $NEW_VER. Para volver atras: aurora-update rollback"
     rm -rf "$STAGE" ;;
   bootloader)
