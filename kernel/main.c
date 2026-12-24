@@ -1064,7 +1064,9 @@ static int klog_file_task(void *arg) {
   int data_ok = 0;
   for (int i = 1; !g_data_mounted; i++) {
     klog_file_sleep(1000);
-    if (i >= 3) {
+    // Se empieza a los 30 s: el arranque no compite con el fichero (el spool
+    // de 4 MiB guarda todo hasta entonces).
+    if (i >= 30) {
       vfs_node_t *dn = vfs_lookup("/data");
       if (dn) {
         vfs_node_free(dn);
@@ -1109,8 +1111,10 @@ static int klog_file_task(void *arg) {
   }
   LOG_INFO("[KLOG] log en vivo -> %s", g_klog_file_path);
   uint64_t pos = 0, off = 0;
-  static char chunk[4096];
+  static char chunk[65536];
+  unsigned loops = 0;
   for (;;) {
+    loops++;
     size_t n;
     int wrote = 0;
     klog_io_init();
@@ -1123,13 +1127,16 @@ static int klog_file_task(void *arg) {
         node->ops->write(node, off, n, chunk);
       off += n;
       wrote = 1;
-      if (n < sizeof(chunk) && node->ops && node->ops->fsync)
+      // fsync como mucho cada 10 s: antes iba en cada escritura (cada 100 ms) y
+      // el disco no paraba (arranque ~10 s mas lento en el Portege).
+      if (n < sizeof(chunk) && node->ops && node->ops->fsync &&
+          loops % 5 == 0)
         node->ops->fsync(node);
       vfs_node_free(node);
     }
     mutex_unlock(&g_klog_io);
     (void)wrote;
-    klog_file_sleep(100);
+    klog_file_sleep(2000);
   }
   return 0;
 }
