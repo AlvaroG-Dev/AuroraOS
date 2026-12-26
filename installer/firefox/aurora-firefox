@@ -8,11 +8,16 @@ export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland MOZ_APP_REMOTINGNAME=firefox
 # El kernel ya los ofrece (seccomp, userns, chroot), pero el sandbox solo se enciende
 # si el usuario lo pide con `aurora-sandbox on` (crea /etc/aurora/sandbox) y la sonda
 # del kernel confirma que esta todo (`aurora-sandbox probe`). Si no, como antes.
+# Los procesos auxiliares de MEDIA y RED (RDD = video, utility = audio, GMP, socket)
+# van siempre sin seccomp: con `aurora-sandbox on` morian con "exited with status 1"
+# y YouTube decia "Este navegador no puede reproducir este video". Solo el proceso de
+# contenido sigue el interruptor del usuario.
+export MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 \
+       MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1
 if [ -e /etc/aurora/sandbox ] && /usr/bin/aurora-sandbox probe -q 2>/dev/null; then
   :
 else
-  export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 \
-         MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
+  export MOZ_DISABLE_CONTENT_SANDBOX=1
 fi
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DBUS_REMOTE=0
 # El Dock lanza con XDG_CONFIG_HOME=/tmp/.config: Firefox (perfiles XDG) creaba alli
@@ -51,6 +56,15 @@ user_pref("media.gmp-gmpopenh264.enabled", false);
 user_pref("media.gmp-gmpopenh264.autoupdate", false);
 user_pref("media.gmp-gmpopenh264.visible", false);
 user_pref("media.ffmpeg.enabled", true);
+// Sin sandbox en los procesos de media/red (ver arriba); el video se decodifica en el
+// proceso RDD, que es lo que Firefox usa por omision en Linux.
+user_pref("security.sandbox.rdd.level", 0);
+user_pref("security.sandbox.socket.process.level", 0);
+user_pref("security.sandbox.utility.level", 0);
+user_pref("security.sandbox.gmp.level", 0);
+user_pref("media.rdd-process.enabled", true);
+user_pref("media.utility-process.enabled", true);
+user_pref("media.mediasource.enabled", true);
 // Video por hardware (VA-API, i965) solo en modo iGPU.
 user_pref("media.ffmpeg.vaapi.enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
 user_pref("media.hardware-video-decoding.force-enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));

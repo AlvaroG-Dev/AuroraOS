@@ -1,0 +1,68 @@
+#!/bin/bash
+# aurora-diag-firefox: UN solo comando para diagnosticar YouTube/video en Firefox.
+# Uso: aurora-diag-firefox        (tarda ~90 s; deja todo en /data/aurora-diag-firefox.txt)
+# Luego manda ese fichero. No hace falta tocar nada mas.
+OUT=/data/aurora-diag-firefox.txt
+: > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-firefox.txt
+exec > "$OUT" 2>&1
+sec() { echo; echo "=== $* ==="; }
+FF=/usr/lib/firefox
+sec sistema; uname -a; id; date; ls -l /etc/aurora/ 2>&1
+sec "sandbox"; aurora-sandbox status 2>&1; aurora-sandbox probe 2>&1 | tail -n 20
+sec "bibliotecas de video (ldd de cada una; 'not found' = fallo)"
+for f in $FF/libxul.so $FF/libmozavcodec.so $FF/libmozavutil.so \
+         /usr/lib/x86_64-linux-gnu/libavcodec.so.60 /usr/lib/x86_64-linux-gnu/libavutil.so.58; do
+  echo "-- $f"; ls -l "$f" 2>&1
+  /lib64/ld-linux-x86-64.so.2 --list "$f" 2>&1 | grep -i "not found\|error" | head -n 10
+done
+sec "perfiles y prefs de media"
+for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do
+  [ -f "$d/prefs.js" ] || continue; echo "-- $d"
+  cat "$d/user.js" 2>/dev/null | grep -E "media|sandbox|gmp"
+  grep -E "media\.|sandbox|gmp|rdd" "$d/prefs.js" | head -n 30
+done
+sec "pagina de prueba de codecs"
+mkdir -p /tmp/ffd && cat > /tmp/ffd/t.html <<'H'
+<!doctype html><meta charset=utf-8><body><script>
+const r=[];
+r.push("MediaSource="+(typeof MediaSource));
+const T=['video/mp4; codecs="avc1.640028"','video/mp4; codecs="avc1.4d401f"','audio/mp4; codecs="mp4a.40.2"',
+ 'video/webm; codecs="vp9"','video/webm; codecs="vp09.00.40.08"','video/webm; codecs="av01.0.05M.08"','audio/webm; codecs="opus"'];
+for(const t of T){ r.push("MSE "+t+" => "+(window.MediaSource&&MediaSource.isTypeSupported(t))+" canPlay="+document.createElement('video').canPlayType(t)); }
+(async()=>{
+ try{ for(const t of T.slice(0,6)){ if(!navigator.mediaCapabilities) break;
+  const c=t.split('"')[1]; const ct=t.split(';')[0];
+  const res=await navigator.mediaCapabilities.decodingInfo({type:'media-source',video:{contentType:t,width:1280,height:720,bitrate:2e6,framerate:30}}).catch(e=>({supported:'ERR '+e}));
+  r.push("MC "+t+" => supported="+res.supported+" smooth="+res.smooth); } }catch(e){r.push("MC err "+e)}
+ try{ const x=await fetch("https://www.youtube.com/generate_204",{mode:"no-cors"}); r.push("fetch youtube ok type="+x.type);}catch(e){r.push("fetch youtube ERR "+e)}
+ navigator.sendBeacon("http://127.0.0.1:8765/r",r.join("\n"));
+})();
+</script>
+H
+python3 - <<'P' > /tmp/ffd/srv.log 2>&1 &
+import http.server,threading,sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(s):
+        n=int(s.headers.get('content-length',0)); open('/tmp/ffd/result.txt','wb').write(s.rfile.read(n)); s.send_response(204); s.end_headers()
+    def do_OPTIONS(s): s.send_response(204); s.send_header('Access-Control-Allow-Origin','*'); s.end_headers()
+    def log_message(*a): pass
+http.server.HTTPServer(('127.0.0.1',8765),H).serve_forever()
+P
+SRV=$!
+sleep 1
+export MOZ_LOG="MediaDecoder:4,PlatformDecoderModule:5,FFmpegVideo:5,FFmpegAudio:5,FFmpegRuntimeLinker:5,MediaSource:4,RDDProcessManager:5,GeckoChildProcess:4,Sandbox:5" MOZ_LOG_FILE=/tmp/ffd/moz.log
+rm -f /tmp/ffd/result.txt /tmp/ffd/moz.log*
+echo "lanzando Firefox (60 s)..." >&2
+( aurora-run --con linux /usr/bin/firefox --no-remote file:///tmp/ffd/t.html > /tmp/ffd/ff.out 2>&1 & )
+for i in $(seq 1 60); do [ -s /tmp/ffd/result.txt ] && break; sleep 1; done
+sleep 5
+cat /tmp/ffd/result.txt 2>&1 || echo "SIN RESULTADO de la pagina (Firefox no llego a ejecutarla)"
+sec "procesos de Firefox"
+for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in *firefox*) echo "${p#/proc/} $(echo "$c" | cut -c1-140)";; esac; done
+sec "salida de Firefox (muertes de procesos hijo)"; tail -n 60 /tmp/ffd/ff.out
+sec "moz.log: errores de decodificacion"
+cat /tmp/ffd/moz.log* 2>/dev/null | grep -i -E "fail|error|not supported|cannot|unable|crash|sandbox|dlopen|runtimelinker|libavcodec|unsupported" | head -n 80
+sec "kernel (señales, seccomp, fallos)"; dmesg | grep -i -E "firefox|seccomp|SIGSEGV|SIGSYS|segfault|userns|sandbox" | tail -n 40
+sec "ultimos mensajes"; dmesg | tail -n 40
+pkill -f /usr/lib/firefox 2>/dev/null; kill $SRV 2>/dev/null
+echo; echo "FIN: $OUT" >&2
