@@ -7,7 +7,6 @@ pref("gfx.webrender.compositor", false);
 pref("widget.dmabuf.force-enabled", false);
 pref("media.hardware-video-decoding.enabled", false);
 pref("media.ffmpeg.vaapi.enabled", false);
-pref("media.rdd-process.enabled", false);
 // Sin aislamiento del sistema (ver /usr/bin/firefox): que Firefox no lo intente.
 pref("security.sandbox.content.level", 0);
 // El proceso de red (socket) no se desactiva con MOZ_DISABLE_*: en Firefox 162 solo
