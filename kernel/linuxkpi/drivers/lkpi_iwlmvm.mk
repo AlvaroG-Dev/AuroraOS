@@ -7,9 +7,7 @@ LKPI_DRV_SRCS   := fw.c mac80211.c nvm.c ops.c phy-ctxt.c mac-ctxt.c utils.c rx.
 LKPI_DRV_CFLAGS := -I$(LKPI_LINUX)/drivers/net/wireless/intel/iwlwifi -I$(LKPI_LINUX)/drivers/net/wireless/intel/iwlwifi/mvm \
   -include linux/hrtimer.h -include linux/netdevice.h \
   -DCONFIG_IWLWIFI=1 -DCONFIG_IWLMVM=1 -DCONFIG_IWLWIFI_OPMODE_MODULAR=1 -DCONFIG_CFG80211=1 -DCONFIG_MAC80211=1 -DTRUE=1 -Wno-override-init
-# Sin ahorro de energia del Wi-Fi (CAM): con BPS, en una red con senal floja el
-# firmware dejaba de ver beacons ("missed beacons" sin parar, Portege 2026-12-24):
-# ping pasaba pero TCP (curl, Firefox) se quedaba colgado. No hay parametros de
-# modulo en los .kur, asi que se cambia el valor por omision.
-LKPI_DRV_SEDEXPR := s/control\.jiffies/control.lkpi_ctl_jiffies/g;s/\.power_scheme = IWL_POWER_SCHEME_BPS/.power_scheme = IWL_POWER_SCHEME_CAM/
+# Ahorro de energia del Wi-Fi adaptativo: kernel/linuxkpi/patches/power.c.patch
+# y mac-ctxt.c.patch (se apaga solo con beacons perdidos o senal floja).
+LKPI_DRV_SEDEXPR := s/control\.jiffies/control.lkpi_ctl_jiffies/g
 LKPI_DRV_INSTALL := linuxkpi
