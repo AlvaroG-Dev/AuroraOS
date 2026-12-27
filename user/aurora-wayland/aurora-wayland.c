@@ -2203,18 +2203,8 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
         if (*gpuimp_driver()) {
           struct pollfd pf = {.fd = db->fd, .events = POLLIN};
           if (poll(&pf, 1, 0) == 0) {
-            /* Si el fence casi nunca avisa (la espera agota los 20 ms en cada
-             * fotograma: visto en el Portege con i915), esperar el tope entero
-             * solo cuesta 20 ms de latencia por fotograma sin ganar nada: tras 8
-             * agotados seguidos se espera 3 ms, y 1 de cada 32 el tope completo
-             * por si el fence vuelve a funcionar. */
-            static int to_streak, to_n;
-            int wait_ms = (to_streak >= 8 && (++to_n & 31)) ? 3 : 20;
             n_lwait++;
-            if (poll(&pf, 1, wait_ms) == 0)
-              to_streak++;
-            else
-              to_streak = 0;
+            poll(&pf, 1, 20);
           }
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);

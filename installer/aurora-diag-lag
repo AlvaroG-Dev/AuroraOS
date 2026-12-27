@@ -15,6 +15,50 @@ sec "prefs de Firefox efectivas (user.js)"
 for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do
   [ -f "$d/user.js" ] && { echo "-- $d"; grep -E "webrender|acceleration|dmabuf" "$d/user.js"; }
 done
+sec "LATENCIA DEL KERNEL (python3): despertar entre procesos/hilos y precision de las esperas"
+python3 - <<'PY' 2>&1
+import os, time, threading, select
+def pct(a,q): a=sorted(a); return a[min(len(a)-1,int(len(a)*q))]
+# 1) ping-pong por tuberias entre dos procesos
+r1,w1=os.pipe(); r2,w2=os.pipe()
+if os.fork()==0:
+    while True:
+        b=os.read(r1,1)
+        if not b: os._exit(0)
+        os.write(w2,b)
+t=[]
+for i in range(1500):
+    a=time.perf_counter(); os.write(w1,b"x"); os.read(r2,1); t.append((time.perf_counter()-a)*1e6)
+os.close(w1)
+print("tuberia ida y vuelta (2 procesos): media %.0f us  p50 %.0f  p99 %.0f  max %.0f" % (sum(t)/len(t),pct(t,.5),pct(t,.99),max(t)))
+# 2) hilos con Condition (futex)
+c1=threading.Condition(); c2=threading.Condition(); st={"a":0}
+def eco():
+    for i in range(1000):
+        with c1:
+            while st["a"]!=1: c1.wait()
+            st["a"]=2
+        with c2: c2.notify()
+th=threading.Thread(target=eco); th.start(); t=[]
+for i in range(1000):
+    a=time.perf_counter()
+    with c2:
+        with c1: st["a"]=1; c1.notify()
+        while st["a"]!=2: c2.wait()
+    t.append((time.perf_counter()-a)*1e6)
+th.join()
+print("hilos futex ida y vuelta: media %.0f us  p50 %.0f  p99 %.0f  max %.0f" % (sum(t)/len(t),pct(t,.5),pct(t,.99),max(t)))
+# 3) precision de esperas
+for ms in (1,5,16):
+    t=[]
+    for i in range(60):
+        a=time.perf_counter(); time.sleep(ms/1000); t.append((time.perf_counter()-a)*1000)
+    print("sleep(%d ms): media %.2f ms  max %.2f ms" % (ms,sum(t)/len(t),max(t)))
+t=[]
+for i in range(60):
+    a=time.perf_counter(); select.select([],[],[],0.005); t.append((time.perf_counter()-a)*1000)
+print("select 5 ms: media %.2f ms  max %.2f ms" % (sum(t)/len(t),max(t)))
+PY
 mkdir -p /tmp/ffl && cat > /tmp/ffl/t.html <<'H'
 <!doctype html><meta charset=utf-8><body style="margin:0"><div id=o style="height:4000px;background:linear-gradient(#fff,#468)"></div><script>
 const r=[];let fr=[],last=performance.now(),n=0,phase="idle";
