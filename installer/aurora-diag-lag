@@ -75,7 +75,12 @@ awk -v names="$NAMES" 'BEGIN{n=split(names,a," ");for(i=1;i<n;i+=2)nm[a[i]]=a[i+
    else if($1 ~ /^t[0-9]+$/){dt=$2-t1[$1]; if(dt>0){k=substr($1,2);print "T",dt,k,((k in nm)?nm[k]:"?"),0}} }' /tmp/ffl/p1.txt /tmp/ffl/p2.txt > /tmp/ffl/pd.txt 2>/dev/null
 echo "-- por tiempo total (us)"; grep '^S' /tmp/ffl/pd.txt | sort -k2 -rn | head -n 15
 echo "-- por CPU real dentro del kernel (ticks de muestreo)"; grep '^T' /tmp/ffl/pd.txt | sort -k2 -rn | head -n 15
+echo "-- fallos de pagina SOLO en la ventana (tipo fallos us; 5=fichero privado, 7=memoria compartida, 0=anonima)"
+awk 'NR==FNR{ if($1 ~ /^pf[0-9]$/){c[$1]=$2;u[$1]=$3} next} $1 ~ /^pf[0-9]$/{print $1, $2-c[$1], $3-u[$1]}' /tmp/ffl/p1.txt /tmp/ffl/p2.txt
 echo "-- contadores del final"; grep -E "^(ticks_|epoll_eval|klog_desc)" /tmp/ffl/p2.txt; grep -A12 -i "fallos\|pf" /tmp/ffl/p2.txt | head -n 25
+sec "COMPOSITOR (fases por fotograma, volcado/KMS): lineas COMP-PERF"
+{ dmesg 2>/dev/null; cat /data/aurora.log /var/log/aurora.log 2>/dev/null; } | grep -a "COMP-PERF" | tail -n 16
+sec "aurora-wayland: lineas de rendimiento"; { dmesg 2>/dev/null; cat /data/aurora.log 2>/dev/null; } | grep -a "aurora-wayland\].*\(ms\|us\|fps\|lectura\|fotogramas\)" | tail -n 10
 sec "procesos"; awk '{print $1, $6, $7}' /tmp/ffl/s2.txt | sort -u | head -n 30
 sec "memoria/vm"; grep -E "MemAvailable|SwapFree" /proc/meminfo; grep -E "pgfault|pgmajfault|oom" /proc/vmstat 2>/dev/null
 sec "aurora-wayland (ultimas lineas de log)"; tail -n 20 /var/log/aurora-wayland.log 2>/dev/null; dmesg | grep -i -E "wayland|firefox|segfault|SIGSEGV" | tail -n 15
