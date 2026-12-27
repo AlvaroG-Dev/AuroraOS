@@ -41,7 +41,13 @@ if [ "$gpu" = 1 ] && ! grep -qsE 'DRIVER=(i915|xe)' /sys/class/drm/card0/device/
   gpu=0
 fi
 if [ "$gpu" = 1 ]; then sw=false; else sw=true; fi
-for base in "$HOME/.mozilla/firefox" "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox"; do
+# Los perfiles pueden estar en sitios distintos segun quien lance Firefox (terminal,
+# Dock con XDG_CONFIG_HOME=/tmp/.config, root...): se buscan todos, si no el user.js
+# (y con el el modo iGPU) no se aplicaba en el perfil que Firefox realmente usa.
+bases=$(for b in "$HOME/.mozilla/firefox" "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox" \
+  "$HOME/.config/mozilla/firefox" /tmp/.config/mozilla/firefox /root/.mozilla/firefox; do echo "$b"; done
+  find "$HOME" /tmp/.config /root /home -maxdepth 5 -name profiles.ini 2>/dev/null | sed 's|/profiles.ini$||')
+for base in $(echo "$bases" | sort -u); do
   [ -f "$base/profiles.ini" ] || continue
   sed -n 's/^Path=//p' "$base/profiles.ini" | while IFS= read -r prof; do
     case "$prof" in /*) d=$prof ;; *) d=$base/$prof ;; esac

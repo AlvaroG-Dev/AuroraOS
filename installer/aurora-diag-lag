@@ -9,6 +9,7 @@ exec > "$OUT" 2>&1
 sec() { echo; echo "=== $* ==="; }
 sec "modo: $MODE"; sec sistema; uname -a; date; grep -m1 "model name" /proc/cpuinfo; grep -c ^processor /proc/cpuinfo
 grep -m4 "cpu MHz" /proc/cpuinfo; cat /proc/loadavg; grep -E "MemTotal|MemFree|MemAvailable|Cached|SwapTotal|SwapFree" /proc/meminfo
+sec "perfiles de Firefox encontrados"; find / -xdev -maxdepth 6 \( -name profiles.ini -o -name user.js \) 2>/dev/null | head -n 20; echo "HOME=$HOME XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
 sec "prefs de Firefox efectivas (user.js)"
 for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do
   [ -f "$d/user.js" ] && { echo "-- $d"; grep -E "webrender|acceleration|dmabuf" "$d/user.js"; }
