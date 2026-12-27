@@ -171,6 +171,10 @@ typedef struct ext2_ino {
   int orphan;    // está en la lista de huérfanos del superbloque
   uint8_t warmed;   // precarga de mmap ya pedida
   uint64_t ra_next; // fin de la última lectura (detecta lectura secuencial)
+  // Tramo de bloques logicos [pf_lo, pf_hi) ya comprobado "todo en la cache de
+  // bloques" cuando g_bc_evict_gen valia pf_gen: evita recorrerlo (mutex + hash por
+  // bloque, con fs->lock) en cada read() de un fichero ya cacheado.
+  uint64_t pf_lo, pf_hi, pf_gen;
   ext2_pg_t *pages; // páginas mapeadas (MAP_SHARED, o MAP_PRIVATE compartido)
   ext2_pg_t **pg_hash; // EXT2_PG_HASH cubetas por pgoff (se crea con la 1a página)
   uint32_t npages;
@@ -2851,7 +2855,21 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
         lb = w0 / fs->bs;
         nb = (wl + fs->bs - 1) / fs->bs;
       }
-      nr = ext2_prefetch_collect(fs, &en->ip->di, fsz, lb, nb, runs, 16);
+      extern uint64_t g_bc_evict_gen;
+      uint64_t gen = __atomic_load_n(&g_bc_evict_gen, __ATOMIC_RELAXED);
+      uint64_t flast = (fsz + fs->bs - 1) / fs->bs;
+      uint64_t lend = lb + nb < flast ? lb + nb : flast;
+      if (en->ip->pf_gen == gen && en->ip->pf_hi && lb >= en->ip->pf_lo &&
+          lend <= en->ip->pf_hi) {
+        nr = 0; // ya comprobado: todo estaba en cache y no se ha expulsado nada
+      } else {
+        nr = ext2_prefetch_collect(fs, &en->ip->di, fsz, lb, nb, runs, 16);
+        if (nr == 0 && lend > lb) {
+          en->ip->pf_lo = lb;
+          en->ip->pf_hi = lend;
+          en->ip->pf_gen = gen;
+        }
+      }
     }
     mutex_unlock(&fs->lock);
     for (int i = 0; i < nr; i++)

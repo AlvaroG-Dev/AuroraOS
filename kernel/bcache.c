@@ -113,7 +113,11 @@ static void lru_push_front(bc_buf_t *b) {
     g_lru_tail = b;
 }
 
+// Cuenta de bloques sacados de la cache: ext2 la usa para saber que un tramo de
+// fichero comprobado "todo en cache" sigue valiendo (ver ext2_node_read).
+uint64_t g_bc_evict_gen;
 static void hash_remove(bc_buf_t *b) {
+  __atomic_fetch_add(&g_bc_evict_gen, 1, __ATOMIC_RELAXED);
   bc_buf_t **pp = &g_hash[bc_hash(b->bdev, b->blk)];
   while (*pp) {
     if (*pp == b) {
