@@ -841,6 +841,14 @@ int main(void) {
   int lck_restarts = 0;
   if (lck < 0)
     syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
+  else {
+    // Lo pesado (fstab, servicios, precarga, Wayland, terminal) espera a que el
+    // bloqueo pinte su primer fotograma (hasta 6 s): antes todo arrancaba a la
+    // vez, el disco no daba abasto y la pantalla se quedaba en el fondo vacio
+    // varios segundos (Portege, 2026-12-26).
+    for (int i = 0; i < 120 && access("/run/aurora-lock-ready", F_OK) != 0; i++)
+      usleep(50000);
+  }
   run_fstab();
   run_cowspill();
   if (!testing)

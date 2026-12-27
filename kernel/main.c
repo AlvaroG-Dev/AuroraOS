@@ -1283,6 +1283,15 @@ static void system_init_task(void) {
   if (fb_ptr) {
     if (g_boot_splash_enabled && boot_splash_active()) {
       compositor_init();
+    }
+    /* Cortina de arranque (init pondra la pantalla de bloqueo): el logo sigue
+     * animandose, ahora dibujado por el compositor, hasta que salga el
+     * bloqueo. Sin cortina, el barrido de siempre hacia el escritorio. */
+    extern int compositor_curtain_active(void);
+    if (g_boot_splash_enabled && boot_splash_active() &&
+        compositor_curtain_active() && boot_splash_handoff()) {
+      /* nada: el compositor sigue con el splash (compositor_splash_tick) */
+    } else if (g_boot_splash_enabled && boot_splash_active()) {
       boot_splash_begin_reveal(compositor_render_boot_desktop);
       while (boot_splash_tick_reveal())
         __asm__ volatile("pause");

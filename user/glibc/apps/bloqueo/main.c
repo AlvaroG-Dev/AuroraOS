@@ -73,6 +73,7 @@ static int W, H;
 static uint32_t *g_px;       // lo que se ve (frame)
 static uint32_t *g_bg_lock;  // fondo nitido oscurecido
 static uint32_t *g_bg_login; // fondo desenfocado oscurecido
+static uint32_t *g_bg_lock_raw; // fondo nitido sin oscurecer (para el login)
 static int g_win = -1;
 
 static int g_state = ST_LOCK;
@@ -329,29 +330,47 @@ static uint32_t *load_wallpaper(int *iw, int *ih) {
   return NULL;
 }
 
-// Escala "cover" (rellena la pantalla recortando) con muestreo bilineal.
+// Escala "cover" (rellena la pantalla recortando) con muestreo bilineal, en
+// punto fijo 16.16 (la version con float tardaba segundos a 1080p en el
+// arranque). Mismo tamano: copia directa.
 static void scale_cover(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh) {
-  float sc = fmaxf((float)dw / sw, (float)dh / sh);
-  float ox = (sw - dw / sc) / 2, oy = (sh - dh / sc) / 2;
+  if (sw == dw && sh == dh) {
+    memcpy(dst, src, (size_t)dw * dh * 4);
+    return;
+  }
+  /* escala = max(dw/sw, dh/sh); paso en origen = 1/escala, en 16.16 */
+  int64_t stepx = ((int64_t)sw << 16) / dw, stepy = ((int64_t)sh << 16) / dh;
+  int64_t step = stepx < stepy ? stepx : stepy;
+  int64_t ox = (((int64_t)sw << 16) - step * dw) / 2;
+  int64_t oy = (((int64_t)sh << 16) - step * dh) / 2;
   for (int y = 0; y < dh; y++) {
-    float fy = oy + (y + 0.5f) / sc - 0.5f;
-    int y0 = (int)floorf(fy);
-    float wy = fy - y0;
+    int64_t fy = oy + step * y + step / 2 - 32768;
+    int y0 = (int)(fy >> 16);
+    uint32_t wy = (uint32_t)((fy >> 8) & 255);
+    if (fy < 0) {
+      y0 = -1;
+      wy = 255 - (uint32_t)((-fy >> 8) & 255);
+    }
     int ya = clampi(y0, 0, sh - 1), yb = clampi(y0 + 1, 0, sh - 1);
+    const uint32_t *ra = src + (size_t)ya * sw, *rb = src + (size_t)yb * sw;
+    uint32_t *drow = dst + (size_t)y * dw;
     for (int x = 0; x < dw; x++) {
-      float fx = ox + (x + 0.5f) / sc - 0.5f;
-      int x0 = (int)floorf(fx);
-      float wx = fx - x0;
-      int xa = clampi(x0, 0, sw - 1), xb = clampi(x0 + 1, 0, sw - 1);
-      uint32_t p00 = src[ya * sw + xa], p10 = src[ya * sw + xb];
-      uint32_t p01 = src[yb * sw + xa], p11 = src[yb * sw + xb];
-      uint32_t out = 0xFF000000u;
-      for (int s = 0; s <= 16; s += 8) {
-        float a = ((p00 >> s) & 255) * (1 - wx) + ((p10 >> s) & 255) * wx;
-        float b = ((p01 >> s) & 255) * (1 - wx) + ((p11 >> s) & 255) * wx;
-        out |= (uint32_t)(a * (1 - wy) + b * wy + 0.5f) << s;
+      int64_t fx = ox + step * x + step / 2 - 32768;
+      int x0 = (int)(fx >> 16);
+      uint32_t wx = (uint32_t)((fx >> 8) & 255);
+      if (fx < 0) {
+        x0 = -1;
+        wx = 255 - (uint32_t)((-fx >> 8) & 255);
       }
-      dst[y * dw + x] = out;
+      int xa = clampi(x0, 0, sw - 1), xb = clampi(x0 + 1, 0, sw - 1);
+      uint32_t p00 = ra[xa], p10 = ra[xb], p01 = rb[xa], p11 = rb[xb];
+      uint32_t out = 0xFF000000u;
+      for (int sh8 = 0; sh8 <= 16; sh8 += 8) {
+        uint32_t a = ((p00 >> sh8) & 255) * (256 - wx) + ((p10 >> sh8) & 255) * wx;
+        uint32_t b = ((p01 >> sh8) & 255) * (256 - wx) + ((p11 >> sh8) & 255) * wx;
+        out |= (((a * (256 - wy) + b * wy) + 32768) >> 16) << sh8;
+      }
+      drow[x] = out;
     }
   }
 }
@@ -407,10 +426,39 @@ static void dim(uint32_t *p, int n, int pct_black) { // oscurece pct_black %
   }
 }
 
+static int g_login_ready;
+
+// Fondo del login (desenfocado). No hace falta para el primer fotograma: se
+// prepara justo despues, o al vuelo si se pulsa una tecla antes.
+static void build_login_bg(void) {
+  if (g_login_ready)
+    return;
+  g_login_ready = 1;
+  int sw = W / 8 > 8 ? W / 8 : 8, sh = H / 8 > 8 ? H / 8 : 8;
+  uint32_t *small = (uint32_t *)malloc((size_t)sw * sh * 4);
+  uint32_t *tmp = (uint32_t *)malloc((size_t)sw * sh * 4);
+  if (small && tmp) {
+    scale_cover(g_bg_lock_raw, W, H, small, sw, sh);
+    for (int pass = 0; pass < 3; pass++) {
+      box_blur_h(small, tmp, sw, sh, 3);
+      box_blur_v(small, tmp, sw, sh, 3);
+    }
+    scale_cover(small, sw, sh, g_bg_login, W, H);
+  } else {
+    memcpy(g_bg_login, g_bg_lock_raw, (size_t)W * H * 4);
+  }
+  free(small);
+  free(tmp);
+  free(g_bg_lock_raw);
+  g_bg_lock_raw = NULL;
+  dim(g_bg_login, W * H, 46);
+}
+
 static int build_backgrounds(void) {
   g_bg_lock = (uint32_t *)malloc((size_t)W * H * 4);
   g_bg_login = (uint32_t *)malloc((size_t)W * H * 4);
-  if (!g_bg_lock || !g_bg_login)
+  g_bg_lock_raw = (uint32_t *)malloc((size_t)W * H * 4);
+  if (!g_bg_lock || !g_bg_login || !g_bg_lock_raw)
     return -1;
   int iw = 0, ih = 0;
   uint32_t *wp = load_wallpaper(&iw, &ih);
@@ -421,24 +469,8 @@ static int build_backgrounds(void) {
     for (int i = 0; i < W * H; i++)
       g_bg_lock[i] = 0xFF1B2230;
   }
-  // Desenfocado: se reduce 8x, se difumina y se vuelve a ampliar.
-  int sw = W / 8 > 8 ? W / 8 : 8, sh = H / 8 > 8 ? H / 8 : 8;
-  uint32_t *small = (uint32_t *)malloc((size_t)sw * sh * 4);
-  uint32_t *tmp = (uint32_t *)malloc((size_t)sw * sh * 4);
-  if (small && tmp) {
-    scale_cover(g_bg_lock, W, H, small, sw, sh);
-    for (int pass = 0; pass < 3; pass++) {
-      box_blur_h(small, tmp, sw, sh, 3);
-      box_blur_v(small, tmp, sw, sh, 3);
-    }
-    scale_cover(small, sw, sh, g_bg_login, W, H);
-  } else {
-    memcpy(g_bg_login, g_bg_lock, (size_t)W * H * 4);
-  }
-  free(small);
-  free(tmp);
+  memcpy(g_bg_lock_raw, g_bg_lock, (size_t)W * H * 4); /* sin oscurecer */
   dim(g_bg_lock, W * H, 28);
-  dim(g_bg_login, W * H, 46);
   return 0;
 }
 
@@ -844,6 +876,8 @@ static void draw_login(int alpha, uint64_t t) {
 
 static void compose(uint64_t t) {
   // Fondo: mezcla entre el nitido y el desenfocado segun la transicion.
+  if (g_t > 0)
+    build_login_bg();
   if (g_t <= 0) {
     memcpy(g_px, g_bg_lock, (size_t)W * H * 4);
   } else if (g_t >= 256) {
@@ -1090,7 +1124,16 @@ static void on_click(int x, int y) {
   }
 }
 
+/* Hitos del arranque en el log del kernel (aurora-arranque los muestra). */
+static void boot_mark(const char *what) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  fprintf(stderr, "[bloqueo] %s (%ld.%03ld s)\n", what, (long)ts.tv_sec,
+          ts.tv_nsec / 1000000);
+}
+
 int main(void) {
+  boot_mark("inicio");
   uint32_t sz = sys_screen_size();
   W = (int)(sz >> 16);
   H = (int)(sz & 0xFFFF);
@@ -1105,6 +1148,16 @@ int main(void) {
   g_px = (uint32_t *)malloc((size_t)W * H * 4);
   if (!g_px)
     return 1;
+  // El fondo se prepara ANTES de pedir la ventana: mientras tanto el compositor
+  // sigue mostrando el logo de arranque; si la ventana existiera sin contenido
+  // se veria un hueco entre el logo y el reloj.
+  layout();
+  if (build_backgrounds() != 0)
+    return 1;
+  boot_mark("fondo listo");
+  load_users(); // para saber ya si habra login (y la sesion actual)
+  update_time();
+  compose(now_ms()); // primer fotograma hecho antes de tener ventana
   struct {
     uint32_t flags;
     char title[64];
@@ -1117,13 +1170,19 @@ int main(void) {
     fprintf(stderr, "bloqueo: el kernel no da la ventana de bloqueo\n");
     return 1;
   }
-  layout();
-  if (build_backgrounds() != 0)
-    return 1;
-  load_users(); // para saber ya si habra login (y la sesion actual)
+  present();
+  g_dirty = 0;
+  boot_mark("ventana creada con el primer fotograma");
+  {
+    /* init espera a esto para lanzar lo pesado (precarga, Wayland...). */
+    int fd = (int)syscall(SYS_OPEN, (uint64_t)"/run/aurora-lock-ready",
+                          (uint64_t)(O_WRONLY | O_CREAT | O_TRUNC), 0644, 0, 0);
+    if (fd >= 0)
+      syscall(SYS_CLOSE, (uint64_t)fd, 0, 0, 0, 0);
+  }
+  build_login_bg();
 
   uint64_t last_blink = 0, last_clock = 0, last_frame = 0;
-  update_time();
   for (;;) {
     uint64_t t = now_ms();
     winsrv_event_t ev;

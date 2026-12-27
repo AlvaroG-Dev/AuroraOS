@@ -208,6 +208,119 @@ int boot_splash_init(uint32_t *fb, uint32_t width, uint32_t height,
 
 int boot_splash_active(void) { return g_active; }
 
+/* ---- Continuacion en el compositor -------------------------------------
+ * Mientras init no pone la pantalla de bloqueo (cortina de arranque) el
+ * compositor sigue mostrando el splash (fondo, emblema, titulo y spinner
+ * girando) en vez de un fondo de escritorio vacio. Aqui solo se dibuja en el
+ * buffer que da el compositor; tambien sobrevive al cambio de modo del driver
+ * de video (se recoloca si cambia la resolucion). */
+typedef struct {
+  uint32_t *buf;
+  uint32_t pitch;
+} bsp_ctx_t;
+static int g_handoff, g_released;
+extern uint64_t klog_get_tsc_freq(void);
+
+static void put_buf(void *ctx, int x, int y, int w, const uint32_t *px) {
+  bsp_ctx_t *c = (bsp_ctx_t *)ctx;
+  uint32_t *d = c->buf + (uint64_t)y * c->pitch + x;
+  for (int i = 0; i < w; i++)
+    d[i] = px[i];
+}
+
+int boot_splash_handoff(void) {
+  if (!g_active || g_phase != 1)
+    return 0;
+  while (__sync_lock_test_and_set(&g_lock, 1))
+    __asm__ volatile("pause");
+  g_phase = 5;
+  g_active = 0;
+  g_handoff = 1;
+  __sync_lock_release(&g_lock);
+  return 1;
+}
+
+/* El compositor dibuja el splash si el kernel se lo cedio o si el kernel no
+ * lo tenia activo (lo normal: el del cargador se queda congelado en pantalla
+ * hasta el compositor). */
+int boot_splash_handed_off(void) {
+  if (g_released)
+    return 0;
+  return g_handoff || (!g_boot_splash_enabled && !g_active);
+}
+
+static int bsp_relayout(uint32_t w, uint32_t h) {
+  if (S.mask && (int32_t)w == S.w && (int32_t)h == S.h)
+    return 0;
+  if (!g_start) {
+    uint64_t hz = klog_get_tsc_freq();
+    if (hz >= 1000)
+      g_tsc_hz = hz;
+    g_start = rdtsc_now() - ms_to_ticks(ASP_TITLE_END + 200);
+  }
+  if (S.mask)
+    kfree(S.mask);
+  S.mask = NULL;
+  asp_layout(&S, w, h);
+  S.mask = (uint8_t *)kmalloc((size_t)S.mask_w * (size_t)S.mask_h);
+  if (!S.mask) {
+    g_released = 1;
+    return -1;
+  }
+  asp_render_mask(&S);
+  return 0;
+}
+
+static uint32_t bsp_ms(void) {
+  uint32_t ms = (uint32_t)elapsed_ms(rdtsc_now(), g_start);
+  return ms < ASP_TITLE_END + 200 ? ASP_TITLE_END + 200 : ms;
+}
+
+int boot_splash_render_full(uint32_t *buf, uint32_t w, uint32_t h,
+                            uint32_t pitch) {
+  if (!boot_splash_handed_off() || !buf || bsp_relayout(w, h))
+    return -1;
+  bsp_ctx_t c = {buf, pitch};
+  uint32_t ms = bsp_ms();
+  asp_fill_bg(&S, put_buf, &c, g_line);
+  asp_draw_emblem(&S, ms, put_buf, &c, g_line);
+  asp_draw_title(&S, ms, 255, put_buf, &c, g_line);
+  asp_draw_spinner(&S, ms, 255, put_buf, &c, g_line);
+  return 0;
+}
+
+int boot_splash_render_spinner(uint32_t *buf, uint32_t pitch, int32_t *x,
+                               int32_t *y, int32_t *w, int32_t *h) {
+  if (!boot_splash_handed_off() || !buf || !S.mask)
+    return -1;
+  bsp_ctx_t c = {buf, pitch};
+  asp_draw_spinner(&S, bsp_ms(), 255, put_buf, &c, g_line);
+  int32_t x0 = S.spin_cx - S.spin_half, y0 = S.spin_cy - S.spin_half;
+  int32_t x1 = S.spin_cx + S.spin_half + 1, y1 = S.spin_cy + S.spin_half + 1;
+  if (x0 < 0)
+    x0 = 0;
+  if (y0 < 0)
+    y0 = 0;
+  if (x1 > S.w)
+    x1 = S.w;
+  if (y1 > S.h)
+    y1 = S.h;
+  *x = x0;
+  *y = y0;
+  *w = x1 - x0;
+  *h = y1 - y0;
+  return (x1 > x0 && y1 > y0) ? 0 : -1;
+}
+
+void boot_splash_release(void) {
+  g_handoff = 0;
+  g_released = 1;
+  if (S.mask) {
+    kfree(S.mask);
+    S.mask = NULL;
+  }
+}
+
 /* Reancla el tiempo transcurrido al re-calibrar la frecuencia del TSC. */
 void boot_splash_set_tsc_hz(uint64_t hz) {
   if (!hz)
@@ -222,6 +335,7 @@ void boot_splash_set_tsc_hz(uint64_t hz) {
 void boot_splash_finish(void) {
   g_phase = 4;
   g_active = 0;
+  g_handoff = 0;
   if (g_desktop_bm) {
     kfree(g_desktop_bm);
     g_desktop_bm = NULL;

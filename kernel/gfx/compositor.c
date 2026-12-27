@@ -21,6 +21,7 @@
 #include "../bmp.h"
 #include "../drm/kms_present.h"
 #include "../boot_console.h"
+#include "../boot_splash.h"
 #include "../cmdline.h"
 #include "../completion.h"
 #include "../kthread.h"
@@ -401,6 +402,14 @@ static uint64_t g_curtain_deadline = 0;
 
 int aurora_locked(void) { return g_lock_win != NULL; }
 int aurora_lock_or_curtain(void) { return g_lock_win != NULL || g_curtain; }
+
+/* Logo de arranque durante la cortina (ver boot_splash_handoff): se pinta en
+ * g_splash_cache y se usa como fondo; el spinner se redibuja a ~30 fps. */
+static uint32_t *g_splash_cache = NULL;
+static uint32_t g_splash_w, g_splash_h;
+static uint64_t g_splash_last;
+
+int compositor_curtain_active(void) { return g_curtain && !g_lock_win; }
 
 void compositor_lock_release(void) {
   if (!g_curtain)
@@ -2571,7 +2580,11 @@ static void compose_scene(rect_t e) {
 
   window_t *curr = cover;
   if (!curr) {
-    if (wallpaper_cache && g_curtain && !g_lock_win) {
+    if (g_splash_cache && g_curtain && !g_lock_win) {
+      for (int y = e.y; y < e.y + e.h; y++)
+        simd_copy_normal(&backbuffer[y * fb_width + e.x],
+                         &g_splash_cache[y * fb_width + e.x], e.w);
+    } else if (wallpaper_cache && g_curtain && !g_lock_win) {
       /* Cortina de arranque: el fondo ya oscurecido como lo deja la pantalla de
        * bloqueo (28 %), para que al aparecer esta solo se sumen el reloj y los
        * textos y no haya un salto de brillo. */
@@ -2982,6 +2995,49 @@ void compositor_frame_tick(void) {
 /* Fondo que el splash descubre al terminar (reveal): el mismo que pinta la cortina de
  * arranque (fondo oscurecido como la pantalla de bloqueo), para que no haya un paso
  * intermedio de color plano entre el splash y el escritorio. */
+static void compositor_splash_tick(void) {
+  if (!g_curtain || g_lock_win) {
+    if (g_splash_cache) {
+      LOG_INFO("[COMP] fin del logo de arranque (%s)", g_lock_win ? "bloqueo" : "cortina bajada");
+      kfree(g_splash_cache);
+      g_splash_cache = NULL;
+    }
+    if (boot_splash_handed_off())
+      boot_splash_release();
+    return;
+  }
+  if (!boot_splash_handed_off())
+    return;
+  if (!g_splash_cache || g_splash_w != fb_width || g_splash_h != fb_height) {
+    if (g_splash_cache)
+      kfree(g_splash_cache);
+    g_splash_cache = (uint32_t *)kmalloc((size_t)fb_width * fb_height * 4);
+    if (!g_splash_cache ||
+        boot_splash_render_full(g_splash_cache, fb_width, fb_height, fb_width)) {
+      if (g_splash_cache)
+        kfree(g_splash_cache);
+      g_splash_cache = NULL;
+      boot_splash_release();
+      LOG_WARN("[COMP] sin logo de arranque en la cortina (memoria o tamano)");
+      compositor_invalidate_rect((rect_t){0, 0, (int)fb_width, (int)fb_height});
+      return;
+    }
+    g_splash_w = fb_width;
+    g_splash_h = fb_height;
+    LOG_INFO("[COMP] logo de arranque en la cortina (%ux%u)", (unsigned)fb_width,
+             (unsigned)fb_height);
+    compositor_invalidate_rect((rect_t){0, 0, (int)fb_width, (int)fb_height});
+    return;
+  }
+  uint64_t now = comp_rdtsc(), hz = klog_get_tsc_freq();
+  if (hz && now - g_splash_last < hz / 30)
+    return;
+  g_splash_last = now;
+  int32_t x, y, w, h;
+  if (boot_splash_render_spinner(g_splash_cache, fb_width, &x, &y, &w, &h) == 0)
+    compositor_invalidate_rect((rect_t){x, y, w, h});
+}
+
 void compositor_render_boot_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t pitch) {
   if (!fb || !wallpaper_cache)
     return;
@@ -3257,6 +3313,7 @@ void compositor_thread(void) {
     int menu_anim = menubar_tick(dt);
     if (g_curtain && sched_get_ticks() > g_curtain_deadline)
       compositor_lock_release();
+    compositor_splash_tick();
     int notif_anim = notify_tick(dt);
     int sw_open = switcher_tick();
 
