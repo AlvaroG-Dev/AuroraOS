@@ -64,3 +64,27 @@ pref("browser.ml.chat.enabled", false);
 pref("extensions.screenshots.disabled", true);
 pref("browser.discovery.enabled", false);
 pref("browser.urlbar.quicksuggest.enabled", false);
+// --- Menos lag (2026-12-26): sin animaciones ni efectos caros con dibujo por software ---
+pref("general.smoothScroll", false);
+pref("general.smoothScroll.mouseWheel", false);
+pref("apz.overscroll.enabled", false);
+pref("toolkit.cosmeticAnimations.enabled", false);
+pref("browser.tabs.animate", false);
+pref("browser.fullscreen.animate", false);
+pref("browser.download.animateNotifications", false);
+// backdrop-filter (desenfoque) es muy caro sin GPU.
+pref("layout.css.backdrop-filter.enabled", false);
+// Sin proceso de GPU aparte (no hay GPU que aislar): una IPC menos por fotograma.
+pref("layers.gpu-process.enabled", false);
+// Menos escrituras a disco en segundo plano (el disco/USB de Aurora es lento y
+// fsync bloquea): sesion cada minuto en vez de cada 15 s, sin precarga de conexiones.
+pref("browser.sessionstore.interval", 60000);
+pref("browser.places.speculativeConnect.enabled", false);
+pref("network.http.speculative-parallel-limit", 0);
+pref("network.prefetch-next", false);
+pref("network.dns.disablePrefetch", true);
+pref("browser.cache.disk.smart_size.enabled", false);
+pref("browser.cache.disk.capacity", 262144);
+pref("browser.urlbar.suggest.searches", false);
+pref("browser.search.suggest.enabled", false);
+pref("browser.contentblocking.report.lockwise.enabled", false);

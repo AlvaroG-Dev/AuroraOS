@@ -1,0 +1,65 @@
+#!/bin/bash
+# aurora-diag-lag: UN solo comando para medir por que Firefox va pesado/lagueado.
+# Uso: aurora-diag-lag     (tarda ~60 s; deja todo en /data/aurora-diag-lag.txt)
+# Luego manda ese fichero. No hace falta tocar nada mas (no uses el raton durante la prueba).
+OUT=/data/aurora-diag-lag.txt
+: > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-lag.txt
+exec > "$OUT" 2>&1
+sec() { echo; echo "=== $* ==="; }
+sec sistema; uname -a; date; grep -m1 "model name" /proc/cpuinfo; grep -c ^processor /proc/cpuinfo
+grep -m4 "cpu MHz" /proc/cpuinfo; cat /proc/loadavg; grep -E "MemTotal|MemFree|MemAvailable|Cached|SwapTotal|SwapFree" /proc/meminfo
+sec "prefs de Firefox efectivas (user.js)"
+for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do
+  [ -f "$d/user.js" ] && { echo "-- $d"; grep -E "webrender|acceleration|dmabuf" "$d/user.js"; }
+done
+mkdir -p /tmp/ffl && cat > /tmp/ffl/t.html <<'H'
+<!doctype html><meta charset=utf-8><body style="margin:0"><div id=o style="height:4000px;background:linear-gradient(#fff,#468)"></div><script>
+const r=[];let fr=[],last=performance.now(),n=0,phase="idle";
+function box(){const d=document.createElement("div");d.style.cssText="position:fixed;left:0;top:0;width:200px;height:200px;background:#e33";document.body.appendChild(d);return d}
+const b=box();
+function tick(t){const dt=t-last;last=t;fr.push(dt);n++;
+ b.style.transform="translate("+(n%600)+"px,"+(n%300)+"px)";
+ if(phase=="scroll")scrollBy(0,12);
+ requestAnimationFrame(tick)}
+requestAnimationFrame(tick);
+function stats(name){const a=fr.slice(2).sort((x,y)=>x-y);if(!a.length)return name+": sin datos";
+ const avg=a.reduce((s,x)=>s+x,0)/a.length;
+ return name+": frames="+a.length+" fps="+(1000/avg).toFixed(1)+" p50="+a[a.length>>1].toFixed(1)+"ms p95="+a[Math.floor(a.length*.95)].toFixed(1)+"ms max="+a[a.length-1].toFixed(1)+"ms >33ms="+a.filter(x=>x>33).length}
+function js(){const t=performance.now();let x=0;for(let i=0;i<3e7;i++)x+=i%7;return(performance.now()-t).toFixed(0)}
+function dom(){const t=performance.now();const c=document.createElement("div");document.body.appendChild(c);for(let i=0;i<5000;i++){const e=document.createElement("p");e.textContent="x"+i;c.appendChild(e)}c.offsetHeight;c.remove();return(performance.now()-t).toFixed(0)}
+setTimeout(()=>{r.push(stats("animacion (transform)"));fr=[];phase="scroll"},8000);
+setTimeout(()=>{r.push(stats("scroll continuo"));phase="idle";fr=[];r.push("JS 3e7 iter: "+js()+" ms");r.push("DOM 5000 nodos: "+dom()+" ms");r.push("userAgent="+navigator.userAgent);r.push("hardwareConcurrency="+navigator.hardwareConcurrency);
+ navigator.sendBeacon("http://127.0.0.1:8766/r",r.join("\n"))},16000);
+</script>
+H
+python3 - <<'P' > /tmp/ffl/srv.log 2>&1 &
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(s):
+        n=int(s.headers.get('content-length',0)); open('/tmp/ffl/result.txt','wb').write(s.rfile.read(n)); s.send_response(204); s.end_headers()
+    def do_OPTIONS(s): s.send_response(204); s.send_header('Access-Control-Allow-Origin','*'); s.end_headers()
+    def log_message(*a): pass
+http.server.HTTPServer(('127.0.0.1',8766),H).serve_forever()
+P
+SRV=$!
+sleep 1; rm -f /tmp/ffl/result.txt
+echo "lanzando Firefox (~40 s, no toques el raton)..." >&2
+( aurora-run --con linux /usr/bin/firefox --no-remote file:///tmp/ffl/t.html > /tmp/ffl/ff.out 2>&1 & )
+sleep 4
+snap() { for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in *firefox*|*aurora-wayland*|*aurora-desktop*) for t in $p/task/*; do
+  echo "${p#/proc/} ${t##*/} $(cut -d' ' -f2,14,15 $t/stat 2>/dev/null) $(echo "$c" | cut -c1-40)"; done;; esac; done; }
+snap > /tmp/ffl/s1.txt; grep -E "^cpu " /proc/stat > /tmp/ffl/c1.txt; grep -E "ctxt|intr" /proc/stat | cut -c1-40 > /tmp/ffl/x1.txt
+sleep 14
+snap > /tmp/ffl/s2.txt; grep -E "^cpu " /proc/stat > /tmp/ffl/c2.txt
+for i in $(seq 1 30); do [ -s /tmp/ffl/result.txt ] && break; sleep 1; done
+sec "RESULTADOS (fps, tirones, JS, DOM)"; cat /tmp/ffl/result.txt 2>&1 || echo "SIN RESULTADO"
+sec "CPU total durante la animacion (user nice sys idle ...)"; cat /tmp/ffl/c1.txt /tmp/ffl/c2.txt
+sec "hilos que mas CPU gastaron en 14 s (ticks: utime+stime; pid tid nombre)"
+join -j1 <(awk '{print $1"_"$2" "$3" "$4+$5}' /tmp/ffl/s1.txt | sort) <(awk '{print $1"_"$2" "$3" "$4+$5}' /tmp/ffl/s2.txt | sort) \
+ | awk '{d=$5-$3; if(d>0) print d, $1, $2}' | sort -rn | head -n 25
+sec "procesos"; cut -d' ' -f1,5- /tmp/ffl/s2.txt | sort -u | head -n 30
+sec "memoria/vm"; grep -E "MemAvailable|SwapFree" /proc/meminfo; grep -E "pgfault|pgmajfault|oom" /proc/vmstat 2>/dev/null
+sec "aurora-wayland (ultimas lineas de log)"; tail -n 20 /var/log/aurora-wayland.log 2>/dev/null; dmesg | grep -i -E "wayland|firefox|segfault|SIGSEGV" | tail -n 15
+sec "salida de Firefox"; tail -n 25 /tmp/ffl/ff.out
+pkill -f /usr/lib/firefox 2>/dev/null; kill $SRV 2>/dev/null
+echo; echo "FIN: $OUT" >&2
