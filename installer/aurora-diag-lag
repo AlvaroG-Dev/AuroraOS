@@ -9,6 +9,7 @@ exec > "$OUT" 2>&1
 sec() { echo; echo "=== $* ==="; }
 sec "modo: $MODE"; sec sistema; uname -a; date; grep -m1 "model name" /proc/cpuinfo; grep -c ^processor /proc/cpuinfo
 grep -m4 "cpu MHz" /proc/cpuinfo; cat /proc/loadavg; grep -E "MemTotal|MemFree|MemAvailable|Cached|SwapTotal|SwapFree" /proc/meminfo
+sec "GPU: driver DRM y modo real"; grep -H . /sys/class/drm/card*/device/uevent 2>&1 | grep -E "DRIVER|PCI_ID"; ls /dev/dri 2>&1; echo "modo pedido: $MODE"
 sec "prefs de Firefox efectivas (user.js)"
 for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do
   [ -f "$d/user.js" ] && { echo "-- $d"; grep -E "webrender|acceleration|dmabuf" "$d/user.js"; }
@@ -47,8 +48,8 @@ sleep 1; rm -f /tmp/ffl/result.txt
 echo "lanzando Firefox (~40 s, no toques el raton)..." >&2
 ( aurora-run --con linux /usr/bin/firefox $FFARG --no-remote file:///tmp/ffl/t.html > /tmp/ffl/ff.out 2>&1 & )
 sleep 4
-snap() { for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in *firefox*|*aurora-wayland*|*aurora-desktop*) for t in $p/task/*; do
-  echo "${p#/proc/} ${t##*/} $(cut -d' ' -f2,14,15 $t/stat 2>/dev/null) $(echo "$c" | cut -c1-40)"; done;; esac; done; }
+snap() { for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in *firefox*|*aurora-wayland*|*aurora-desktop*) role=$(echo "$c" | sed 's/.*firefox-bin *//' | cut -c1-30); for t in $p/task/*; do
+  echo "${p#/proc/} ${t##*/} $(sed 's/^.*) //' $t/stat 2>/dev/null | cut -d' ' -f12,13) $(tr ' ' _ < $t/comm 2>/dev/null) $role"; done;; esac; done; }
 snap > /tmp/ffl/s1.txt; grep -E "^cpu " /proc/stat > /tmp/ffl/c1.txt; grep -E "ctxt|intr" /proc/stat | cut -c1-40 > /tmp/ffl/x1.txt
 sleep 14
 snap > /tmp/ffl/s2.txt; grep -E "^cpu " /proc/stat > /tmp/ffl/c2.txt
@@ -56,10 +57,12 @@ for i in $(seq 1 30); do [ -s /tmp/ffl/result.txt ] && break; sleep 1; done
 sec "RESULTADOS (fps, tirones, JS, DOM)"; cat /tmp/ffl/result.txt 2>&1 || echo "SIN RESULTADO"
 sec "CPU total durante la animacion (user nice sys idle ...)"; cat /tmp/ffl/c1.txt /tmp/ffl/c2.txt
 sec "hilos que mas CPU gastaron en 14 s (ticks: utime+stime; pid tid nombre)"
-awk 'NR==FNR{a[$1"_"$2]=$4+$5; next} {k=$1"_"$2; d=($4+$5)-a[k]; if(k in a && d>0) print d, k, $3}' /tmp/ffl/s1.txt /tmp/ffl/s2.txt | sort -rn | head -n 25
-sec "procesos"; cut -d' ' -f1,5- /tmp/ffl/s2.txt | sort -u | head -n 30
+awk 'NR==FNR{a[$1"_"$2]=$3+$4; next} {k=$1"_"$2; d=($3+$4)-a[k]; if(k in a && d>0) print d, k, $5, $6, $7}' /tmp/ffl/s1.txt /tmp/ffl/s2.txt | sort -rn | head -n 25
+sec "procesos"; awk '{print $1, $6, $7}' /tmp/ffl/s2.txt | sort -u | head -n 30
 sec "memoria/vm"; grep -E "MemAvailable|SwapFree" /proc/meminfo; grep -E "pgfault|pgmajfault|oom" /proc/vmstat 2>/dev/null
 sec "aurora-wayland (ultimas lineas de log)"; tail -n 20 /var/log/aurora-wayland.log 2>/dev/null; dmesg | grep -i -E "wayland|firefox|segfault|SIGSEGV" | tail -n 15
+sec "log del modo GPU"; tail -n 40 /tmp/firefox-gpu.log 2>&1
+sec "user.js tras la prueba"; for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do [ -f "$d/user.js" ] && { echo "-- $d"; grep -E "webrender|acceleration|dmabuf" "$d/user.js"; }; done
 sec "salida de Firefox"; tail -n 25 /tmp/ffl/ff.out
 pkill -f /usr/lib/firefox 2>/dev/null; kill $SRV 2>/dev/null
 echo; echo "FIN: $OUT" >&2
