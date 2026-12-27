@@ -1,0 +1,54 @@
+#!/bin/bash
+# aurora-diag-red: UN solo comando para los fallos intermitentes de red
+# (SSL error, "timed out after 30000 milliseconds", paginas que se quedan cargando).
+# Uso: aurora-diag-red      (tarda ~2 min; deja todo en /data/aurora-diag-red.txt)
+# Luego manda ese fichero (o una foto del resumen que sale al final).
+OUT=${AURORA_DIAG_OUT:-/data/aurora-diag-red.txt}
+: > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-red.txt
+exec 3>&1 > "$OUT" 2>&1
+sec() { echo; echo "=== $* ==="; }
+tcp() { awk '/^Tcp:/{n++; if(n==1){for(i=1;i<=NF;i++)h[i]=$i} else {for(i=1;i<=NF;i++) if(h[i]~/^(RetransSegs|InErrs|OutRsts|AttemptFails|EstabResets|ActiveOpens)$/) printf "%s=%s ", h[i], $i}}' /proc/net/snmp 2>/dev/null; echo; }
+
+sec sistema; uname -a; date; cat /proc/loadavg
+sec "interfaces y rutas"; ip addr 2>&1; ip route 2>&1; cat /etc/resolv.conf 2>&1
+sec "Wi-Fi"; for f in /proc/net/wireless /sys/class/net/*/operstate; do echo "-- $f"; cat "$f" 2>&1; done
+GW=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
+sec "TCP antes"; tcp
+
+echo "probando la red (~2 min, puedes seguir usando el PC)..." >&3
+sec "ping a la puerta de enlace ($GW), 30 paquetes"
+[ -n "$GW" ] && ping -c 30 -i 0.3 -W 2 "$GW" 2>&1 | tail -n 4
+sec "ping a 1.1.1.1, 20 paquetes"; ping -c 20 -i 0.5 -W 2 1.1.1.1 2>&1 | tail -n 4
+
+sec "DNS (10 veces github.com, segundos)"
+for i in $(seq 1 10); do s=$(date +%s.%N); r=$(timeout 15 getent hosts github.com | head -1); e=$(date +%s.%N)
+  printf "%2d %6.2f s  %s\n" "$i" "$(awk -v a="$s" -v b="$e" 'BEGIN{print b-a}')" "${r:-FALLO}"; done
+
+W='%{http_code} dns=%{time_namelookup} tcp=%{time_connect} tls=%{time_appconnect} 1erbyte=%{time_starttransfer} total=%{time_total} ip=%{remote_ip}\n'
+U=https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest/channel.json
+sec "HTTPS: 12 veces el channel.json de actualizaciones (lo mismo que 'Comprobar')"
+ok=0; bad=0
+for i in $(seq 1 12); do
+  l=$(curl -sS -L -o /dev/null --connect-timeout 10 --max-time 30 -w "$W" "$U" 2>&1 | tr '\n' ' ')
+  case "$l" in 200*) ok=$((ok+1));; *) bad=$((bad+1));; esac
+  echo "$i $l"
+done
+sec "HTTPS: otros sitios (3 veces cada uno)"
+for s in https://www.google.com https://example.org https://deb.debian.org https://objects.githubusercontent.com; do
+  for i in 1 2 3; do echo "$s $(curl -sS -o /dev/null --connect-timeout 10 --max-time 30 -w "$W" "$s" 2>&1 | tr '\n' ' ')"; done
+done
+sec "HTTP sin TLS (3 veces)"; for i in 1 2 3; do curl -sS -o /dev/null --max-time 30 -w "$W" http://deb.debian.org/debian/ 2>&1; done
+sec "TCP despues"; tcp
+sec "dmesg de red (ultimas 60)"
+dmesg 2>/dev/null | grep -i -E "iwl|wlan|e1000e|eth0|ahorro|beacon|dhcp|tcp|link|deauth|disassoc|roam|firmware" | tail -n 60
+
+exec 1>&3
+echo
+echo "== Resumen (completo en $OUT) =="
+echo "channel.json: $ok bien, $bad mal de 12"
+grep -A3 "^=== ping a la puerta" "$OUT" | grep -E "loss|rtt" | sed 's/^/puerta: /'
+grep -A3 "^=== ping a 1.1.1.1" "$OUT" | grep -E "loss|rtt" | sed 's/^/1.1.1.1: /'
+grep -c "FALLO" <(sed -n '/^=== DNS/,/^=== HTTPS/p' "$OUT") | sed 's/^/DNS fallidos: /'
+grep -A1 "^=== TCP antes" "$OUT" | tail -1 | sed 's/^/TCP antes:   /'
+grep -A1 "^=== TCP despues" "$OUT" | tail -1 | sed 's/^/TCP despues: /'
+dmesg 2>/dev/null | grep -i -E "ahorro de energia|beacons perdidos|deauth|disassoc" | tail -n 3

@@ -571,6 +571,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 755 installer/aurora-diag-firefox sysroot/usr/bin/aurora-diag-firefox; \
 		install -m 755 installer/aurora-arranque sysroot/usr/bin/aurora-arranque; \
 		install -m 755 installer/aurora-diag-lag sysroot/usr/bin/aurora-diag-lag; \
+		install -m 755 installer/aurora-diag-red sysroot/usr/bin/aurora-diag-red; \
 		install -m 755 installer/aurora-store-icons sysroot/usr/bin/aurora-store-icons; \
 		mkdir -p sysroot/usr/share/debconf; install -m 644 installer/apt/stubs/confmodule sysroot/usr/share/debconf/confmodule; \
 		install -m 755 installer/apt/stubs/deb-systemd-helper sysroot/usr/bin/deb-systemd-helper; \

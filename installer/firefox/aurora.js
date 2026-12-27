@@ -88,3 +88,28 @@ pref("browser.cache.disk.capacity", 262144);
 pref("browser.urlbar.suggest.searches", false);
 pref("browser.search.suggest.enabled", false);
 pref("browser.contentblocking.report.lockwise.enabled", false);
+// --- Menos trabajo en segundo plano (2026-12-27) ---
+// Los procesos "Privileged Content" y "WebExtensions" eran el 2o y 4o con mas CPU en el
+// Portege con una pagina local: nueva pestana precargada, extensiones de sistema y
+// servicios de busqueda/traduccion que no hacen falta para navegar.
+pref("browser.newtab.preload", false);
+pref("browser.newtabpage.activity-stream.feeds.topsites", false);
+pref("browser.newtabpage.activity-stream.feeds.snippets", false);
+pref("browser.newtabpage.activity-stream.feeds.section.highlights", false);
+pref("browser.newtabpage.activity-stream.feeds.recommendationprovider", false);
+pref("browser.translations.enable", false);
+pref("browser.translations.automaticallyPopup", false);
+pref("extensions.formautofill.available", "off");
+pref("extensions.formautofill.creditCards.available", false);
+pref("browser.topsites.contile.enabled", false);
+pref("browser.region.update.enabled", false);
+pref("browser.urlbar.suggest.topsites", false);
+pref("browser.contentblocking.database.enabled", false);
+pref("dom.ipc.processPrelaunch.enabled", false);
+pref("dom.ipc.keepProcessesAlive.web", 0);
+pref("browser.sessionstore.max_tabs_undo", 3);
+pref("places.history.expiration.max_pages", 20000);
+pref("toolkit.telemetry.unified", false);
+pref("toolkit.telemetry.archive.enabled", false);
+pref("browser.pagethumbnails.capturing_disabled", true);
+pref("browser.bookmarks.max_backups", 1);
