@@ -346,6 +346,7 @@ struct surface {
   struct region *in_reg;  /* region de entrada (NULL = toda la superficie) */
   struct wl_list pfb;     /* wp_presentation_feedback pendientes (del siguiente commit) */
   struct wl_list flink;   /* en g_frame_q mientras espera su "vsync" */
+  uint64_t fq_us;         /* cuando se encolo (diagnostico de latencia de frame callbacks) */
   int fq;                 /* 1 = en g_frame_q */
   uint64_t gpu_hash;      /* huella de la ultima lectura de un dmabuf de GPU (diagnostico) */
   struct wl_resource *sync_res;           /* wp_linux_drm_syncobj_surface_v1 (explicit sync) */
@@ -2289,6 +2290,11 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
   if (!s->fq && (!wl_list_empty(&s->frames) || !wl_list_empty(&s->pfb))) {
     int was_empty = wl_list_empty(&g_frame_q);
     s->fq = 1;
+    {
+      struct timespec tq;
+      clock_gettime(CLOCK_MONOTONIC, &tq);
+      s->fq_us = (uint64_t)tq.tv_sec * 1000000ull + tq.tv_nsec / 1000;
+    }
     wl_list_insert(g_frame_q.prev, &s->flink);
     /* Rejilla fija de ~60 Hz: el siguiente tick cae en el siguiente multiplo de 16.67 ms y no
      * "16 ms despues del commit" (eso sumaba la latencia del cliente y dejaba el ritmo en ~55). */
@@ -2309,6 +2315,27 @@ static int frame_tick(void *data) {
   wl_list_for_each_safe(s, tmp, &g_frame_q, flink) {
     wl_list_remove(&s->flink);
     s->fq = 0;
+    {
+      /* Diagnostico: cada ~2 s, cuantos frame callbacks se entregan por segundo y
+       * cuanto esperaron desde el commit (aurora-diag-lag busca "frame-cb"). */
+      static uint64_t w0, n, sum, mx;
+      struct timespec tn;
+      clock_gettime(CLOCK_MONOTONIC, &tn);
+      uint64_t nu = (uint64_t)tn.tv_sec * 1000000ull + tn.tv_nsec / 1000;
+      uint64_t lat = nu > s->fq_us ? nu - s->fq_us : 0;
+      if (!w0)
+        w0 = nu;
+      n++;
+      sum += lat;
+      if (lat > mx)
+        mx = lat;
+      if (nu - w0 >= 2000000ull) {
+        fprintf(stderr, "[aurora-wayland] frame-cb: %.1f/s, espera media %.1f ms, max %.1f ms\n",
+                n * 1e6 / (double)(nu - w0), sum / 1000.0 / (double)n, mx / 1000.0);
+        w0 = nu;
+        n = sum = mx = 0;
+      }
+    }
     surface_send_presented(s);
     uint32_t t = now_ms();
     struct wl_resource *cb, *ctmp;

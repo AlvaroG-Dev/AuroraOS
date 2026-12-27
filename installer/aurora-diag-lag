@@ -84,6 +84,7 @@ echo "-- contadores del final"; grep -E "^(ticks_|epoll_eval|klog_desc)" /tmp/ff
 sec "COMPOSITOR (fases por fotograma, volcado/KMS): lineas COMP-PERF"
 { dmesg 2>/dev/null; cat /data/aurora.log /var/log/aurora.log 2>/dev/null; } | grep -a "COMP-PERF" | tail -n 16
 sec "aurora-wayland: lineas de rendimiento"; { dmesg 2>/dev/null; cat /data/aurora.log 2>/dev/null; } | grep -a "aurora-wayland\].*\(ms\|us\|fps\|lectura\|fotogramas\)" | tail -n 10
+sec "frame callbacks (aurora-wayland): entregas por segundo y espera"; { dmesg 2>/dev/null; cat /data/aurora.log 2>/dev/null; } | grep -a "frame-cb" | tail -n 12
 sec "procesos"; awk '{print $1, $6, $7}' /tmp/ffl/s2.txt | sort -u | head -n 30
 sec "memoria/vm"; grep -E "MemAvailable|SwapFree" /proc/meminfo; grep -E "pgfault|pgmajfault|oom" /proc/vmstat 2>/dev/null
 sec "aurora-wayland (ultimas lineas de log)"; tail -n 20 /var/log/aurora-wayland.log 2>/dev/null; dmesg | grep -i -E "wayland|firefox|segfault|SIGSEGV" | tail -n 15
