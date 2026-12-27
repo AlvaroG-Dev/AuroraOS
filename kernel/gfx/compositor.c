@@ -2995,7 +2995,9 @@ void compositor_frame_tick(void) {
 /* Fondo que el splash descubre al terminar (reveal): el mismo que pinta la cortina de
  * arranque (fondo oscurecido como la pantalla de bloqueo), para que no haya un paso
  * intermedio de color plano entre el splash y el escritorio. */
-static void compositor_splash_tick(void) {
+/* Devuelve 1 mientras el logo se anima: el bucle no debe dormirse esperando
+ * eventos (sin esto el spinner se congelaba hasta mover el raton). */
+static int compositor_splash_tick(void) {
   if (!g_curtain || g_lock_win) {
     if (g_splash_cache) {
       LOG_INFO("[COMP] fin del logo de arranque (%s)", g_lock_win ? "bloqueo" : "cortina bajada");
@@ -3004,10 +3006,10 @@ static void compositor_splash_tick(void) {
     }
     if (boot_splash_handed_off())
       boot_splash_release();
-    return;
+    return 0;
   }
   if (!boot_splash_handed_off())
-    return;
+    return 0;
   if (!g_splash_cache || g_splash_w != fb_width || g_splash_h != fb_height) {
     if (g_splash_cache)
       kfree(g_splash_cache);
@@ -3020,22 +3022,23 @@ static void compositor_splash_tick(void) {
       boot_splash_release();
       LOG_WARN("[COMP] sin logo de arranque en la cortina (memoria o tamano)");
       compositor_invalidate_rect((rect_t){0, 0, (int)fb_width, (int)fb_height});
-      return;
+      return 0;
     }
     g_splash_w = fb_width;
     g_splash_h = fb_height;
     LOG_INFO("[COMP] logo de arranque en la cortina (%ux%u)", (unsigned)fb_width,
              (unsigned)fb_height);
     compositor_invalidate_rect((rect_t){0, 0, (int)fb_width, (int)fb_height});
-    return;
+    return 1;
   }
   uint64_t now = comp_rdtsc(), hz = klog_get_tsc_freq();
   if (hz && now - g_splash_last < hz / 30)
-    return;
+    return 1;
   g_splash_last = now;
   int32_t x, y, w, h;
   if (boot_splash_render_spinner(g_splash_cache, fb_width, &x, &y, &w, &h) == 0)
     compositor_invalidate_rect((rect_t){x, y, w, h});
+  return 1;
 }
 
 void compositor_render_boot_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t pitch) {
@@ -3313,7 +3316,7 @@ void compositor_thread(void) {
     int menu_anim = menubar_tick(dt);
     if (g_curtain && sched_get_ticks() > g_curtain_deadline)
       compositor_lock_release();
-    compositor_splash_tick();
+    int splash_anim = compositor_splash_tick();
     int notif_anim = notify_tick(dt);
     int sw_open = switcher_tick();
 
@@ -3326,7 +3329,7 @@ void compositor_thread(void) {
     /* 6. Render */
     int rendered = compositor_render();
 
-    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim || sw_open) ? 1 : 0;
+    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim || sw_open || splash_anim) ? 1 : 0;
 
     /* Ritmo de frames (~62 fps). Sin esto, con un ratón a 1000 Hz cada
      * evento provoca un volcado a VRAM y, si el frame tarda, el compositor
