@@ -56,7 +56,7 @@ PP=$(for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "
 sleep 1
 ( for i in $(seq 1 80); do echo "$(cut -d' ' -f1 /proc/$PP/task/$PP/syscall 2>/dev/null) $(sed 's/^.*) //' /proc/$PP/task/$PP/stat | cut -c1) $(cat /proc/$PP/task/$PP/wchan 2>/dev/null)"; sleep 0.05; done > /tmp/ffl/samp.txt ) &
 sleep 5
-which strace >/dev/null 2>&1 && timeout 6 strace -c -p $PP 2> /tmp/ffl/strace.txt
+echo 'strace desactivado (cuelga el ptrace de Aurora)' > /tmp/ffl/strace.txt
 wait
 sleep 2
 snap > /tmp/ffl/s2.txt; grep -E "^cpu " /proc/stat > /tmp/ffl/c2.txt
