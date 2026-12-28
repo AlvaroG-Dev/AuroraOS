@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26+snd1"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -108,3 +108,7 @@ mkdir -p "$OUT/net"
 # Bluetooth: cabeceras del arbol tal cual (hci_core.h, hci.h, bluetooth.h ...)
 ln -sfn "$ABS/include/net/bluetooth" "$OUT/net/bluetooth"
 echo "$WANT" > "$STAMP"
+
+# Sonido (ALSA): include/sound y la UAPI de sound/ del arbol tal cual.
+ln -sfn "$ABS/include/sound" "$OUT/sound"
+ln -sfn "$ABS/include/uapi/sound" "$OUT/uapi/sound"

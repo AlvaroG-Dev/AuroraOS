@@ -317,6 +317,7 @@ static inline struct file *file_clone_open(struct file *file)
 
 #include <linux/uio.h>
 #define MAX_RW_COUNT (INT_MAX & PAGE_MASK)
+#define IOCB_NOWAIT (1 << 7)
 struct kiocb {
 	struct file *ki_filp;
 	loff_t ki_pos;
