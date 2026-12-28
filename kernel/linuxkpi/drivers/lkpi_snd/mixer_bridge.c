@@ -328,8 +328,11 @@ void lkpi_snd_bridge_card_added(struct snd_card *card)
 
 void lkpi_snd_bridge_card_removed(struct snd_card *card)
 {
-	int idx = card->number, id = -1;
+	int idx, id = -1;
 
+	if (!card)
+		return;
+	idx = card->number;
 	if (idx < 0 || idx >= BR_MAX_CARDS)
 		return;
 	mutex_lock(&br_lock);

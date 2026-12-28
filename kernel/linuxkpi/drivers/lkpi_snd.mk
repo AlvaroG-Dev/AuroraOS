@@ -10,6 +10,10 @@ LKPI_DRV_CFLAGS := -DCONFIG_PM=1 -DCONFIG_PM_SLEEP=1 -I$(LKPI_LINUX)/sound/core 
                    -DCONFIG_SND_MAX_CARDS=8 -DCONFIG_HAS_DMA=1 -DCONFIG_X86=1 -DCONFIG_SND_MAJOR=116 -DCONFIG_SND_DEBUG=0 -DCONFIG_SND_PCM_ELD=1 -DCONFIG_SND_PCM_IEC958=1 \
                    -DCONFIG_SND_CTL_INPUT_VALIDATION=1 \
                    -DCONFIG_SND_SUPPORT_OLD_API=1
+# Ganchos del puente de volumen (mixer_bridge.c) en snd_card_register/snd_card_disconnect: se renombran
+# las originales y se exportan envoltorios (sed, no un .patch: los parches se aplican por nombre de
+# fichero y "init.c" lo comparten otros drivers).
+LKPI_DRV_SEDEXPR := s|^int snd_card_register(struct snd_card \*card)$$|static int lkpi_card_register_orig(struct snd_card *card)|;s|^EXPORT_SYMBOL(snd_card_register);$$|int snd_card_register(struct snd_card *card) { int r = lkpi_card_register_orig(card); if (!r) lkpi_snd_bridge_card_added(card); return r; }\nEXPORT_SYMBOL(snd_card_register);|;s|^void snd_card_disconnect(struct snd_card \*card)$$|static void lkpi_card_disconnect_orig(struct snd_card *card)|;s|^EXPORT_SYMBOL(snd_card_disconnect);$$|void snd_card_disconnect(struct snd_card *card) { lkpi_snd_bridge_card_removed(card); lkpi_card_disconnect_orig(card); }\nEXPORT_SYMBOL(snd_card_disconnect);|
 LKPI_DRV_LOCAL_SRCS := kernel/linuxkpi/drivers/lkpi_snd/glue.c kernel/linuxkpi/drivers/lkpi_snd/mixer_bridge.c
 define SND_INITRENAME
 LKPI_DRV_CFLAGS_$(1).c := '-Dsubsys_initcall(f)=int lkpi_snd_$(1)_init(void) { return f(); }' \

@@ -145,4 +145,7 @@ static inline int i2c_acpi_client_count(struct acpi_device *adev) { return 0; }
 DEFINE_FREE(fwnode_handle, struct fwnode_handle *, if (_T) fwnode_handle_put(_T))
 DEFINE_FREE(acpi_dev_put, struct acpi_device *, if (_T) acpi_dev_put(_T))
 #endif
+struct snd_card;
+void lkpi_snd_bridge_card_added(struct snd_card *card);
+void lkpi_snd_bridge_card_removed(struct snd_card *card);
 #endif
