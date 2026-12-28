@@ -2204,7 +2204,7 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
           struct pollfd pf = {.fd = db->fd, .events = POLLIN};
           if (poll(&pf, 1, 0) == 0) {
             n_lwait++;
-            poll(&pf, 1, 20);
+            poll(&pf, 1, 40); /* si vence, se lee un fotograma a medias (artefactos) */
           }
         }
         clock_gettime(CLOCK_MONOTONIC, &t1);
