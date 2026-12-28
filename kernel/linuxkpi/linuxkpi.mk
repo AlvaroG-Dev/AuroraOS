@@ -78,14 +78,15 @@ LKPI_MODULES := lkpi_virtio lkpi_drm lkpi_ttm lkpi_drm_display lkpi_i915 lkpi_bo
 .PHONY: linuxkpi-modules
 linuxkpi-modules: tools/kurbuild
 	@# Se comprueba un fichero de cada familia anadida con el tiempo (igb, atheros,
-	@# bluetooth, USB, mt76): un arbol extraido por una version vieja del script
+	@# bluetooth, USB, mt76, sonido): un arbol extraido por una version vieja del script
 	@# tenia igb pero no atl1c ("No rule to make target atl1c_main.o").
 	@for f in drivers/net/ethernet/intel/igb/igb_main.c \
 		drivers/net/ethernet/atheros/atl1c/atl1c_main.c \
 		drivers/net/ethernet/via/via-rhine.c drivers/net/vmxnet3/vmxnet3_drv.c \
 		drivers/net/usb/r8152.c drivers/bluetooth/btusb.c \
 		drivers/net/wireless/realtek/rtw89/core.c \
-		drivers/net/wireless/mediatek/mt76/mt7915/main.c; do \
+		drivers/net/wireless/mediatek/mt76/mt7915/main.c \
+		sound/core/pcm_native.c sound/usb/card.c; do \
 		[ -f $(LKPI_LINUX)/$$f ] || { \
 			echo "[LKPI] falta $$f: las fuentes de Linux son de una version vieja del script; se vuelven a extraer"; \
 			scripts/fetch-linux-drivers.sh --no-nvidia || exit 1; break; }; \

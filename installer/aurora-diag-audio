@@ -35,10 +35,12 @@ LC_ALL=C aplay -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.
   echo "-- plughw:$d"; timeout 8 aplay -q -D "plughw:$d" /tmp/aurora-tono.wav 2>&1; echo "   resultado=$?"
 done
 sec "PulseAudio (lo que usa Firefox): tono de 1 s, 660 Hz"
+# libpulse no arranca el servidor si el usuario es root (sudo aurora-diag-audio).
+[ "$(id -u)" = 0 ] && timeout 20 aurora-pulseaudio --start 2>&1
 timeout 15 paplay /tmp/aurora-tono.wav 2>&1; echo "paplay resultado=$?"
 timeout 5 pactl info 2>&1; timeout 5 pactl list sinks 2>&1 | head -n 120
 sec "mensajes del nucleo sobre sonido (dmesg)"
-{ grep -aiE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld" /data/aurora.log 2>/dev/null; dmesg 2>/dev/null | grep -iE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld"; } | tail -n 150
+{ grep -aiE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld" /data/aurora.log 2>/dev/null; timeout 10 dmesg 2>/dev/null | grep -iE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld"; } | tail -n 150
 sec "brillo: /sys/class/backlight"
 ls -l /sys/class/backlight 2>&1
 for b in /sys/class/backlight/*; do
@@ -55,10 +57,10 @@ for b in /sys/class/backlight/*; do
   echo $old > $b/brightness 2>&1; sleep 1; echo "   restaurado -> $(cat $b/brightness)"
 done
 sec "mensajes del nucleo sobre brillo y ACPI video (dmesg)"
-{ grep -aiE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel" /data/aurora.log 2>/dev/null; dmesg 2>/dev/null | grep -iE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel"; } | tail -n 80
+{ grep -aiE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel" /data/aurora.log 2>/dev/null; timeout 10 dmesg 2>/dev/null | grep -iE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel"; } | tail -n 80
 sec "tablas ACPI con interfaz de video/EC (nombres)"
 ls /sys/firmware/acpi/tables 2>&1 | head -n 40
 sec "audio_ctl (volumen que ve el Centro de control)"
-grep -a "\[audio\]" /data/aurora.log 2>/dev/null | tail -n 10; dmesg 2>/dev/null | grep "\[audio\]" | tail -n 10
+grep -a "\[audio\]" /data/aurora.log 2>/dev/null | tail -n 10; timeout 10 dmesg 2>/dev/null | grep "\[audio\]" | tail -n 10
 sec "listo"
 echo "Fichero: $OUT"

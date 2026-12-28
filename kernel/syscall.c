@@ -11078,7 +11078,10 @@ uint64_t syscall_handler_c(registers_t *regs) {
         // mmap con pista alta: Wine sondea el tope del espacio de usuario.
         (num == SYS_MMAP && r == -22 && arg1 >= 0x800000000000ULL) ||
         // pread/read sobre un directorio (EISDIR): sondas de existencia.
-        ((num == SYS_PREAD64 || num == SYS_READ) && r == -21))
+        ((num == SYS_PREAD64 || num == SYS_READ) && r == -21) ||
+        // read de /dev/kmsg adelantado por el registro (EPIPE): anotarlo escribe
+        // en el propio registro y dmesg no terminaba nunca.
+        (num == SYS_READ && r == -32))
       boring_enoent = 1;
   }
   int expected_would_block = 0;
