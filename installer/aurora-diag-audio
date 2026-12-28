@@ -1,6 +1,6 @@
 #!/bin/bash
 # aurora-diag-audio: UN solo comando para diagnosticar sonido y brillo (Portege R30-A, PC con Z790/RTX 4060...).
-# Uso: aurora-diag-audio            (tarda ~20 s; suena un tono de 1 s por cada tarjeta; sube y baja el brillo una vez)
+# Uso: aurora-diag-audio            (tarda ~40 s; suenan varios tonos de 1 s, uno por salida; sube y baja el brillo una vez)
 # Deja todo en /data/aurora-diag-audio.txt. Manda ese fichero y di si OIAS el tono y si CAMBIO el brillo.
 OUT=/data/aurora-diag-audio.txt
 : > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-audio.txt
@@ -25,6 +25,18 @@ sec "tarjetas y controles ALSA (snd_test list)"
 snd_test list 2>&1 | head -n 150
 sec "tono de prueba por la primera tarjeta con salida (1 s, 440 Hz)"
 snd_test 2>&1 | tail -n 12
+sec "otras tarjetas y salidas (HDMI incluido): 1 s, 660 Hz, por cada una"
+aplay -l 2>&1
+python3 -c "
+import wave,math,struct
+w=wave.open('/tmp/aurora-tono.wav','wb');w.setparams((2,2,48000,0,'NONE','x'))
+w.writeframes(b''.join(struct.pack('<hh',*(int(9000*math.sin(2*math.pi*660*i/48000)),)*2) for i in range(48000)))"
+LC_ALL=C aplay -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/\1,\2/p' | while read -r d; do
+  echo "-- plughw:$d"; timeout 8 aplay -q -D "plughw:$d" /tmp/aurora-tono.wav 2>&1; echo "   resultado=$?"
+done
+sec "PulseAudio (lo que usa Firefox): tono de 1 s, 660 Hz"
+timeout 15 paplay /tmp/aurora-tono.wav 2>&1; echo "paplay resultado=$?"
+timeout 5 pactl info 2>&1; timeout 5 pactl list sinks 2>&1 | head -n 120
 sec "mensajes del nucleo sobre sonido (dmesg)"
 { grep -aiE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld" /data/aurora.log 2>/dev/null; dmesg 2>/dev/null | grep -iE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld"; } | tail -n 150
 sec "brillo: /sys/class/backlight"

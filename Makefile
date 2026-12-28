@@ -93,8 +93,10 @@ WITH_DEVTOOLS ?= 1
 WITH_APT ?= 1
 # Wine 11 (WoW64) para aplicaciones Windows: scripts/fetch-wine.sh (+680 MB).
 WITH_WINE ?= 1
+# WITH_PULSE=1 (por defecto) instala PulseAudio y alsa-utils: scripts/fetch-pulseaudio.sh. =0 lo omite.
 # WITH_FIREFOX=1 (por defecto) instala Firefox (navegador): scripts/fetch-firefox.sh. =0 lo omite.
 WITH_FIREFOX ?= 1
+WITH_PULSE ?= 1
 export WITH_NVIDIA
 export WITH_MESA
 
@@ -644,6 +646,22 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 			mkdir -p sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps; \
 			install -m 644 build/firefox/root/usr/lib/firefox/browser/chrome/icons/default/default$$s.png sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps/firefox.png; \
 		done; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Servidor de sonido: PulseAudio (lo unico por lo que Firefox saca sonido) y
+# alsa-utils. Las librerias que la ISO ya trae no se pisan (cp -n).
+# installer/pulse: configuracion; aurora-pulseaudio busca las tarjetas sin udev.
+# ---------------------------------------------------------------------------
+	@if [ "$(WITH_PULSE)" = "1" ]; then \
+		bash scripts/fetch-pulseaudio.sh || exit 1; \
+		echo "[Makefile] Instalando PulseAudio..."; \
+		cp -an build/pulse/root/usr/. sysroot/usr/ || true; \
+		mkdir -p sysroot/etc/pulse sysroot/etc/alsa/conf.d; \
+		install -m 644 installer/pulse/daemon.conf installer/pulse/client.conf sysroot/etc/pulse/; \
+		install -m 644 installer/pulse/99-aurora-pulse.conf sysroot/etc/alsa/conf.d/; \
+		install -m 755 installer/pulse/aurora-pulseaudio sysroot/usr/bin/aurora-pulseaudio; \
+		test -x sysroot/usr/bin/pulseaudio || exit 1; \
 	fi
 
 # ---------------------------------------------------------------------------

@@ -22,6 +22,40 @@ static int fails;
     }                                                                          \
   } while (0)
 
+// MADV_DONTNEED sobre memoria compartida no descarta los datos: las paginas son del
+// fichero. El kernel las liberaba y acababan en otro proceso (PulseAudio).
+static void test_madvise(int fd, const char *name) {
+  enum { N = 256 * 1024, ANON = 64 * 1024 * 1024 };
+  char msg[96];
+  int bad = 0;
+  if (fd < 0 || ftruncate(fd, N) != 0) {
+    CHECK(0, "fichero compartido para madvise");
+    return;
+  }
+  unsigned char *q = mmap(NULL, N, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  CHECK(q != MAP_FAILED, "mmap compartido para madvise");
+  if (q == MAP_FAILED)
+    return;
+  memset(q, 0xA5, N);
+  snprintf(msg, sizeof(msg), "%s: MADV_FREE compartido da EINVAL", name);
+  CHECK(madvise(q, N, MADV_FREE) < 0 && errno == EINVAL, msg);
+  snprintf(msg, sizeof(msg), "%s: MADV_DONTNEED", name);
+  CHECK(madvise(q, N, MADV_DONTNEED) == 0, msg);
+  // Reutiliza memoria libre: si las paginas se liberaron, se machacan aqui.
+  unsigned char *a = mmap(NULL, ANON, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (a != MAP_FAILED)
+    memset(a, 0x5A, ANON);
+  for (int i = 0; i < N; i++)
+    bad += q[i] != 0xA5;
+  snprintf(msg, sizeof(msg), "%s: los datos siguen tras DONTNEED", name);
+  CHECK(bad == 0, msg);
+  if (a != MAP_FAILED)
+    munmap(a, ANON);
+  munmap(q, N);
+  close(fd);
+}
+
 int main(void) {
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "socketpair");
@@ -86,6 +120,10 @@ int main(void) {
         "remap mayor conserva datos");
   CHECK(fcntl(m, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_SEAL) == 0, "F_ADD_SEALS");
   CHECK(ftruncate(m, 4096) < 0 && errno == EPERM, "sello SHRINK respetado");
+
+  test_madvise(memfd_create("madv", 0), "memfd");
+  test_madvise(shm_open("/madv", O_RDWR | O_CREAT | O_EXCL, 0600), "/dev/shm");
+  shm_unlink("/madv");
 
   printf("[shm_test] %s (%d fallos)\n", fails ? "FAILED" : "ALL PASS", fails);
   return fails ? 1 : 0;

@@ -1,0 +1,32 @@
+#!/bin/bash
+# Arranca PulseAudio con las tarjetas que hay ahora mismo en /dev/snd. Aurora no
+# tiene udev, asi que module-udev-detect no sirve. Lo llama libpulse solo
+# (daemon-binary de /etc/pulse/client.conf); a mano: aurora-pulseaudio --start
+: "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
+[ -d "$XDG_RUNTIME_DIR" ] || mkdir -p -m 700 "$XDG_RUNTIME_DIR" 2>/dev/null
+# El escritorio pone XDG_CONFIG_HOME=/tmp/.config, que es de root: PulseAudio no puede
+# crear ahi su carpeta y no arranca. Su estado va a la carpeta del usuario.
+case "${XDG_CONFIG_HOME:-}" in ""|/tmp/*) XDG_CONFIG_HOME=$HOME/.config ;; esac
+mkdir -p "$XDG_CONFIG_HOME" 2>/dev/null
+[ -w "$XDG_CONFIG_HOME" ] || { XDG_CONFIG_HOME=$XDG_RUNTIME_DIR/config; mkdir -p "$XDG_CONFIG_HOME"; }
+export XDG_CONFIG_HOME
+f=$XDG_RUNTIME_DIR/aurora-pulse.pa
+[ -w "$XDG_RUNTIME_DIR" ] || f=$(mktemp /tmp/aurora-pulse.XXXXXX)
+usb=$(LC_ALL=C aplay -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*USB Audio.*/\1/p' | sort -u)
+card() { echo "load-module module-alsa-card device_id=$1 name=aurora_$1 card_name=alsa_card.aurora_$1 tsched=0"; }
+{
+  echo ".fail"
+  echo "load-module module-native-protocol-unix"
+  echo ".nofail"
+  for c in /dev/snd/controlC*; do
+    [ -e "$c" ] || continue
+    n=${c##*controlC}
+    echo "$usb" | grep -qx "$n" || card "$n"
+  done
+  # Lo que se carga despues de este modulo pasa a ser la salida elegida: los USB.
+  echo "load-module module-switch-on-connect"
+  for n in $usb; do card "$n"; done
+  echo "load-module module-always-sink"
+  echo "load-module module-suspend-on-idle timeout=5"
+} > "$f"
+exec /usr/bin/pulseaudio "$@" -n -F "$f"

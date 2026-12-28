@@ -1140,6 +1140,7 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
     uint64_t unmap_end = end < v->end ? end : v->end;
 
     free_batch_t fb = {.n = 0};
+    int shared = 0;
     for (uint64_t p = unmap_start; p < unmap_end; p += PAGE_SIZE) {
       uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
 
@@ -1162,9 +1163,16 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
         else if (v->type == VMA_SHARED && (v->pad & VMA_F_PRIVRO) &&
                  !(praw & (PTE_SPECIAL | PTE_SHARED_OBJ)))
           fb_add(proc, &fb, phys);
+        else
+          shared = 1;
       }
     }
     fb_flush(proc, &fb);
+    // Paginas ajenas (fichero compartido, driver): no se liberan aqui, pero al
+    // soltar el VMA puede hacerlo su dueño. Antes, ningun otro hilo debe
+    // conservar la traduccion, o escribiria en memoria ya reasignada.
+    if (shared && (proc->team_size > 1 || proc != process_current()))
+      paging_invalidate_tlb_global(0);
 
     if (start <= v->start && end >= v->end) {
       *pp = v->next;
@@ -1932,6 +1940,16 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
   case MADV_FREE: {
     uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
     uint64_t freed = 0, skipped = 0;
+    int shared = 0;
+    // Como Linux: MADV_FREE solo vale para memoria anonima, y ninguno de los
+    // dos para mapeos de dispositivo.
+    for (vma_t *v = proc->vma_list; v; v = v->next) {
+      if (v->end <= start || v->start >= end)
+        continue;
+      if (v->type == VMA_DEV || v->type == VMA_MMIO ||
+          (v->type == VMA_SHARED && advice == MADV_FREE))
+        return -EINVAL;
+    }
     // Los marcos se liberan en lotes DESPUES de invalidar el TLB de todas las
     // CPUs: otro hilo del proceso (V8/Electron descarta paginas con
     // MADV_DONTNEED mientras otros hilos corren) podia seguir escribiendo en un
@@ -1953,12 +1971,23 @@ static int64_t sys_madvise_nolock(struct process *proc, uint64_t addr, uint64_t 
       }
       uint64_t phys = paging_get_phys_in(pml4, p);
       if (phys) {
+        uint64_t praw = 0;
+        paging_get_pte_in(pml4, p, &praw);
         paging_unmap_page_in(pml4, p);
+        // La pagina de un fichero compartido (/dev/shm, memfd) es del fichero:
+        // solo se quita del mapeo. Liberarla aqui la entregaba a otro proceso
+        // mientras el fichero la seguia usando (PulseAudio la "aspira" asi).
+        if (praw & (PTE_SPECIAL | PTE_SHARED_OBJ)) {
+          shared = 1;
+          continue;
+        }
         fb_add(proc, &fb, phys);
         freed++;
       }
     }
     fb_flush(proc, &fb);
+    if (shared && (proc->team_size > 1 || proc != process_current()))
+      paging_invalidate_tlb_global(0);
     LOG_TRACE("[MADV] pid=%u [%p,%p) advice=%lu free=%lu skip=%lu", proc->pid,
               (void *)start, (void *)end, (unsigned long)advice,
               (unsigned long)freed, (unsigned long)skipped);
