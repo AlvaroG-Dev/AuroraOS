@@ -2,8 +2,10 @@
 #include "efi_rt.h"
 #include "cmdline.h"
 #include "klog.h"
+#include "ksymtab.h"
 #include "paging.h"
 #include "pmm.h"
+#include "spinlock.h"
 #include "string.h"
 
 #define EFI_MEMORY_RUNTIME (1ULL << 63)
@@ -14,6 +16,8 @@
 // Offset de ResetSystem en EFI_RUNTIME_SERVICES (cabecera de 24 bytes + 10
 // punteros).
 #define EFI_RT_RESET_SYSTEM_OFF 0x68
+// GetVariable: el septimo puntero.
+#define EFI_RT_GET_VARIABLE_OFF 0x48
 
 // Tope de paginas de 4 KiB mapeadas (256 MiB): descarta regiones absurdas.
 #define EFI_RT_MAX_PAGES (65536ULL)
@@ -142,3 +146,36 @@ void efi_rt_reset(int type) {
   fn((uint32_t)type, 0, 0, NULL);
   __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
+
+typedef uint64_t(__attribute__((ms_abi)) * efi_get_variable_fn)(
+    const uint16_t *name, const void *guid, uint32_t *attr, uint64_t *size,
+    void *data);
+
+uint64_t efi_rt_get_variable(const uint16_t *name, const void *guid,
+                             uint32_t *attr, uint64_t *size, void *data) {
+  static spinlock_t lock;
+  static uint8_t fx[512] __attribute__((aligned(16)));
+  if (!g_ready)
+    return EFI_RT_UNSUPPORTED;
+  efi_get_variable_fn fn =
+      *(efi_get_variable_fn *)phys_to_virt(g_rt_phys + EFI_RT_GET_VARIABLE_OFF);
+  if (!fn)
+    return EFI_RT_UNSUPPORTED;
+  // Los servicios no son reentrantes y el mapa de identidad no tiene al
+  // usuario: sin interrupciones. El firmware puede usar SSE: se guarda.
+  unsigned long fl = spin_lock_irqsave(&lock);
+  __asm__ volatile("fxsave64 %0" : "=m"(fx));
+  uint64_t cr3;
+  __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+  uint64_t *cur = phys_to_virt(cr3 & PTE_FRAME);
+  for (int i = 256; i < 512; i++)
+    g_rt_pml4[i] = cur[i];
+  __asm__ volatile("mov %0, %%cr3" : : "r"(g_rt_pml4_phys) : "memory");
+  uint64_t st = fn(name, guid, attr, size, data);
+  __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+  __asm__ volatile("fxrstor64 %0" : : "m"(fx));
+  spin_unlock_irqrestore(&lock, fl);
+  return st;
+}
+KEXPORT_SYMBOL(efi_rt_available);
+KEXPORT_SYMBOL(efi_rt_get_variable);

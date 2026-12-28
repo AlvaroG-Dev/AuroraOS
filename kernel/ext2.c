@@ -2089,7 +2089,12 @@ static int ext2_sb_wr32(ext2_fs_t *fs, uint32_t off, uint32_t v) {
   bc_buf_t *b = bc_get(fs->bdev, pos / fs->bs, fs->bs);
   if (!b)
     return -EIO;
-  memcpy((uint8_t *)bc_data(b) + pos % fs->bs, &v, 4);
+  uint8_t *d = (uint8_t *)bc_data(b) + 1024 % fs->bs;
+  memcpy(d + off, &v, 4);
+  if (fs->csum) { // sin esto, un corte con un huérfano pendiente deja el FS sin superbloque válido
+    uint32_t c = ext4_crc32c(~0u, d, 1020);
+    memcpy(d + 1020, &c, 4);
+  }
   bc_mark_dirty(b);
   bc_put(b);
   return 0;

@@ -384,6 +384,10 @@ int lkpi_devnode_add(struct device *dev)
 	} else if (!strncmp(dn->path, "dri/card", 8)) {
 		dn->mode = 0660;
 		gid = 44;
+	} else if (!strncmp(dn->path, "snd/", 4)) {
+		/* ALSA: en Linux udev da 0660 root:audio + ACL a la sesion; aqui la sesion no es root */
+		dn->mode = 0666;
+		gid = 29;
 	}
 	rc = aurora_devtmpfs_register(dn->path, lkpi_encode_dev(dn->devt), dn->mode, 0, gid,
 				      &lkpi_file_vops, &dn->src);

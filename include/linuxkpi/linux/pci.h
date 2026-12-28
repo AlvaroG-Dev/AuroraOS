@@ -155,6 +155,7 @@ struct pci_dev {
 	unsigned int multifunction:1;
 	unsigned int is_busmaster:1;
 	unsigned int no_msi:1;
+	unsigned int no_64bit_msi:1;
 	unsigned int msi_enabled:1;
 	unsigned int pme_poll:1;
 	unsigned int ats_enabled:1;
@@ -436,7 +437,7 @@ const struct pci_device_id *lkpi_pci_match_id(const struct pci_device_id *ids,
 #define pci_get_domain_bus_and_slot(d, b, f) lkpi_pci_get_domain_bus_and_slot(d, b, f)
 #define pci_dev_get(d) lkpi_pci_dev_get(d)
 #define pci_dev_put(d) lkpi_pci_dev_put(d)
-#define pci_match_id(i, d) lkpi_pci_match_id(i, d)
+#define pci_match_id lkpi_pci_match_id
 DEFINE_FREE(pci_dev_put, struct pci_dev *, if (_T) pci_dev_put(_T))
 static inline struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn)
 {

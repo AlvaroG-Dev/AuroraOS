@@ -7,6 +7,7 @@
 #include <asm/processor.h>
 
 #define X86_FEATURE_CLFLUSH	(0 * 32 + 19)	/* CPUID.1:EDX[19] */
+#define X86_FEATURE_ART		(3 * 32 + 10)	/* CPUID.15H: Always Running Timer (TSC<->ART) */
 #define X86_FEATURE_XMM4_1	(4 * 32 + 19)	/* CPUID.1:ECX[19] */
 #define X86_FEATURE_HYPERVISOR	(4 * 32 + 31)	/* CPUID.1:ECX[31] */
 #define X86_FEATURE_CLFLUSHOPT	(9 * 32 + 23)	/* CPUID.7:EBX[23] */

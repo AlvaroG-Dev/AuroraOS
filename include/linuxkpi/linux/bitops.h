@@ -11,6 +11,9 @@
 #define BITS_TO_U64(nr) __KERNEL_DIV_ROUND_UP(nr, BITS_PER_TYPE(u64))
 #define BITS_TO_U32(nr) __KERNEL_DIV_ROUND_UP(nr, BITS_PER_TYPE(u32))
 #define BITS_TO_BYTES(nr) __KERNEL_DIV_ROUND_UP(nr, BITS_PER_TYPE(char))
+#ifndef BYTES_TO_BITS
+#define BYTES_TO_BITS(nb) ((nb) * BITS_PER_BYTE)
+#endif
 
 /* --- Atomicas (lock-prefijadas via __atomic) --- */
 static __always_inline void set_bit(long nr, volatile unsigned long *addr)

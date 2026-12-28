@@ -93,8 +93,10 @@ WITH_DEVTOOLS ?= 1
 WITH_APT ?= 1
 # Wine 11 (WoW64) para aplicaciones Windows: scripts/fetch-wine.sh (+680 MB).
 WITH_WINE ?= 1
+# WITH_PULSE=1 (por defecto) instala PulseAudio y alsa-utils: scripts/fetch-pulseaudio.sh. =0 lo omite.
 # WITH_FIREFOX=1 (por defecto) instala Firefox (navegador): scripts/fetch-firefox.sh. =0 lo omite.
 WITH_FIREFOX ?= 1
+WITH_PULSE ?= 1
 export WITH_NVIDIA
 export WITH_MESA
 
@@ -572,6 +574,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 755 installer/aurora-arranque sysroot/usr/bin/aurora-arranque; \
 		install -m 755 installer/aurora-diag-lag sysroot/usr/bin/aurora-diag-lag; \
 		install -m 755 installer/aurora-diag-red sysroot/usr/bin/aurora-diag-red; \
+		install -m 755 installer/aurora-diag-audio sysroot/usr/bin/aurora-diag-audio; \
 		install -m 755 installer/aurora-store-icons sysroot/usr/bin/aurora-store-icons; \
 		mkdir -p sysroot/usr/share/debconf; install -m 644 installer/apt/stubs/confmodule sysroot/usr/share/debconf/confmodule; \
 		install -m 755 installer/apt/stubs/deb-systemd-helper sysroot/usr/bin/deb-systemd-helper; \
@@ -646,6 +649,22 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	fi
 
 # ---------------------------------------------------------------------------
+# Servidor de sonido: PulseAudio (lo unico por lo que Firefox saca sonido) y
+# alsa-utils. Las librerias que la ISO ya trae no se pisan (cp -n).
+# installer/pulse: configuracion; aurora-pulseaudio busca las tarjetas sin udev.
+# ---------------------------------------------------------------------------
+	@if [ "$(WITH_PULSE)" = "1" ]; then \
+		bash scripts/fetch-pulseaudio.sh || exit 1; \
+		echo "[Makefile] Instalando PulseAudio..."; \
+		cp -an build/pulse/root/usr/. sysroot/usr/ || true; \
+		mkdir -p sysroot/etc/pulse sysroot/etc/alsa/conf.d; \
+		install -m 644 installer/pulse/daemon.conf installer/pulse/client.conf sysroot/etc/pulse/; \
+		install -m 644 installer/pulse/99-aurora-pulse.conf sysroot/etc/alsa/conf.d/; \
+		install -m 755 installer/pulse/aurora-pulseaudio sysroot/usr/bin/aurora-pulseaudio; \
+		test -x sysroot/usr/bin/pulseaudio || exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
 # ISO instaladora: motor aurora-install + lo necesario para dejar un disco
 # arrancable (kernel, cargador UEFI, initrd minimo con aurora-boot, aurora.conf).
 # En una build normal se retiran para que no engorden la ISO completa.
@@ -669,6 +688,10 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@install -D -m 755 scripts/aurora-update sysroot/usr/sbin/aurora-update
 	@install -D -m 755 scripts/aurora-disk sysroot/usr/sbin/aurora-disk
 	@mkdir -p sysroot/usr/share/aurora-update
+	@# Valores de fabrica de /etc para aurora-update (aurora-etc los compara con los del equipo).
+	@# Fuera lo que es de cada instalacion o secreto: contraseñas, fstab, red, sudo sin contraseña.
+	@rm -rf sysroot/usr/share/aurora/etc; mkdir -p sysroot/usr/share/aurora/etc; \
+		tar -C sysroot/etc $(foreach f,shadow gshadow fstab resolv.conf hostname machine-id localtime timezone ld.so.cache mtab sudo-nopasswd aurora/sandbox aurora-installer,--exclude=./$(f)) -cf - . | tar -C sysroot/usr/share/aurora/etc -xf -
 	@if [ -f installer/update-dev.pub ]; then install -m 644 installer/update-dev.pub sysroot/usr/share/aurora-update/dev.pub; else echo "[Makefile] AVISO: falta installer/update-dev.pub: aurora-update no podra verificar nada (scripts/mk-update-bundle.sh --genkey)"; fi
 	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
 	@scripts/mk-update-bundle.sh --embed --sysroot sysroot

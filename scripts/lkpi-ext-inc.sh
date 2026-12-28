@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26+snd4"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -108,3 +108,15 @@ mkdir -p "$OUT/net"
 # Bluetooth: cabeceras del arbol tal cual (hci_core.h, hci.h, bluetooth.h ...)
 ln -sfn "$ABS/include/net/bluetooth" "$OUT/net/bluetooth"
 echo "$WANT" > "$STAMP"
+
+# Framework de componentes (HDA <-> i915): la cabecera real; la implementacion es kernel/linuxkpi/base/component.c.
+ln -sf "$ABS/include/linux/component.h" "$OUT/linux/component.h"
+# Sonido (ALSA): include/sound y la UAPI de sound/ del arbol tal cual.
+mkdir -p "$OUT/sound"
+for f in "$ABS"/include/sound/*; do ln -sfn "$f" "$OUT/sound/$(basename "$f")"; done
+for f in "$ABS"/include/uapi/sound/*; do [ -e "$OUT/sound/$(basename "$f")" ] || ln -sfn "$f" "$OUT/sound/$(basename "$f")"; done
+ln -sfn "$ABS/include/uapi/sound" "$OUT/uapi/sound"
+
+# Todos los PCI_VENDOR_ID_*/PCI_DEVICE_ID_* del pci_ids.h real que el de la capa no trae (HDA de Intel, etc.).
+awk '/^#define[ \t]+PCI_(VENDOR|DEVICE)_ID_[A-Za-z0-9_]+[ \t]+0x[0-9a-fA-F]+/ { print "#ifndef " $2 "\n#define " $2 " " $3 "\n#endif" }' \
+	"$ABS/include/linux/pci_ids.h" > "$OUT/linux/pci_ids_real.h"

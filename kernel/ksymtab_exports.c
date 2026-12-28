@@ -279,6 +279,19 @@ KEXPORT_SYMBOL(power_request);
 
 // Barra de menús: estado de red publicado por el módulo Wi-Fi.
 #include "gfx/sysstatus.h"
+#include "backlight.h"
+KEXPORT_SYMBOL(kbl_register);
+KEXPORT_SYMBOL(kbl_unregister);
+#include "dmi.h"
+KEXPORT_SYMBOL(kdmi_get);
+KEXPORT_SYMBOL(kdmi_table);
+#include "procfs_dyn.h"
+KEXPORT_SYMBOL(procfs_dyn_add_symlink);
+KEXPORT_SYMBOL(procfs_dyn_add_attr);
+KEXPORT_SYMBOL(procfs_dyn_remove_tree);
+#include "audio_ctl.h"
+KEXPORT_SYMBOL(ksnd_register);
+KEXPORT_SYMBOL(ksnd_unregister);
 KEXPORT_SYMBOL(sysstatus_wifi_publish);
 KEXPORT_SYMBOL(sysstatus_wifi_cmd_hook);
 KEXPORT_SYMBOL(power_register_notifier);
@@ -315,3 +328,5 @@ KEXPORT_SYMBOL(lkpi_usb_info_get);
 KEXPORT_SYMBOL(lkpi_usb_ctrl);
 KEXPORT_SYMBOL(lkpi_usb_ep_forget);
 KEXPORT_SYMBOL(lkpi_usb_xfer);
+extern int lkpi_usb_iso_submit(void *, uint8_t, uint16_t, uint8_t, void *, int, int, void (*)(void *, int), void *);
+KEXPORT_SYMBOL(lkpi_usb_iso_submit);

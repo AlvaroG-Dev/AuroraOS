@@ -1474,6 +1474,22 @@ static BOOLEAN guid_equals(const EFI_GUID *a, const EFI_GUID *b) {
   return (BOOLEAN)(compare_mem(a, b, sizeof(EFI_GUID)) == 0);
 }
 
+/* Punto de entrada SMBIOS (el de 64 bits si esta), 0 si no hay. */
+static UINT64 find_smbios(EFI_SYSTEM_TABLE *st) {
+  static const EFI_GUID guids[2] = {
+      {0xf2fd1544, 0x9794, 0x4a2c,
+       {0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94}},
+      {0xeb9d2d31, 0x2d88, 0x11d3,
+       {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}}};
+  for (int g = 0; g < 2; g++)
+    for (UINTN i = 0; i < st->NumberOfTableEntries; i++) {
+      EFI_CONFIGURATION_TABLE *ct = &st->ConfigurationTable[i];
+      if (guid_equals(&ct->VendorGuid, &guids[g]) && ct->VendorTable)
+        return (UINT64)(UINTN)ct->VendorTable;
+    }
+  return 0;
+}
+
 static void find_acpi_rsdp(EFI_SYSTEM_TABLE *st, uint8_t *out_rsdp) {
   EFI_GUID acpi20_guid = {0x8868e871,
                           0xe4f1,
@@ -2259,6 +2275,17 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
     if (n + 13 < sizeof(kinfo.cmdline))
       for (UINTN i = 0; fw[i]; i++)
         kinfo.cmdline[n++] = fw[i];
+    /* Tabla SMBIOS (kernel/dmi.c). Va por la linea de comandos y no en
+     * kernel_boot_info para que kernels y cargadores de distinta version
+     * sigan entendiendose. */
+    UINT64 sm = find_smbios(system_table);
+    const char *k = " aur.smbios=0x";
+    if (sm && n + 14 + 16 + 1 < sizeof(kinfo.cmdline)) {
+      for (UINTN i = 0; k[i]; i++)
+        kinfo.cmdline[n++] = k[i];
+      for (int sh = 60; sh >= 0; sh -= 4)
+        kinfo.cmdline[n++] = "0123456789abcdef"[(sm >> sh) & 15];
+    }
     kinfo.cmdline[n] = 0;
   }
 

@@ -5,6 +5,7 @@
 #   aurora-update check [--url U]      mira si hay version nueva (no cambia nada)
 #   aurora-update apply [--url U] [--yes]   descarga, verifica y aplica a la raiz
 #   aurora-update rollback             deshace la ultima actualizacion aplicada
+#   aurora-update etc [--yes]          que cambiaria en /etc; con --yes, lo aplica
 #   aurora-update bootloader           instala el cargador UEFI nuevo (con soporte de slots)
 #   aurora-update boot-check           confirma o revierte tras un arranque de prueba
 #   aurora-update daemon               (lo lanza init) boot-check + comprobacion periodica
@@ -17,7 +18,10 @@
 # de Configuracion escribe check|apply|rollback en /run/aurora-update/cmd.
 # Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
 # sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
-# ficheros del manifiesto: apt, /etc, /data y /home no se modifican.
+# ficheros del manifiesto: lo de apt, /data y /home no se modifica.
+# /etc: el sistema trae sus valores en /usr/share/aurora/etc y aurora-etc los compara con los tuyos
+# y con los de la version anterior. Tus cambios ganan siempre, no se borra ninguna configuracion
+# y queda copia en /data/update/etc-backup (ver user/glibc/apps/aurora-etc).
 # U0: raiz (apps, librerias, scripts). U1: kernel+initrd en slots A/B de la ESP
 # (\aurora\slots\<ver>\), con contador de arranque en \aurora\boot.state: el cargador
 # prueba el slot nuevo hasta 3 veces y, si no se confirma, vuelve al anterior; entonces
@@ -51,6 +55,12 @@ STAGE=$STATE/stage
 ESPDIR=${AURORA_UPDATE_ESP:-/run/aurora-esp}
 SLOTS_MAX_TRIES=3
 
+ETCM=$ROOT/usr/bin/aurora-etc
+etc_merge() {   # etc_merge status|apply|rollback
+  [ -x "$ETCM" ] || return 0
+  AURORA_UPDATE_ROOT=$ROOT AURORA_UPDATE_STATE=$STATE "$ETCM" "$1" 2>&1 | while IFS= read -r l; do say "$l"; done
+  return "${PIPESTATUS[0]}"
+}
 enc() { sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g'; }
 # En modo archive (GitHub Releases) los ficheros de boot/ van sueltos como boot-<nombre>.
 asset() { if [ "${MODE:-files}" = archive ]; then case $1 in boot/*) echo "boot-${1#boot/}"; return ;; esac; fi; echo "$1"; }
@@ -258,7 +268,7 @@ loader_stale() {   # el cargador de la ESP difiere del publicado? (0 = si; 1 = i
   esp_umount
   return $r
 }
-case $cmd in check|apply|rollback|bootloader) take_lock ;; esac
+case $cmd in check|apply|rollback|bootloader|etc) take_lock ;; esac
 
 case $cmd in
   status)
@@ -357,6 +367,8 @@ case $cmd in
       case $t in d) rmdir "$ROOT/$r" 2>/dev/null ;; *) rm -f "$ROOT/$r" ;; esac
     done < "$STAGE/del"
     mkdir -p "$SHARE"; cp "$STAGE/MANIFEST.root" "$INST_MAN"; echo "$NEW_VER" > "$SHARE/version"
+    : > "$STATE/backup/etc-merged"
+    etc_merge apply || say "AVISO: no se pudo actualizar todo /etc (lo pendiente queda como estaba)"
     sync
     if [ "$BOOTCHG" = 1 ]; then
       boot_arm && cp "$STAGE/BOOT.manifest" "$SHARE/boot.installed" && say "kernel/initrd nuevos en el slot $SLOT: se probaran en el proximo reinicio (hasta $SLOTS_MAX_TRIES intentos; si no arrancan, vuelve el anterior y se restaura la raiz)" \
@@ -372,6 +384,11 @@ case $cmd in
     fi
     say "actualizado a $NEW_VER. Para volver atras: aurora-update rollback"
     rm -rf "$STAGE" ;;
+  etc)
+    if [ "$YES" = 1 ]; then
+      [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "necesita root (sudo aurora-update etc --yes)"
+      etc_merge apply
+    else etc_merge status; fi ;;
   bootloader)
     fetch_meta
     esp_mount || die "no se pudo montar la ESP"
@@ -381,6 +398,8 @@ case $cmd in
     if is_bios; then say "cargador BIOS instalado (copias: aurora/stage2.old y aurora/mbr-before-update.bin en la ESP)"
     else say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)"; fi ;;
   daemon)
+    # 0) /etc pendiente: la version que instalo este script pudo ser anterior a aurora-etc.
+    "$0" etc --yes
     # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
     "$0" boot-check &
     # 2) servicio: atiende las ordenes del panel de Configuracion (/run/aurora-update/cmd:
@@ -478,6 +497,7 @@ case $cmd in
     B=$STATE/backup
     [ -f "$B/files.tar" ] || die "no hay copia de seguridad que restaurar"
     say "restaurando $(cat "$B/version")"
+    [ ! -f "$B/etc-merged" ] || etc_merge rollback || say "AVISO: no se pudo restaurar /etc"
     tar -C "${ROOT:-/}" --numeric-owner -xpf "$B/files.tar" || die "fallo al restaurar"
     while IFS= read -r r; do rm -f "$ROOT/$r"; done < "$B/added"
     if [ -f "$B/installed.manifest" ]; then cp "$B/installed.manifest" "$INST_MAN"; else rm -f "$INST_MAN"; fi

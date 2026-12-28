@@ -1,6 +1,6 @@
 // kernel/efi_rt.h
 //
-// Servicios runtime de UEFI (solo ResetSystem), Plan_Power.md P3b.
+// Servicios runtime de UEFI (ResetSystem y GetVariable), Plan_Power.md P3b.
 //
 // El bootloader no llama a SetVirtualAddressMap, asi que el firmware espera
 // ejecutarse con virtual == fisico. En efi_rt_init() se guardan las regiones
@@ -30,5 +30,12 @@ int efi_rt_available(void);
 // Llama a ResetSystem(type). Con interrupciones desactivadas. Vuelve solo si
 // el firmware no hizo nada.
 void efi_rt_reset(int type);
+
+// GetVariable: variables del firmware (p. ej. la calibracion de fabrica de los
+// amplificadores). Los punteros son del kernel. Devuelve el EFI_STATUS (0 si
+// OK), o EFI_RT_UNSUPPORTED sin servicios runtime.
+#define EFI_RT_UNSUPPORTED (3ULL | (1ULL << 63))
+uint64_t efi_rt_get_variable(const uint16_t *name, const void *guid,
+                             uint32_t *attr, uint64_t *size, void *data);
 
 #endif

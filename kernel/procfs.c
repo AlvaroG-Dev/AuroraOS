@@ -14,6 +14,7 @@
 #include "memfd.h"
 #include "bootdev.h"
 #include "lkpi_boot.h"
+#include "procfs_dyn.h"
 #include "block.h"
 #include "cpu.h"
 #include "bcache.h"
@@ -2823,10 +2824,21 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     }
 
     if (has_pid) {
+      // task/<tid>[/x]: lo mismo que <pid>[/x], sin "task" dentro.
+      int in_task = 0;
+      if (strncmp(slash, "/task/", 6) == 0 && slash[6]) {
+        in_task = 1;
+        slash += 6;
+        while (*slash && *slash != '/')
+          slash++;
+      }
       if (strcmp(slash, "/fd") == 0)
         return procfs_readdir_fd(pid_v, index, out);
 
       if (*slash == '\0') {
+        for (uint64_t k = 0; in_task && k <= index && k < PROCFS_N_PID_ENTRIES; k++)
+          if (strcmp(procfs_pid_entries[k], "task") == 0)
+            index++;
         if (index >= PROCFS_N_PID_ENTRIES) {
           out->name[0] = '\0';
           out->type = 0;
@@ -2856,8 +2868,18 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         }
         return 0;
       }
+      // fdinfo (vacio) y lo que no se sepa listar: nunca la raiz de /proc.
+      out->name[0] = '\0';
+      out->type = 0;
+      out->size = 0;
+      return 0;
     }
   }
+
+  // Directorios creados por drivers (/proc/asound...).
+  if (strncmp(dname, "/proc/", 6) == 0 && dname[6] &&
+      procfs_dyn_readdir(dname + 6, index, out) == 0)
+    return 0;
 
   // /proc/ raíz.
   if (index < PROCFS_N_ROOT_ENTRIES) {
@@ -2873,8 +2895,14 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     return 0;
   }
 
+  uint64_t ndyn = 0;
+  while (procfs_dyn_readdir("", ndyn, out) == 0 && out->name[0]) {
+    if (ndyn++ == index - PROCFS_N_ROOT_ENTRIES)
+      return 0;
+  }
+
   struct procfs_root_iter it = {
-      .target = index - PROCFS_N_ROOT_ENTRIES,
+      .target = index - PROCFS_N_ROOT_ENTRIES - ndyn,
       .current = 0,
       .out = out,
       .found = 0,
@@ -2964,7 +2992,15 @@ static vfs_node_t *make_file_node(const char *name, char *buf, size_t len) {
 // ===========================================================================
 // lookup
 // ===========================================================================
-static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
+static const char *strrchr_slash(const char *s) {
+  const char *leaf = s;
+  for (; *s; s++)
+    if (*s == '/')
+      leaf = s + 1;
+  return leaf;
+}
+
+static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
   (void)fs_priv;
   if (!path || path[0] != '/')
     return NULL;
@@ -2973,6 +3009,29 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     return make_root_node();
 
   const char *name = path + 1;
+
+  // ---- entradas creadas por drivers (/proc/asound) ----
+  if (name[0] < '0' || name[0] > '9') {
+    char *data;
+    size_t dlen;
+    int kind = procfs_dyn_get(name, &data, &dlen);
+    const char *leaf = strrchr_slash(name);
+    if (kind == SYSFS_DYN_DIR)
+      return make_dir_node(name);
+    if (kind == SYSFS_DYN_ATTR || kind == SYSFS_DYN_FILE)
+      return make_file_node(leaf, data, dlen);
+    if (kind == SYSFS_DYN_LINK) {
+      vfs_node_t *n = make_file_node(leaf, data, dlen);
+      if (n) {
+        n->is_symlink = 1;
+        n->mode = S_IFLNK | 0777;
+        size_t c = dlen < sizeof(n->link_target) ? dlen : sizeof(n->link_target) - 1;
+        memcpy(n->link_target, data, c);
+        n->link_target[c] = '\0';
+      }
+      return n;
+    }
+  }
 
   // ---- /proc/net y subnodos ----
   if (strcmp(name, "net") == 0)
@@ -3706,6 +3765,27 @@ static int procfs_statfs(void *fs_priv, struct vfs_statfs *out) {
   out->f_frsize = 4096;
   out->f_namelen = 255;
   return 0;
+}
+
+static bool procfs_is_fd_path(const char *path) {
+  for (; *path; path++)
+    if (strncmp(path, "/fd/", 4) == 0)
+      return true;
+  return false;
+}
+
+// Los nodos de /proc se crean en cada lookup sin numero de inodo; con st_ino 0
+// en todos, "ls -R" y find creen que cada subdirectorio es un bucle. Se deriva
+// de la ruta. /proc/<pid>/fd/N devuelve nodos ajenos: no se tocan.
+static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
+  vfs_node_t *n = procfs_lookup_path(fs_priv, path);
+  if (n && n->inode == 0 && !procfs_is_fd_path(path)) {
+    uint32_t h = 2166136261u; // FNV-1a
+    for (const char *p = path; *p; p++)
+      h = (h ^ (uint8_t)*p) * 16777619u;
+    n->inode = h ? h : 1;
+  }
+  return n;
 }
 
 static vfs_fs_ops_t procfs_fs_ops = {

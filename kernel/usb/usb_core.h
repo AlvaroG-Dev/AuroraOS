@@ -128,6 +128,12 @@ struct usb_hcd {
   int (*bulk_submit)(usb_device_t *dev, usb_endpoint_t *ep,
                      struct usb_bulk_urb *urb);
 
+  // Isócrona ASÍNCRONA (formato del buffer: AUR_USB_OP_ISOC en aur.h). `buf`
+  // sigue vivo hasta done(), que se llama en contexto de proceso. ep->max_packet
+  // lleva wMaxPacketSize entero (bits 12:11 = transacciones extra en HS).
+  int (*iso_submit)(usb_device_t *dev, usb_endpoint_t *ep, void *buf, int len,
+                    int npkts, void (*done)(void *ctx, int status), void *ctx);
+
   int (*alloc_device)(usb_device_t *dev);
   void (*free_device)(usb_device_t *dev);
 

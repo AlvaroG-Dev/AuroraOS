@@ -1476,6 +1476,15 @@ void sched_publish_task(task_t *t) {
 }
 
 extern volatile uint64_t tick_count;
+size_t sched_stack_left(void) {
+  task_t *t = sched_current();
+  uint64_t sp = (uint64_t)__builtin_frame_address(0);
+  uint64_t base = t ? (uint64_t)t->stack : 0;
+  if (!base || sp < base || sp > base + TASK_STACK_SIZE)
+    return TASK_STACK_SIZE; // pila de arranque: sin limite conocido
+  return (size_t)(sp - base);
+}
+
 uint64_t sched_get_ticks(void) { return tick_count; }
 
 void __sched_canary_arm(void) {

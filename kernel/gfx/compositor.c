@@ -2241,7 +2241,11 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   if (mouse_moved) {
     menubar_mouse_move(cursor_x, cursor_y);
     notify_mouse_move(cursor_x, cursor_y);
+    if (pressed && menubar_dragging())
+      menubar_mouse_drag(cursor_x, cursor_y);
   }
+  if (!pressed && menubar_dragging())
+    menubar_mouse_release();
 
   /* ---------- 0.5 Hover de los semáforos ---------- */
   for (window_t *w = window_stack; w; w = w->next) {

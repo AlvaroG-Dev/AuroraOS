@@ -10,6 +10,7 @@
 #include "display_edid.h"
 #include "acpi.h"
 #include "acpi_button.h"
+#include "dmi.h"
 #include "efi_rt.h"
 #include "acpi_aml.h"
 #include "acpi_pm.h"
@@ -1444,6 +1445,8 @@ void kmain(struct kernel_boot_info *kinfo) {
   parse_memmap();
   efi_rt_collect(boot.efi_runtime_services, (const void *)boot.memmap,
                  boot.memmap_size, boot.memmap_desc_size);
+  kdmi_collect((const void *)boot.memmap, boot.memmap_size,
+               boot.memmap_desc_size);
 
   pmm_init(boot.memmap, boot.memmap_size, boot.memmap_desc_size);
   extern void pmm_reserve_range(uint64_t, uint64_t);
@@ -1516,6 +1519,7 @@ void kmain(struct kernel_boot_info *kinfo) {
   klog_boot_step("[BOOT] ACPI MADT...");
   acpi_init(boot.acpi_rsdp);
   efi_rt_init();
+  kdmi_init(); // antes de cualquier driver: los ajustes por modelo dependen de el
   klog_boot_ok();
 
   // 8. APIC + PIT.

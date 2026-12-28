@@ -72,6 +72,22 @@ static int lkpi_seq_fill(struct seq_file *m)
 	}
 }
 
+/* Toda la salida de una vez en un buffer del kernel (linuxkpi/fs/proc.c). */
+ssize_t lkpi_seq_snapshot(struct file *file, char *buf, size_t size)
+{
+	struct seq_file *m = file->private_data;
+	ssize_t n;
+
+	mutex_lock(&m->lock);
+	n = lkpi_seq_fill(m);
+	if (!n) {
+		n = min(size, m->count);
+		memcpy(buf, m->buf, n);
+	}
+	mutex_unlock(&m->lock);
+	return n;
+}
+
 ssize_t lkpi_seq_read(struct file *file, char __user *buf, size_t size, loff_t *ppos)
 {
 	struct seq_file *m = file->private_data;

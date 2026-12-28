@@ -1202,6 +1202,44 @@ static int etc_write_file(const char *path, const char *data, size_t len,
 
 static uint32_t etc_acct_mode(int i) { return i == 2 ? 0600 : 0644; }
 
+// Los sistemas instalados antes de tener sonido guardaron un /data/etc/group sin
+// el grupo "audio", y sin el libasound no abre el dispositivo "default" (dmix).
+// Se anade con los mismos miembros que "video"; el proximo sync lo guarda.
+static void etc_add_audio_group(const char *path, const char *d, size_t n) {
+  const char *mem = NULL;
+  size_t ml = 0;
+  for (size_t i = 0; i < n;) {
+    size_t e = i;
+    while (e < n && d[e] != '\n')
+      e++;
+    if (e - i >= 6 && !memcmp(d + i, "audio:", 6))
+      return;
+    if (e - i >= 6 && !memcmp(d + i, "video:", 6)) {
+      size_t c = e;
+      while (c > i && d[c - 1] != ':')
+        c--;
+      mem = d + c;
+      ml = e - c;
+    }
+    i = e + 1;
+  }
+  char *b = kmalloc(n + ml + 16);
+  if (!b)
+    return;
+  size_t k = n;
+  memcpy(b, d, n);
+  if (k && b[k - 1] != '\n')
+    b[k++] = '\n';
+  memcpy(b + k, "audio:x:29:", 11);
+  k += 11;
+  if (ml)
+    memcpy(b + k, mem, ml);
+  k += ml;
+  b[k++] = '\n';
+  etc_write_file(path, b, k, 0644);
+  kfree(b);
+}
+
 // Ejecuta con fsuid/fsgid = 0 (el que llama a sync() puede no ser root).
 static void etc_persist_run(int on_mount) {
   vfs_node_t *dd = vfs_lookup("/data");
@@ -1232,6 +1270,8 @@ static void etc_persist_run(int on_mount) {
       if (on_mount && bd) {
         // /data manda: cargar en /etc.
         etc_write_file(pe, bd, nd, etc_acct_mode(i));
+        if (i == 1)
+          etc_add_audio_group(pe, bd, nd);
       } else if (be && (!bd || nd != ne || memcmp(bd, be, ne) != 0)) {
         // /etc cambió (o primera vez): guardar en /data.
         int wr = etc_write_file(pd, be, ne, etc_acct_mode(i));
