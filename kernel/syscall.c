@@ -4204,19 +4204,27 @@ static int64_t do_poll_inner(struct k_pollfd *kfds, uint32_t nfds,
       wait_queue_t *wwq = ps->n ? &ps->wq : wq;
       // Fence de la GPU (dmabuf): el aviso por interrupcion llega tarde o no llega
       // (los poll() con un fence pendiente agotaban SIEMPRE su plazo: 20-40 ms por
-      // fotograma). poll_any_ready() lee el estado real del fence, asi que basta
-      // reevaluarlo cada milisegundo mientras se espera uno.
-      if (wait_ticks > 1) {
+      // fotograma). Se duerme 1 ms SIN cola de espera y se vuelve a leer el fence
+      // arriba del bucle, sin ningun cerrojo: reevaluarlo dentro de
+      // wait_event_*() (bajo el cerrojo de la wq) llamaba a dma_fence_signal(), que
+      // despierta esa misma wq -> bloqueo mutuo con IRQ apagadas (cuelgue total).
+      int has_fence;
+      {
         extern wait_queue_t *drm_syncobj_wq(void);
         wait_queue_t *swq = drm_syncobj_wq();
-        int has_fence = (wq == swq);
+        has_fence = (wq == swq);
         for (uint32_t k = 0; !has_fence && k < ps->n; k++)
           has_fence = (ps->targets[k] == swq);
-        if (has_fence)
-          wait_ticks = 1;
       }
-      long r = wait_event_interruptible_timeout(wwq, poll_any_ready, &ctx,
-                                                wait_ticks);
+      long r;
+      if (has_fence) {
+        wait_queue_t nwq;
+        wait_queue_init(&nwq);
+        r = wait_event_interruptible_timeout(&nwq, sleep_never_true, NULL, 1);
+      } else {
+        r = wait_event_interruptible_timeout(wwq, poll_any_ready, &ctx,
+                                             wait_ticks);
+      }
       if (r < 0)
         return -EINTR;
     } else {
