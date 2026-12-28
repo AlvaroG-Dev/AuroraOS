@@ -9,10 +9,8 @@ void vdso_init(void);
 // (para AT_SYSINFO_EHDR) o 0 si el vDSO no esta disponible.
 uint64_t vdso_map_in(uint64_t *pml4);
 
-// [C] Actualiza la pagina vvar. Llamar desde time_tick en CPU0.
+// [C] Actualiza la pagina vvar. Desde time_tick en CPU0 y al
+// cambiar la hora.
 void vdso_update_clock(void);
-
-// [C] Desplazamiento realtime-monotonico (ms) usado por el vDSO; 0 si no hay RTC.
-int64_t vdso_realtime_offset_ms(void);
 
 #endif

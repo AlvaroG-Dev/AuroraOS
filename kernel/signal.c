@@ -1,4 +1,5 @@
 #include "signal.h"
+#include "ktime.h"
 #include "gdt.h"
 #include "klog.h"
 #include "process.h"
@@ -882,17 +883,14 @@ int64_t k_rt_sigtimedwait(uint64_t set, uint64_t info, uint64_t timeout,
     return -EFAULT;
   want = sigset_from_user(want) & ~SIGMASK_UNKILLABLE;
 
-  uint64_t timeout_ms = 0;
-  bool has_timeout = false;
+  uint64_t deadline = 0; // ktime_ns(); 0 = sin plazo
   if (timeout) {
     struct { int64_t s, ns; } ts;
     if (!access_ok((void *)timeout, 16) || copy_from_user(&ts, (void *)timeout, 16) < 0)
       return -EFAULT;
     if (ts.s < 0 || ts.ns < 0 || ts.ns >= 1000000000LL)
       return -EINVAL;
-    has_timeout = true;
-    timeout_ms = (uint64_t)ts.s * 1000 + (uint64_t)ts.ns / 1000000 +
-                 ((ts.ns % 1000000) ? 1 : 0);
+    deadline = ktime_after(ktime_from_ts(ts.s, ts.ns));
   }
   if (!g_sigwait_wq_init) {
     wait_queue_init(&g_sigwait_wq);
@@ -900,7 +898,6 @@ int64_t k_rt_sigtimedwait(uint64_t set, uint64_t info, uint64_t timeout,
   }
 
   task_t *cur = sched_current();
-  uint64_t deadline = has_timeout ? sched_get_ticks() + timeout_ms : 0;
   for (;;) {
     uint64_t pend = signal_pending_of(cur) & want;
     if (pend) {
@@ -927,25 +924,45 @@ int64_t k_rt_sigtimedwait(uint64_t set, uint64_t info, uint64_t timeout,
       }
       return sig;
     }
-    uint64_t left = 0;
-    if (has_timeout) {
-      uint64_t now = sched_get_ticks();
-      if (now >= deadline)
-        return -EAGAIN;
-      left = deadline - now;
-    }
+    if (deadline && ktime_ns() >= deadline)
+      return -EAGAIN;
     // Mientras se espera, las senales pedidas se desbloquean en este hilo
     // (como Linux) para que una senal de proceso lo elija a el y lo
     // despierte; se consumen aqui (nunca llegan a un handler).
     uint64_t saved = cur->sig_blocked;
     __atomic_store_n(&cur->sig_waiting, want, __ATOMIC_RELEASE);
     __atomic_store_n(&cur->sig_blocked, saved & ~want, __ATOMIC_RELEASE);
-    long r = wait_event_interruptible_timeout(&g_sigwait_wq, never_true, NULL, left);
+    int r = wait_event_interruptible_until(&g_sigwait_wq, never_true, NULL, deadline);
     __atomic_store_n(&cur->sig_blocked, saved, __ATOMIC_RELEASE);
     __atomic_store_n(&cur->sig_waiting, 0, __ATOMIC_RELEASE);
     if (r < 0 && !(signal_pending_of(cur) & want))
       return -EINTR; // otra senal (con handler) interrumpio la espera
   }
+}
+
+int sigmask_push(uint64_t set_uptr, uint64_t sigsetsize) {
+  uint64_t m;
+  if (!set_uptr)
+    return 0;
+  if (sigsetsize != 8)
+    return -EINVAL;
+  if (!access_ok((void *)set_uptr, 8) ||
+      copy_from_user(&m, (void *)set_uptr, 8) < 0)
+    return -EFAULT;
+  task_t *cur = sched_current();
+  cur->sig_saved_mask = cur->sig_blocked;
+  cur->sig_suspend_active = 1;
+  __atomic_store_n(&cur->sig_blocked, sigset_from_user(m) & ~SIGMASK_UNKILLABLE,
+                   __ATOMIC_RELEASE);
+  return 0;
+}
+
+void sigmask_pop(int64_t r) {
+  task_t *cur = sched_current();
+  if (r == -EINTR || !cur->sig_suspend_active)
+    return;
+  __atomic_store_n(&cur->sig_blocked, cur->sig_saved_mask, __ATOMIC_RELEASE);
+  cur->sig_suspend_active = 0;
 }
 
 // Sustituye la mascara del hilo y duerme hasta que llegue una senal no
@@ -1026,19 +1043,11 @@ uint64_t signal_filter_ignored_task(task_t *t, process_t *p, uint64_t mask) {
     if (keep & (1ULL << sig))
       continue;
 
-    // [FIX JOB] SIGCHLD nunca se filtra. Aunque su acción por defecto
-    // sea IGN, el shell necesita que le llegue la interrupción para
-    // despertar de read() y llamar a wait4(WNOHANG). Linux hace lo
-    // mismo: do_notify_parent() envía SIGCHLD al padre y despierta
-    // su wait queue incondicionalmente.
-    //
-    // Sin este caso especial, `kill %1` sobre un job stopped dejaba
-    // el zombie vivo en process_list y `jobs` seguía mostrando el
-    // job como Running.
-    if (sig == SIGCHLD)
-      continue;
+    // SIGCHLD como las demas: con SIG_DFL se ignora y no corta poll() ni
+    // sleep(). El shell que quiere enterarse instala un handler (entonces no
+    // se filtra) y wait4() despierta por child_wq, no por la senal.
 
-    // [FIX JOB] SIGCONT tampoco. Si el proceso estaba stopped,
+    // [FIX JOB] SIGCONT no se filtra. Si el proceso estaba stopped,
     // process_signal_pid_ex ya lo reanudó antes de llegar aquí; si
     // no, es un no-op que Linux descarta sin encolarlo. Filtrarlo
     // aquí evita un EINTR espurio en wait_common (bug original de

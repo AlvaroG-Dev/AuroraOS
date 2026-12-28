@@ -26,6 +26,7 @@
 #include "time.h"
 #include "uaccess.h"
 #include "wait.h"
+#include "ktime.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -181,10 +182,10 @@ static bool gen_cond(void *a) {
 }
 
 // Duerme (sin el mutex) hasta que cambie la generación `seen`.
-// deadline_ticks: 0 = sin límite. Devuelve 0 listo, -EINTR, -EAGAIN (timeout).
-static int ipc_sleep(uint64_t seen, uint64_t timeout_ticks) {
+// deadline_ns (ktime_ns): 0 = sin límite. Devuelve 0 listo, -EINTR, -EAGAIN.
+static int ipc_sleep(uint64_t seen, uint64_t deadline_ns) {
   struct gen_wait w = {seen};
-  long r = wait_event_interruptible_timeout(&g_ipc_wq, gen_cond, &w, timeout_ticks);
+  int r = wait_event_interruptible_until(&g_ipc_wq, gen_cond, &w, deadline_ns);
   if (r < 0)
     return -EINTR;
   if (r == 0)
@@ -373,8 +374,7 @@ int64_t k_semtimedop(uint64_t id, uint64_t sops_u, uint64_t nsops, uint64_t ts_u
     kfree(ops);
     return -EFAULT;
   }
-  uint64_t timeout_ticks = 0;
-  int have_to = 0;
+  uint64_t deadline = 0;
   if (ts_u) {
     k_ts_t ts;
     if (!access_ok((void *)ts_u, sizeof(ts)) || copy_from_user(&ts, (void *)ts_u, sizeof(ts)) < 0) {
@@ -385,19 +385,12 @@ int64_t k_semtimedop(uint64_t id, uint64_t sops_u, uint64_t nsops, uint64_t ts_u
       kfree(ops);
       return -EINVAL;
     }
-    uint64_t ms = (uint64_t)ts.sec * 1000 + (uint64_t)ts.nsec / 1000000;
-    if (ms == 0 && (ts.sec || ts.nsec))
-      ms = 1;
-    timeout_ticks = ms * KERNEL_HZ / 1000;
-    have_to = 1;
-    if (timeout_ticks == 0)
-      timeout_ticks = 1; // timeout nulo = no esperar (se trata abajo)
+    deadline = ktime_after(ktime_from_ts(ts.sec, ts.nsec));
   }
   int alter = 0;
   for (uint64_t i = 0; i < nsops; i++)
     if (ops[i].sem_op != 0)
       alter = 1;
-  uint64_t deadline = have_to ? sched_get_ticks() + timeout_ticks : 0;
   int64_t rc;
   for (;;) {
     ipc_lock();
@@ -450,15 +443,10 @@ int64_t k_semtimedop(uint64_t id, uint64_t sops_u, uint64_t nsops, uint64_t ts_u
       rc = -EAGAIN;
       break;
     }
-    uint64_t left = 0;
-    if (have_to) {
-      uint64_t now = sched_get_ticks();
-      if (now >= deadline) {
-        ipc_unlock();
-        rc = -EAGAIN;
-        break;
-      }
-      left = deadline - now;
+    if (deadline && ktime_ns() >= deadline) {
+      ipc_unlock();
+      rc = -EAGAIN;
+      break;
     }
     if (wz)
       s->zcnt[ws]++;
@@ -467,7 +455,7 @@ int64_t k_semtimedop(uint64_t id, uint64_t sops_u, uint64_t nsops, uint64_t ts_u
     uint64_t seen = __atomic_load_n(&g_ipc_gen, __ATOMIC_SEQ_CST);
     uint16_t seq = s->seq;
     ipc_unlock();
-    int w = ipc_sleep(seen, left);
+    int w = ipc_sleep(seen, deadline);
     ipc_lock();
     sem_set_t *s2 = sem_by_id((int)id);
     if (s2 && s2->seq == seq) {

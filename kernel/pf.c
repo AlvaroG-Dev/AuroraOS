@@ -88,14 +88,7 @@ static void vma_release_backing(vma_t *v) {
   if (v->file_fd) {
     file_descriptor_t *f = v->file_fd;
     v->file_fd = NULL;
-    int left = __atomic_sub_fetch(&f->ref_count, 1, __ATOMIC_ACQ_REL);
-    if (left == 0) {
-      if (f->node)
-        vfs_node_free(f->node);
-      kfree(f);
-    } else if (left < 0) {
-      LOG_ERR("[PF] ref_count underflow fd=%p (%d)", (void *)f, left);
-    }
+    vfs_fd_put_ref(f);
   }
   if (v->file_node) {
     vfs_node_free(v->file_node);
@@ -1023,6 +1016,16 @@ static int handle_page_fault_inner(registers_t *regs) {
 
 int handle_page_fault(registers_t *regs) {
   uint64_t err = regs->error_code;
+  if ((regs->cs & 3) == 0) {
+    // Lectura de userland con un cerrojo cogido (futex): no traer la pagina.
+    task_t *cur = sched_current();
+    uint64_t fix;
+    if (cur && cur->pf_disabled &&
+        (fix = uaccess_lookup_fixup(regs->rip)) != 0) {
+      regs->rip = fix;
+      return 1;
+    }
+  }
   uint64_t before = pf_swapin_count;
   int rc = handle_page_fault_inner(regs);
   // [RUSAGE] ru_minflt / ru_majflt (getrusage, wait4, /proc/PID/stat).

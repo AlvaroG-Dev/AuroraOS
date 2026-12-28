@@ -144,4 +144,10 @@ int signal_force_fault(int sig, int code, uint64_t addr, registers_t *regs);
 static inline uint64_t sigset_from_user(uint64_t u) { return u << 1; }
 static inline uint64_t sigset_to_user(uint64_t k) { return k >> 1; }
 
+// Mascara temporal de ppoll, pselect6 y epoll_pwait. push: 0, o -EFAULT/-EINVAL.
+// pop(r): si la espera acabo con -EINTR la deja puesta hasta entregar la senal
+// (signal_check_pending restaura la anterior, como en sigsuspend).
+int sigmask_push(uint64_t set_uptr, uint64_t sigsetsize);
+void sigmask_pop(int64_t r);
+
 #endif

@@ -271,6 +271,7 @@ task_trampoline:
     jmp .hang
 
 extern fpu_use_xsave
+extern fork_child_start
 global user_fork_return
 
 ; Continúa la ejecución en userland a partir del frame construido por
@@ -284,6 +285,21 @@ user_fork_return:
     mov ax, USER_DS_RING3
     mov ds, ax
     mov es, ax
+
+    ; Primer paso del hijo, ya en su espacio de memoria (CLONE_CHILD_SETTID).
+    ; Puede fallar una pagina y dormir: con IRQ y guardando XMM/MXCSR/x87, que
+    ; son los heredados del padre.
+    push rbp
+    mov rbp, rsp
+    sub rsp, 512
+    and rsp, -16
+    fxsave64 [rsp]
+    sti
+    call fork_child_start
+    cli
+    fxrstor64 [rsp]
+    mov rsp, rbp
+    pop rbp
 
     pop r11
     pop r10

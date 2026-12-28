@@ -7,6 +7,7 @@
 #include "devtmpfs.h"
 #include "heap.h"
 #include "klog.h"
+#include "ktime.h"
 #include "mutex.h"
 #include "spinlock.h"
 #include "string.h"
@@ -92,9 +93,9 @@ static inline int bit_get(const uint8_t *m, int b) { return (m[b >> 3] >> (b & 7
 // Emision
 // ---------------------------------------------------------------------------
 static void fill_time(struct linux_input_event *e) {
-  uint64_t ms = tick_count; // KERNEL_HZ = 1000
-  e->tv_sec = (int64_t)(ms / 1000);
-  e->tv_usec = (int64_t)(ms % 1000) * 1000;
+  uint64_t us = ktime_ns() / 1000;
+  e->tv_sec = (int64_t)(us / 1000000);
+  e->tv_usec = (int64_t)(us % 1000000);
 }
 
 static uint32_t ring_space(const evdev_client_t *c) {

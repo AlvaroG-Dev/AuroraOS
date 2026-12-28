@@ -9,6 +9,8 @@
 //   }
 //   REGISTER_TEST("mi_cosa", test_mi_cosa);
 
+#include "../ktime.h"
+#include "../ktimer.h"
 #include "../acpi.h"
 #include "../ahci.h"
 #include "../apic.h"
@@ -1764,19 +1766,15 @@ static void test_smp_task_migration_canary(void) {
 // ---------------------------------------------------------------------------
 // Scheduler: timeout wakeup with >16 distinct wait queues
 //
-// Regression test for sched_wake_expired(): the old implementation kept a
-// fixed array of 16 wait queues. With 17 expired tasks sleeping on 17
-// different queues, the 17th queue was never awakened and its task could
-// remain BLOCKED forever.
+// Regression test: the old implementation kept a fixed array of 16 wait queues.
+// With 17 expired tasks sleeping on 17 different queues, the 17th queue was
+// never awakened and its task could remain BLOCKED forever.
 //
-// The test deliberately puts all 17 tasks into distinct wait queues. Once
-// every waiter is blocked, it advances the kernel tick counter past the
-// common timeout while interrupts are disabled and calls sched_wake_expired()
-// exactly once. This keeps the test deterministic while preserving the real
-// wait_event_interruptible_timeout() deadline used by each waiter.
+// All 17 tasks sleep on distinct wait queues with the same finite timeout and
+// must return 0 (timeout) by themselves.
 // ---------------------------------------------------------------------------
 #define TIMEOUT_WQ_TEST_COUNT 17
-#define TIMEOUT_WQ_TEST_TIMEOUT 100
+#define TIMEOUT_WQ_TEST_TIMEOUT 500
 
 typedef struct timeout_wq_test_slot {
   wait_queue_t wq;
@@ -1834,9 +1832,6 @@ static void test_sched_timeout_more_than_16_queues(void) {
     g_timeout_wq_slots[i].result = -1;
   }
 
-  // Create all waiters. They all use the same finite timeout. We will
-  // advance tick_count after all 17 have reached TASK_BLOCKED, so no waiter
-  // can expire naturally before the complete set is ready.
   for (int i = 0; i < TIMEOUT_WQ_TEST_COUNT; i++) {
     task_t *task = sched_create_task(timeout_wq_test_waiter);
     if (!task) {
@@ -1876,29 +1871,6 @@ static void test_sched_timeout_more_than_16_queues(void) {
     sched_yield();
   }
 
-  /*
-   * Make all real wait_event() deadlines expire simultaneously.
-   *
-   * We deliberately advance tick_count rather than overwriting each task's
-   * wake_deadline. wait_common() keeps its own local deadline, so changing
-   * only task->wake_deadline would wake the task but make wait_common() think
-   * its timeout had not elapsed; that was the flaw in the first version of
-   * this regression test.
-   *
-   * Disabling interrupts prevents the normal timer handler from racing with
-   * the single explicit sched_wake_expired() call below.
-   */
-  unsigned long flags;
-  __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
-
-  uint64_t now = tick_count;
-  tick_count = now + TIMEOUT_WQ_TEST_TIMEOUT + 1;
-
-  // With the old implementation this wakes only 16 distinct queues.
-  sched_wake_expired();
-
-  __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory");
-
   // Every waiter must actually run after being made READY and observe a
   // timeout return (0), not remain blocked or re-enter the wait.
   uint64_t done_deadline = sched_get_ticks() + 2000;
@@ -1928,9 +1900,9 @@ static void test_sched_timeout_more_than_16_queues(void) {
         TIMEOUT_WQ_TEST_COUNT, TIMEOUT_WQ_TEST_COUNT);
   }
 }
-// DISABLED: unsafe for automatic boot testing. REGISTER_TEST_FLAGS("sched:
-// timeout wakeup >16 wait queues", DISABLED: unsafe for automatic boot testing.
-// test_sched_timeout_more_than_16_queues, TEST_FLAG_BLOCKING);
+REGISTER_TEST_FLAGS("sched: timeout wakeup >16 wait queues",
+                    test_sched_timeout_more_than_16_queues,
+                    TEST_FLAG_BLOCKING);
 
 // ===========================================================================
 // ---------------------------------------------------------------------------
@@ -1943,9 +1915,11 @@ static volatile uint64_t g_timeout_requeue_new_seq;
 static volatile int g_timeout_requeue_result;
 static task_t *g_timeout_requeue_task;
 
-static bool timeout_requeue_never_ready(void *arg) {
+static volatile int g_timeout_requeue_ready;
+
+static bool timeout_requeue_ready(void *arg) {
   (void)arg;
-  return false;
+  return g_timeout_requeue_ready != 0;
 }
 
 static void timeout_requeue_waiter(void) {
@@ -1953,19 +1927,19 @@ static void timeout_requeue_waiter(void) {
   g_timeout_requeue_task = self;
 
   // La primera espera tiene una generación que posteriormente quedará
-  // obsoleta. El controlador la fuerza a expirar mediante sched_wake_expired().
+  // obsoleta: vence por su plazo (100 ticks).
   g_timeout_requeue_old_seq =
       __atomic_load_n(&self->wait_seq, __ATOMIC_ACQUIRE) + 1;
   g_timeout_requeue_phase = 1;
   (void)wait_event_interruptible_timeout(
-      &g_timeout_requeue_wq, timeout_requeue_never_ready, NULL, 100);
+      &g_timeout_requeue_wq, timeout_requeue_ready, NULL, 100);
 
   // La primera espera ya terminó; la segunda debe incrementar wait_seq.
   g_timeout_requeue_new_seq =
       __atomic_load_n(&self->wait_seq, __ATOMIC_ACQUIRE) + 1;
   g_timeout_requeue_phase = 2;
   g_timeout_requeue_result = (int)wait_event_interruptible_timeout(
-      &g_timeout_requeue_wq, timeout_requeue_never_ready, NULL, 5000);
+      &g_timeout_requeue_wq, timeout_requeue_ready, NULL, 5000);
   g_timeout_requeue_phase = 3;
 }
 
@@ -1986,6 +1960,7 @@ static void test_sched_stale_timeout_requeue(void) {
    * anterior. Ese timeout antiguo no debe retirar la entrada nueva.
    */
   wait_queue_init(&g_timeout_requeue_wq);
+  g_timeout_requeue_ready = 0;
   g_timeout_requeue_phase = 0;
   g_timeout_requeue_old_seq = 0;
   g_timeout_requeue_new_seq = 0;
@@ -2005,17 +1980,6 @@ static void test_sched_stale_timeout_requeue(void) {
       return;
     sched_yield();
   }
-
-  /*
-   * Fuerza la expiración de la primera espera de forma determinista.
-   * sched_wake_expired() captura la generación actual y despierta al waiter.
-   */
-  unsigned long irq_flags;
-  __asm__ volatile("pushfq; pop %0; cli" : "=r"(irq_flags) : : "memory");
-  uint64_t now = tick_count;
-  tick_count = now + 101;
-  sched_wake_expired();
-  __asm__ volatile("push %0; popfq" : : "r"(irq_flags) : "memory");
 
   deadline = sched_get_ticks() + 3000;
   while (g_timeout_requeue_phase < 2 || !timeout_requeue_is_waiting(task)) {
@@ -2039,14 +2003,18 @@ static void test_sched_stale_timeout_requeue(void) {
               (unsigned long long)g_timeout_requeue_new_seq);
 
   /*
-   * Simular un timeout ya capturado para la espera anterior. La generación
-   * antigua no puede retirar la entrada correspondiente a la espera nueva.
+   * El plazo de la espera anterior ya no puede tocar a la nueva: su
+   * temporizador es otro y vence mucho despues. Dejar pasar mas que el plazo
+   * viejo sin que despierte.
    */
-  wait_queue_wake_timeout_task(&g_timeout_requeue_wq, task, old_seq);
-  TEST_ASSERT(timeout_requeue_is_waiting(task),
+  uint64_t until = sched_get_ticks() + 150;
+  while (sched_get_ticks() < until)
+    sched_yield();
+  TEST_ASSERT(timeout_requeue_is_waiting(task) && g_timeout_requeue_phase == 2,
               "timeout antiguo despertó una espera nueva (seq=%llu)",
               (unsigned long long)new_seq);
 
+  g_timeout_requeue_ready = 1;
   wake_up_all(&g_timeout_requeue_wq);
   deadline = sched_get_ticks() + 3000;
   while (g_timeout_requeue_phase < 3) {
@@ -2063,6 +2031,8 @@ static void test_sched_stale_timeout_requeue(void) {
               "wakeup legítimo no devolvió resultado esperado: %d",
               g_timeout_requeue_result);
 }
+REGISTER_TEST_FLAGS("sched: un plazo viejo no despierta una espera nueva",
+                    test_sched_stale_timeout_requeue, TEST_FLAG_BLOCKING);
 
 // [Fase 1.2] sched: need_resched se limpia con xchg atómico
 //
@@ -2805,29 +2775,27 @@ static void test_paging_invalidate_tlb_global_smoke(void) {
 // que promete y que nadie lo simplifique a dos escrituras separadas.
 // ===========================================================================
 static void test_sched_set_blocked_deadline(void) {
-  // [FIX] No usar sched_current(). El helper pone t->state = TASK_BLOCKED
-  // y si un tick del LAPIC entra entre la llamada y la restauración,
-  // sched_tick vería la tarea actual BLOCKED y la abandonaría.
-  //
-  // sched_set_blocked_deadline solo hace dos asignaciones bajo sched_lock,
-  // así que un task_t dummy en la pila basta para verificar la semántica.
-  task_t dummy;
+  // Una tarea de mentira: con la actual, un tick entre la llamada y la
+  // restauración la dejaría BLOCKED de verdad.
+  static task_t dummy;
   memset(&dummy, 0, sizeof(dummy));
   dummy.state = TASK_RUNNING;
-  dummy.wake_deadline = 0;
+  ktimer_init(&dummy.sleep_timer, NULL);
 
-  const uint64_t fake_deadline = 0xDEADBEEF12345678ULL;
-  sched_set_blocked_deadline(&dummy, fake_deadline);
+  const uint64_t far = ktime_ns() + 3600ULL * 1000000000ULL;
+  sched_set_blocked_deadline_ns(&dummy, far);
+  int state = dummy.state;
+  uint64_t dl = dummy.wake_deadline;
+  int armed = ktimer_cancel_sync(&dummy.sleep_timer);
 
-  TEST_ASSERT(dummy.state == TASK_BLOCKED,
-              "state no es BLOCKED tras el helper (=%d)", dummy.state);
-  TEST_ASSERT(dummy.wake_deadline == fake_deadline,
-              "wake_deadline no se publicó (=0x%llx)",
-              (unsigned long long)dummy.wake_deadline);
+  TEST_ASSERT(state == TASK_BLOCKED, "state no es BLOCKED tras el helper (=%d)",
+              state);
+  TEST_ASSERT(dl == far, "wake_deadline no se publicó (=0x%llx)",
+              (unsigned long long)dl);
+  TEST_ASSERT(armed == 1, "el temporizador del plazo no quedó armado");
 }
-// DISABLED: unsafe for automatic boot testing. REGISTER_TEST("sched:
-// set_blocked_deadline atómico", DISABLED: unsafe for automatic boot testing.
-// test_sched_set_blocked_deadline);
+REGISTER_TEST("sched: set_blocked_deadline arma el plazo",
+              test_sched_set_blocked_deadline);
 
 // ===========================================================================
 // [Fase 2] Partition layer
@@ -6212,10 +6180,10 @@ REGISTER_TEST("evdev: teclado, SYN, autorepeat, ioctl",
               test_evdev_keyboard_events);
 
 // --- Plazos de espera con resolución de 1 ms ---------------------------------
-// sched_wake_expired() corre también en el tick en que vence el plazo más
-// cercano (antes solo cada 8 ticks). Se mide el instante en que decide el
-// despertar (retira wake_deadline), no cuándo vuelve a correr la tarea, que
-// depende de la carga: un observador con la expulsión desactivada vigila a un
+// El plazo despierta en su instante, no en el siguiente múltiplo de 8 ticks. Se
+// mide cuándo se decide el despertar (deja de estar BLOCKED), no cuándo vuelve
+// a correr la tarea, que depende de la carga: un observador con la expulsión
+// desactivada vigila a un
 // kthread que encadena esperas de 3 ticks. Con el código anterior solo ~1/4
 // de los despertares llegaba en el tick del plazo o el siguiente.
 #define DL_1MS_ROUNDS 12
@@ -6254,11 +6222,12 @@ static void test_sched_deadline_1ms(void) {
       __asm__ volatile("pause");
       continue;
     }
-    while (t->wake_deadline == dl && sched_get_ticks() < guard)
+    while (t->state == TASK_BLOCKED && t->wake_deadline == dl &&
+           sched_get_ticks() < guard)
       __asm__ volatile("pause");
-    uint64_t at = sched_get_ticks();
+    uint64_t at = ktime_ns();
     seen++;
-    if (at <= dl + 1)
+    if (at <= dl + NSEC_PER_TICK)
       on_time++;
   }
   preempt_enable();
@@ -6273,6 +6242,123 @@ static void test_sched_deadline_1ms(void) {
 }
 REGISTER_TEST_FLAGS("sched: plazos de espera con resolución de 1 ms",
                     test_sched_deadline_1ms, TEST_FLAG_BLOCKING | TEST_FLAG_NEEDS_SMP);
+
+// ---------------------------------------------------------------------------
+// Reloj de ns, temporizadores y esperas de menos de un tick
+// ---------------------------------------------------------------------------
+static void test_ktime_monotonic(void) {
+  uint64_t a = ktime_ns(), t0 = sched_get_ticks();
+  int back = 0, distinct = 0;
+  for (int i = 0; i < 20000; i++) {
+    uint64_t b = ktime_ns();
+    back += b < a;
+    distinct += b != a;
+    a = b;
+  }
+  TEST_ASSERT(back == 0, "ktime_ns retrocedió %d veces", back);
+  if (ktime_hres())
+    TEST_ASSERT(distinct > 10000, "ktime_ns avanza a saltos (%d)", distinct);
+  // El reloj y los ticks cuentan el mismo tiempo. Varios intentos: en una VM el
+  // anfitrion puede parar esta CPU a mitad.
+  uint64_t dn = 0;
+  for (int i = 0; i < 5; i++) {
+    uint64_t n0 = ktime_ns();
+    t0 = sched_get_ticks();
+    while (sched_get_ticks() < t0 + 50)
+      __asm__ volatile("pause");
+    dn = ktime_ns() - n0;
+    if (dn >= 45000000ULL && dn <= 70000000ULL)
+      break;
+  }
+  TEST_ASSERT(dn >= 45000000ULL && dn <= 70000000ULL,
+              "50 ticks son %lu us", (unsigned long)(dn / 1000));
+}
+REGISTER_TEST("ktime: monótono, en ns y a la par del tick", test_ktime_monotonic);
+
+static volatile uint64_t g_kt_fired_at[8];
+static ktimer_t g_kt_t[8];
+static void kt_test_fn(ktimer_t *t) {
+  __atomic_store_n(&g_kt_fired_at[t - g_kt_t], ktime_ns(), __ATOMIC_RELEASE);
+}
+
+static void test_ktimer_order(void) {
+  // Armados en desorden: ninguno se adelanta y el cancelado no dispara.
+  static const int us[8] = {700, 100, 900, 300, 2500, 200, 1500, 400};
+  uint64_t base = ktime_ns() + 500000;
+  for (int i = 0; i < 8; i++) {
+    g_kt_fired_at[i] = 0;
+    ktimer_init(&g_kt_t[i], kt_test_fn);
+  }
+  for (int i = 0; i < 8; i++)
+    ktimer_start(&g_kt_t[i], base + (uint64_t)us[i] * 1000);
+  TEST_ASSERT(ktimer_cancel_sync(&g_kt_t[4]) == 1, "no estaba armado");
+  uint64_t end = base + 50000000ULL;
+  int left = 1;
+  while (left && ktime_ns() < end) {
+    left = 0;
+    for (int i = 0; i < 8; i++)
+      left += i != 4 && !__atomic_load_n(&g_kt_fired_at[i], __ATOMIC_ACQUIRE);
+    __asm__ volatile("pause");
+  }
+  TEST_ASSERT(left == 0, "%d temporizadores no dispararon", left);
+  uint64_t late = 0;
+  for (int i = 0; i < 8; i++) {
+    if (i == 4)
+      continue;
+    uint64_t due = base + (uint64_t)us[i] * 1000;
+    TEST_ASSERT(g_kt_fired_at[i] >= due || !g_kt_fired_at[i],
+                "el %d se adelantó", i);
+    if (g_kt_fired_at[i] > due && g_kt_fired_at[i] - due > late)
+      late = g_kt_fired_at[i] - due;
+  }
+  TEST_ASSERT(g_kt_fired_at[4] == 0, "disparó uno cancelado");
+  klog_printf(KLOG_INFO, "[TEST] ktimer: retraso máximo %lu us",
+              (unsigned long)(late / 1000));
+}
+REGISTER_TEST("ktimer: orden, cancelación y sin adelantos", test_ktimer_order);
+
+static void test_sleep_sub_ms(void) {
+  // usleep(100): nunca menos de lo pedido y, con reloj de ns, sin esperar al
+  // siguiente tick (la mediana queda por debajo de 1 ms).
+  uint32_t under1ms = 0;
+  uint64_t best = UINT64_MAX;
+  for (int i = 0; i < 40; i++) {
+    uint64_t t0 = ktime_ns();
+    TEST_ASSERT(sleep_until_interruptible(ktime_after(100000)) == 0, "EINTR");
+    uint64_t d = ktime_ns() - t0;
+    TEST_ASSERT(d >= 100000, "durmió %lu ns de 100000", (unsigned long)d);
+    if (d < 1000000)
+      under1ms++;
+    if (d < best)
+      best = d;
+  }
+  klog_printf(KLOG_INFO, "[TEST] sleep 100 us: mínimo %lu us, %u de 40 en < 1 ms",
+              (unsigned long)(best / 1000), under1ms);
+  if (ktime_hres())
+    TEST_ASSERT(under1ms >= 20, "solo %u de 40 en menos de 1 ms", under1ms);
+}
+REGISTER_TEST_FLAGS("sched: dormir menos de un tick", test_sleep_sub_ms,
+                    TEST_FLAG_BLOCKING);
+
+// La condición de una espera puede despertar su propia cola (el fence de la GPU
+// lo hacía desde poll): con el cerrojo de la cola cogido era un cuelgue total.
+static wait_queue_t g_selfwake_wq;
+static volatile int g_selfwake_n;
+static bool selfwake_cond(void *arg) {
+  (void)arg;
+  wake_up_all(&g_selfwake_wq);
+  return ++g_selfwake_n >= 6;
+}
+static void test_wait_cond_can_wake(void) {
+  wait_queue_init(&g_selfwake_wq);
+  g_selfwake_n = 0;
+  long r = wait_event_timeout(&g_selfwake_wq, selfwake_cond, NULL, 1000);
+  TEST_ASSERT(r > 0, "la espera agotó su plazo (r=%ld, n=%d)", r, g_selfwake_n);
+  TEST_ASSERT(g_selfwake_wq.head == NULL && g_selfwake_wq.nr_waiting == 0,
+              "quedó una entrada en la cola");
+}
+REGISTER_TEST_FLAGS("wait: la condición corre sin el cerrojo de la cola",
+                    test_wait_cond_can_wake, TEST_FLAG_BLOCKING);
 
 // ---------------------------------------------------------------------------
 // [LinuxKPI L3] Servicios de Aurora que usa la capa: memoria por debajo de un

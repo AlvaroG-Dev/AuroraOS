@@ -20,6 +20,8 @@ void lkpi_ioremap_exit(void);
 int lkpi_sched_init(void);
 void lkpi_sched_exit(void);
 void lkpi_time_init(void);
+/* kernel/sched.c: duerme hasta deadline_ns (ktime_get()) o hasta que la despierten */
+void lkpi_schedule_until_ns(u64 deadline_ns);
 void lkpi_wait_init(void);
 int lkpi_softirq_init(void);
 void lkpi_softirq_exit(void);

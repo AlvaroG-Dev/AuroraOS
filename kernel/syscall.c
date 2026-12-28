@@ -59,6 +59,7 @@ int64_t k_msgctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #include "process.h"
 #include "sysctl.h"
 #include "rtc.h"
+#include "ktime.h"
 #include "sched.h"
 #include "serial.h"
 #include "seccomp.h"
@@ -105,20 +106,9 @@ registers_t *syscall_current_regs(void) {
 
 // ---------- helper de sleep ----------
 //
-// Duerme `ticks` sin wait queue permanente. Registra la tarea en una wq
-// local que nunca cumple condición: solo sale por timeout del scheduler
-// (sched_wake_expired, vía wait_event_interruptible_timeout).
-static bool sleep_never_true(void *arg) {
-  (void)arg;
-  return false;
-}
-
-static void sched_sleep_ticks(uint64_t ticks) {
-  if (ticks == 0)
-    return;
-  wait_queue_t wq;
-  wait_queue_init(&wq);
-  wait_event_interruptible_timeout(&wq, sleep_never_true, NULL, ticks);
+// Duerme `ms`. 0, o -EINTR si llega una senal entregable.
+static int sleep_ms_interruptible(uint64_t ms) {
+  return sleep_until_interruptible(ktime_after(ms * 1000000ULL));
 }
 
 // ---------------------------------------------------------------------------
@@ -2892,7 +2882,7 @@ static int64_t k_sched_yield(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a3;
   (void)a4;
   (void)a5;
-  sched_yield();
+  sched_yield_user();
   return 0;
 }
 
@@ -3866,68 +3856,104 @@ static int64_t k_ioctl(uint64_t fd, uint64_t req, uint64_t arg, uint64_t a4,
 #define CLOCK_REALTIME_ 0
 #define CLOCK_MONOTONIC_ 1
 
-// gettimeofday()/CLOCK_REALTIME deben conservar fracciones de segundo.
-// El RTC CMOS solo ofrece segundos enteros; anclamos esa lectura una sola
-// vez al contador monotónico del kernel y avanzamos con los ticks de 1 ms.
-// Así las duraciones medidas por Bash (time) no quedan cuantizadas a 1 s.
-static volatile uint32_t g_realtime_offset_state = 0;
-static int64_t g_realtime_offset_ms = 0;
+int64_t kernel_realtime_ms(void) { return ktime_real_ns() / 1000000; }
 
-static int64_t realtime_now_ms(void);
-int64_t kernel_realtime_ms(void) { return realtime_now_ms(); }
-
-/* clock_settime/settimeofday: ademas del RTC, mueve ya el reloj del sistema
- * (antes solo cambiaba tras reiniciar) y el del vDSO. */
-extern void vdso_set_epoch(int64_t sec);
-static void realtime_set_epoch(int64_t sec) {
-  (void)realtime_now_ms(); /* asegura que el ancla ya esta inicializada */
-  g_realtime_offset_ms = sec * 1000LL - (int64_t)sched_get_ticks();
-  vdso_set_epoch(sec);
-  compositor_notify_clock_tick();
+static int put_timespec(uint64_t uptr, uint64_t ns) {
+  struct {
+    int64_t sec;
+    int64_t nsec;
+  } ts = {(int64_t)(ns / 1000000000ULL), (int64_t)(ns % 1000000000ULL)};
+  if (!access_ok((void *)uptr, sizeof(ts)) ||
+      copy_to_user((void *)uptr, &ts, sizeof(ts)) < 0)
+    return -EFAULT;
+  return 0;
 }
 
-static int64_t realtime_now_ms(void) {
-  uint32_t state = __atomic_load_n(&g_realtime_offset_state, __ATOMIC_ACQUIRE);
-  if (state != 2) {
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&g_realtime_offset_state, &expected, 1, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-      int64_t vo = vdso_realtime_offset_ms();
-      if (vo > 0) {
-        g_realtime_offset_ms = vo;
-      } else {
-        uint64_t ticks = sched_get_ticks();
-        int64_t epoch = rtc_get_epoch();
-        g_realtime_offset_ms =
-            (epoch > 0) ? (epoch * 1000LL - (int64_t)ticks) : 0;
-      }
-      __atomic_store_n(&g_realtime_offset_state, 2, __ATOMIC_RELEASE);
-    } else {
-      while (__atomic_load_n(&g_realtime_offset_state, __ATOMIC_ACQUIRE) != 2)
-        __asm__ volatile("pause");
-    }
-  }
+// CPU de un hilo y de su proceso, con lo que el hilo actual lleva sin apuntar.
+static uint64_t cpu_running_ns(void) {
+  task_t *self = sched_current();
+  preempt_disable();
+  uint64_t now = ktime_ns(), st = self->run_start_ns;
+  preempt_enable();
+  return now > st ? now - st : 0;
+}
 
-  return g_realtime_offset_ms + (int64_t)sched_get_ticks();
+// Reloj de CPU: 2 = proceso actual, 3 = hilo actual, negativo = el de
+// clock_getcpuclockid()/pthread_getcpuclockid(): (~id << 3) | hilo << 2 | tipo.
+static int cpu_clock_ns(int clockid, uint64_t *out) {
+  uint32_t id = 0;
+  int thread = clockid == 3;
+  if (clockid < 0) {
+    id = (uint32_t) ~(clockid >> 3);
+    thread = (clockid & 4) != 0;
+    if ((clockid & 3) == 3)
+      return -EINVAL;
+  }
+  task_t *self = sched_current();
+  if (thread) {
+    if (id == 0 || id == task_tid(self)) {
+      *out = self->run_ns + cpu_running_ns();
+      return 0;
+    }
+    task_t *t = sched_find_tid_get(id);
+    if (!t || t->proc != self->proc) {
+      if (t)
+        task_put(t);
+      return -EINVAL;
+    }
+    *out = __atomic_load_n(&t->run_ns, __ATOMIC_RELAXED);
+    task_put(t);
+    return 0;
+  }
+  process_t *p = process_current();
+  if (id != 0 && (!p || id != p->pid)) {
+    p = process_find_by_pid(id);
+    if (!p)
+      return -EINVAL;
+    *out = __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED);
+    return 0;
+  }
+  *out = p ? __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED) + cpu_running_ns()
+           : 0;
+  return 0;
+}
+
+static int clock_read(int clockid, uint64_t *ns) {
+  switch (clockid) {
+  case 0:  // REALTIME
+  case 5:  // REALTIME_COARSE
+  case 8:  // REALTIME_ALARM
+  case 11: // TAI (sin tabla de segundos intercalares, como Linux al arrancar)
+    *ns = (uint64_t)ktime_real_ns();
+    return 0;
+  case 1: // MONOTONIC
+  case 4: // MONOTONIC_RAW
+  case 6: // MONOTONIC_COARSE
+  case 7: // BOOTTIME (sin suspension)
+  case 9: // BOOTTIME_ALARM
+    *ns = ktime_ns();
+    return 0;
+  case 10:
+    return -EINVAL;
+  default:
+    return clockid > 11 ? -EINVAL : cpu_clock_ns(clockid, ns);
+  }
 }
 
 static int64_t k_clock_getres(uint64_t clockid, uint64_t res_ptr, uint64_t a3,
                               uint64_t a4, uint64_t a5) {
-  (void)clockid;
   (void)a3;
   (void)a4;
   (void)a5;
+  int id = (int)clockid;
+  uint64_t v;
+  int r = clock_read(id, &v);
+  if (r < 0)
+    return r;
   if (!res_ptr)
-    return -EFAULT;
-  if (!access_ok((void *)res_ptr, 16))
-    return -EFAULT;
-  struct {
-    int64_t tv_sec;
-    int64_t tv_nsec;
-  } ts = {0, 1000000}; // 1 ms
-  if (copy_to_user((void *)res_ptr, &ts, sizeof(ts)) < 0)
-    return -EFAULT;
-  return 0;
+    return 0;
+  // 1 ns, como Linux con temporizadores de alta resolucion.
+  return put_timespec(res_ptr, id == 5 || id == 6 || !ktime_hres() ? 1000000 : 1);
 }
 
 static int64_t k_clock_gettime(uint64_t clockid, uint64_t tp, uint64_t a3,
@@ -3935,32 +3961,9 @@ static int64_t k_clock_gettime(uint64_t clockid, uint64_t tp, uint64_t a3,
   (void)a3;
   (void)a4;
   (void)a5;
-  if (!access_ok((void *)tp, 16))
-    return -EFAULT;
-
-  struct {
-    int64_t sec;
-    int64_t nsec;
-  } ts;
-
-  if (clockid == CLOCK_REALTIME_) {
-    int64_t now_ms = realtime_now_ms();
-    ts.sec = now_ms / 1000;
-    ts.nsec = (now_ms % 1000) * 1000000;
-  } else if (clockid == 2) { // CLOCK_PROCESS_CPUTIME_ID: CPU del proceso (ticks de 1 ms)
-    process_t *cp = process_current();
-    uint64_t t = cp ? cp->cpu_ticks_user + cp->cpu_ticks_sys : 0;
-    ts.sec = (int64_t)(t / 1000);
-    ts.nsec = (int64_t)((t % 1000) * 1000000);
-  } else {
-    uint64_t t = sched_get_ticks();
-    ts.sec = (int64_t)(t / 1000);
-    ts.nsec = (int64_t)((t % 1000) * 1000000);
-  }
-
-  if (copy_to_user((void *)tp, &ts, sizeof(ts)) < 0)
-    return -EFAULT;
-  return 0;
+  uint64_t ns = 0;
+  int r = clock_read((int)clockid, &ns);
+  return r < 0 ? r : put_timespec(tp, ns);
 }
 
 static int64_t k_gettimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a3,
@@ -3977,9 +3980,9 @@ static int64_t k_gettimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a3,
     if (!access_ok((void *)tv_ptr, sizeof(tv)))
       return -EFAULT;
 
-    int64_t now_ms = realtime_now_ms();
-    tv.sec = now_ms / 1000;
-    tv.usec = (now_ms % 1000) * 1000;
+    int64_t now = ktime_real_ns();
+    tv.sec = now / 1000000000LL;
+    tv.usec = now % 1000000000LL / 1000;
     if (copy_to_user((void *)tv_ptr, &tv, sizeof(tv)) < 0)
       return -EFAULT;
   }
@@ -4004,7 +4007,7 @@ static int64_t k_time(uint64_t tloc, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
 
-  int64_t epoch = realtime_now_ms() / 1000;
+  int64_t epoch = ktime_real_ns() / 1000000000LL;
   if (tloc && copy_to_user((void *)tloc, &epoch, sizeof(epoch)) < 0)
     return -EFAULT;
   return epoch;
@@ -4031,327 +4034,206 @@ struct k_timespec {
 #define POLLHUP 0x0010
 #define POLLNVAL 0x0020
 
-static uint64_t ts_to_ticks(int64_t sec, int64_t nsec) {
-  if (sec < 0 || nsec < 0)
+// Plazos de poll/select: instante de ktime_ns(), 0 = sin plazo. Un plazo
+// relativo de 0 es un instante ya pasado: mirar una vez y volver.
+static int64_t read_rel_timespec(uint64_t uptr, uint64_t *deadline) {
+  struct k_timespec ts;
+  *deadline = 0;
+  if (!uptr)
     return 0;
-  uint64_t s = (uint64_t)sec;
-  uint64_t ns = (uint64_t)nsec;
-  // KERNEL_HZ = 1000 en Aurora.
-  uint64_t ticks = s * 1000ULL + ns / 1000000ULL;
-  return ticks;
+  if (!access_ok((void *)uptr, sizeof(ts)) ||
+      copy_from_user(&ts, (void *)uptr, sizeof(ts)) < 0)
+    return -EFAULT;
+  if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+    return -EINVAL;
+  *deadline = ktime_after(ktime_from_ts(ts.tv_sec, ts.tv_nsec));
+  return 0;
 }
 
-// Cond para wait_event: ¿alguno de los fds está listo?
+// Linux deja en el plazo del usuario lo que quedaba (select, pselect6, ppoll).
+// Si no se puede escribir, se ignora: el resultado de la llamada ya vale.
+static void put_remaining(uint64_t uptr, uint64_t deadline, bool usec) {
+  if (!uptr || !deadline)
+    return;
+  uint64_t now = ktime_ns();
+  uint64_t left = deadline > now ? deadline - now : 0;
+  int64_t v[2] = {(int64_t)(left / 1000000000ULL),
+                  (int64_t)(left % 1000000000ULL / (usec ? 1000 : 1))};
+  (void)copy_to_user((void *)uptr, v, sizeof(v));
+}
+
+// Un fd en espera: referencia al fichero (no puede liberarse mientras) y enlace
+// en su cola, para que cualquiera de ellos despierte a poll.
+struct poll_ent {
+  file_descriptor_t *file;
+  wait_queue_t *target;
+  wait_queue_sub_t sub;
+};
+
 struct poll_ctx {
   struct k_pollfd *fds;
+  struct poll_ent *ents; // NULL hasta la primera espera
   uint32_t nfds;
   process_t *proc;
-  int any_ready;
+  int ready;
 };
 
-static bool poll_any_ready(void *arg) {
+// Evalua todos. Con `ents` usa los ficheros ya referenciados: corre desde
+// wait_event_*() con la tarea ya BLOCKED y no debe coger mutex ni soltar la
+// ultima referencia de un fichero.
+static bool poll_scan(void *arg) {
   struct poll_ctx *ctx = (struct poll_ctx *)arg;
-  ctx->any_ready = 0;
+  ctx->ready = 0;
   for (uint32_t i = 0; i < ctx->nfds; i++) {
-    int32_t fd = ctx->fds[i].fd;
-    ctx->fds[i].revents = 0;
+    struct k_pollfd *p = &ctx->fds[i];
+    int32_t fd = p->fd;
+    p->revents = 0;
     if (fd < 0)
       continue;
-    if (fd >= MAX_PROCESS_FDS || !ctx->proc->fds[fd]) {
-      ctx->fds[i].revents = POLLNVAL;
+    file_descriptor_t *f = NULL;
+    if (ctx->ents) {
+      // Cerrado por otro hilo durante la espera: POLLNVAL.
+      if (ctx->ents[i].file && ctx->proc->fds[fd])
+        f = ctx->ents[i].file;
     } else {
-      ctx->fds[i].revents =
-          (int16_t)vfs_node_poll(ctx->proc->fds[fd]->node, ctx->fds[i].events);
+      f = vfs_fd_get_ref(ctx->proc, fd);
     }
-    if (ctx->fds[i].revents) {
-      ctx->any_ready = 1;
-      break;
-    }
-  }
-  return ctx->any_ready;
-}
-
-// Núcleo. timeouts en ticks: 0 = no bloquear, >0 = bloquear hasta N ticks,
-// UINT64_MAX = bloquear indefinidamente.
-#define POLL_BLOCK_FOREVER UINT64_MAX
-
-struct poll_subs {
-  wait_queue_t wq;            // wq local a la que se suscriben todas las de los fds
-  file_descriptor_t **files;  // refs a los ficheros suscritos
-  wait_queue_t **targets;     // wq de cada uno
-  uint32_t n;
-  int tried;
-};
-
-// Suscribe la wq local a la wq de CADA fd. Antes solo se esperaba en la del
-// primer fd: un despertar en cualquier otro fd (socket de IPC, pipe de aviso)
-// no se notaba hasta el siguiente sondeo, a los 100 ms. Eso metia hasta 100 ms
-// de latencia en cada poll() de Firefox/GLib con varios fds.
-static void poll_subs_attach(struct poll_subs *ps, process_t *proc,
-                             struct k_pollfd *kfds, uint32_t nfds) {
-  ps->tried = 1;
-  ps->files = (file_descriptor_t **)kmalloc(nfds * sizeof(*ps->files));
-  ps->targets = (wait_queue_t **)kmalloc(nfds * sizeof(*ps->targets));
-  if (!ps->files || !ps->targets) {
-    if (ps->files)
-      kfree(ps->files);
-    if (ps->targets)
-      kfree(ps->targets);
-    ps->files = NULL;
-    ps->targets = NULL;
-    return;
-  }
-  for (uint32_t i = 0; i < nfds; i++) {
-    int32_t fd = kfds[i].fd;
-    if (fd < 0 || fd >= MAX_PROCESS_FDS)
-      continue;
-    file_descriptor_t *f = vfs_fd_get_ref(proc, fd);
-    if (!f)
-      continue;
-    wait_queue_t *wq = NULL;
-    if (f->node && f->node->ops && f->node->ops->poll) {
-      if (f->node->ops->poll_wq)
-        wq = f->node->ops->poll_wq(f->node);
-      if (!wq)
-        wq = &f->read_wq;
-    }
-    if (!wq || wait_queue_subscribe(wq, &ps->wq) < 0) {
+    p->revents = f ? (int16_t)vfs_node_poll(f->node, p->events) : POLLNVAL;
+    if (f && !ctx->ents)
       vfs_fd_put_ref(f);
-      continue;
-    }
-    ps->files[ps->n] = f;
-    ps->targets[ps->n] = wq;
-    ps->n++;
+    if (p->revents)
+      ctx->ready++;
   }
+  return ctx->ready > 0;
 }
 
-static void poll_subs_detach(struct poll_subs *ps) {
-  for (uint32_t i = 0; i < ps->n; i++) {
-    wait_queue_unsubscribe(ps->targets[i], &ps->wq);
-    vfs_fd_put_ref(ps->files[i]);
-  }
-  ps->n = 0;
-  if (ps->files)
-    kfree(ps->files);
-  if (ps->targets)
-    kfree(ps->targets);
-  ps->files = NULL;
-  ps->targets = NULL;
-}
+#define POLL_STACK_FDS 16
+#define POLL_NET_NS 1000000000ULL       // red de seguridad: volver a mirar
+#define POLL_NET_NOWQ_NS 100000000ULL   // el nodo no dice en que cola avisa
+#define POLL_NET_FENCE_NS 1000000ULL    // fence de la GPU
+extern wait_queue_t *drm_syncobj_wq(void);
 
-static int64_t do_poll_inner(struct k_pollfd *kfds, uint32_t nfds,
-                             uint64_t timeout_ticks, struct poll_subs *ps) {
+// deadline: ktime_ns(), 0 = sin plazo. Devuelve cuantos fds tienen eventos.
+static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
+                              uint64_t deadline) {
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
+  struct poll_ctx ctx = {.fds = kfds, .nfds = nfds, .proc = proc};
+  if (nfds == 0)
+    return sleep_until_interruptible(deadline);
+  if (poll_scan(&ctx))
+    return ctx.ready;
+  if (deadline && ktime_ns() >= deadline)
+    return 0;
 
-  int forever = (timeout_ticks == POLL_BLOCK_FOREVER);
-  uint64_t deadline = 0;
-  if (!forever)
-    deadline = sched_get_ticks() + timeout_ticks;
-
-  for (;;) {
-    int ready_count = 0;
-    wait_queue_t *wq = NULL;
-
-    for (uint32_t i = 0; i < nfds; i++) {
-      int32_t fd = kfds[i].fd;
-      kfds[i].revents = 0;
-      if (fd < 0)
-        continue;
-      if (fd >= MAX_PROCESS_FDS || !proc->fds[fd]) {
-        kfds[i].revents = POLLNVAL;
-        ready_count++;
-        continue;
-      }
-      file_descriptor_t *f = proc->fds[fd];
-      int rev = vfs_node_poll(f->node, kfds[i].events);
-      if (rev) {
-        kfds[i].revents = (int16_t)rev;
-        ready_count++;
-      } else if (!wq && f->node && f->node->ops && f->node->ops->poll) {
-        if (f->node->ops->poll_wq)
-          wq = f->node->ops->poll_wq(f->node);
-        if (!wq)
-          wq = &f->read_wq;
-      }
-    }
-
-    if (ready_count > 0)
-      return ready_count;
-
-    // Nadie listo. Calcular cuánto dormir sin perder el deadline.
-    uint64_t now = sched_get_ticks();
-    uint64_t wait_ticks;
-    if (forever) {
-      wait_ticks = 100; // 100 ms máx por iteración, para no quedar atrapados
-                        // si la wq nunca se despierta por otra vía.
-    } else {
-      if (now >= deadline)
-        return 0;
-      wait_ticks = deadline - now;
-      if (wait_ticks > 100)
-        wait_ticks = 100;
-    }
-
-    if (wq) {
-      struct poll_ctx ctx = {
-          .fds = kfds, .nfds = nfds, .proc = proc, .any_ready = 0};
-      if (nfds > 1 && !ps->tried)
-        poll_subs_attach(ps, proc, kfds, nfds);
-      // Con suscripciones, se espera en la wq local: despierta cualquier fd.
-      // La condicion se reevalua tras suscribirse, asi que no se pierde nada.
-      wait_queue_t *wwq = ps->n ? &ps->wq : wq;
-      // Fence de la GPU (dmabuf): el aviso por interrupcion llega tarde o no llega
-      // (los poll() con un fence pendiente agotaban SIEMPRE su plazo: 20-40 ms por
-      // fotograma). Se duerme 1 ms SIN cola de espera y se vuelve a leer el fence
-      // arriba del bucle, sin ningun cerrojo: reevaluarlo dentro de
-      // wait_event_*() (bajo el cerrojo de la wq) llamaba a dma_fence_signal(), que
-      // despierta esa misma wq -> bloqueo mutuo con IRQ apagadas (cuelgue total).
-      int has_fence;
-      {
-        extern wait_queue_t *drm_syncobj_wq(void);
-        wait_queue_t *swq = drm_syncobj_wq();
-        has_fence = (wq == swq);
-        for (uint32_t k = 0; !has_fence && k < ps->n; k++)
-          has_fence = (ps->targets[k] == swq);
-      }
-      long r;
-      if (has_fence) {
-        wait_queue_t nwq;
-        wait_queue_init(&nwq);
-        r = wait_event_interruptible_timeout(&nwq, sleep_never_true, NULL, 1);
-      } else {
-        r = wait_event_interruptible_timeout(wwq, poll_any_ready, &ctx,
-                                             wait_ticks);
-      }
-      if (r < 0)
-        return -EINTR;
-    } else {
-      sched_sleep_ticks(wait_ticks);
-    }
-
-    // Si el timeout total ya se agotó, salir.
-    if (!forever && sched_get_ticks() >= deadline)
-      return 0;
+  struct poll_ent small[POLL_STACK_FDS], *ents = small;
+  if (nfds > POLL_STACK_FDS) {
+    ents = (struct poll_ent *)kmalloc(nfds * sizeof(*ents));
+    if (!ents)
+      return -ENOMEM;
   }
+  wait_queue_t wq;
+  wait_queue_init(&wq);
+  uint64_t net = POLL_NET_NS;
+  wait_queue_t *fence_wq = drm_syncobj_wq();
+  for (uint32_t i = 0; i < nfds; i++) {
+    ents[i].target = NULL;
+    ents[i].file = kfds[i].fd < 0 ? NULL : vfs_fd_get_ref(proc, kfds[i].fd);
+    file_descriptor_t *f = ents[i].file;
+    if (!f || !f->node || !f->node->ops || !f->node->ops->poll)
+      continue;
+    wait_queue_t *t = f->node->ops->poll_wq ? f->node->ops->poll_wq(f->node)
+                                            : NULL;
+    if (!t) {
+      t = &f->read_wq;
+      if (net > POLL_NET_NOWQ_NS)
+        net = POLL_NET_NOWQ_NS;
+    }
+    // La interrupcion de la GPU despierta esta cola en cuanto el fence se
+    // cumple; el sondeo cubre un aviso que el hardware no llegue a dar.
+    if (t == fence_wq)
+      net = POLL_NET_FENCE_NS;
+    ents[i].target = t;
+    wait_queue_sub_attach(t, &ents[i].sub, &wq, NULL);
+  }
+  ctx.ents = ents;
+
+  int64_t ret;
+  for (;;) {
+    uint64_t until = ktime_after(net);
+    if (deadline && deadline < until)
+      until = deadline;
+    int r = wait_event_interruptible_until(&wq, poll_scan, &ctx, until);
+    if (r < 0) {
+      ret = -EINTR;
+      break;
+    }
+    if (r > 0) {
+      ret = ctx.ready;
+      break;
+    }
+    if (deadline && ktime_ns() >= deadline) {
+      ret = 0;
+      break;
+    }
+  }
+
+  for (uint32_t i = 0; i < nfds; i++) {
+    if (ents[i].target)
+      wait_queue_sub_detach(ents[i].target, &ents[i].sub);
+    if (ents[i].file)
+      vfs_fd_put_ref(ents[i].file);
+  }
+  if (ents != small)
+    kfree(ents);
+  return ret;
 }
 
-static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
-                              uint64_t timeout_ticks) {
-  struct poll_subs ps;
-  ps.files = NULL;
-  ps.targets = NULL;
-  ps.n = 0;
-  ps.tried = 0;
-  wait_queue_init(&ps.wq);
-  int64_t r = do_poll_inner(kfds, nfds, timeout_ticks, &ps);
-  poll_subs_detach(&ps);
+static int64_t do_poll_user(uint64_t fds_ptr, uint64_t nfds,
+                            uint64_t deadline) {
+  if (nfds > MAX_PROCESS_FDS)
+    return -EINVAL;
+  size_t bytes = nfds * sizeof(struct k_pollfd);
+  if (nfds && !access_ok((void *)fds_ptr, bytes))
+    return -EFAULT;
+  struct k_pollfd small[POLL_STACK_FDS], *kfds = small;
+  if (nfds > POLL_STACK_FDS) {
+    kfds = (struct k_pollfd *)kmalloc(bytes);
+    if (!kfds)
+      return -ENOMEM;
+  }
+  int64_t r = -EFAULT;
+  if (!nfds || copy_from_user(kfds, (void *)fds_ptr, bytes) >= 0) {
+    r = do_poll_common(kfds, (uint32_t)nfds, deadline);
+    if (r >= 0 && nfds && copy_to_user((void *)fds_ptr, kfds, bytes) < 0)
+      r = -EFAULT;
+  }
+  if (kfds != small)
+    kfree(kfds);
   return r;
-}
-
-// poll/ppoll sin fds: duerme (interrumpible). POLL_BLOCK_FOREVER = hasta señal.
-static int64_t poll_sleep_only(uint64_t ticks) {
-  uint64_t deadline = (ticks == POLL_BLOCK_FOREVER) ? 0 : sched_get_ticks() + ticks;
-  for (;;) {
-    uint64_t chunk = 100;
-    if (ticks != POLL_BLOCK_FOREVER) {
-      uint64_t now = sched_get_ticks();
-      if (now >= deadline)
-        return 0;
-      chunk = deadline - now;
-    }
-    wait_queue_t wq;
-    wait_queue_init(&wq);
-    if (wait_event_interruptible_timeout(&wq, sleep_never_true, NULL, chunk) < 0)
-      return -EINTR;
-  }
 }
 
 static int64_t k_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms,
                       uint64_t a4, uint64_t a5) {
   (void)a4;
   (void)a5;
-  if (nfds == 0) {
-    // Poll sin fds: solo esperar.
-    uint64_t t = (int64_t)timeout_ms < 0 ? POLL_BLOCK_FOREVER
-                                         : (uint64_t)(int64_t)timeout_ms;
-    return poll_sleep_only(t);
-  }
-  if (nfds > 1024)
-    return -EINVAL;
-  if (!access_ok((void *)fds_ptr, nfds * sizeof(struct k_pollfd)))
-    return -EFAULT;
-  struct k_pollfd kfds[16];
-  struct k_pollfd *big = NULL;
-  if (nfds > 16) {
-    big = (struct k_pollfd *)kmalloc(nfds * sizeof(struct k_pollfd));
-    if (!big)
-      return -ENOMEM;
-  }
-  struct k_pollfd *dst = big ? big : kfds;
-  if (copy_from_user(dst, (void *)fds_ptr, nfds * sizeof(struct k_pollfd)) <
-      0) {
-    if (big)
-      kfree(big);
-    return -EFAULT;
-  }
-  uint64_t ticks;
-  int64_t t = (int64_t)timeout_ms;
-  if (t < 0)
-    ticks = POLL_BLOCK_FOREVER;
-  else
-    ticks = (uint64_t)t; /* ms == ticks en Aurora (1000 Hz) */
-  int64_t r = do_poll_common(dst, (uint32_t)nfds, ticks);
-  if (r >= 0) {
-    if (copy_to_user((void *)fds_ptr, dst, nfds * sizeof(struct k_pollfd)) < 0)
-      r = -EFAULT;
-  }
-  if (big)
-    kfree(big);
-  return r;
+  int32_t ms = (int32_t)timeout_ms; // int en el ABI: -1 llega como 0xffffffff
+  return do_poll_user(fds_ptr, nfds,
+                      ms < 0 ? 0 : ktime_after((uint64_t)ms * 1000000ULL));
 }
 
 static int64_t k_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t ts_ptr,
-                       uint64_t a4, uint64_t a5) {
-  (void)a4;
-  (void)a5; /* a4=sigmask, a5=sigsetsize: ignorados */
-  uint64_t ticks = POLL_BLOCK_FOREVER;
-  if (ts_ptr) {
-    if (!access_ok((void *)ts_ptr, sizeof(struct k_timespec)))
-      return -EFAULT;
-    struct k_timespec ts;
-    if (copy_from_user(&ts, (void *)ts_ptr, sizeof(ts)) < 0)
-      return -EFAULT;
-    ticks = ts_to_ticks(ts.tv_sec, ts.tv_nsec);
-  }
-  if (nfds == 0) {
-    return poll_sleep_only(ticks);
-  }
-  if (nfds > 1024)
-    return -EINVAL;
-  if (!access_ok((void *)fds_ptr, nfds * sizeof(struct k_pollfd)))
-    return -EFAULT;
-  struct k_pollfd kfds[16];
-  struct k_pollfd *big = NULL;
-  if (nfds > 16) {
-    big = (struct k_pollfd *)kmalloc(nfds * sizeof(struct k_pollfd));
-    if (!big)
-      return -ENOMEM;
-  }
-  struct k_pollfd *dst = big ? big : kfds;
-  if (copy_from_user(dst, (void *)fds_ptr, nfds * sizeof(struct k_pollfd)) <
-      0) {
-    if (big)
-      kfree(big);
-    return -EFAULT;
-  }
-  int64_t r = do_poll_common(dst, (uint32_t)nfds, ticks);
-  if (r >= 0)
-    if (copy_to_user((void *)fds_ptr, dst, nfds * sizeof(struct k_pollfd)) < 0)
-      r = -EFAULT;
-  if (big)
-    kfree(big);
+                       uint64_t sigmask, uint64_t sigsetsize) {
+  uint64_t deadline;
+  int64_t r = read_rel_timespec(ts_ptr, &deadline);
+  if (r == 0)
+    r = sigmask_push(sigmask, sigsetsize);
+  if (r < 0)
+    return r;
+  r = do_poll_user(fds_ptr, nfds, deadline);
+  sigmask_pop(r);
+  put_remaining(ts_ptr, deadline, false);
   return r;
 }
 
@@ -4363,6 +4245,17 @@ struct k_timeval {
 };
 
 extern int rtc_set_epoch(int64_t epoch);
+
+// Mueve ya el reloj del sistema y el del vDSO (el RTC lo pone quien llama) y
+// recoloca lo que espera a una hora de pared.
+static void realtime_set(int64_t ns) {
+  int64_t old = ktime_real_offset_ns();
+  ktime_set_real_ns(ns);
+  int64_t delta = ktime_real_offset_ns() - old;
+  timerfd_clock_was_set(delta);
+  ptimer_clock_was_set(delta);
+  compositor_notify_clock_tick();
+}
 
 static int64_t k_clock_settime(uint64_t clockid, uint64_t tp, uint64_t a3,
                                uint64_t a4, uint64_t a5) {
@@ -4384,7 +4277,7 @@ static int64_t k_clock_settime(uint64_t clockid, uint64_t tp, uint64_t a3,
     return -EINVAL;
   if (!rtc_set_epoch(ts.tv_sec))
     return -EIO;
-  realtime_set_epoch(ts.tv_sec);
+  realtime_set((int64_t)ktime_from_ts(ts.tv_sec, ts.tv_nsec));
   return 0;
 }
 
@@ -4402,11 +4295,11 @@ static int64_t k_settimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a3,
     struct k_timeval tv;
     if (copy_from_user(&tv, (void *)tv_ptr, sizeof(tv)) < 0)
       return -EFAULT;
-    if (tv.tv_sec < 0)
+    if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000)
       return -EINVAL;
     if (!rtc_set_epoch(tv.tv_sec))
       return -EIO;
-    realtime_set_epoch(tv.tv_sec);
+    realtime_set((int64_t)ktime_from_ts(tv.tv_sec, tv.tv_usec * 1000));
   }
   return 0;
 }
@@ -4433,13 +4326,14 @@ static int64_t k_adjtimex(uint64_t tx_ptr, uint64_t a2, uint64_t a3,
 }
 
 // ---------- set_robust_list ----------
-static int64_t k_set_robust_list(uint64_t a1, uint64_t a2, uint64_t a3,
+static int64_t k_set_robust_list(uint64_t head, uint64_t len, uint64_t a3,
                                  uint64_t a4, uint64_t a5) {
-  (void)a1;
-  (void)a2;
   (void)a3;
   (void)a4;
   (void)a5;
+  if (len != 24) // sizeof(struct robust_list_head)
+    return -EINVAL;
+  sched_current()->robust_list = head; // se lee al morir el hilo
   return 0;
 }
 
@@ -4694,9 +4588,7 @@ static int64_t k_fcntl_lock(process_t *proc, file_descriptor_t *f, uint64_t cmd,
     spin_unlock_irqrestore(&g_plock_lock, fx);
     if (rc != -EAGAIN || !wait)
       return rc;
-    wait_queue_t wq;
-    wait_queue_init(&wq);
-    if (wait_event_interruptible_timeout(&wq, sleep_never_true, NULL, 10) < 0)
+    if (sleep_ms_interruptible(10) < 0)
       return -EINTR;
   }
 }
@@ -4879,16 +4771,16 @@ static int64_t k_dup(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
 }
 
 // select/pselect6: convertimos fd_set a un array de pollfd y reusamos
-// do_poll_common. No implementamos el enmascarado de señales (sigmask
-// se ignora). El tamaño de fd_set en x86_64 Linux es 128 bytes (1024 bits).
+// do_poll_common. El tamaño de fd_set en x86_64 Linux es 128 bytes (1024 bits).
 #define FD_SET_BYTES 128
 
 static int64_t do_select_common(uint64_t nfds, uint64_t readfds,
                                 uint64_t writefds, uint64_t exceptfds,
-                                uint64_t ticks) {
-  if (nfds == 0) {
-    return poll_sleep_only(ticks);
-  }
+                                uint64_t deadline) {
+  if ((int64_t)nfds < 0)
+    return -EINVAL;
+  if (nfds == 0)
+    return do_poll_common(NULL, 0, deadline);
   if (nfds > 1024)
     nfds = 1024;
 
@@ -4927,7 +4819,11 @@ static int64_t do_select_common(uint64_t nfds, uint64_t readfds,
     npfd++;
   }
 
-  int64_t r = do_poll_common(pfds, npfd, ticks);
+  int64_t r = do_poll_common(pfds, npfd, deadline);
+  // Un fd no abierto es EBADF, no "listo".
+  for (uint32_t k = 0; r > 0 && k < npfd; k++)
+    if (pfds[k].revents & POLLNVAL)
+      r = -EBADF;
   if (r < 0) {
     kfree(pfds);
     return r;
@@ -4975,53 +4871,56 @@ static int64_t do_select_common(uint64_t nfds, uint64_t readfds,
 
 static int64_t k_select(uint64_t nfds, uint64_t r, uint64_t w, uint64_t e,
                         uint64_t tv_ptr) {
-  uint64_t ticks = POLL_BLOCK_FOREVER;
+  uint64_t deadline = 0;
   if (tv_ptr) {
-    if (!access_ok((void *)tv_ptr, 16))
+    struct k_timeval tv;
+    if (!access_ok((void *)tv_ptr, sizeof(tv)) ||
+        copy_from_user(&tv, (void *)tv_ptr, sizeof(tv)) < 0)
       return -EFAULT;
-    struct {
-      int64_t sec;
-      int64_t usec;
-    } tv;
-    if (copy_from_user(&tv, (void *)tv_ptr, sizeof(tv)) < 0)
-      return -EFAULT;
-    if (tv.sec < 0 || tv.usec < 0)
+    if (tv.tv_sec < 0 || tv.tv_usec < 0)
       return -EINVAL;
-    ticks = (uint64_t)tv.sec * 1000ULL + (uint64_t)tv.usec / 1000ULL;
+    // Como Linux, admite tv_usec >= 1 s.
+    uint64_t rel = ktime_from_ts(tv.tv_sec, 0);
+    rel += (uint64_t)tv.tv_usec > (KTIME_FOREVER - rel) / 1000
+               ? KTIME_FOREVER - rel
+               : (uint64_t)tv.tv_usec * 1000;
+    deadline = ktime_after(rel);
   }
-  return do_select_common(nfds, r, w, e, ticks);
+  int64_t ret = do_select_common(nfds, r, w, e, deadline);
+  put_remaining(tv_ptr, deadline, true);
+  return ret;
 }
 
 static int64_t k_pselect6(uint64_t nfds, uint64_t r, uint64_t w, uint64_t e,
                           uint64_t ts_ptr) {
-  /* sigmask (r9 en el ABI) ignorado: no entregamos señales todavía. */
-  uint64_t ticks = POLL_BLOCK_FOREVER;
-  if (ts_ptr) {
-    if (!access_ok((void *)ts_ptr, sizeof(struct k_timespec)))
-      return -EFAULT;
-    struct k_timespec ts;
-    if (copy_from_user(&ts, (void *)ts_ptr, sizeof(ts)) < 0)
-      return -EFAULT;
-    ticks = ts_to_ticks(ts.tv_sec, ts.tv_nsec);
-  }
-  return do_select_common(nfds, r, w, e, ticks);
+  // Sexto argumento (r9): {const sigset_t *ss; size_t ss_len}.
+  registers_t *regs = syscall_current_regs();
+  uint64_t sig_ptr = regs ? regs->r9 : 0, sig[2] = {0, 0};
+  if (sig_ptr && (!access_ok((void *)sig_ptr, sizeof(sig)) ||
+                  copy_from_user(sig, (void *)sig_ptr, sizeof(sig)) < 0))
+    return -EFAULT;
+  uint64_t deadline;
+  int64_t ret = read_rel_timespec(ts_ptr, &deadline);
+  if (ret == 0)
+    ret = sigmask_push(sig[0], sig[1]);
+  if (ret < 0)
+    return ret;
+  ret = do_select_common(nfds, r, w, e, deadline);
+  sigmask_pop(ret);
+  put_remaining(ts_ptr, deadline, false);
+  return ret;
 }
 
-// ---------- nanosleep ----------
-// Duerme el tiempo relativo dado (sin rem). 0 o -EINTR.
-static int64_t k_nanosleep_ts(const struct k_timespec *ts) {
-  uint64_t deadline = sched_get_ticks() + ts_to_ticks(ts->tv_sec, ts->tv_nsec);
-  while (1) {
-    uint64_t now = sched_get_ticks();
-    if (now >= deadline)
-      return 0;
-    wait_queue_t wq;
-    wait_queue_init(&wq);
-    long r = wait_event_interruptible_timeout(&wq, sleep_never_true, NULL,
-                                              deadline - now);
-    if (r < 0)
-      return -EINTR;
-  }
+// ---------- nanosleep / clock_nanosleep ----------
+static int64_t read_timespec(uint64_t uptr, uint64_t *ns) {
+  struct k_timespec ts;
+  if (!access_ok((void *)uptr, sizeof(ts)) ||
+      copy_from_user(&ts, (void *)uptr, sizeof(ts)) < 0)
+    return -EFAULT;
+  if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+    return -EINVAL;
+  *ns = ktime_from_ts(ts.tv_sec, ts.tv_nsec);
+  return 0;
 }
 
 static int64_t k_nanosleep(uint64_t req_ptr, uint64_t rem_ptr, uint64_t a3,
@@ -5029,64 +4928,21 @@ static int64_t k_nanosleep(uint64_t req_ptr, uint64_t rem_ptr, uint64_t a3,
   (void)a3;
   (void)a4;
   (void)a5;
-  if (!access_ok((void *)req_ptr, sizeof(struct k_timespec)))
+  uint64_t rel;
+  int64_t r = read_timespec(req_ptr, &rel);
+  if (r < 0)
+    return r;
+  if (rel == 0)
+    return 0;
+  uint64_t deadline = ktime_after(rel);
+  if (sleep_until_interruptible(deadline) == 0)
+    return 0;
+  uint64_t now = ktime_ns();
+  if (now >= deadline)
+    return 0; // la senal llego con el plazo ya cumplido
+  if (rem_ptr && put_timespec(rem_ptr, deadline - now) < 0)
     return -EFAULT;
-  struct k_timespec ts;
-  if (copy_from_user(&ts, (void *)req_ptr, sizeof(ts)) < 0)
-    return -EFAULT;
-  if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
-    return -EINVAL;
-
-  uint64_t ticks = ts_to_ticks(ts.tv_sec, ts.tv_nsec);
-  uint64_t deadline = sched_get_ticks() + ticks;
-  int interrupted = 0;
-
-  process_t *self = process_current();
-  uint32_t spid = self ? self->pid : 0;
-
-  // Bucle hasta agotar el deadline. Si se interrumpe, devolvemos en rem el
-  // tiempo REAL restante para que BusyBox retome donde lo dejó.
-  while (1) {
-    uint64_t now = sched_get_ticks();
-    if (now >= deadline)
-      break;
-    uint64_t remaining = deadline - now;
-
-    wait_queue_t wq;
-    wait_queue_init(&wq);
-    long r = wait_event_interruptible_timeout(&wq, sleep_never_true, NULL,
-                                              remaining);
-    if (r < 0) {
-      interrupted = 1;
-      break;
-    }
-  }
-
-  uint64_t now_end = sched_get_ticks();
-  uint64_t left = (now_end < deadline) ? (deadline - now_end) : 0;
-
-  // [DIAG] Si esto sale con left≈100000 e interrupted=0 el bug está en el
-  // wait; con interrupted=1 fue una señal (mira pending/blocked).
-  LOG_TRACE("[NANOSLEEP] pid=%u req=%lu ticks left=%lu interrupted=%d "
-            "pending=0x%lx blocked=0x%lx",
-            spid, (unsigned long)ticks, (unsigned long)left, interrupted,
-            (unsigned long)signal_pending_of(sched_current()),
-            (unsigned long)sched_current()->sig_blocked);
-
-  if (rem_ptr) {
-    struct k_timespec rem;
-    if (interrupted) {
-      rem.tv_sec = (int64_t)(left / 1000);
-      rem.tv_nsec = (int64_t)((left % 1000) * 1000000);
-    } else {
-      rem.tv_sec = 0;
-      rem.tv_nsec = 0;
-    }
-    if (copy_to_user((void *)rem_ptr, &rem, sizeof(rem)) < 0)
-      return -EFAULT;
-  }
-
-  return interrupted ? -EINTR : 0;
+  return -EINTR;
 }
 
 // ---------- [4.1] statfs / fstatfs ----------
@@ -5648,6 +5504,9 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
   // Se emula con fork COW arrancando el hijo en la pila indicada (el padre no
   // se bloquea; si el exec del hijo falla, sale con 127 como en vfork).
   if (!(flags & CLONE_THREAD)) {
+    uint32_t *f_ptid = (flags & CLONE_PARENT_SETTID) ? (uint32_t *)ptid : NULL;
+    uint32_t *f_set = (flags & CLONE_CHILD_SETTID) ? (uint32_t *)ctid : NULL;
+    uint32_t *f_clear = (flags & CLONE_CHILD_CLEARTID) ? (uint32_t *)ctid : NULL;
     if (flags & NS_FLAGS_CLONE) {
       // Solo el hijo cambia de espacios: se aplican al padre, se hace el
       // fork (que hereda) y se restauran.
@@ -5655,11 +5514,11 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
       int nrc = ns_enter(parent, flags, &sv);
       if (nrc < 0)
         return nrc;
-      int64_t frc = sys_fork_ex((flags & CLONE_VFORK) ? stack : 0);
+      int64_t frc = sys_clone_process(stack, f_ptid, f_set, f_clear);
       ns_rollback(parent, &sv);
       return frc;
     }
-    return sys_fork_ex((flags & CLONE_VFORK) ? stack : 0);
+    return sys_clone_process(stack, f_ptid, f_set, f_clear);
   }
   if (flags & NS_FLAGS_CLONE)
     return -EINVAL; // CLONE_NEW* con CLONE_THREAD no existe
@@ -5681,7 +5540,9 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
                                        ctid_set_ptr, ctid_clear_ptr);
   if (!child)
     return -ENOMEM;
-  return (int64_t)child->id;
+  int64_t tid = task_tid(child);
+  task_put(child);
+  return tid;
 }
 
 // ---------------------------------------------------------------------------
@@ -7526,7 +7387,8 @@ static int64_t k_flock(uint64_t fd, uint64_t operation, uint64_t a3,
     }
     if (nb)
       return -EAGAIN;      // == EWOULDBLOCK
-    sched_sleep_ticks(10); // 10 ms, cede CPU
+    if (sleep_ms_interruptible(10) < 0)
+      return -EINTR;
   }
 }
 
@@ -7962,12 +7824,9 @@ static int64_t do_accept(process_t *proc, int fd, uint64_t addr,
     if (nonblock)
       return -EAGAIN;
     child = socket_accept(listener, 250);
-    if (!child) {
-      wait_queue_t iwq; // solo para saber si una senal corta la espera
-      wait_queue_init(&iwq);
-      if (wait_event_interruptible_timeout(&iwq, sleep_never_true, NULL, 1) < 0)
-        return -EINTR;
-    }
+    // Solo para saber si una senal corta la espera.
+    if (!child && sleep_ms_interruptible(1) < 0)
+      return -EINTR;
   }
 
   int64_t newfd = inet_socket_wrap(proc, child);
@@ -8485,6 +8344,11 @@ static int64_t k_futex(uint64_t uaddr, uint64_t op, uint64_t val,
   return sys_futex(uaddr, op, val, timeout, uaddr2, val3);
 }
 
+static int64_t k_futex_waitv(uint64_t waiters, uint64_t nr, uint64_t flags,
+                             uint64_t timeout, uint64_t clockid) {
+  return sys_futex_waitv(waiters, nr, flags, timeout, clockid);
+}
+
 static int64_t k_sync(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                       uint64_t a5) {
   (void)a1;
@@ -8900,31 +8764,34 @@ static int64_t k_clock_nanosleep(uint64_t clockid, uint64_t flags,
                                  uint64_t req_ptr, uint64_t rem_ptr,
                                  uint64_t a5) {
   (void)a5;
-  if (clockid != 0 && clockid != 1)
+  // 0 REALTIME, 1 MONOTONIC, 7 BOOTTIME, 9 TAI(~realtime). Los relojes de CPU
+  // de proceso/hilo no admiten clock_nanosleep (Linux: ENOTSUP).
+  if (clockid == 2 || clockid == 3)
+    return -95; // EOPNOTSUPP
+  if (clockid != 0 && clockid != 1 && clockid != 7 && clockid != 11)
     return -EINVAL;
   if (flags & ~1ULL) // TIMER_ABSTIME=1
     return -EINVAL;
-  if (flags & 1ULL) {
-    // TIMER_ABSTIME: req es un instante absoluto del reloj. Antes se trataba
-    // como relativo, y time.sleep() de Python >= 3.11 (CLOCK_MONOTONIC
-    // absoluto) dormia "uptime" segundos.
-    struct k_timespec ts;
-    if (!access_ok((void *)req_ptr, sizeof(ts)) ||
-        copy_from_user(&ts, (void *)req_ptr, sizeof(ts)) < 0)
-      return -EFAULT;
-    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
-      return -EINVAL;
-    int64_t target_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-    int64_t now_ms = (clockid == 0) ? realtime_now_ms()
-                                    : (int64_t)sched_get_ticks();
-    if (target_ms <= now_ms)
+  if (!(flags & 1ULL))
+    return k_nanosleep(req_ptr, rem_ptr, 0, 0, 0);
+
+  // TIMER_ABSTIME: req es un instante absoluto del reloj; no se toca rem.
+  uint64_t target;
+  int64_t r = read_timespec(req_ptr, &target);
+  if (r < 0)
+    return r;
+  if (clockid == 1 || clockid == 7)
+    return target ? sleep_until_interruptible(target) : 0;
+  // Reloj de pared: si alguien lo cambia mientras tanto, se vuelve a calcular
+  // al despertar (y como mucho cada segundo).
+  for (;;) {
+    int64_t left = (int64_t)target - ktime_real_ns();
+    if (left <= 0)
       return 0;
-    int64_t rel = target_ms - now_ms;
-    struct k_timespec r = {.tv_sec = rel / 1000,
-                           .tv_nsec = (rel % 1000) * 1000000LL};
-    return k_nanosleep_ts(&r);
+    uint64_t step = left > 1000000000LL ? 1000000000ULL : (uint64_t)left;
+    if (sleep_until_interruptible(ktime_after(step)) < 0)
+      return -EINTR;
   }
-  return k_nanosleep(req_ptr, rem_ptr, 0, 0, 0);
 }
 
 static int64_t k_fadvise64(uint64_t fd, uint64_t offset, uint64_t len,
@@ -10014,8 +9881,6 @@ static int64_t k_sched_setattr(uint64_t pid, uint64_t attr, uint64_t flags,
 }
 
 // ---------- get_robust_list (274) ----------
-// set_robust_list es un no-op, asi que no hay lista que devolver: cabeza NULL
-// y longitud 24 (sizeof(struct robust_list_head)).
 static int64_t k_get_robust_list(uint64_t pid, uint64_t head_pp, uint64_t len_p,
                                  uint64_t a4, uint64_t a5) {
   (void)a4; (void)a5;
@@ -10023,6 +9888,16 @@ static int64_t k_get_robust_list(uint64_t pid, uint64_t head_pp, uint64_t len_p,
   if (r < 0)
     return r;
   uint64_t head = 0;
+  task_t *self = sched_current();
+  if (pid == 0 || (uint32_t)pid == task_tid(self)) {
+    head = self->robust_list;
+  } else {
+    task_t *t = sched_find_tid_get((uint32_t)pid);
+    if (t) {
+      head = t->robust_list;
+      task_put(t);
+    }
+  }
   uint64_t len = 24;
   if (copy_to_user((void *)head_pp, &head, sizeof(head)) < 0 ||
       copy_to_user((void *)len_p, &len, sizeof(len)) < 0)
@@ -10433,6 +10308,7 @@ static const syscall_entry_t linux_table[] = {
     [239] = {k_get_mempolicy, "get_mempolicy"},
     [322] = {k_execveat, "execveat"},
     [437] = {k_openat2, "openat2"},
+    [449] = {k_futex_waitv, "futex_waitv"},
     [SYS_FSTATFS] = {k_fstatfs, "fstatfs"},
     [SYS_STATFS] = {k_statfs, "statfs"},
     [SYS_FSYNC] = {k_fsync, "fsync"},

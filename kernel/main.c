@@ -1,6 +1,7 @@
 // kernel/main.c
 // Punto de entrada del kernel Aurora OS.
 
+#include "futex.h"
 #include "flight.h"
 #include "power.h"
 #include "../bootloader/include/kernel_boot_info.h"
@@ -1538,6 +1539,7 @@ void kmain(struct kernel_boot_info *kinfo) {
 
   // 11. Scheduler + process.
   klog_boot_step("[BOOT] Scheduler + procesador...");
+  futex_init(); // antes de que haya procesos
   sched_init();
   process_init();
   klog_boot_ok();

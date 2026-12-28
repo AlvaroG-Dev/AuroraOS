@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Reloj monotono (ktime) sobre el TSC y esperas (ndelay, msleep,
- * usleep_range).
- *
- * Al cargar la capa se toma un ancla (TSC, ns) en un cambio de tick; desde
- * ahi ns = ancla + ciclos * mult >> 32, con la frecuencia que calibro Aurora.
- * Un maximo global hace el valor monotono aunque los TSC de las CPU no esten
- * perfectamente alineados. Sin TSC calibrado se usa el tick (1 ms).
+ * Reloj monotono (ktime) y esperas (ndelay, msleep, usleep_range), sobre el
+ * reloj de ns del nucleo de Aurora (kernel/ktime.c): el mismo que ven los
+ * programas en CLOCK_MONOTONIC.
  */
 #include <linux/kernel.h>
 #include <linux/export.h>
@@ -17,73 +13,21 @@
 #include "../aurora.h"
 #include "../lkpi_internal.h"
 
-static u64 lkpi_tsc_freq;	/* Hz; 0 = sin TSC */
-static u64 lkpi_tsc0, lkpi_ns0;
-static u64 lkpi_ns_mult;	/* ns por ciclo << 32 */
-static u64 lkpi_cyc_mult;	/* ciclos por ns << 32 */
-static u64 lkpi_last_ns;
-static s64 lkpi_real_offset_ns;
-
-static __always_inline u64 lkpi_rdtsc(void)
-{
-	u32 lo, hi;
-	__asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
-	return ((u64)hi << 32) | lo;
-}
-
-static u64 lkpi_tick_ns(void)
-{
-	return aurora_sched_get_ticks() * NSEC_PER_MSEC;
-}
-
 u64 lkpi_ktime_get_ns(void)
 {
-	u64 ns, last;
-
-	if (!lkpi_tsc_freq)
-		return lkpi_tick_ns();
-	ns = lkpi_ns0 + (u64)(((unsigned __int128)(lkpi_rdtsc() - lkpi_tsc0) * lkpi_ns_mult) >> 32);
-	last = READ_ONCE(lkpi_last_ns);
-	while (ns > last) {
-		if (__atomic_compare_exchange_n(&lkpi_last_ns, &last, ns, false,
-						__ATOMIC_RELAXED, __ATOMIC_RELAXED))
-			return ns;
-	}
-	return last;
+	return aurora_ktime_ns();
 }
 EXPORT_SYMBOL(lkpi_ktime_get_ns);
 
 u64 lkpi_ktime_get_real_ns(void)
 {
-	return lkpi_ktime_get_ns() + lkpi_real_offset_ns;
+	return aurora_ktime_real_ns();
 }
 EXPORT_SYMBOL(lkpi_ktime_get_real_ns);
 
 void lkpi_time_init(void)
 {
-	u64 freq = aurora_klog_get_tsc_freq();
-	u64 t, spins = 0;
-
-	if (freq) {
-		/* Ancla en el flanco de un tick (espera como mucho ~1 ms). */
-		t = aurora_sched_get_ticks();
-		while (aurora_sched_get_ticks() == t && ++spins < (1ULL << 28))
-			cpu_relax();
-		if (aurora_sched_get_ticks() != t) {
-			lkpi_tsc0 = lkpi_rdtsc();
-			lkpi_ns0 = lkpi_tick_ns();
-			lkpi_ns_mult = (NSEC_PER_SEC << 32) / freq;
-			lkpi_cyc_mult = (freq << 32) / NSEC_PER_SEC;
-			lkpi_last_ns = lkpi_ns0;
-			smp_wmb();
-			lkpi_tsc_freq = freq;
-		}
-	}
-	lkpi_real_offset_ns = (s64)aurora_kernel_realtime_ms() * NSEC_PER_MSEC -
-			      (s64)lkpi_ktime_get_ns();
-	if (lkpi_tsc_freq)
-		pr_info("linuxkpi: ktime con TSC a %llu kHz\n", lkpi_tsc_freq / 1000);
-	else
+	if (!aurora_ktime_hres())
 		pr_warn("linuxkpi: TSC sin calibrar, ktime con la resolucion del tick\n");
 }
 
@@ -91,17 +35,10 @@ void lkpi_time_init(void)
 
 void lkpi_ndelay(unsigned long nsecs)
 {
-	u64 end;
+	/* Sin TSC el reloj va a saltos: un tick de mas, que ya esta empezado. */
+	u64 end = aurora_ktime_ns() + nsecs + (aurora_ktime_hres() ? 0 : NSEC_PER_MSEC);
 
-	if (!lkpi_tsc_freq) {
-		/* Sin TSC: al menos un tick completo por cada ms pedido. */
-		u64 t = aurora_sched_get_ticks() + DIV_ROUND_UP(nsecs, NSEC_PER_MSEC) + 1;
-		while (aurora_sched_get_ticks() < t)
-			cpu_relax();
-		return;
-	}
-	end = lkpi_rdtsc() + (u64)(((unsigned __int128)nsecs * lkpi_cyc_mult) >> 32) + 1;
-	while ((s64)(lkpi_rdtsc() - end) < 0)
+	while (aurora_ktime_ns() < end)
 		cpu_relax();
 }
 EXPORT_SYMBOL(lkpi_ndelay);
@@ -138,11 +75,22 @@ EXPORT_SYMBOL(lkpi_msleep_interruptible);
 
 void lkpi_usleep_range_state(unsigned long min, unsigned long max, unsigned int state)
 {
+	u64 end = aurora_ktime_ns() + (u64)min * NSEC_PER_USEC;
+
 	(void)max;
-	if (min < LKPI_USLEEP_SPIN_US) {
-		lkpi_ndelay(min * NSEC_PER_USEC);
+	if (min < LKPI_USLEEP_SPIN_US || !aurora_ktime_hres()) {
+		if (min < 1000) {
+			lkpi_ndelay(min * NSEC_PER_USEC);
+			return;
+		}
+		lkpi_sleep_jiffies(usecs_to_jiffies(min) + 1, state);
 		return;
 	}
-	lkpi_sleep_jiffies(usecs_to_jiffies(min) + 1, state);
+	while (aurora_ktime_ns() < end) {
+		__set_current_state(state);
+		lkpi_schedule_until_ns(end);
+		if ((state & TASK_INTERRUPTIBLE) && signal_pending(current))
+			break;
+	}
 }
 EXPORT_SYMBOL(lkpi_usleep_range_state);
