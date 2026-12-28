@@ -4896,6 +4896,22 @@ static int64_t k_pselect6(uint64_t nfds, uint64_t r, uint64_t w, uint64_t e,
 }
 
 // ---------- nanosleep ----------
+// Duerme el tiempo relativo dado (sin rem). 0 o -EINTR.
+static int64_t k_nanosleep_ts(const struct k_timespec *ts) {
+  uint64_t deadline = sched_get_ticks() + ts_to_ticks(ts->tv_sec, ts->tv_nsec);
+  while (1) {
+    uint64_t now = sched_get_ticks();
+    if (now >= deadline)
+      return 0;
+    wait_queue_t wq;
+    wait_queue_init(&wq);
+    long r = wait_event_interruptible_timeout(&wq, sleep_never_true, NULL,
+                                              deadline - now);
+    if (r < 0)
+      return -EINTR;
+  }
+}
+
 static int64_t k_nanosleep(uint64_t req_ptr, uint64_t rem_ptr, uint64_t a3,
                            uint64_t a4, uint64_t a5) {
   (void)a3;
@@ -8776,6 +8792,26 @@ static int64_t k_clock_nanosleep(uint64_t clockid, uint64_t flags,
     return -EINVAL;
   if (flags & ~1ULL) // TIMER_ABSTIME=1
     return -EINVAL;
+  if (flags & 1ULL) {
+    // TIMER_ABSTIME: req es un instante absoluto del reloj. Antes se trataba
+    // como relativo, y time.sleep() de Python >= 3.11 (CLOCK_MONOTONIC
+    // absoluto) dormia "uptime" segundos.
+    struct k_timespec ts;
+    if (!access_ok((void *)req_ptr, sizeof(ts)) ||
+        copy_from_user(&ts, (void *)req_ptr, sizeof(ts)) < 0)
+      return -EFAULT;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+      return -EINVAL;
+    int64_t target_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    int64_t now_ms = (clockid == 0) ? realtime_now_ms()
+                                    : (int64_t)sched_get_ticks();
+    if (target_ms <= now_ms)
+      return 0;
+    int64_t rel = target_ms - now_ms;
+    struct k_timespec r = {.tv_sec = rel / 1000,
+                           .tv_nsec = (rel % 1000) * 1000000LL};
+    return k_nanosleep_ts(&r);
+  }
   return k_nanosleep(req_ptr, rem_ptr, 0, 0, 0);
 }
 
