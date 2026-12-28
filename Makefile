@@ -688,11 +688,10 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@install -D -m 755 scripts/aurora-update sysroot/usr/sbin/aurora-update
 	@install -D -m 755 scripts/aurora-disk sysroot/usr/sbin/aurora-disk
 	@mkdir -p sysroot/usr/share/aurora-update
-	@install -D -m 755 installer/etc-merge.py sysroot/usr/lib/aurora/etc-merge
-	@# Valores de fabrica de /etc para aurora-update (etc-merge los compara con los del equipo).
+	@# Valores de fabrica de /etc para aurora-update (aurora-etc los compara con los del equipo).
 	@# Fuera lo que es de cada instalacion o secreto: contraseñas, fstab, red, sudo sin contraseña.
 	@rm -rf sysroot/usr/share/aurora/etc; mkdir -p sysroot/usr/share/aurora/etc; \
-		tar -C sysroot/etc $(foreach f,shadow gshadow fstab resolv.conf hostname machine-id localtime timezone ld.so.cache mtab sudo-nopasswd aurora/sandbox,--exclude=./$(f)) -cf - . | tar -C sysroot/usr/share/aurora/etc -xf -
+		tar -C sysroot/etc $(foreach f,shadow gshadow fstab resolv.conf hostname machine-id localtime timezone ld.so.cache mtab sudo-nopasswd aurora/sandbox aurora-installer,--exclude=./$(f)) -cf - . | tar -C sysroot/usr/share/aurora/etc -xf -
 	@if [ -f installer/update-dev.pub ]; then install -m 644 installer/update-dev.pub sysroot/usr/share/aurora-update/dev.pub; else echo "[Makefile] AVISO: falta installer/update-dev.pub: aurora-update no podra verificar nada (scripts/mk-update-bundle.sh --genkey)"; fi
 	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
 	@scripts/mk-update-bundle.sh --embed --sysroot sysroot

@@ -2,6 +2,8 @@
 // tono por la primera tarjeta con salida PCM. Escribe "SND-TEST: ..." para el log serie.
 //   snd_test            -> tarjetas, controles y tono
 //   snd_test list       -> solo tarjetas y controles
+//   snd_test tono F HZ  -> escribe en F un .wav de 1 s (16 bits, estereo, 48 kHz)
+//   snd_test nivel F    -> nivel por segundo y pico de un .wav grabado asi
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -161,7 +163,58 @@ static int play_tone(int card, int dev) {
 	return done >= N && dr == 0 ? 0 : -1;
 }
 
+static int write_tone(const char *file, double hz) {
+	const uint32_t rate = 48000, n = rate * 4;
+	uint32_t h[11] = {0x46464952, 36 + n, 0x45564157, 0x20746d66, 16, 1 | 2 << 16, rate, rate * 4, 4 | 16 << 16, 0x61746164, n};
+	FILE *f = fopen(file, "wb");
+	if (!f || fwrite(h, sizeof(h), 1, f) != 1) {
+		perror(file);
+		return 1;
+	}
+	for (uint32_t i = 0; i < rate; i++) {
+		int16_t v = 9000 * sin(2 * M_PI * hz * i / rate), s[2] = {v, v};
+		fwrite(s, sizeof(s), 1, f);
+	}
+	return fclose(f) ? 1 : 0;
+}
+
+static int show_level(const char *file) {
+	static const char *const side[] = {"izq", "der"};
+	FILE *f = fopen(file, "rb");
+	int16_t s[2];
+	if (!f) {
+		printf("   sin grabacion: %s\n", strerror(errno));
+		return 1;
+	}
+	for (int c = 0; c < 2; c++) {
+		double sum = 0, sq = 0;
+		long n = 0, in = 0;
+		int peak = 0;
+		printf("   %s: nivel por segundo (%%)", side[c]);
+		fseek(f, 44, SEEK_SET);
+		for (int more = 1; more;) {
+			more = fread(s, sizeof(s), 1, f) == 1;
+			if (more) {
+				sum += s[c], sq += (double)s[c] * s[c], in++, n++;
+				peak = abs(s[c]) > peak ? abs(s[c]) : peak;
+			}
+			if (in == 48000 || (!more && in > 4800)) {
+				double m = sum / in;
+				printf(" %.2f", sqrt(fmax(sq / in - m * m, 0)) / 327.68);
+				sum = sq = in = 0;
+			}
+		}
+		printf(", pico %.1f, %ld muestras\n", peak / 327.68, n);
+	}
+	fclose(f);
+	return 0;
+}
+
 int main(int argc, char **argv) {
+	if (argc == 4 && !strcmp(argv[1], "tono"))
+		return write_tone(argv[2], atof(argv[3]));
+	if (argc == 3 && !strcmp(argv[1], "nivel"))
+		return show_level(argv[2]);
 	int card = -1, dev = 0;
 	int n = list_cards(&card, &dev);
 	printf("SND-TEST: %d tarjetas\n", n);

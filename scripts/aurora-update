@@ -19,9 +19,9 @@
 # Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
 # sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
 # ficheros del manifiesto: lo de apt, /data y /home no se modifica.
-# /etc: el sistema trae sus valores en /usr/share/aurora/etc y etc-merge los compara con los tuyos
+# /etc: el sistema trae sus valores en /usr/share/aurora/etc y aurora-etc los compara con los tuyos
 # y con los de la version anterior. Tus cambios ganan siempre, no se borra ninguna configuracion
-# y queda copia en /data/update/etc-backup (ver /usr/lib/aurora/etc-merge).
+# y queda copia en /data/update/etc-backup (ver user/glibc/apps/aurora-etc).
 # U0: raiz (apps, librerias, scripts). U1: kernel+initrd en slots A/B de la ESP
 # (\aurora\slots\<ver>\), con contador de arranque en \aurora\boot.state: el cargador
 # prueba el slot nuevo hasta 3 veces y, si no se confirma, vuelve al anterior; entonces
@@ -55,10 +55,10 @@ STAGE=$STATE/stage
 ESPDIR=${AURORA_UPDATE_ESP:-/run/aurora-esp}
 SLOTS_MAX_TRIES=3
 
-ETCM=$ROOT/usr/lib/aurora/etc-merge
+ETCM=$ROOT/usr/bin/aurora-etc
 etc_merge() {   # etc_merge status|apply|rollback
-  [ -f "$ETCM" ] || return 0
-  AURORA_UPDATE_ROOT=$ROOT AURORA_UPDATE_STATE=$STATE python3 -I "$ETCM" "$1" 2>&1 | while IFS= read -r l; do say "$l"; done
+  [ -x "$ETCM" ] || return 0
+  AURORA_UPDATE_ROOT=$ROOT AURORA_UPDATE_STATE=$STATE "$ETCM" "$1" 2>&1 | while IFS= read -r l; do say "$l"; done
   return "${PIPESTATUS[0]}"
 }
 enc() { sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g'; }
@@ -398,7 +398,7 @@ case $cmd in
     if is_bios; then say "cargador BIOS instalado (copias: aurora/stage2.old y aurora/mbr-before-update.bin en la ESP)"
     else say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)"; fi ;;
   daemon)
-    # 0) /etc pendiente: la version que instalo este script pudo ser anterior a etc-merge.
+    # 0) /etc pendiente: la version que instalo este script pudo ser anterior a aurora-etc.
     "$0" etc --yes
     # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
     "$0" boot-check &

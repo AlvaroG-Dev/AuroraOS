@@ -31,10 +31,7 @@ sec "tono de prueba por la primera tarjeta con salida (1 s, 440 Hz)"
 snd_test 2>&1 | tail -n 12
 sec "otras tarjetas y salidas (HDMI incluido): 1 s, 660 Hz, por cada una"
 aplay -l 2>&1
-python3 -c "
-import wave,math,struct
-w=wave.open('/tmp/aurora-tono.wav','wb');w.setparams((2,2,48000,0,'NONE','x'))
-w.writeframes(b''.join(struct.pack('<hh',*(int(9000*math.sin(2*math.pi*660*i/48000)),)*2) for i in range(48000)))"
+snd_test tono /tmp/aurora-tono.wav 660
 LC_ALL=C aplay -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/\1,\2/p' | while read -r d; do
   echo "-- plughw:$d"; timeout 8 aplay -q -D "plughw:$d" /tmp/aurora-tono.wav 2>&1; echo "   resultado=$?"
 done
@@ -45,18 +42,7 @@ LC_ALL=C arecord -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\)
   (sleep 1; timeout 5 aplay -q /tmp/aurora-tono.wav) >/dev/null 2>&1 &
   timeout 10 arecord -q -D "plughw:$d" -f S16_LE -c 2 -r 48000 -d 3 /tmp/aurora-mic.wav 2>&1; echo "   resultado=$?"
   wait
-  python3 - 2>&1 <<'PY'
-import array
-try: b = open('/tmp/aurora-mic.wav', 'rb').read()[44:]
-except OSError as e: raise SystemExit(f'   sin grabacion: {e}')
-a = array.array('h', b[:len(b) // 4 * 4]); n = len(a) // 2
-for c, name in ((0, 'izq'), (1, 'der')):
-    x = a[c::2]; out = []
-    for s in range(3):
-        y = x[s * n // 3:(s + 1) * n // 3]
-        if y: m = sum(y) / len(y); out.append('%.2f' % ((sum((v - m) ** 2 for v in y) / len(y)) ** .5 / 327.68))
-    print(f'   {name}: {n} muestras, nivel por segundo {" ".join(out)}, pico {max(map(abs, x), default=0) / 327.68:.1f}')
-PY
+  snd_test nivel /tmp/aurora-mic.wav 2>&1
 done
 sec "PulseAudio (lo que usa Firefox): tono de 1 s, 660 Hz"
 # libpulse no arranca el servidor si el usuario es root (sudo aurora-diag-audio).

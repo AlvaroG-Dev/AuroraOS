@@ -1,19 +1,21 @@
 #!/bin/bash
-# Prueba de installer/etc-merge.py en el host (sin QEMU): /etc comparado y sin perdidas.
+# Prueba de aurora-etc (user/glibc/apps/aurora-etc) en el host (sin QEMU): /etc comparado y sin perdidas.
 set -u
-cd "$(dirname "$0")/../.."; M=$PWD/installer/etc-merge.py
+cd "$(dirname "$0")/../.."
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+gcc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover -o "$T/aurora-etc" user/glibc/apps/aurora-etc/main.c || exit 1
+export ASAN_OPTIONS=detect_leaks=0
 export AURORA_UPDATE_ROOT=$T AURORA_UPDATE_STATE=$T/state
 E=$T/etc; N=$T/usr/share/aurora/etc; F=0
 ok() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; F=$((F+1)); fi; }
-run() { python3 -I "$M" "$1" > "$T/log" 2>&1; echo $? > "$T/rc"; }
+run() { "$T/aurora-etc" "$1" > "$T/log" 2>&1; echo $? > "$T/rc"; }
 mkdir -p "$E" "$N/pulse"
 # --- primera vez: sin referencia
 printf 'root:x:0:\nvideo:x:44:ana\nana:x:1001:\n' > $E/group
 printf 'root:x:0:\nvideo:x:44:aurora\naudio:x:29:aurora\naurora:x:1000:\n' > $N/group
 printf 'a=1\nb=2\nc=3\n' | tee $E/app.conf > $N/app.conf
 echo mio > $E/propio.conf; echo mio2 > $E/raro.conf; echo sistema > $N/raro.conf
-echo x > $E/borrame; cp $E/borrame $N/borrame; echo secreto > $E/shadow; echo otro > $N/shadow
+echo x > $E/borrame; cp $E/borrame $N/borrame; echo secreto > $E/shadow; echo otro > $N/shadow; echo 1 > $N/aurora-installer
 echo nuevo > $N/pulse/client.conf
 cp -a $E $T/antes; run status; ok "status no escribe" "diff -r $E $T/antes >/dev/null && [ ! -d $T/state/etc-base ]"
 run apply
@@ -23,6 +25,7 @@ ok "no entra la cuenta de la ISO" "! grep -q aurora $E/group && grep -qx 'ana:x:
 ok "distinto sin referencia: intacto" "[ \"\$(cat $E/raro.conf)\" = mio2 ]"
 ok "propuesta guardada" "[ \"\$(cat $T/state/etc-new/raro.conf)\" = sistema ]"
 ok "shadow nunca" "[ \"\$(cat $E/shadow)\" = secreto ]"
+ok "marcador del instalador nunca" "[ ! -e $E/aurora-installer ]"
 ok "fichero del usuario intacto" "[ \"\$(cat $E/propio.conf)\" = mio ]"
 cp -a $E $T/e1; run apply; ok "repetir no cambia nada" "diff -r $E $T/e1 >/dev/null && [ ! -s $T/log ]"
 # --- segunda version, con cambios del usuario
