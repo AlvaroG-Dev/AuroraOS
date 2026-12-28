@@ -256,6 +256,89 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
   return found;
 }
 
+// Audio: tarjetas PCI de sonido (clase 0x04) y dispositivos USB Audio Class. Cada familia trae su
+// modulo de ALSA (lkpi_snd = nucleo; HDA = Intel/AMD/NVIDIA HDMI y Realtek/otros codecs;
+// pci = AC97/ICH y ES1370 de QEMU; virtio = virtio-sound; usb = UAC1/UAC2). `snd.auto=off` lo apaga.
+static void lkpi_snd_add(char *list, size_t cap, const char *a, const char *b, const char *c) {
+  if (!list_has_module(list, "linuxkpi")) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
+    snprintf(list, cap, "%s", tmp);
+  }
+  list_add_module(list, cap, "lkpi_snd");
+  if (a)
+    list_add_module(list, cap, a);
+  if (b)
+    list_add_module(list, cap, b);
+  if (c)
+    list_add_module(list, cap, c);
+}
+
+static int lkpi_autodetect_audio(char *list, size_t cap) {
+  char v[16];
+  if ((cmdline_get("snd.auto", v, sizeof(v)) && !strcmp(v, "off")) ||
+      (cmdline_get("lkpi.auto", v, sizeof(v)) && !strcmp(v, "off")))
+    return 0;
+  uint8_t bus = 0, slot = 0, func = 0;
+  pci_device_t dev;
+  int found = 0;
+  while (pci_find_next_device(0x04, 0xFF, &bus, &slot, &func, &dev) == 0) {
+    if (dev.subclass_id == 0x03) { // HDA (Intel, AMD, NVIDIA HDMI...)
+      LOG_INFO("[LKPI] audio HDA %02x:%02x.%x %04x:%04x: driver de Linux", bus, slot, func,
+               dev.vendor_id, dev.device_id);
+      lkpi_snd_add(list, cap, "lkpi_snd_hda", "lkpi_snd_hda_codecs", NULL);
+      found++;
+    } else if (dev.subclass_id == 0x01 || dev.subclass_id == 0x00) { // AC97/ICH, ES137x
+      if (dev.vendor_id == 0x1af4) { // virtio-sound
+        LOG_INFO("[LKPI] audio virtio %02x:%02x.%x: driver de Linux", bus, slot, func);
+        lkpi_snd_add(list, cap, "lkpi_virtio", "lkpi_snd_virtio", NULL);
+      } else {
+        LOG_INFO("[LKPI] audio PCI %02x:%02x.%x %04x:%04x: driver de Linux", bus, slot, func,
+                 dev.vendor_id, dev.device_id);
+        lkpi_snd_add(list, cap, "lkpi_snd_pci", NULL, NULL);
+      }
+      found++;
+    } else if (dev.vendor_id == 0x1af4 && dev.device_id >= 0x1059) {
+      lkpi_snd_add(list, cap, "lkpi_virtio", "lkpi_snd_virtio", NULL);
+      found++;
+    }
+  }
+  // virtio-sound moderno (1af4:1059) lo anuncia como clase 0x04/0x01; por si no, se busca por id.
+  bus = slot = func = 0;
+  while (pci_find_next_device(0xFF, 0xFF, &bus, &slot, &func, &dev) == 0) {
+    if (dev.vendor_id == 0x1af4 && dev.device_id == 0x1059 &&
+        !list_has_module(list, "lkpi_snd_virtio")) {
+      lkpi_snd_add(list, cap, "lkpi_virtio", "lkpi_snd_virtio", NULL);
+      found++;
+    }
+  }
+  for (struct device *d = usb_bus.devices; d; d = d->next) {
+    const usb_device_t *u = (const usb_device_t *)d->priv;
+    if (!u || d->driver)
+      continue;
+    int uac = 0;
+    for (int c = 0; c < 8 && !uac; c++) {
+      if (!u->configs[c])
+        continue;
+      for (int i = 0; i < u->configs[c]->num_interface_structs; i++) {
+        const usb_interface_t *it = &u->configs[c]->interfaces[i];
+        if (it->class == 0x01 && (it->subclass == 0x01 || it->subclass == 0x02)) {
+          uac = 1; // Audio Control / Audio Streaming
+          break;
+        }
+      }
+    }
+    if (!uac)
+      continue;
+    LOG_INFO("[LKPI] audio USB %04x:%04x: driver de Linux", u->vendor_id, u->product_id);
+    list_add_module(list, cap, "lkpi_usbcore");
+    lkpi_snd_add(list, cap, "lkpi_snd_usb", NULL, NULL);
+    found++;
+    break;
+  }
+  return found;
+}
+
 static int boot_loaded;
 
 #define LKPI_REPORT_CAP 8192
@@ -392,6 +475,7 @@ int lkpi_boot_load(void) {
   }
   lkpi_autodetect_nics(list, sizeof(list));
   lkpi_autodetect_usb(list, sizeof(list));
+  lkpi_autodetect_audio(list, sizeof(list));
   // Las tarjetas Wi-Fi de Intel llevan el Bluetooth en un puerto USB interno
   // que a veces aparece despues de este escaneo (Portege R30-A, AC 3160): se
   // carga btusb igualmente y se engancha al dispositivo cuando aparezca.

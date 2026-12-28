@@ -10,7 +10,7 @@ LKPI_DRV_CFLAGS := -DCONFIG_PM=1 -DCONFIG_PM_SLEEP=1 -I$(LKPI_LINUX)/sound/core 
                    -DCONFIG_SND_MAX_CARDS=8 -DCONFIG_HAS_DMA=1 -DCONFIG_X86=1 -DCONFIG_SND_MAJOR=116 -DCONFIG_SND_DEBUG=0 -DCONFIG_SND_PCM_ELD=1 -DCONFIG_SND_PCM_IEC958=1 \
                    -DCONFIG_SND_CTL_INPUT_VALIDATION=1 \
                    -DCONFIG_SND_SUPPORT_OLD_API=1
-LKPI_DRV_LOCAL_SRCS := kernel/linuxkpi/drivers/lkpi_snd/glue.c
+LKPI_DRV_LOCAL_SRCS := kernel/linuxkpi/drivers/lkpi_snd/glue.c kernel/linuxkpi/drivers/lkpi_snd/mixer_bridge.c
 define SND_INITRENAME
 LKPI_DRV_CFLAGS_$(1).c := '-Dsubsys_initcall(f)=int lkpi_snd_$(1)_init(void) { return f(); }' \
                           '-Dmodule_init(f)=int lkpi_snd_$(1)_init(void) { return f(); }' \

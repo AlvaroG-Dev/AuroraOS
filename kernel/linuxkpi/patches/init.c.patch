@@ -1,0 +1,29 @@
+--- init.c
++++ init.c
+@@ -7,6 +7,9 @@
+ #include <linux/init.h>
+ #include <linux/sched.h>
+ #include <linux/module.h>
++struct snd_card;
++void lkpi_snd_bridge_card_added(struct snd_card *card);
++void lkpi_snd_bridge_card_removed(struct snd_card *card);
+ #include <linux/device.h>
+ #include <linux/file.h>
+ #include <linux/slab.h>
+@@ -495,6 +497,8 @@
+ 	if (!card)
+ 		return;
+ 
++	lkpi_snd_bridge_card_removed(card);
++
+ 	scoped_guard(spinlock, &card->files_lock) {
+ 		if (card->shutdown)
+ 			return;
+@@ -925,6 +929,7 @@
+ 	if (snd_mixer_oss_notify_callback)
+ 		snd_mixer_oss_notify_callback(card, SND_MIXER_OSS_NOTIFY_REGISTER);
+ #endif
++	lkpi_snd_bridge_card_added(card); /* AuroraOS: volumen del Centro de control */
+ 	return 0;
+ }
+ EXPORT_SYMBOL(snd_card_register);
