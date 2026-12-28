@@ -84,6 +84,10 @@ struct aml_object {
       aml_object_t *target; // package o buffer
       uint32_t index;
     } idxref;
+    struct {
+      aml_object_t *target; // buffer
+      uint32_t bit_off, bit_len;
+    } bfield; // CreateXxxField
     aml_node_t *reference;
   };
 };
@@ -115,6 +119,10 @@ aml_object_t *aml_eval(const char *path);
 // metodo (p. ej. \_PTS(5)). Si el nodo no es un metodo devuelve su valor.
 aml_object_t *aml_eval_int_args(const char *path, const uint64_t *args,
                                 int nargs);
+// _DSM (metodo especifico del dispositivo): UUID en orden binario, revision y
+// funcion, sin datos (Arg3 es un paquete vacio).
+aml_object_t *aml_eval_dsm(const char *path, const uint8_t uuid[16],
+                           uint64_t rev, uint64_t func);
 // Registra en el log los dispositivos de boton/EC/tapa y los metodos de GPE
 // del espacio de nombres (diagnostico del boton de encendido).
 void aml_diag_power(void);
@@ -155,6 +163,20 @@ void aml_set_notify_handler(void (*fn)(const char *path, uint32_t value));
 // Primer dispositivo cuyo _HID es `hid` ("TOS6208", como texto o EISA): ruta en
 // `path`. 0 si existe.
 int aml_find_hid(const char *hid, char *path, size_t cap);
+
+// El `nth` (desde 0) dispositivo con ese _HID, sin mirar _STA. 0 si existe.
+int aml_find_hid_nth(const char *hid, int nth, char *path, size_t cap);
+
+// Ruta absoluta de `name` (absoluta, o relativa a `scope` con las reglas de
+// ACPI: '^' y busqueda hacia arriba). 0 si existe.
+int aml_resolve(const char *scope, const char *name, char *path, size_t cap);
+
+// Propiedad de _DSD (UUID de propiedades de dispositivo) del dispositivo `dev`:
+// copia hasta `max` valores en `vals` y devuelve cuantos tiene, o -1 si no
+// existe. Las referencias a objetos (reset-gpios...) salen como AML_DSD_REF.
+// Con prop NULL dice solo si hay propiedades (1) o no (-1).
+#define AML_DSD_REF (~0ull)
+int aml_dsd_prop(const char *dev, const char *prop, uint64_t *vals, int max);
 
 // 1 si el firmware declara ese GUID de WMI (16 bytes, orden de _WDG).
 int aml_wmi_has_guid(const uint8_t guid[16]);

@@ -777,7 +777,12 @@ static aml_object_t *parse_data_object(parse_ctx_t *c) {
       }
       if (n && n->value)
         return n->value;
-      return make_integer(0);
+      // Aún sin valor (el propio dispositivo que se está leyendo, o uno que
+      // viene después): referencia, no un 0 que parezca un número.
+      aml_object_t *ref = alloc_obj(AML_REFERENCE);
+      if (ref)
+        ref->reference = n;
+      return ref ? ref : make_integer(0);
     }
     // [FIX CRÍTICO] Opcode desconocido en un data object.
     // Avanzamos 1 byte para evitar bucles infinitos o desincronización.
@@ -983,6 +988,23 @@ static int aml_skip_supername(parse_ctx_t *c, size_t limit, unsigned depth) {
   return aml_skip_term(c, limit, depth + 1);
 }
 
+// Campo de buffer de un CreateBit/Byte/Word/DWord/QWordField.
+static aml_object_t *make_bufffield(aml_object_t *buf, uint8_t op,
+                                    uint64_t index) {
+  aml_object_t *f = alloc_obj(AML_BUFFFIELD);
+  if (!f)
+    return NULL;
+  f->bfield.target = buf;
+  f->bfield.bit_len = op == AML_CREATE_BITFIELD ? 1
+                      : op == AML_CREATE_BYTE   ? 8
+                      : op == AML_CREATE_WORD   ? 16
+                      : op == AML_CREATE_DWORD  ? 32
+                                                : 64;
+  f->bfield.bit_off =
+      (uint32_t)(op == AML_CREATE_BITFIELD ? index : index * 8);
+  return f;
+}
+
 static int aml_skip_term(parse_ctx_t *c, size_t limit, unsigned depth) {
   if (c->pos >= limit || c->pos >= c->len || depth > 32) return 0;
   size_t start = c->pos;
@@ -1069,6 +1091,12 @@ static int aml_skip_term(parse_ctx_t *c, size_t limit, unsigned depth) {
     return aml_skip_term(c, limit, depth + 1) &&
            aml_skip_term(c, limit, depth + 1) &&
            aml_skip_supername(c, limit, depth + 1);
+  case AML_CREATE_BITFIELD: case AML_CREATE_BYTE: case AML_CREATE_WORD:
+  case AML_CREATE_DWORD: case AML_CREATE_QWORD:
+    c->pos++;
+    return aml_skip_term(c, limit, depth + 1) &&
+           aml_skip_term(c, limit, depth + 1) &&
+           aml_skip_supername(c, limit, depth + 1);
   case AML_MID_OP:
     c->pos++;
     return aml_skip_term(c, limit, depth + 1) &&
@@ -1100,6 +1128,11 @@ static int aml_skip_term(parse_ctx_t *c, size_t limit, unsigned depth) {
       if (!aml_skip_supername(c, limit, depth + 1) || c->pos + 2 > limit)
         return 0;
       c->pos += 2; return 1;
+    case AML_EXT_CREATE_FIELD:
+      return aml_skip_term(c, limit, depth + 1) &&
+             aml_skip_term(c, limit, depth + 1) &&
+             aml_skip_term(c, limit, depth + 1) &&
+             aml_skip_supername(c, limit, depth + 1);
     case AML_EXT_REVISION: case AML_EXT_DEBUG: case AML_EXT_TIMER:
       return 1;
     default: return 0;
@@ -1379,6 +1412,24 @@ static void parse_term_list(parse_ctx_t *c, size_t end_pos) {
         }
         break;
       }
+      break;
+    }
+
+    case AML_CREATE_BITFIELD:
+    case AML_CREATE_BYTE:
+    case AML_CREATE_WORD:
+    case AML_CREATE_DWORD:
+    case AML_CREATE_QWORD: {
+      c->pos++;
+      aml_object_t *b = parse_term_arg(c);
+      aml_object_t *x = parse_term_arg(c);
+      char nm[256], resolved[512];
+      if (read_namestring(c->data, c->len, &c->pos, nm, sizeof(nm)) < 0)
+        return;
+      resolve_name(c->scope, nm, resolved, sizeof(resolved));
+      aml_node_t *n = ensure_path(resolved);
+      if (n && b && b->type == AML_BUFFER)
+        n->value = make_bufffield(b, op, x ? aml_to_integer(x) : 0);
       break;
     }
 
@@ -1833,10 +1884,55 @@ static aml_object_t *clone_heap(aml_object_t *v, int depth) {
       r->package.elems[i] = clone_heap(v->package.elems[i], depth + 1);
     g_arena_on = 0;
     break;
+  case AML_BUFFFIELD: // campo de un buffer que se queda en el espacio de nombres
+    r = make_bufffield(clone_heap(v->bfield.target, depth + 1),
+                       AML_CREATE_BITFIELD, v->bfield.bit_off);
+    if (r)
+      r->bfield.bit_len = v->bfield.bit_len;
+    break;
   default: break;
   }
   g_arena_on = was;
   return r;
+}
+
+// CreateXxxField: trozo de un buffer con nombre propio. `bits` desde `bit_off`.
+static aml_object_t *bufffield_read(aml_object_t *f) {
+  aml_object_t *t = f->bfield.target;
+  uint32_t off = f->bfield.bit_off, bits = f->bfield.bit_len;
+  if (!t || t->type != AML_BUFFER || off + (uint64_t)bits > t->buffer.len * 8ull)
+    return make_integer(0);
+  if (bits > 64) { // como buffer
+    aml_object_t *b = make_buffer(NULL, (bits + 7) / 8);
+    if (!b)
+      return NULL;
+    memset(b->buffer.data, 0, b->buffer.len);
+    for (uint32_t i = 0; i < bits; i++)
+      if (t->buffer.data[(off + i) / 8] & (1u << ((off + i) & 7)))
+        b->buffer.data[i / 8] |= (uint8_t)(1u << (i & 7));
+    return b;
+  }
+  uint64_t v = 0;
+  for (uint32_t i = 0; i < bits; i++)
+    v |= (uint64_t)((t->buffer.data[(off + i) / 8] >> ((off + i) & 7)) & 1) << i;
+  return make_integer(v);
+}
+
+static void bufffield_write(aml_object_t *f, aml_object_t *v) {
+  aml_object_t *t = f->bfield.target;
+  uint32_t off = f->bfield.bit_off, bits = f->bfield.bit_len;
+  if (!t || t->type != AML_BUFFER || off + (uint64_t)bits > t->buffer.len * 8ull)
+    return;
+  int isbuf = v && v->type == AML_BUFFER;
+  uint64_t n = isbuf ? 0 : aml_to_integer(v);
+  for (uint32_t i = 0; i < bits; i++) {
+    int bit = isbuf ? (i / 8 < v->buffer.len &&
+                       (v->buffer.data[i / 8] >> (i & 7)) & 1)
+                    : (i < 64 && (n >> i) & 1);
+    uint8_t m = (uint8_t)(1u << ((off + i) & 7));
+    uint8_t *b = &t->buffer.data[(off + i) / 8];
+    *b = bit ? (uint8_t)(*b | m) : (uint8_t)(*b & ~m);
+  }
 }
 
 // Valor de un objeto leído como operando (campos → hardware, Index → elemento).
@@ -1845,6 +1941,8 @@ static aml_object_t *obj_value(aml_object_t *o) {
     return NULL;
   if (o->type == AML_FIELD)
     return field_read(o);
+  if (o->type == AML_BUFFFIELD)
+    return bufffield_read(o);
   if (o->type == AML_INDEXREF) {
     aml_object_t *t = o->idxref.target;
     if (t && t->type == AML_PACKAGE && o->idxref.index < t->package.count)
@@ -1864,6 +1962,10 @@ static void node_store(aml_node_t *n, aml_object_t *v) {
     return;
   if (n->value && n->value->type == AML_FIELD) {
     field_write(n->value, v);
+    return;
+  }
+  if (n->value && n->value->type == AML_BUFFFIELD) {
+    bufffield_write(n->value, v);
     return;
   }
   n->value = clone_heap(v, 0);
@@ -1937,7 +2039,10 @@ static AML_LEAF void store_name(eval_ctx_t *e, const uint8_t *code,
   if (simple) {
     for (local_var_t *lv = e->method_locals; lv; lv = lv->next)
       if (memcmp(lv->name, nm, 4) == 0) {
-        lv->val = v;
+        if (lv->val && lv->val->type == AML_BUFFFIELD)
+          bufffield_write(lv->val, obj_value(v));
+        else
+          lv->val = v;
         return;
       }
   }
@@ -2406,6 +2511,46 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
     break;
   }
 
+  case AML_CREATE_BITFIELD:
+  case AML_CREATE_BYTE:
+  case AML_CREATE_WORD:
+  case AML_CREATE_DWORD:
+  case AML_CREATE_QWORD: {
+    // CreateXxxField (Buffer, Índice, Nombre)
+    aml_object_t *b = obj_value(eval_term(e, code, code_len, pos));
+    aml_object_t *x = eval_term(e, code, code_len, pos);
+    size_t name_pos = *pos;
+    if (skip_name(code, code_len, pos) < 0)
+      break;
+    name_define(e, code, code_len, name_pos,
+                make_bufffield(b, op, x ? aml_to_integer(x) : 0));
+    break;
+  }
+
+  case AML_CONCAT_RES_OP: {
+    // ConcatenateResTemplate: las dos listas de recursos sin el EndTag de la
+    // primera (2 bytes) y con uno solo al final (checksum 0 = no comprobar).
+    aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
+    aml_object_t *b = obj_value(eval_term(e, code, code_len, pos));
+    uint32_t la = a && a->type == AML_BUFFER ? a->buffer.len : 0;
+    uint32_t lb = b && b->type == AML_BUFFER ? b->buffer.len : 0;
+    la = la >= 2 ? la - 2 : 0;
+    lb = lb >= 2 ? lb - 2 : 0;
+    uint8_t *t = (uint8_t *)kmalloc(la + lb + 2);
+    if (t) {
+      if (la)
+        memcpy(t, a->buffer.data, la);
+      if (lb)
+        memcpy(t + la, b->buffer.data, lb);
+      t[la + lb] = 0x79;
+      t[la + lb + 1] = 0;
+      ret = make_buffer(t, la + lb + 2);
+      kfree(t);
+    }
+    store_target(e, code, code_len, pos, ret);
+    break;
+  }
+
   case AML_MID_OP: {
     aml_object_t *a = obj_value(eval_term(e, code, code_len, pos));
     aml_object_t *idx = eval_term(e, code, code_len, pos);
@@ -2618,6 +2763,20 @@ static aml_object_t *eval_term(eval_ctx_t *e, const uint8_t *code,
         ret = make_integer(2); // ACPI 2.0
         break;
       }
+      case AML_EXT_CREATE_FIELD: { // CreateField (Buffer, Bit, NumBits, Nombre)
+        aml_object_t *b = obj_value(eval_term(e, code, code_len, pos));
+        aml_object_t *x = eval_term(e, code, code_len, pos);
+        aml_object_t *w = eval_term(e, code, code_len, pos);
+        size_t name_pos = *pos;
+        if (skip_name(code, code_len, pos) < 0)
+          break;
+        aml_object_t *f =
+            make_bufffield(b, AML_CREATE_BITFIELD, x ? aml_to_integer(x) : 0);
+        if (f)
+          f->bfield.bit_len = w ? (uint32_t)aml_to_integer(w) : 0;
+        name_define(e, code, code_len, name_pos, f);
+        break;
+      }
       case AML_EXT_TIMER: {
         ret = make_integer(0);
         break;
@@ -2825,6 +2984,18 @@ aml_object_t *aml_eval_int_args(const char *path, const uint64_t *args,
   for (int i = 0; i < nargs; i++)
     objs[i] = make_integer(args[i]);
   return eval_method(n->value, objs, nargs, 0);
+}
+
+aml_object_t *aml_eval_dsm(const char *path, const uint8_t uuid[16],
+                           uint64_t rev, uint64_t func) {
+  if (!g_ready || !g_root || !path)
+    return NULL;
+  aml_node_t *n = lookup_path_caller(path);
+  if (!n || !n->value || n->value->type != AML_METHOD)
+    return NULL;
+  aml_object_t *objs[4] = {make_buffer(uuid, 16), make_integer(rev),
+                           make_integer(func), make_package(0)};
+  return eval_method(n->value, objs, 4, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -3110,6 +3281,115 @@ int aml_find_hid(const char *hid, char *path, size_t cap) {
   return 0;
 }
 
+// Recorre los dispositivos con ese _HID; *skip cuenta los que faltan por saltar.
+static const aml_node_t *find_hid_nth(const aml_node_t *n, const char *hid,
+                                      uint32_t eisa, int *skip, int depth) {
+  if (depth > 12)
+    return NULL;
+  for (const aml_node_t *c = n->children; c; c = c->sibling) {
+    if (!memcmp(c->name, "_HID", 4) && c->value && n != g_root &&
+        ((c->value->type == AML_INTEGER && eisa &&
+          (uint32_t)c->value->integer == eisa) ||
+         (c->value->type == AML_STRING && c->value->string.data &&
+          !strcmp(c->value->string.data, hid))) &&
+        (*skip)-- == 0)
+      return n;
+    const aml_node_t *r = find_hid_nth(c, hid, eisa, skip, depth + 1);
+    if (r)
+      return r;
+  }
+  return NULL;
+}
+
+int aml_find_hid_nth(const char *hid, int nth, char *path, size_t cap) {
+  if (!hid || !path || cap < 8 || nth < 0 || !g_ready || !g_root)
+    return -1;
+  const aml_node_t *n = find_hid_nth(g_root, hid, eisa_id(hid), &nth, 0);
+  if (!n)
+    return -1;
+  diag_path(n, path, cap);
+  return 0;
+}
+
+int aml_resolve(const char *scope, const char *name, char *path, size_t cap) {
+  if (!scope || !name || !path || cap < 8 || !g_ready || !g_root)
+    return -1;
+  aml_node_t *n = NULL;
+  if (name[0] == '\\') {
+    n = lookup_path_caller(name);
+  } else {
+    // Relativo: los '^' suben un nivel; el primer nombre se busca hacia arriba.
+    aml_node_t *s = lookup_path_caller(scope);
+    int up = 0;
+    for (; *name == '^' && s; name++, up = 1)
+      s = s->parent;
+    while (s && *name) {
+      char seg[5] = "____";
+      int k = 0;
+      for (; *name && *name != '.'; name++)
+        if (k < 4)
+          seg[k++] = *name;
+      if (*name == '.')
+        name++;
+      n = find_child(s, seg);
+      for (aml_node_t *p = s->parent; !n && !up && p; p = p->parent)
+        n = find_child(p, seg);
+      up = 1;
+      s = n;
+    }
+  }
+  if (!n)
+    return -1;
+  diag_path(n, path, cap);
+  return 0;
+}
+
+int aml_dsd_prop(const char *dev, const char *prop, uint64_t *vals, int max) {
+  static const uint8_t props_uuid[16] = {0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e,
+                                         0x8c, 0x4d, 0x8a, 0x91, 0xbc, 0x9b,
+                                         0xbf, 0x4a, 0xa3, 0x01};
+  char q[140];
+  size_t l = strlen(dev);
+  if (l + 6 > sizeof(q))
+    return -1;
+  memcpy(q, dev, l);
+  memcpy(q + l, "._DSD", 6);
+  aml_object_t *o = lookup_path_caller(q) ? obj_value(aml_eval(q)) : NULL;
+  if (!o || o->type != AML_PACKAGE)
+    return -1;
+  for (uint32_t i = 0; i + 1 < o->package.count; i += 2) {
+    aml_object_t *u = obj_value(o->package.elems[i]);
+    aml_object_t *t = obj_value(o->package.elems[i + 1]);
+    if (!u || !t || u->type != AML_BUFFER || u->buffer.len != 16 ||
+        memcmp(u->buffer.data, props_uuid, 16) || t->type != AML_PACKAGE)
+      continue;
+    if (!prop)
+      return 1; // solo se preguntaba si hay propiedades
+    for (uint32_t j = 0; j < t->package.count; j++) {
+      aml_object_t *kv = obj_value(t->package.elems[j]);
+      if (!kv || kv->type != AML_PACKAGE || kv->package.count < 2)
+        continue;
+      aml_object_t *k = obj_value(kv->package.elems[0]);
+      if (!k || k->type != AML_STRING || strcmp(k->string.data, prop))
+        continue;
+      aml_object_t *v = obj_value(kv->package.elems[1]);
+      if (v && v->type == AML_INTEGER) {
+        if (max > 0)
+          vals[0] = v->integer;
+        return 1;
+      }
+      if (!v || v->type != AML_PACKAGE)
+        return -1;
+      for (uint32_t m = 0; m < v->package.count && (int)m < max; m++) {
+        aml_object_t *x = v->package.elems[m];
+        vals[m] = x && x->type == AML_INTEGER ? x->integer : AML_DSD_REF;
+      }
+      return (int)v->package.count;
+    }
+  }
+  return -1;
+}
+
 // 1 si algún _WDG (dispositivos PNP0C14) contiene el GUID en formato binario.
 static int wdg_has(const aml_node_t *n, const uint8_t guid[16], int depth) {
   if (depth > 12)
@@ -3185,7 +3465,8 @@ int aml_method_exists(const char *path) {
 }
 
 uint64_t aml_to_integer(aml_object_t *obj) {
-  if (obj && (obj->type == AML_FIELD || obj->type == AML_INDEXREF))
+  if (obj && (obj->type == AML_FIELD || obj->type == AML_INDEXREF ||
+              obj->type == AML_BUFFFIELD))
     obj = obj_value(obj);
   if (!obj)
     return 0;

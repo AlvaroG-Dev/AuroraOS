@@ -10,6 +10,7 @@
 // Los avisos se encolan y los atiende un hilo propio: Notify llega con el
 // interprete AML en marcha y no se puede evaluar otro metodo desde ahi.
 #include "acpi_hotkeys.h"
+#include "ksymtab.h"
 #include "acpi_aml.h"
 #include "backlight.h"
 #include "cmdline.h"
@@ -354,6 +355,58 @@ static void handle_notify(const char *path, uint32_t v) {
   }
 }
 
+// Drivers que quieren los avisos de su propio dispositivo (Notify(DEV, valor)).
+#define HK_LISTENERS 8
+static struct {
+  char path[96];
+  void (*fn)(void *data, uint32_t value);
+  void *data;
+} g_listeners[HK_LISTENERS];
+
+int acpi_notify_listen(const char *path, void (*fn)(void *, uint32_t),
+                       void *data) {
+  if (!path || !fn || strlen(path) >= sizeof(g_listeners[0].path))
+    return -1;
+  unsigned long fl = spin_lock_irqsave(&g_lock);
+  int r = -1;
+  for (int i = 0; i < HK_LISTENERS && r; i++)
+    if (!g_listeners[i].fn) {
+      strcpy(g_listeners[i].path, path);
+      g_listeners[i].data = data;
+      g_listeners[i].fn = fn;
+      r = 0;
+    }
+  spin_unlock_irqrestore(&g_lock, fl);
+  return r;
+}
+
+void acpi_notify_unlisten(const char *path, void (*fn)(void *, uint32_t)) {
+  unsigned long fl = spin_lock_irqsave(&g_lock);
+  for (int i = 0; i < HK_LISTENERS; i++)
+    if (g_listeners[i].fn == fn && !strcmp(g_listeners[i].path, path))
+      g_listeners[i].fn = NULL;
+  spin_unlock_irqrestore(&g_lock, fl);
+}
+
+KEXPORT_SYMBOL(acpi_notify_listen);
+KEXPORT_SYMBOL(acpi_notify_unlisten);
+
+static bool tell_listeners(const char *path, uint32_t value) {
+  bool any = false;
+  for (int i = 0; i < HK_LISTENERS; i++) {
+    unsigned long fl = spin_lock_irqsave(&g_lock);
+    void (*fn)(void *, uint32_t) = g_listeners[i].fn;
+    void *data = g_listeners[i].data;
+    bool mine = fn && !strcmp(g_listeners[i].path, path);
+    spin_unlock_irqrestore(&g_lock, fl);
+    if (mine) {
+      fn(data, value);
+      any = true;
+    }
+  }
+  return any;
+}
+
 static bool has_event(void *a) {
   (void)a;
   return g_head != g_tail;
@@ -384,7 +437,8 @@ static int hotkeys_thread(void *arg) {
       aml_scratch_end();
       break;
     default:
-      handle_notify(e.path, e.value);
+      if (!tell_listeners(e.path, e.value))
+        handle_notify(e.path, e.value);
     }
   }
   return 0;
