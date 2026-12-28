@@ -1,7 +1,32 @@
 #ifndef _LKPI_LINUX_TIMECOUNTER_H
 #define _LKPI_LINUX_TIMECOUNTER_H
 #include <linux/types.h>
+#include <asm/div64.h>
 #define CYCLECOUNTER_MASK(bits) (u64)((bits) < 64 ? ((1ULL<<(bits))-1) : -1)
+#ifndef CLOCKSOURCE_MASK
+#define CLOCKSOURCE_MASK(bits) (u64)((bits) < 64 ? ((1ULL << (bits)) - 1) : -1)
+#endif
+/* Como kernel/time/clocksource.c: mult/shift de from -> to con el rango maxsec. */
+static inline void clocks_calc_mult_shift(u32 *mult, u32 *shift, u32 from, u32 to, u32 maxsec)
+{
+	u64 tmp;
+	u32 sft, sftacc = 32;
+
+	tmp = ((u64)maxsec * from) >> 32;
+	while (tmp) {
+		tmp >>= 1;
+		sftacc--;
+	}
+	for (sft = 32; sft > 0; sft--) {
+		tmp = (u64)to << sft;
+		tmp += from / 2;
+		do_div(tmp, from);
+		if ((tmp >> sftacc) == 0)
+			break;
+	}
+	*mult = tmp;
+	*shift = sft;
+}
 struct cyclecounter { u64 (*read)(struct cyclecounter *cc); u64 mask; u32 mult; u32 shift; };
 struct timecounter { struct cyclecounter *cc; u64 cycle_last; u64 nsec; u64 mask; u64 frac; };
 static inline u64 cyclecounter_cyc2ns(const struct cyclecounter *cc, u64 cycles, u64 mask, u64 *frac)

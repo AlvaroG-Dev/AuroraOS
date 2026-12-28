@@ -32,6 +32,7 @@ static inline bool fwnode_property_present(const struct fwnode_handle *fwnode, c
 {
 	return false;
 }
+static inline int fwnode_property_count_u32(const struct fwnode_handle *fwnode, const char *propname) { return -ENODATA; }
 static inline int fwnode_property_read_u32(const struct fwnode_handle *fwnode, const char *propname, u32 *val)
 {
 	return -ENXIO;

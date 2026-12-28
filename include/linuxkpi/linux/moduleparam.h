@@ -71,6 +71,46 @@ struct kparam_array {
 	__module_param_call(MODULE_PARAM_PREFIX, name, NULL, array, perm, -1, 0)
 #define module_param_array(name, type, nump, perm) \
 	module_param_array_named(name, name, type, nump, perm)
+#define module_param_call(name, _set, _get, arg, perm) \
+	static const struct kernel_param_ops __param_ops_##name = { .set = _set, .get = _get }; \
+	module_param_cb(name, &__param_ops_##name, arg, perm)
+/* Los parametros solo toman su valor por defecto: set/get utiles para los que los reenvian. */
+static inline int param_set_int(const char *val, const struct kernel_param *kp)
+{
+	long v = 0;
+	bool neg = false;
+
+	if (!val || !kp->arg)
+		return -22;
+	if (*val == '-') {
+		neg = true;
+		val++;
+	}
+	if (*val < '0' || *val > '9')
+		return -22;
+	while (*val >= '0' && *val <= '9')
+		v = v * 10 + (*val++ - '0');
+	*(int *)kp->arg = (int)(neg ? -v : v);
+	return 0;
+}
+static inline int param_get_int(char *buffer, const struct kernel_param *kp)
+{
+	int v = *(int *)kp->arg, n = 0, i = 0;
+	unsigned int u = v < 0 ? -(unsigned int)v : (unsigned int)v;
+	char tmp[12];
+
+	do {
+		tmp[n++] = '0' + u % 10;
+		u /= 10;
+	} while (u);
+	if (v < 0)
+		buffer[i++] = '-';
+	while (n)
+		buffer[i++] = tmp[--n];
+	buffer[i++] = '\n';
+	buffer[i] = 0;
+	return i;
+}
 #define core_param(name, var, type, perm) module_param_named(name, var, type, perm)
 
 #endif
