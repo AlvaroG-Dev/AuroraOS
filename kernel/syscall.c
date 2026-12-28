@@ -4075,8 +4075,72 @@ static bool poll_any_ready(void *arg) {
 // UINT64_MAX = bloquear indefinidamente.
 #define POLL_BLOCK_FOREVER UINT64_MAX
 
-static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
-                              uint64_t timeout_ticks) {
+struct poll_subs {
+  wait_queue_t wq;            // wq local a la que se suscriben todas las de los fds
+  file_descriptor_t **files;  // refs a los ficheros suscritos
+  wait_queue_t **targets;     // wq de cada uno
+  uint32_t n;
+  int tried;
+};
+
+// Suscribe la wq local a la wq de CADA fd. Antes solo se esperaba en la del
+// primer fd: un despertar en cualquier otro fd (socket de IPC, pipe de aviso)
+// no se notaba hasta el siguiente sondeo, a los 100 ms. Eso metia hasta 100 ms
+// de latencia en cada poll() de Firefox/GLib con varios fds.
+static void poll_subs_attach(struct poll_subs *ps, process_t *proc,
+                             struct k_pollfd *kfds, uint32_t nfds) {
+  ps->tried = 1;
+  ps->files = (file_descriptor_t **)kmalloc(nfds * sizeof(*ps->files));
+  ps->targets = (wait_queue_t **)kmalloc(nfds * sizeof(*ps->targets));
+  if (!ps->files || !ps->targets) {
+    if (ps->files)
+      kfree(ps->files);
+    if (ps->targets)
+      kfree(ps->targets);
+    ps->files = NULL;
+    ps->targets = NULL;
+    return;
+  }
+  for (uint32_t i = 0; i < nfds; i++) {
+    int32_t fd = kfds[i].fd;
+    if (fd < 0 || fd >= MAX_PROCESS_FDS)
+      continue;
+    file_descriptor_t *f = vfs_fd_get_ref(proc, fd);
+    if (!f)
+      continue;
+    wait_queue_t *wq = NULL;
+    if (f->node && f->node->ops && f->node->ops->poll) {
+      if (f->node->ops->poll_wq)
+        wq = f->node->ops->poll_wq(f->node);
+      if (!wq)
+        wq = &f->read_wq;
+    }
+    if (!wq || wait_queue_subscribe(wq, &ps->wq) < 0) {
+      vfs_fd_put_ref(f);
+      continue;
+    }
+    ps->files[ps->n] = f;
+    ps->targets[ps->n] = wq;
+    ps->n++;
+  }
+}
+
+static void poll_subs_detach(struct poll_subs *ps) {
+  for (uint32_t i = 0; i < ps->n; i++) {
+    wait_queue_unsubscribe(ps->targets[i], &ps->wq);
+    vfs_fd_put_ref(ps->files[i]);
+  }
+  ps->n = 0;
+  if (ps->files)
+    kfree(ps->files);
+  if (ps->targets)
+    kfree(ps->targets);
+  ps->files = NULL;
+  ps->targets = NULL;
+}
+
+static int64_t do_poll_inner(struct k_pollfd *kfds, uint32_t nfds,
+                             uint64_t timeout_ticks, struct poll_subs *ps) {
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
@@ -4133,7 +4197,12 @@ static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
     if (wq) {
       struct poll_ctx ctx = {
           .fds = kfds, .nfds = nfds, .proc = proc, .any_ready = 0};
-      long r = wait_event_interruptible_timeout(wq, poll_any_ready, &ctx,
+      if (nfds > 1 && !ps->tried)
+        poll_subs_attach(ps, proc, kfds, nfds);
+      // Con suscripciones, se espera en la wq local: despierta cualquier fd.
+      // La condicion se reevalua tras suscribirse, asi que no se pierde nada.
+      wait_queue_t *wwq = ps->n ? &ps->wq : wq;
+      long r = wait_event_interruptible_timeout(wwq, poll_any_ready, &ctx,
                                                 wait_ticks);
       if (r < 0)
         return -EINTR;
@@ -4147,6 +4216,37 @@ static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
   }
 }
 
+static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
+                              uint64_t timeout_ticks) {
+  struct poll_subs ps;
+  ps.files = NULL;
+  ps.targets = NULL;
+  ps.n = 0;
+  ps.tried = 0;
+  wait_queue_init(&ps.wq);
+  int64_t r = do_poll_inner(kfds, nfds, timeout_ticks, &ps);
+  poll_subs_detach(&ps);
+  return r;
+}
+
+// poll/ppoll sin fds: duerme (interrumpible). POLL_BLOCK_FOREVER = hasta señal.
+static int64_t poll_sleep_only(uint64_t ticks) {
+  uint64_t deadline = (ticks == POLL_BLOCK_FOREVER) ? 0 : sched_get_ticks() + ticks;
+  for (;;) {
+    uint64_t chunk = 100;
+    if (ticks != POLL_BLOCK_FOREVER) {
+      uint64_t now = sched_get_ticks();
+      if (now >= deadline)
+        return 0;
+      chunk = deadline - now;
+    }
+    wait_queue_t wq;
+    wait_queue_init(&wq);
+    if (wait_event_interruptible_timeout(&wq, sleep_never_true, NULL, chunk) < 0)
+      return -EINTR;
+  }
+}
+
 static int64_t k_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms,
                       uint64_t a4, uint64_t a5) {
   (void)a4;
@@ -4155,10 +4255,7 @@ static int64_t k_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms,
     // Poll sin fds: solo esperar.
     uint64_t t = (int64_t)timeout_ms < 0 ? POLL_BLOCK_FOREVER
                                          : (uint64_t)(int64_t)timeout_ms;
-    if (t == POLL_BLOCK_FOREVER)
-      return 0;
-    sched_sleep_ticks(t);
-    return 0;
+    return poll_sleep_only(t);
   }
   if (nfds > 1024)
     return -EINVAL;
@@ -4208,10 +4305,7 @@ static int64_t k_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t ts_ptr,
     ticks = ts_to_ticks(ts.tv_sec, ts.tv_nsec);
   }
   if (nfds == 0) {
-    if (ticks == POLL_BLOCK_FOREVER)
-      return 0;
-    sched_sleep_ticks(ticks);
-    return 0;
+    return poll_sleep_only(ticks);
   }
   if (nfds > 1024)
     return -EINVAL;
@@ -4772,10 +4866,7 @@ static int64_t do_select_common(uint64_t nfds, uint64_t readfds,
                                 uint64_t writefds, uint64_t exceptfds,
                                 uint64_t ticks) {
   if (nfds == 0) {
-    if (ticks == POLL_BLOCK_FOREVER)
-      return 0;
-    sched_sleep_ticks(ticks);
-    return 0;
+    return poll_sleep_only(ticks);
   }
   if (nfds > 1024)
     nfds = 1024;

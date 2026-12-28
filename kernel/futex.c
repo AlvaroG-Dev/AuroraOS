@@ -110,6 +110,7 @@ void futex_init(void) {
 // práctica. Si en el futuro aparece un caso real, hay que añadir
 // bitset al futex_entry_t y filtrar en futex_do_wake.
 // ---------------------------------------------------------------------------
+extern int64_t kernel_realtime_ms(void);
 static int64_t futex_do_wait_impl(uint64_t uaddr, uint32_t val,
                                   int64_t timeout_ns, int absolute) {
   process_t *proc = process_current();
@@ -141,6 +142,14 @@ static int64_t futex_do_wait_impl(uint64_t uaddr, uint32_t val,
       // timeout_ns es tiempo absoluto (ns) desde CLOCK_MONOTONIC.
       // sched_get_ticks() está en ms, así que ns/1e6 = ticks.
       uint64_t target_ticks = (uint64_t)timeout_ns / 1000000ULL;
+      if (absolute == 2) {
+        // FUTEX_CLOCK_REALTIME: el plazo es epoch en ns. Contra el reloj
+        // monotonico era "dentro de 50 años": el timedwait nunca vencia.
+        int64_t rt_now = kernel_realtime_ms();
+        if ((int64_t)target_ticks <= rt_now)
+          return -ETIMEDOUT;
+        target_ticks = now + (uint64_t)((int64_t)target_ticks - rt_now);
+      }
       if (target_ticks <= now)
         return -ETIMEDOUT;
       deadline = target_ticks;
@@ -284,7 +293,6 @@ static int64_t futex_wake_op(uint64_t uaddr, uint32_t nr_wake, uint64_t uaddr2,
 extern long raw_cmpxchg_user_u32(uint32_t *uaddr, uint32_t old, uint32_t nv,
                                  uint32_t *cur);
 extern registers_t *syscall_current_regs(void);
-extern int64_t kernel_realtime_ms(void);
 
 // 0 = cambiado; 1 = el valor no era `old` (*cur lo trae); <0 error.
 static int futex_cas_user(uint64_t uaddr, uint32_t old, uint32_t nv,
@@ -446,7 +454,7 @@ int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
     if ((uint32_t)val3 == 0)
       return -EINVAL;
     return futex_do_wait_impl(uaddr, (uint32_t)val, timeout_ns,
-                              /*absolute=*/1);
+                              (op & FUTEX_CLOCK_REALTIME) ? 2 : 1);
   }
 
   case FUTEX_WAKE_BITSET: {
