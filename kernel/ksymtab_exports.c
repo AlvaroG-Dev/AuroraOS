@@ -276,6 +276,9 @@ KEXPORT_SYMBOL(power_request);
 #include "backlight.h"
 KEXPORT_SYMBOL(kbl_register);
 KEXPORT_SYMBOL(kbl_unregister);
+#include "dmi.h"
+KEXPORT_SYMBOL(kdmi_get);
+KEXPORT_SYMBOL(kdmi_table);
 #include "audio_ctl.h"
 KEXPORT_SYMBOL(ksnd_register);
 KEXPORT_SYMBOL(ksnd_unregister);

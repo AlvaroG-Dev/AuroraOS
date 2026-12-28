@@ -368,3 +368,6 @@ mediatek/mt7916_eeprom.bin  3ed7ca6b67ca3ef2e915c71fc7c0fc5e745cb87e441b7c5305b6
 mediatek/mt7916_rom_patch.bin  d74eda13fc1dbd49f5bbe46738f5a24fbfb270c97f76623a0b21e8a08a883fd4
 mediatek/mt7916_wa.bin  abeeb31611d3faed6178357988fc54858ddf7f7a5eb742d41fb55e9bb6da3fdc
 mediatek/mt7916_wm.bin  64d86cfa4f00f9452b4706389d648d4ce0e563ddd512cc9845ba4e4442e99cb0
+
+# Creative CA0132 (Sound Blaster Recon3D/Z/AE-5): programa del DSP (sound/hda/codecs/ca0132.c).
+ctefx.bin  dcf71cabbdf7f0febbb091fe3ee88d772b64cc6fb515e1ecc780d514f1440c9f
