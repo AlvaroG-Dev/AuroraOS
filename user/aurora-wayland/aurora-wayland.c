@@ -2204,6 +2204,16 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
           struct pollfd pf = {.fd = db->fd, .events = POLLIN};
           if (poll(&pf, 1, 0) == 0) {
             n_lwait++;
+            /* La GPU aun dibuja este buffer: se avisa YA al cliente (frame done) para que
+             * prepare el siguiente mientras esperamos. Antes el aviso salia tras la espera
+             * mas la rejilla de 16,7 ms: render y espera iban en serie (~30 fps). */
+            struct wl_resource *fcb, *ftmp;
+            uint32_t ft = now_ms();
+            wl_resource_for_each_safe(fcb, ftmp, &s->frames) {
+              wl_callback_send_done(fcb, ft);
+              wl_resource_destroy(fcb);
+            }
+            wl_display_flush_clients(g_display);
             poll(&pf, 1, 40); /* si vence, se lee un fotograma a medias (artefactos) */
           }
         }
