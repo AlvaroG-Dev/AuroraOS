@@ -43,6 +43,7 @@ struct seq_operations {
 
 int lkpi_seq_open(struct file *file, const struct seq_operations *op);
 ssize_t lkpi_seq_read(struct file *file, char __user *buf, size_t size, loff_t *ppos);
+ssize_t lkpi_seq_snapshot(struct file *file, char *buf, size_t size);
 loff_t lkpi_seq_lseek(struct file *file, loff_t offset, int whence);
 int lkpi_seq_release(struct inode *inode, struct file *file);
 int lkpi_single_open(struct file *file, int (*show)(struct seq_file *, void *), void *data);

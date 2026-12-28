@@ -279,6 +279,10 @@ KEXPORT_SYMBOL(kbl_unregister);
 #include "dmi.h"
 KEXPORT_SYMBOL(kdmi_get);
 KEXPORT_SYMBOL(kdmi_table);
+#include "procfs_dyn.h"
+KEXPORT_SYMBOL(procfs_dyn_add_symlink);
+KEXPORT_SYMBOL(procfs_dyn_add_attr);
+KEXPORT_SYMBOL(procfs_dyn_remove_tree);
 #include "audio_ctl.h"
 KEXPORT_SYMBOL(ksnd_register);
 KEXPORT_SYMBOL(ksnd_unregister);

@@ -623,7 +623,13 @@ void sched_tick(void) {
   int force =
       __atomic_exchange_n((int *)&curr->need_resched, 0, __ATOMIC_ACQ_REL);
 
-  if (!force && this_cpu(ticks_since_resched) < sched_quantum(curr))
+  // [FIX nice < 0] Con nice negativo el quantum pasa de SCHED_INTERVAL y
+  // sched_yield() volvia sin ceder: la tarea seguia corriendo en BLOCKED y
+  // encolada, y al esperar otra vez se encolaba dos veces ("READY con
+  // waiting_on != NULL"; PulseAudio y Firefox se ponen nice -11). Una cesion
+  // explicita no depende del quantum.
+  if (!force && !curr->yield_requested &&
+      this_cpu(ticks_since_resched) < sched_quantum(curr))
     return;
   this_cpu(ticks_since_resched) = 0;
 

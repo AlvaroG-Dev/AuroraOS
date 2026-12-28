@@ -6,7 +6,8 @@ LKPI_SND_CFLAGS := -include kernel/linuxkpi/drivers/lkpi_snd/snd_prelude.h -incl
                    -DCONFIG_SND_HDA_HWDEP=1 -DCONFIG_SND_HDA_GENERIC=1 -DCONFIG_SND_HDA_COMPONENT=1 \
                    -DCONFIG_SND_HDA_DSP_LOADER=1 -DCONFIG_SND_HDA_CODEC_CA0132_DSP=1 -DCONFIG_SND_HDA_I915=1 -DCONFIG_SND_HDA_GENERIC_LEDS=1 -DCONFIG_SND_HDA_PREALLOC_SIZE=2048 \
                    -DCONFIG_SND_HDA_POWER_SAVE_DEFAULT=0 \
-                   -DCONFIG_PM=1 -DCONFIG_PM_SLEEP=1 -DCONFIG_PCI=1
+                   -DCONFIG_PM=1 -DCONFIG_PM_SLEEP=1 -DCONFIG_PCI=1 \
+                   -DCONFIG_SND_PROC_FS=1 -DCONFIG_SND_VERBOSE_PROCFS=1 -DLKPI_REAL_PROC=1
 
 # Varios ficheros de Linux con su propio module_init (un .kur solo tiene un kur_init): cada
 # initcall se renombra a lkpi_mi_<base>_init y un glue generado los encadena en orden.

@@ -11,6 +11,8 @@
  * El silencio es "Master Playback Switch" (o los switches de las mismas salidas).
  * Al registrar la tarjeta se desactiva el silencio de las salidas y, si el volumen esta a 0, se
  * sube a un nivel audible (alsactl no existe en AuroraOS, el estado inicial manda el codec).
+ * Las entradas ("Capture Switch"/"Capture Volume", "Mic Capture ...") se activan igual; el realce
+ * ("Mic Boost") se queda como lo deja el codec.
  * Las tarjetas sin controles de reproduccion (HDMI) no se publican.
  */
 #include <linux/module.h>
@@ -32,6 +34,7 @@ void ksnd_unregister(int id);
 
 #define BR_MAX_CARDS 32
 #define BR_DEFAULT_PCT 75
+#define BR_CAPTURE_PCT 60
 
 static const char *const master_vol[] = { "Master Playback Volume", NULL };
 static const char *const out_vol[] = { "Speaker Playback Volume", "Headphone Playback Volume",
@@ -55,7 +58,8 @@ static struct snd_kcontrol *br_find(struct snd_card *card, const char *name)
 	return snd_ctl_find_id_mixer(card, name);
 }
 
-static int br_pick_any(struct snd_card *card, const char *suffix, struct snd_kcontrol **out, int max)
+static int br_pick_any(struct snd_card *card, const char *suffix, bool capture,
+		       struct snd_kcontrol **out, int max)
 {
 	static const char *const skip[] = { "Mic", "Capture", "Monitor", "Sidetone", "Loopback", "Input" };
 	size_t sl = strlen(suffix);
@@ -69,7 +73,7 @@ static int br_pick_any(struct snd_card *card, const char *suffix, struct snd_kco
 		if (k->id.iface != SNDRV_CTL_ELEM_IFACE_MIXER || l < sl ||
 		    strncmp(k->id.name + l - sl, suffix, sl))
 			continue;
-		for (i = 0; i < (int)ARRAY_SIZE(skip); i++)
+		for (i = capture ? (int)ARRAY_SIZE(skip) : 0; i < (int)ARRAY_SIZE(skip); i++)
 			if (strstr(k->id.name, skip[i]))
 				break;
 		if (i == (int)ARRAY_SIZE(skip) && n < max)
@@ -102,7 +106,7 @@ static int br_pick(struct snd_card *card, const char *const *m, const char *cons
 	if (n)
 		return n;
 	return br_pick_any(card, strstr(m[0], "Volume") ? " Playback Volume" : " Playback Switch",
-			   out, max);
+			   false, out, max);
 }
 
 static int br_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *info)
@@ -333,6 +337,21 @@ static void br_defaults(struct snd_card *card)
 	}
 }
 
+/* Entradas: ALSA las deja en silencio y a 0; sin esto un microfono solo graba ceros. */
+static void br_capture_defaults(struct snd_card *card)
+{
+	struct snd_kcontrol *k[16];
+	int n, i;
+
+	n = br_pick_any(card, "Capture Switch", true, k, ARRAY_SIZE(k));
+	for (i = 0; i < n; i++)
+		br_sw_set(card, k[i], 1);
+	n = br_pick_any(card, "Capture Volume", true, k, ARRAY_SIZE(k));
+	for (i = 0; i < n; i++)
+		if (br_vol_get(k[i]) == 0)
+			br_vol_set(card, k[i], BR_CAPTURE_PCT);
+}
+
 void lkpi_snd_bridge_card_added(struct snd_card *card)
 {
 	struct snd_kcontrol *k[8];
@@ -340,6 +359,7 @@ void lkpi_snd_bridge_card_added(struct snd_card *card)
 
 	if (idx < 0 || idx >= BR_MAX_CARDS)
 		return;
+	br_capture_defaults(card);
 	if (!br_pick(card, master_vol, out_vol, k, 8))
 		return; /* sin controles de reproduccion (HDMI, captura) */
 	mutex_lock(&br_lock);

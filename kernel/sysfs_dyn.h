@@ -20,7 +20,9 @@
 #define SYSFS_DYN_ATTR 4 // fichero cuyo contenido da un callback
 
 #define SYSFS_DYN_PATH_MAX 192
+#ifndef SYSFS_DYN_ATTR_BUF
 #define SYSFS_DYN_ATTR_BUF 4096 // tamaño del buffer de show (PAGE_SIZE)
+#endif
 
 // Atributo con callbacks (como los de sysfs en Linux). show escribe el
 // contenido en buf (SYSFS_DYN_ATTR_BUF bytes) y devuelve su longitud o

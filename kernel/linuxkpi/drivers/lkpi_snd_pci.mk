@@ -2,7 +2,7 @@
 # (intel8x0, el AC97 de QEMU "-device AC97"), Ensoniq ES1370/ES1371 ("-device es1370"). Sobre lkpi_snd.kur.
 LKPI_SND_ROOT := $(LKPI_LINUX)/sound
 LKPI_DRV_SRCDIR := $(LKPI_SND_ROOT)
-LKPI_DRV_SRCS   := ac97_bus.c pci/ac97/ac97_codec.c pci/ac97/ac97_pcm.c \
+LKPI_DRV_SRCS   := ac97_bus.c pci/ac97/ac97_codec.c pci/ac97/ac97_pcm.c pci/ac97/ac97_proc.c \
                    pci/ak4531_codec.c pci/intel8x0.c pci/ens1370.c pci/ens1371.c
 LKPI_DRV_LOCAL_SRCS :=
 include kernel/linuxkpi/drivers/lkpi_snd_cflags.mk

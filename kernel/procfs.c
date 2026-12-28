@@ -14,6 +14,7 @@
 #include "memfd.h"
 #include "bootdev.h"
 #include "lkpi_boot.h"
+#include "procfs_dyn.h"
 #include "block.h"
 #include "cpu.h"
 #include "bcache.h"
@@ -2859,6 +2860,11 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     }
   }
 
+  // Directorios creados por drivers (/proc/asound...).
+  if (strncmp(dname, "/proc/", 6) == 0 && dname[6] &&
+      procfs_dyn_readdir(dname + 6, index, out) == 0)
+    return 0;
+
   // /proc/ raíz.
   if (index < PROCFS_N_ROOT_ENTRIES) {
     const char *n = procfs_root_entries[index];
@@ -2873,8 +2879,14 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     return 0;
   }
 
+  uint64_t ndyn = 0;
+  while (procfs_dyn_readdir("", ndyn, out) == 0 && out->name[0]) {
+    if (ndyn++ == index - PROCFS_N_ROOT_ENTRIES)
+      return 0;
+  }
+
   struct procfs_root_iter it = {
-      .target = index - PROCFS_N_ROOT_ENTRIES,
+      .target = index - PROCFS_N_ROOT_ENTRIES - ndyn,
       .current = 0,
       .out = out,
       .found = 0,
@@ -2964,6 +2976,14 @@ static vfs_node_t *make_file_node(const char *name, char *buf, size_t len) {
 // ===========================================================================
 // lookup
 // ===========================================================================
+static const char *strrchr_slash(const char *s) {
+  const char *leaf = s;
+  for (; *s; s++)
+    if (*s == '/')
+      leaf = s + 1;
+  return leaf;
+}
+
 static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
   (void)fs_priv;
   if (!path || path[0] != '/')
@@ -2973,6 +2993,29 @@ static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
     return make_root_node();
 
   const char *name = path + 1;
+
+  // ---- entradas creadas por drivers (/proc/asound) ----
+  if (name[0] < '0' || name[0] > '9') {
+    char *data;
+    size_t dlen;
+    int kind = procfs_dyn_get(name, &data, &dlen);
+    const char *leaf = strrchr_slash(name);
+    if (kind == SYSFS_DYN_DIR)
+      return make_dir_node(name);
+    if (kind == SYSFS_DYN_ATTR || kind == SYSFS_DYN_FILE)
+      return make_file_node(leaf, data, dlen);
+    if (kind == SYSFS_DYN_LINK) {
+      vfs_node_t *n = make_file_node(leaf, data, dlen);
+      if (n) {
+        n->is_symlink = 1;
+        n->mode = S_IFLNK | 0777;
+        size_t c = dlen < sizeof(n->link_target) ? dlen : sizeof(n->link_target) - 1;
+        memcpy(n->link_target, data, c);
+        n->link_target[c] = '\0';
+      }
+      return n;
+    }
+  }
 
   // ---- /proc/net y subnodos ----
   if (strcmp(name, "net") == 0)

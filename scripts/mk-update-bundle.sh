@@ -69,13 +69,23 @@ rm -rf "$OUT"; mkdir -p "$OUT/files"
 echo "[bundle] manifiesto de $SYSROOT ..."
 ( cd "$SYSROOT"
   find . "${PRUNE[@]}" \( -type f -o -type l -o -type d \) ! -path . -print0 | sort -z |
-  while IFS= read -r -d '' f; do
-    r=${f#./}
-    if [ -L "$f" ]; then printf 'l\t%s\t%s\t%s\t%s\n' "$(readlink "$f")" 120777 "$(own "$f")" "$r"
-    elif [ -d "$f" ]; then printf 'd\t-\t%s\t%s\t%s\n' "$(stat -c %a "$f")" "$(own "$f")" "$r"
-    else printf 'f\t%s\t%s\t%s\t%s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %a "$f")" "$(own "$f")" "$r"
-    fi
-  done ) > "$OUT/MANIFEST"
+  python3 -I -c '
+# Una sola pasada con los sha256 en paralelo: con un sha256sum, cut y stat por
+# fichero esto tardaba varios minutos.
+import hashlib, os, stat, sys
+from concurrent.futures import ThreadPoolExecutor
+root = os.geteuid() == 0  # ver own(): sin ser root todo se declara 0:0
+def line(f):
+    st = os.lstat(f); own = b"%d:%d" % (st.st_uid, st.st_gid) if root else b"0:0"
+    r = f[2:] if f.startswith(b"./") else f
+    if stat.S_ISLNK(st.st_mode): return b"l\t%s\t120777\t%s\t%s\n" % (os.readlink(f), own, r)
+    mode = b"%o" % stat.S_IMODE(st.st_mode)
+    if stat.S_ISDIR(st.st_mode): return b"d\t-\t%s\t%s\t%s\n" % (mode, own, r)
+    with open(f, "rb") as fh: h = hashlib.file_digest(fh, "sha256") if hasattr(hashlib, "file_digest") else hashlib.sha256(fh.read())
+    return b"f\t%s\t%s\t%s\t%s\n" % (h.hexdigest().encode(), mode, own, r)
+with ThreadPoolExecutor(os.cpu_count()) as ex:
+    sys.stdout.buffer.writelines(ex.map(line, sys.stdin.buffer.read().split(b"\0")[:-1], chunksize=64))
+' ) > "$OUT/MANIFEST"
 if [ "$EMBED" = 1 ]; then
   mkdir -p "$SYSROOT/usr/share/aurora-update"
   # El propio directorio aurora-update esta en el manifiesto: se excluye su contenido variable.

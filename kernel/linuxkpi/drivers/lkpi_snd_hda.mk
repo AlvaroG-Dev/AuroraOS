@@ -13,7 +13,7 @@ LKPI_DRV_SRCS   := core/hda_bus_type.c core/bus.c core/device.c core/sysfs.c cor
                    core/controller.c core/stream.c core/array.c core/hdmi_chmap.c core/component.c \
                    core/i915.c \
                    common/bind.c common/codec.c common/jack.c common/auto_parser.c common/sysfs.c \
-                   common/controller.c common/hwdep.c \
+                   common/controller.c common/hwdep.c common/proc.c \
                    codecs/generic.c \
                    codecs/realtek/realtek.c $(addprefix codecs/realtek/,$(addsuffix .c,$(LKPI_SND_RTK))) \
                    codecs/hdmi/eld.c $(addprefix codecs/hdmi/,$(addsuffix .c,$(LKPI_SND_HDMI))) \
