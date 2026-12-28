@@ -91,6 +91,12 @@ http.server.HTTPServer(('127.0.0.1',8766),H).serve_forever()
 P
 SRV=$!
 sleep 1; rm -f /tmp/ffl/result.txt
+G=/sys/class/drm/card0
+if [ "$2" = max ] && [ -w $G/gt_min_freq_mhz ]; then
+  echo "GPU: forzando frecuencia minima = maxima ($(cat $G/gt_max_freq_mhz) MHz)"; cat $G/gt_max_freq_mhz > $G/gt_min_freq_mhz 2>&1; echo "resultado: min ahora $(cat $G/gt_min_freq_mhz 2>&1)"
+fi
+rm -f /tmp/ffl/gpufreq.txt
+( for i in $(seq 1 120); do echo "$(cat $G/gt_cur_freq_mhz 2>/dev/null) $(cat $G/gt_act_freq_mhz 2>/dev/null)" >> /tmp/ffl/gpufreq.txt; sleep 0.5; done ) &
 echo "lanzando Firefox (~40 s, no toques el raton)..." >&2
 ( aurora-run --con linux /usr/bin/firefox $FFARG --no-remote file:///tmp/ffl/t.html > /tmp/ffl/ff.out 2>&1 & )
 sleep 4
@@ -106,6 +112,7 @@ wait
 sleep 2
 snap > /tmp/ffl/s2.txt; cp /proc/aurora-prof /tmp/ffl/p2.txt 2>/dev/null; grep -E "^cpu " /proc/stat > /tmp/ffl/c2.txt
 for i in $(seq 1 30); do [ -s /tmp/ffl/result.txt ] && break; sleep 1; done
+sec "GPU: frecuencia MUESTREADA durante la prueba (cur act, cada 0,5 s; si todo es ~200-400 la GPU va frenada)"; awk '{n++; if(n==1||$1<cm)cm=$1; if($1>cx)cx=$1; if(n==1||$2<am)am=$2; if($2>ax)ax=$2; sc+=$1; sa+=$2} END{if(n)print "muestras",n,"| cur min",cm,"media",int(sc/n),"max",cx,"| act min",am,"media",int(sa/n),"max",ax}' /tmp/ffl/gpufreq.txt 2>/dev/null
 sec "RESULTADOS (fps, tirones, JS, DOM)"; cat /tmp/ffl/result.txt 2>&1 || echo "SIN RESULTADO"
 sec "CPU total durante la animacion (user nice sys idle ...)"; cat /tmp/ffl/c1.txt /tmp/ffl/c2.txt
 sec "hilos que mas CPU gastaron en 14 s (ticks: utime+stime; pid tid nombre)"
