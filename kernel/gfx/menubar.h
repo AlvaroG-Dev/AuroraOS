@@ -112,3 +112,10 @@ int menubar_mouse_move(int x, int y);
 // Pulsación izquierda. Devuelve 1 si la barra/menú la consumió (el clic no
 // debe llegar a las ventanas); *act recibe la acción elegida, si la hay.
 int menubar_mouse_press(int x, int y, menu_action_t *act);
+
+// Arrastre de los deslizadores del Centro de control (brillo/volumen): el compositor
+// llama a drag mientras el botón izquierdo sigue pulsado y a release al soltar.
+// menubar_dragging() = 1 mientras hay un arrastre, para que el clic no llegue a otras ventanas.
+void menubar_mouse_drag(int x, int y);
+void menubar_mouse_release(void);
+int menubar_dragging(void);

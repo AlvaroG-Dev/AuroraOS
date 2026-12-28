@@ -53,7 +53,7 @@ OBJS = boot.o isr_stubs.o switch.o syscall.o syscall_entry.o main.o string.o ser
 		net/socket.o net/inet_socket.o net/socket_tests.o net/tcp.o net/tcp_tests.o net/dhcp.o acpi_aml.o acpi_pm.o acpi_button.o power.o efi_rt.o \
 		usb/usb_dma.o usb/usb_core.o usb/usb_urb.o usb/xhci/xhci_ring.o usb/xhci/xhci.o usb/xhci/xhci_cmd.o usb/xhci/xhci_port.o \
 		usb/xhci/xhci_control.o usb/usb_hid.o usb/usb_storage.o usb/usb_hub.o usb/hid_parser.o usb/usb_uas.o boot_splash.o kthread.o workqueue.o \
-		irq_threaded.o ksymtab.o ksymtab_exports.o flight.o nmi_wd.o hangdump.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/uiprefs.o gfx/notify.o gfx/sysstatus.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o usb/usb_lkpi.o kmod_sys.o vmap.o random.o seccomp.o userns.o
+		irq_threaded.o ksymtab.o ksymtab_exports.o flight.o nmi_wd.o hangdump.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/uiprefs.o gfx/notify.o gfx/sysstatus.o backlight.o audio_ctl.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o usb/usb_lkpi.o kmod_sys.o vmap.o random.o seccomp.o userns.o
 
 		 
 TARGET  = kernel.elf
@@ -119,7 +119,7 @@ $(NET_HOT_OBJS): %.o: %.c
 # planificador, syscalls) va a -O2. La red caliente (NET_HOT_OBJS) ya iba a -O2.
 HW_O0_OBJS = serial.o ps2.o rtc.o pci.o acpi.o apic.o time.o ipi.o smp_boot.o \
              ata_pio.o ata_common.o atapi.o ata_dma.o ahci.o nvme.o block.o part.o bootdev.o \
-             fsprobe.o iso9660.o acpi_aml.o acpi_pm.o acpi_button.o power.o efi_rt.o \
+             fsprobe.o iso9660.o acpi_aml.o acpi_pm.o acpi_button.o backlight.o audio_ctl.o power.o efi_rt.o \
              iommu.o irq_threaded.o irq_user.o msi_user.o dma_user.o block_proxy.o \
              input_proxy.o gpu_proxy.o aur_bus.o bus.o evdev.o input.o \
              net/loopback.o net/arp.o net/icmp.o net/net_proxy.o net/ping.o \

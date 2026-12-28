@@ -273,6 +273,12 @@ KEXPORT_SYMBOL(power_request);
 
 // Barra de menús: estado de red publicado por el módulo Wi-Fi.
 #include "gfx/sysstatus.h"
+#include "backlight.h"
+KEXPORT_SYMBOL(kbl_register);
+KEXPORT_SYMBOL(kbl_unregister);
+#include "audio_ctl.h"
+KEXPORT_SYMBOL(ksnd_register);
+KEXPORT_SYMBOL(ksnd_unregister);
 KEXPORT_SYMBOL(sysstatus_wifi_publish);
 KEXPORT_SYMBOL(sysstatus_wifi_cmd_hook);
 KEXPORT_SYMBOL(power_register_notifier);

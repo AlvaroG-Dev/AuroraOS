@@ -2,6 +2,8 @@
 #include "sysstatus.h"
 #include "notify.h"
 #include "../acpi_aml.h"
+#include "../audio_ctl.h"
+#include "../backlight.h"
 #include "../cmdline.h"
 #include "../kthread.h"
 #include "../net/netif.h"
@@ -439,6 +441,7 @@ static bool never(void *a) {
 static int sysstatus_thread(void *arg) {
   (void)arg;
   int tick = 0;
+  backlight_start(); /* ACPI video + hilo que aplica el brillo (puede evaluar AML) */
   for (;;) {
     sys_status_t n;
     sysstatus_get(&n);
@@ -478,7 +481,7 @@ static int sysstatus_thread(void *arg) {
         }
       }
     }
-    n.audio_present = 0; /* aún no hay driver de sonido */
+    n.audio_present = ksnd_present();
     commit(&n);
     /* Estado de la Wi-Fi cada 2 s (solo relee el estado, no escanea): el icono
      * se ilumina al conectar en vez de esperar al refresco de 30 s. */

@@ -2931,6 +2931,34 @@ static int body_notifies_button(const uint8_t *code, uint32_t len,
   return 0;
 }
 
+// Salidas de video ACPI con control de brillo (_BCL + _BCM bajo el mismo
+// dispositivo, ACPI 5 B.6): rutas completas en `paths`.
+static int collect_backlight(const aml_node_t *n, char (*paths)[96], int max,
+                             int cnt, int depth) {
+  if (depth > 12 || cnt >= max)
+    return cnt;
+  int bcl = 0, bcm = 0;
+  for (const aml_node_t *c = n->children; c; c = c->sibling) {
+    if (!c->value || c->value->type != AML_METHOD)
+      continue;
+    if (!memcmp(c->name, "_BCL", 4))
+      bcl = 1;
+    else if (!memcmp(c->name, "_BCM", 4))
+      bcm = 1;
+  }
+  if (n != g_root && bcl && bcm)
+    diag_path(n, paths[cnt++], 96);
+  for (const aml_node_t *c = n->children; c && cnt < max; c = c->sibling)
+    cnt = collect_backlight(c, paths, max, cnt, depth + 1);
+  return cnt;
+}
+
+int aml_find_backlight(char (*paths)[96], int max) {
+  if (!g_ready || !g_root || !paths || max <= 0)
+    return 0;
+  return collect_backlight(g_root, paths, max, 0, 0);
+}
+
 int aml_find_battery(char *path, size_t cap) {
   if (!path || cap < 8 || !g_ready || !g_root)
     return -1;

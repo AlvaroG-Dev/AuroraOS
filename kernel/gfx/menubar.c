@@ -2,6 +2,8 @@
 #include "uiprefs.h"
 #include "menubar.h"
 #include "brand.h"
+#include "../audio_ctl.h"
+#include "../backlight.h"
 #include "../heap.h"
 #include "font_manager.h"
 #include "taskbar.h"
@@ -206,6 +208,7 @@ static struct {
   int hover_item;  /* icono de la barra bajo el cursor */
   int hover_row;   /* fila/control bajo el cursor dentro del panel */
   int dnd;         /* No molestar */
+  int drag;        /* deslizador del Centro de control arrastrándose (H_CC_BRI/H_CC_VOL) */
   uint32_t gen;    /* sysstatus_generation() ya pintada */
   sys_status_t st; /* copia del estado para este frame */
   int cal_y, cal_m; /* mes mostrado en el calendario */
@@ -684,6 +687,7 @@ typedef struct {
 enum {
   H_NET_TOGGLE = 1, H_NET_ROW = 100, H_NET_SETTINGS = 2,
   H_CC_WIFI = 10, H_CC_THEME, H_CC_DND, H_CC_CONFIG, H_CC_RESTART, H_CC_OFF,
+  H_CC_BRI, H_CC_VOL,
   H_CAL_PREV = 20, H_CAL_NEXT, H_CAL_TODAY, H_CAL_CLEAR,
   H_BAT_SETTINGS = 30,
 };
@@ -724,6 +728,11 @@ static int pop_hits(hit_t *h) {
     y += CC_TILE_H + 8 + 2 * (CC_SLIDER_H + 8);
     h[n++] = (hit_t){{x0, y, tw, 36}, H_CC_RESTART};
     h[n++] = (hit_t){{x1, y, tw, 36}, H_CC_OFF};
+    {
+      int sy = p.y + POP_PAD + 2 * (CC_TILE_H + 8);
+      h[n++] = (hit_t){{x0, sy, p.w - 2 * POP_PAD, CC_SLIDER_H}, H_CC_BRI};
+      h[n++] = (hit_t){{x0, sy + CC_SLIDER_H + 8, p.w - 2 * POP_PAD, CC_SLIDER_H}, H_CC_VOL};
+    }
     break;
   }
   case POP_CAL: {
@@ -762,6 +771,47 @@ static int in_rect(rect_t r, int x, int y) {
   return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
+/* Cápsula del deslizador: de r.x+pad+rad a r.x+r.w-pad-rad (ver cc_slider). */
+#define CC_SL_PAD 14
+#define CC_SL_RAD 10
+static int slider_pct_at(rect_t r, int x) {
+  int x0 = r.x + CC_SL_PAD + CC_SL_RAD, x1 = r.x + r.w - CC_SL_PAD - CC_SL_RAD;
+  int v = (x - x0) * 100 / (x1 - x0);
+  return v < 0 ? 0 : v > 100 ? 100 : v;
+}
+
+static rect_t slider_rect(int id) {
+  hit_t h[MAX_HITS];
+  int n = pop_hits(h);
+  for (int i = 0; i < n; i++)
+    if (h[i].id == id)
+      return h[i].r;
+  return (rect_t){0, 0, 0, 0};
+}
+
+static void slider_apply(int id, int x) {
+  int pct = slider_pct_at(slider_rect(id), x);
+  if (id == H_CC_BRI) {
+    if (kbl_present())
+      kbl_set_percent(pct);
+  } else if (ksnd_present()) {
+    ksnd_set_volume(pct);
+    if (pct > 0 && ksnd_get_mute() == 1)
+      ksnd_set_mute(0);
+  }
+  mark(pop_rect());
+}
+
+void menubar_mouse_drag(int x, int y) {
+  (void)y;
+  if (S.drag && S.pop == POP_CC)
+    slider_apply(S.drag, x);
+}
+
+void menubar_mouse_release(void) { S.drag = 0; }
+
+int menubar_dragging(void) { return S.drag != 0; }
+
 /* Clic dentro del panel. Devuelve la acción para el compositor. */
 static menu_action_t pop_click(int x, int y) {
   int id = pop_hit_at(x, y);
@@ -785,6 +835,11 @@ static menu_action_t pop_click(int x, int y) {
     status_mark();
     status_layout();
     status_mark();
+    return MENU_ACT_NONE;
+  case H_CC_BRI:
+  case H_CC_VOL:
+    S.drag = id;
+    slider_apply(id, x);
     return MENU_ACT_NONE;
   case H_CC_RESTART:
     pop_close();
@@ -1109,25 +1164,40 @@ static void cc_tile(uint32_t *d, int st, rect_t c, rect_t r, int on, int hover,
 /* Tarjeta con título y barra: mismo margen (14 px) arriba, abajo y a los
  * lados, medido sobre la letra y sobre la cápsula. */
 static void cc_slider(uint32_t *d, int st, rect_t c, rect_t r, const char *title,
-                      const char *note, int icon) {
+                      const char *note, int icon, int pct, int muted) {
   gfx_fill_rounded_rect(d, st, c, r, 12, card_color());
-  const int pad = 14;
+  const int pad = CC_SL_PAD;
   text_cap(d, st, c, r.x + pad, r.y + pad, title, AURORA_TEXT_PRIMARY,
            FONT_ID_MENUBAR_BOLD);
-  const float rad = 10.0f;
+  const float rad = (float)CC_SL_RAD;
   float ty = r.y + r.h - pad - rad;
-  gfx_draw_capsule(d, st, c, r.x + pad + rad, ty, r.x + r.w - pad - rad, ty,
-                   rad, g_theme->light ? 0x14000000 : 0x1AFFFFFF);
-  uint32_t ig = with_alpha(ic_color(), 0x70);
-  if (icon == 0) { /* sol */
-    gfx_fill_circle(d, st, c, r.x + pad + rad, ty, 3.2f, ig);
-  } else {
-    icon_speaker(d, st, c, (int)(r.x + pad + rad) - 8, (int)ty - 8, -1, ig);
+  float tx0 = r.x + pad + rad, tx1 = r.x + r.w - pad - rad;
+  gfx_draw_capsule(d, st, c, tx0, ty, tx1, ty, rad,
+                   g_theme->light ? 0x14000000 : 0x1AFFFFFF);
+  int active = pct >= 0;
+  if (active) { /* relleno hasta el valor: la cápsula incluye el icono */
+    float xk = tx0 + (tx1 - tx0) * (float)pct / 100.0f;
+    gfx_draw_capsule(d, st, c, tx0, ty, xk, ty, rad, AURORA_ACCENT);
   }
-  int ch = cap_height(FONT_ID_MENUBAR);
-  int nw = gfx_text_width(note, FONT_ID_MENUBAR);
-  text_cap(d, st, c, r.x + (r.w - nw) / 2, (int)(ty - ch / 2.0f + 0.5f), note,
-           AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+  uint32_t ig = active ? AURORA_ACCENT_TEXT : with_alpha(ic_color(), 0x70);
+  if (icon == 0) { /* sol */
+    gfx_fill_circle(d, st, c, tx0, ty, 3.2f, ig);
+    if (active) { /* rayos */
+      static const float ox[8] = {5.4f, 3.8f, 0, -3.8f, -5.4f, -3.8f, 0, 3.8f};
+      static const float oy[8] = {0, 3.8f, 5.4f, 3.8f, 0, -3.8f, -5.4f, -3.8f};
+      for (int k = 0; k < 8; k++)
+        gfx_fill_circle(d, st, c, tx0 + ox[k], ty + oy[k], 0.9f, ig);
+    }
+  } else {
+    icon_speaker(d, st, c, (int)tx0 - 8, (int)ty - 8,
+                 muted ? -1 : (pct > 60 ? 2 : pct > 0 ? 1 : 0), ig);
+  }
+  if (!active) {
+    int ch = cap_height(FONT_ID_MENUBAR);
+    int nw = gfx_text_width(note, FONT_ID_MENUBAR);
+    text_cap(d, st, c, r.x + (r.w - nw) / 2, (int)(ty - ch / 2.0f + 0.5f), note,
+             AURORA_TEXT_TERTIARY, FONT_ID_MENUBAR);
+  }
 }
 
 static void cc_button(uint32_t *d, int st, rect_t c, rect_t r, int hover,
@@ -1164,10 +1234,11 @@ static void render_cc(uint32_t *d, int st, rect_t c, rect_t p) {
           NULL);
   int y = h[2].r.y + CC_TILE_H + 8;
   rect_t sr = {p.x + POP_PAD, y, p.w - 2 * POP_PAD, CC_SLIDER_H};
-  cc_slider(d, st, c, sr, "Pantalla", "Sin control de brillo", 0);
+  cc_slider(d, st, c, sr, "Pantalla", "Sin control de brillo", 0,
+            kbl_present() ? kbl_get_percent() : -1, 0);
   sr.y += CC_SLIDER_H + 8;
-  cc_slider(d, st, c, sr, "Sonido",
-            S.st.audio_present ? "" : "Sin dispositivo de sonido", 1);
+  cc_slider(d, st, c, sr, "Sonido", "Sin dispositivo de sonido", 1,
+            ksnd_present() ? ksnd_get_volume() : -1, ksnd_get_mute() == 1);
   cc_button(d, st, c, h[4].r, S.hover_row == H_CC_RESTART, 0, "Reiniciar");
   cc_button(d, st, c, h[5].r, S.hover_row == H_CC_OFF, 1, "Apagar");
 }
