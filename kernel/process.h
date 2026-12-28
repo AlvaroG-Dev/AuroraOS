@@ -327,6 +327,8 @@ typedef struct process {
   task_t *mm_owner;
   int mm_depth;
 
+  // CPU consumida por todos sus hilos, en ns (CLOCK_PROCESS_CPUTIME_ID).
+  uint64_t run_ns;
 } process_t;
 
 // Serializa los cambios del espacio de direcciones (VMAs, next_mmap_addr,
@@ -458,6 +460,10 @@ process_t *process_spawn_child_args_fds(process_t *parent, const char *path,
 // 0 al hijo (vía frame de iretq), o negativo en error.
 int64_t sys_fork(void);
 int64_t sys_fork_ex(uint64_t child_rsp);
+// fork con los punteros de clone(2): PARENT_SETTID (en el padre), CHILD_SETTID y
+// CHILD_CLEARTID (en el hijo). NULL = sin el.
+int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set,
+                          uint32_t *ctid_clear);
 
 // [clone] Crea un thread del proceso actual. Comparte process_t,
 // mm, fds, cwd, signal actions y credenciales con el padre.

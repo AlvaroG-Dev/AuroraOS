@@ -85,6 +85,13 @@ struct aurora_task *aurora_sched_current(void) __asm__("sched_current");
 void aurora_sched_yield(void) __asm__("sched_yield");
 void aurora_sched_set_blocked_deadline(struct aurora_task *t, u64 deadline)
 	__asm__("sched_set_blocked_deadline");
+void aurora_sched_set_blocked_deadline_ns(struct aurora_task *t, u64 deadline_ns)
+	__asm__("sched_set_blocked_deadline_ns");
+void aurora_sched_block(void) __asm__("sched_block");
+/* ktime.h: reloj monotono en ns (TSC); 0 en hres = va a saltos de un tick */
+u64 aurora_ktime_ns(void) __asm__("ktime_ns");
+s64 aurora_ktime_real_ns(void) __asm__("ktime_real_ns");
+int aurora_ktime_hres(void) __asm__("ktime_hres");
 u64 aurora_sched_rcu_qs_count(int cpu) __asm__("sched_rcu_qs_count");
 int aurora_preempt_count(void) __asm__("preempt_count");
 int aurora_kur_symbolize(u64 addr, char *buf, size_t len) __asm__("kur_symbolize");

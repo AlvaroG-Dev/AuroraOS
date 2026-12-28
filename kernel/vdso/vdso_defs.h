@@ -10,27 +10,30 @@
 // mapea estas dos páginas en cada exec y pasa VDSO_VMA_BASE
 // a userspace vía AT_SYSINFO_EHDR.
 //
-// IMPORTANTE: si cambias estos valores, hay que cambiarlos también
-// en vdso.S (los dos movabs $0x00007FFFFFFF0000).
+// El codigo del vDSO (vdso_user.c) usa VVAR_VMA_BASE como direccion fija.
 #define VVAR_VMA_BASE 0x00007FFFFFFF0000ULL
 #define VDSO_VMA_BASE 0x00007FFFFFFF1000ULL
 
-// [C.1] Layout de la página compartida kernel↔userland.
-// El kernel escribe desde el tick handler (solo CPU0), el vDSO
-// lee en userspace. Acceso con seqlock:
+// Origen del reloj (clock_mode).
+#define VDSO_CLOCK_NONE 0 // sin reloj de pared: todo por syscall
+#define VDSO_CLOCK_TICK 1 // mono_ns/real_ns, avanzan cada tick (1 ms)
+#define VDSO_CLOCK_TSC 2  // ns = ns0 + ((tsc - tsc0) * mult >> 32)
+
+// [C.1] Layout de la página compartida kernel↔userland. La escribe
+// ktime_fill_vvar() (tick de la CPU 0 y clock_settime); el vDSO la lee en
+// userspace. Acceso con seqlock:
 //   - Writer: seq++ (queda impar), escribe campos, seq++ (par).
 //   - Reader: lee seq, si impar reintenta; lee campos; relee seq
 //     y comprueba que no cambió.
-//
-// Offsets hardcoded en vdso.S. NO los muevas sin actualizar el asm.
 struct vdso_vvar {
-  volatile uint32_t seq;        // +0x00, seqlock par/impar
-  volatile uint32_t clock_mode; // +0x04, 0 = off, 1 = activo
-  volatile uint64_t mono_ns;    // +0x08, CLOCK_MONOTONIC en ns
-  volatile uint64_t real_ns;    // +0x10, CLOCK_REALTIME en ns
-  uint64_t ticks_per_sec;       // +0x18, 1000 (informativo)
-  uint64_t _pad[4];             // +0x20..+0x40
+  volatile uint32_t seq;        // seqlock par/impar
+  volatile uint32_t clock_mode; // VDSO_CLOCK_*
+  volatile uint64_t mono_ns;    // CLOCK_MONOTONIC en el ultimo tick (COARSE)
+  volatile uint64_t real_ns;    // CLOCK_REALTIME en el ultimo tick (COARSE)
+  uint64_t ticks_per_sec;       // 1000 (informativo)
+  volatile uint64_t tsc0, ns0, mult;
+  volatile int64_t real_off;    // CLOCK_REALTIME - CLOCK_MONOTONIC
 };
 _Static_assert(sizeof(struct vdso_vvar) <= 4096, "vvar fits in one page");
 
-#endif
+#endif

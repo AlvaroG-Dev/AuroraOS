@@ -406,4 +406,7 @@ typedef struct {
   uint64_t vsize_kb;
 } aurora_procinfo_t;
 
+// Registros con los que entro la syscall en curso (sexto argumento: r9).
+registers_t *syscall_current_regs(void);
+
 #endif

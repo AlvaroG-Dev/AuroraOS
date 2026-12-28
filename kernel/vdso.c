@@ -1,5 +1,6 @@
 #include "vdso.h"
 #include "klog.h"
+#include "ktime.h"
 #include "paging.h"
 #include "pmm.h"
 #include "rtc.h"
@@ -15,18 +16,6 @@ static uint64_t g_vvar_phys = 0;
 static uint64_t g_vdso_phys = 0;
 static struct vdso_vvar *g_vvar = NULL;
 static int g_vdso_ready = 0;
-static int64_t g_epoch_offset_ns = 0;
-
-// Mismo ancla que la pagina vvar: gettimeofday del vDSO y las syscalls de
-// tiempo real deben coincidir (futex LOCK_PI convierte plazos absolutos).
-int64_t vdso_realtime_offset_ms(void) { return g_epoch_offset_ns / 1000000LL; }
-
-void vdso_set_epoch(int64_t sec) {
-  g_epoch_offset_ns = sec * 1000000000LL - (int64_t)tick_count * 1000000LL;
-  if (g_vvar)
-    g_vvar->clock_mode = 1;
-}
-
 void vdso_init(void) {
   if (g_vdso_ready)
     return;
@@ -39,18 +28,15 @@ void vdso_init(void) {
   }
   g_vvar = (struct vdso_vvar *)phys_to_virt(g_vvar_phys);
   memset(g_vvar, 0, PAGE_SIZE);
-  g_vvar->clock_mode = 1;
   g_vvar->ticks_per_sec = KERNEL_HZ;
 
-  int64_t epoch = rtc_get_epoch();
-  if (epoch > 0) {
-    // real_ns = mono_ns + offset.
-    // En el instante del init: tick_count = t0, real = epoch * 1e9.
-    // offset = epoch * 1e9 - t0 * 1e6.
-    g_epoch_offset_ns = epoch * 1000000000LL - (int64_t)tick_count * 1000000LL;
-  } else {
-    LOG_WARN("[VDSO] RTC no disponible, clock_mode=0");
-    g_vvar->clock_mode = 0;
+  // El RTC da segundos enteros: ancla la hora al reloj monotonico una vez.
+  if (ktime_real_offset_ns() == 0) {
+    int64_t epoch = rtc_get_epoch();
+    if (epoch > 0)
+      ktime_set_real_ns(epoch * 1000000000LL);
+    else
+      LOG_WARN("[VDSO] RTC no disponible, clock_mode=0");
   }
 
   // --- Pagina vdso ---
@@ -96,18 +82,6 @@ uint64_t vdso_map_in(uint64_t *pml4) {
 }
 
 void vdso_update_clock(void) {
-  if (!g_vvar)
-    return;
-
-  uint64_t mono_ns = tick_count * 1000000ULL;
-  uint64_t real_ns =
-      (g_epoch_offset_ns > 0) ? mono_ns + (uint64_t)g_epoch_offset_ns : mono_ns;
-
-  uint32_t s = g_vvar->seq;
-  g_vvar->seq = s + 1;
-  __sync_synchronize();
-  g_vvar->mono_ns = mono_ns;
-  g_vvar->real_ns = real_ns;
-  __sync_synchronize();
-  g_vvar->seq = s + 2;
+  if (g_vvar)
+    ktime_fill_vvar(g_vvar);
 }

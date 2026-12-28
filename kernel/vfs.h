@@ -345,6 +345,9 @@ typedef struct file_descriptor {
   // [LinuxKPI L4] F_SETOWN: pid (> 0) o grupo (< 0) que recibe SIGIO con
   // O_ASYNC; 0 = nadie.
   int owner;
+  // Cuantas de las ref_count son de epoll. Cuando solo quedan esas, el fichero
+  // esta cerrado y epoll lo suelta (epoll_file_put). Con el cerrojo de epoll.c.
+  int ep_refs;
   wait_queue_t read_wq;
   wait_queue_t write_wq;
 } file_descriptor_t;

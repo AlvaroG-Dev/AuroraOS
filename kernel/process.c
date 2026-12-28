@@ -1539,7 +1539,6 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
     task_put(zombie_task);
   }
   if (z->pml4_phys) {
-    futex_cleanup_pml4(z->pml4_phys);
     paging_free_user_space(z->pml4_phys);
   }
   vma_destroy_all(z);
@@ -1968,20 +1967,27 @@ __attribute__((noreturn)) void process_exit_group_current(int exit_code) {
   process_exit_current(exit_code);
 }
 
+// El hilo actual deja su memoria (muere o hace exec): suelta los mutex robustos
+// que tenga cogidos y, con CLONE_CHILD_CLEARTID, escribe 0 en *clear_child_tid y
+// despierta a quien espere (pthread_join).
+static void thread_release_mm(process_t *proc, task_t *cur) {
+  if (!cur || !proc || !proc->pml4_phys)
+    return;
+  futex_exit_robust();
+  if (cur->clear_child_tid) {
+    put_user_u32(cur->clear_child_tid, 0);
+    futex_wake_user((uint64_t)cur->clear_child_tid, 1);
+    cur->clear_child_tid = NULL;
+  }
+}
+
 __attribute__((noreturn)) void process_exit_current(int exit_code) {
   process_t *proc = process_current();
   task_t *cur = sched_current();
 
-  // [CLONE_CHILD_CLEARTID] Escribir 0 en *clear_child_tid y futex_wake
-  // a quien espere (pthread_join). Esto va ANTES de cualquier otra
-  // cosa: el joiner puede estar bloqueado en futex_wait esperando
-  // justo esta escritura.
-  if (cur && cur->clear_child_tid) {
-    put_user_u32(cur->clear_child_tid, 0);
-    if (proc && proc->pml4_phys)
-      futex_wake_user((uint64_t)cur->clear_child_tid, 1, proc->pml4_phys);
-    cur->clear_child_tid = NULL;
-  }
+  // ANTES de cualquier otra cosa: el joiner puede estar bloqueado en
+  // futex_wait esperando justo esta escritura.
+  thread_release_mm(proc, cur);
 
   if (proc) {
     // [CLONE_THREAD] ¿Somos el último thread del team?
@@ -2286,6 +2292,21 @@ int64_t sys_fork(void) { return sys_fork_ex(0); }
 // de posix_spawn de glibc, emulado con fork COW: el hijo ve una copia de la
 // memoria del padre, incluida la pila que el padre preparo con fn/arg).
 int64_t sys_fork_ex(uint64_t child_rsp) {
+  return sys_clone_process(child_rsp, NULL, NULL, NULL);
+}
+
+// Lo llama user_fork_return antes de que el hijo pase a userland.
+void fork_child_start(void) {
+  task_t *self = sched_current();
+  uint32_t *p = self->set_child_tid;
+  if (p) {
+    self->set_child_tid = NULL;
+    (void)put_user_u32(p, task_tid(self));
+  }
+}
+
+int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set,
+                          uint32_t *ctid_clear) {
   process_t *parent = process_current();
   if (!parent) {
     LOG_ERR("[FORK] sin proceso actual");
@@ -2541,6 +2562,13 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   mutex_init(&child->fd_lock);
   wait_queue_init(&child->child_wq);
   child_task->proc = child;
+  // glibc guarda asi el tid en el TCB del hijo. Sin esto se quedaba con el del
+  // padre: en el hijo, los mutex recursivos, robustos y con comprobacion de
+  // errores tomaban al padre por dueno.
+  child_task->set_child_tid = ctid_set;
+  child_task->clear_child_tid = ctid_clear;
+  if (ptid)
+    (void)put_user_u32(ptid, child->pid);
 
   unsigned long flags = spin_lock_irqsave(&process_lock);
   child->next = process_list;
@@ -2621,6 +2649,7 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
     child_task->clear_child_tid = (uint32_t *)ctid_clear_out;
   }
 
+  task_get(child_task); // para quien llama: puede morir antes de que vuelva
   sched_publish_task(child_task);
 
   LOG_INFO("[CLONE] thread tid=%u team pid=%u cpu=%d (team_size=%d)", tid,
@@ -2849,6 +2878,9 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   }
 
   // ===== COMMIT =====
+  // Con la memoria vieja aun puesta: si no, al morir se escribiria en esas
+  // direcciones de la imagen nueva.
+  thread_release_mm(proc, sched_current());
   uint64_t old_pml4_phys = proc->pml4_phys;
 
   vma_destroy_all(proc);
@@ -3247,8 +3279,15 @@ void process_stop_current(int sig) {
   process_wake_parent(proc->ppid);
 
   while (proc->stopped) {
-    cur->state = TASK_STOPPED;
-    sched_yield();
+    // STOPPED y luego volver a mirar: un SIGCONT entre la comprobacion y el
+    // cambio de estado no encontraba a quien despertar, y se quedaba parado.
+    preempt_disable();
+    __atomic_store_n((int *)&cur->state, TASK_STOPPED, __ATOMIC_SEQ_CST);
+    int go = !__atomic_load_n(&proc->stopped, __ATOMIC_SEQ_CST);
+    preempt_enable();
+    if (!go)
+      sched_block();
+    sched_cancel_block();
   }
 }
 

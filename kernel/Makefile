@@ -42,7 +42,7 @@ LD      = $(CC)
 LDFLAGS = -nostdlib -T linker.ld -no-pie -Wl,--build-id=none
 
 OBJS = boot.o isr_stubs.o switch.o syscall.o syscall_entry.o main.o string.o serial.o plog.o gdt.o idt.o paging.o pmm.o \
-        buddy.o spinlock.o heap.o slab.o sched.o ps2.o rtc.o tarfs.o vfs.o ipc.o bmp.o pci.o cpu.o simd.o boot_console.o\
+        buddy.o spinlock.o heap.o slab.o sched.o ktime.o ktimer.o ps2.o rtc.o tarfs.o vfs.o ipc.o bmp.o pci.o cpu.o simd.o boot_console.o\
         process.o elf.o klog.o pf.o panic.o driver.o input.o wait.o tty.o test.o acpi.o apic.o time.o block.o blkcow.o ata_pio.o \
         ata_common.o atapi.o ata_dma.o ahci.o nvme.o completion.o part.o fat32.o bcache.o fsprobe.o bootdev.o ext2.o pipe.o pty.o gfx/gfx.o gfx/window.o \
         ipi.o gfx/compositor.o gfx/taskbar.o gfx/font_aa.o gfx/font_manager.o gfx/winsrv.o gfx/gfx_filter.o iso9660.o \
@@ -166,8 +166,9 @@ VDSO_OBJ      = vdso/vdso.o
 VDSO_SO       = vdso/vdso.so
 VDSO_BLOB_OBJ = vdso_blob.o
 
-$(VDSO_OBJ): vdso/vdso.S
-	$(CC) -c -fno-pic -fno-stack-protector -mno-red-zone \
+$(VDSO_OBJ): vdso/vdso_user.c vdso/vdso_defs.h
+	$(CC) -c -O2 -Wall -Wextra -fPIC -fvisibility=hidden -fno-stack-protector \
+	      -fcf-protection=none -fno-tree-vectorize \
 	      -ffreestanding -nostdlib -fno-asynchronous-unwind-tables \
 	      $< -o $@
 

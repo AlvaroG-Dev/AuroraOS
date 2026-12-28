@@ -3285,6 +3285,7 @@ static void fd_init_wqs(file_descriptor_t *fd) {
   wait_queue_init(&fd->write_wq);
   fd->flock_mode = 0; // [flock]
   fd->owner = 0;      // [LinuxKPI L4] F_SETOWN
+  fd->ep_refs = 0;
 }
 
 // fd de kernel (fuera de la tabla de ningun proceso) sobre un nodo, con ref
@@ -3459,8 +3460,12 @@ static file_descriptor_t *fd_get_for_proc(process_t *proc, int fd) {
   return f;
 }
 
+bool epoll_file_put(file_descriptor_t *f); // epoll.c
+
 static void fd_put(file_descriptor_t *f) {
   if (!f)
+    return;
+  if (__atomic_load_n(&f->ep_refs, __ATOMIC_ACQUIRE) && epoll_file_put(f))
     return;
   int new_rc = __atomic_sub_fetch(&f->ref_count, 1, __ATOMIC_ACQ_REL);
   if (new_rc == 0) {

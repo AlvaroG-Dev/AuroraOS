@@ -166,8 +166,7 @@ int kthread_stop(struct kthread *kt) {
 
   // 2) Despertar si está bloqueado en alguna wait queue (típicamente
   //    worker_wq, pero podría ser cualquier otra).
-  if (t->waiting_on)
-    wait_queue_wake_task(t);
+  wait_queue_wake_task(t);
 
   // 3) Esperar a state==DEAD && on_cpu==0. Usamos timeout corto porque
   //    el kthread hace sched_yield() y la CPU tarda hasta un tick en
@@ -212,4 +211,4 @@ struct kthread *kthread_current(void) {
   return cur ? cur->kthread : NULL;
 }
 
-__attribute__((noreturn)) void kthread_exit(int code) { kthread_do_exit(code); }
+__attribute__((noreturn)) void kthread_exit(int code) { kthread_do_exit(code); }

@@ -49,4 +49,7 @@ void ptimer_account_tick(struct task *t);
 // sigtimedwait y signalfd para poner si_code = SI_TIMER.
 bool ptimer_take_siginfo(struct process *p, int sig, ptimer_siginfo_t *out);
 
+// El reloj de pared ha saltado `delta` ns.
+void ptimer_clock_was_set(int64_t delta);
+
 #endif

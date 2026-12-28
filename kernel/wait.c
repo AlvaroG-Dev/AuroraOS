@@ -2,6 +2,7 @@
 #include "wait.h"
 #include "heap.h" // kmalloc, kfree
 #include "klog.h"
+#include "ktime.h"
 #include "process.h"
 #include "sched.h"
 #include "signal.h"
@@ -52,6 +53,17 @@ void wait_queue_add_locked(wait_queue_t *wq, task_t *t) {
   task_get(t);
 }
 
+// Saca la entrada `e`, que ya no esta enlazada, y suelta a su tarea. El que
+// espera mira waiting_on sin cerrojo: es lo ultimo que se escribe.
+static task_t *entry_release(wait_queue_entry_t *e) {
+  task_t *t = e->task;
+  e->task = NULL;
+  e->next = NULL;
+  if (t)
+    __atomic_store_n(&t->waiting_on, NULL, __ATOMIC_RELEASE);
+  return t;
+}
+
 void wait_queue_remove_locked(wait_queue_t *wq, task_t *t) {
   wait_queue_entry_t **pp = &wq->head;
   while (*pp) {
@@ -59,9 +71,7 @@ void wait_queue_remove_locked(wait_queue_t *wq, task_t *t) {
       wait_queue_entry_t *victim = *pp;
       *pp = victim->next;
       wq->nr_waiting--;
-      t->waiting_on = NULL;
-      victim->task = NULL;
-      victim->next = NULL;
+      entry_release(victim);
       task_put(t);
       return;
     }
@@ -69,192 +79,164 @@ void wait_queue_remove_locked(wait_queue_t *wq, task_t *t) {
   }
 }
 
+int wait_queue_finish(void) {
+  task_t *self = sched_current();
+  if (!self)
+    return 0;
+  sched_cancel_block();
+  for (;;) {
+    wait_queue_t *wq = __atomic_load_n(&self->waiting_on, __ATOMIC_ACQUIRE);
+    if (!wq)
+      return 0;
+    // La cola no puede desaparecer mientras sigamos en ella. FUTEX_REQUEUE
+    // puede habernos movido a otra: se comprueba con el cerrojo cogido.
+    unsigned long flags = spin_lock_irqsave(&wq->lock);
+    if (self->waiting_on == wq) {
+      wait_queue_remove_locked(wq, self);
+      spin_unlock_irqrestore(&wq->lock, flags);
+      return 1;
+    }
+    spin_unlock_irqrestore(&wq->lock, flags);
+  }
+}
+
+int wait_check_signals(task_t *self, bool peek) {
+  if (!self->proc)
+    return 0;
+  uint64_t pend = signal_pending_of(self) & ~self->sig_blocked;
+  if (pend == 0)
+    return 0;
+  if (peek)
+    return 1;
+
+  // [A.5] Las que el proceso ignora no interrumpen: se descartan, como hace
+  // Linux al enviarlas. Pendientes, cada espera volvia sin llegar a dormir.
+  uint64_t deliverable = signal_filter_ignored_task(self, self->proc, pend);
+  if (pend & ~deliverable)
+    signal_dequeue_mask(self, pend & ~deliverable);
+  if (deliverable == 0)
+    return 1;
+  if (deliverable & ~SIG_STOP_CONT_MASK)
+    return -EINTR;
+
+  uint64_t stops = deliverable & ~(1ULL << SIGCONT);
+  if (stops) {
+    signal_dequeue_mask(self, stops);
+    process_stop_current(__builtin_ctzll(stops));
+  } else {
+    signal_dequeue_mask(self, deliverable);
+  }
+  return 1;
+}
+
 // ---------------------------------------------------------------------------
-// [FIX] Núcleo común con timeout. timeout_ticks == 0 => sin timeout.
-// ---------------------------------------------------------------------------
+// Nucleo comun. deadline_ns == 0 => sin plazo.
 //
-// Devuelve:
-//   >0  condición cumplida (ticks restantes, o 1 si no había timeout)
-//    0   timeout
-//   <0  interrumpida (-EINTR)
+// Antes cond() se evaluaba con wq->lock cogido y las IRQ cortadas, y eso
+// obligaba a que ninguna condicion tocase nunca nada que despertara esa cola ni
+// un cerrojo que otro cogiera antes que ella (fence de la GPU, epoll):
+// bloqueos mutuos que dejaban el equipo colgado del todo. Ahora:
 //
-// El contador de ticks se obtiene de sched_get_ticks() (declarado en sched.h
-// como extern). Lo incrementa el handler del LAPIC timer a 1000 Hz.
+//   - Primero encolada y BLOCKED, luego cond: el que cambie la condicion
+//     despues la encuentra en la cola y la pasa a READY; si la cambio antes,
+//     cond ya lo ve. No se pierde ningun aviso.
+//   - Quien despierta por plazo o por senal solo cambia el estado de la tarea.
+//     Nunca toca la cola, que puede estar en la pila de quien espera.
 // ---------------------------------------------------------------------------
-static long wait_common(wait_queue_t *wq, bool (*cond)(void *), void *arg,
-                        bool interruptible, uint64_t timeout_ticks) {
+static int wait_common(wait_queue_t *wq, bool (*cond)(void *), void *arg,
+                       bool interruptible, uint64_t deadline_ns) {
   task_t *self = sched_current();
   if (!self)
     return -1;
 
-  // Fast-path: si ya se cumple, no dormir.
   if (cond && cond(arg))
-    return (timeout_ticks == 0) ? 1 : (long)timeout_ticks;
+    return 1;
 
-  uint64_t deadline = 0;
-  if (timeout_ticks > 0)
-    deadline = sched_get_ticks() + timeout_ticks;
+  for (;;) {
+    // Si la condicion de otra espera duerme aqui dentro, la de fuera queda
+    // anulada (se vuelve a evaluar): una tarea solo tiene una entrada.
+    if (self->waiting_on)
+      (void)wait_queue_finish();
 
-  while (1) {
     // Un aviso anterior a esta evaluacion ya queda cubierto por ella.
     __atomic_store_n(&self->wake_pending, 0, __ATOMIC_SEQ_CST);
 
-    // -----------------------------------------------------------------
-    // 1. Evaluar la condición SIN wq->lock (modelo Linux:
-    //    prepare_to_wait + test + schedule + finish_wait).
-    //
-    // Antes se evaluaba con wq->lock y con IRQs off, y cond() podía
-    // coger otros locks (m_lock, g_pty_lock, ...). Eso formaba cadenas
-    // AB-BA con IF=0 en múltiples CPUs → deadlock global. En Linux la
-    // condición siempre se evalúa fuera del wq lock.
-    // -----------------------------------------------------------------
-    if (cond && cond(arg)) {
-      if (timeout_ticks == 0)
-        return 1;
-      uint64_t now = sched_get_ticks();
-      long remaining = (deadline > now) ? (long)(deadline - now) : 1;
-      return remaining;
-    }
-
-    // -----------------------------------------------------------------
-    // 2. Insertar en la cola y bloquear. wq->lock solo protege la
-    //    cola, no la condición.
-    // -----------------------------------------------------------------
+    // Sin expulsion hasta decidir: con BLOCKED, un cambio de tarea en mitad de
+    // cond la dejaria dormida aunque ya se cumpla.
+    preempt_disable();
     unsigned long flags = spin_lock_irqsave(&wq->lock);
-
-    // Re-chequear dentro del lock para no perder un wake que ocurrió
-    // entre el test de arriba y la inserción.
-    if (cond && cond(arg)) {
-      spin_unlock_irqrestore(&wq->lock, flags);
-      if (timeout_ticks == 0)
-        return 1;
-      uint64_t now = sched_get_ticks();
-      long remaining = (deadline > now) ? (long)(deadline - now) : 1;
-      return remaining;
-    }
-
-    if (self->waiting_on == NULL) {
-      self->wake_reason = 0;
-      wait_queue_add_locked(wq, self);
-      sched_set_blocked_deadline(self, deadline);
-
-      // Pareja de wait_queue_wake_task(): publicar waiting_on y luego leer
-      // wake_pending (el que despierta hace lo contrario). Si el aviso llego
-      // antes de encolarnos, no nos dormimos y se vuelve a evaluar cond.
-      __atomic_thread_fence(__ATOMIC_SEQ_CST);
-      if (__atomic_load_n(&self->wake_pending, __ATOMIC_SEQ_CST)) {
-        wait_queue_remove_locked(wq, self);
-        sched_make_ready(self);
-      }
-
-      if (interruptible && self->proc) {
-        uint64_t pend = signal_pending_of(self);
-        uint64_t blk = self->sig_blocked;
-        if ((pend & ~blk) != 0) {
-          self->wake_reason = -EINTR;
-          wait_queue_remove_locked(wq, self);
-          sched_make_ready(self);
-        }
-      }
-    }
-
+    wait_queue_add_locked(wq, self);
+    sched_set_blocked_deadline_ns(self, deadline_ns);
     spin_unlock_irqrestore(&wq->lock, flags);
 
-    sched_yield();
+    bool ok = cond && cond(arg);
+    bool stay = ok || __atomic_load_n(&self->wake_pending, __ATOMIC_SEQ_CST) ||
+                (interruptible && wait_check_signals(self, true));
+    preempt_enable();
 
-    __atomic_store_n(&self->wake_deadline, 0, __ATOMIC_RELEASE);
+    if (!stay)
+      sched_block();
+    (void)wait_queue_finish();
 
-    // -----------------------------------------------------------------
-    // 3. Despertamos. Distinguir por qué: condición cumplida, timeout,
-    //    o señal.
-    // -----------------------------------------------------------------
-    if (cond && cond(arg)) {
-      if (self->waiting_on == wq) {
-        flags = spin_lock_irqsave(&wq->lock);
-        wait_queue_remove_locked(wq, self);
-        spin_unlock_irqrestore(&wq->lock, flags);
-      }
-      if (timeout_ticks == 0)
-        return 1;
-      uint64_t now = sched_get_ticks();
-      long remaining = (deadline > now) ? (long)(deadline - now) : 1;
-      return remaining;
-    }
-
-    if (interruptible && self->wake_reason == -EINTR) {
-      uint64_t pend = signal_pending_of(self);
-      uint64_t blk = self->sig_blocked;
-      uint64_t deliverable = pend & ~blk;
-
-      // [A.5] Filtrar señales que el proceso ignora. Si todas las
-      // pendientes son SIG_IGN (o SIG_DFL con acción IGN), no hay
-      // nada que entregar — seguimos durmiendo sin EINTR. Linux
-      // hace lo mismo en do_signal(). Sin esto, un `pthread_kill`
-      // con una señal ignorada despertaba read() con EINTR espurio.
-      if (self->proc)
-        deliverable = signal_filter_ignored_task(self, self->proc, deliverable);
-
-      if (deliverable == 0) {
-        self->wake_reason = 0;
-      } else if ((deliverable & ~SIG_STOP_CONT_MASK) == 0 && self->proc) {
-        uint64_t stops = deliverable & ~(1ULL << SIGCONT);
-        uint64_t cont_only = deliverable & (1ULL << SIGCONT);
-
-        if (stops != 0) {
-          signal_dequeue_mask(self, stops);
-          int stop_sig = __builtin_ctzll(stops);
-          if (self->waiting_on == wq) {
-            flags = spin_lock_irqsave(&wq->lock);
-            wait_queue_remove_locked(wq, self);
-            spin_unlock_irqrestore(&wq->lock, flags);
-          }
-          self->wake_reason = 0;
-          process_stop_current(stop_sig);
-          continue;
-        }
-
-        signal_dequeue_mask(self, cont_only);
-        self->wake_reason = 0;
-        continue;
-      } else {
-        if (self->waiting_on == wq) {
-          flags = spin_lock_irqsave(&wq->lock);
-          wait_queue_remove_locked(wq, self);
-          spin_unlock_irqrestore(&wq->lock, flags);
-        }
-        return -EINTR;
-      }
-    }
-
-    if (timeout_ticks > 0) {
-      uint64_t now = sched_get_ticks();
-      if (now >= deadline) {
-        if (self->waiting_on == wq) {
-          flags = spin_lock_irqsave(&wq->lock);
-          wait_queue_remove_locked(wq, self);
-          spin_unlock_irqrestore(&wq->lock, flags);
-        }
-        return 0;
-      }
-    }
+    if (ok || (cond && cond(arg)))
+      return 1;
+    if (interruptible && wait_check_signals(self, false) < 0)
+      return -EINTR;
+    if (deadline_ns && ktime_ns() >= deadline_ns)
+      return 0;
   }
 }
 
-// [FIX] Implementación de la nueva API con timeout.
+int wait_event_interruptible_until(wait_queue_t *wq, bool (*cond)(void *),
+                                   void *arg, uint64_t deadline_ns) {
+  return wait_common(wq, cond, arg, true, deadline_ns);
+}
+
+int wait_event_until(wait_queue_t *wq, bool (*cond)(void *), void *arg,
+                     uint64_t deadline_ns) {
+  return wait_common(wq, cond, arg, false, deadline_ns);
+}
+
+int sleep_until_interruptible(uint64_t deadline_ns) {
+  wait_queue_t wq;
+  if (deadline_ns && ktime_ns() >= deadline_ns)
+    return 0;
+  wait_queue_init(&wq);
+  return wait_common(&wq, NULL, NULL, true, deadline_ns) < 0 ? -EINTR : 0;
+}
+
+static long wait_ticks(wait_queue_t *wq, bool (*cond)(void *), void *arg,
+                       bool interruptible, uint64_t timeout_ticks) {
+  if (timeout_ticks == 0)
+    return wait_common(wq, cond, arg, interruptible, 0);
+  uint64_t rel = timeout_ticks > UINT64_MAX / NSEC_PER_TICK
+                     ? UINT64_MAX
+                     : timeout_ticks * NSEC_PER_TICK;
+  uint64_t deadline = ktime_after(rel);
+  int r = wait_common(wq, cond, arg, interruptible, deadline);
+  if (r <= 0)
+    return r;
+  uint64_t now = ktime_ns();
+  uint64_t left = now < deadline ? (deadline - now) / NSEC_PER_TICK : 0;
+  if (left > INT64_MAX)
+    left = INT64_MAX;
+  return left ? (long)left : 1;
+}
+
 long wait_event_interruptible_timeout(wait_queue_t *wq, bool (*cond)(void *),
                                       void *arg, uint64_t timeout_ticks) {
-  return wait_common(wq, cond, arg, true, timeout_ticks);
+  return wait_ticks(wq, cond, arg, true, timeout_ticks);
 }
 
 long wait_event_timeout(wait_queue_t *wq, bool (*cond)(void *), void *arg,
                         uint64_t timeout_ticks) {
-  return wait_common(wq, cond, arg, false, timeout_ticks);
+  return wait_ticks(wq, cond, arg, false, timeout_ticks);
 }
 
 int wait_event_interruptible(wait_queue_t *wq, bool (*cond)(void *),
                              void *arg) {
-  long r = wait_common(wq, cond, arg, true, 0);
-  return (r < 0) ? (int)r : 0;
+  int r = wait_common(wq, cond, arg, true, 0);
+  return (r < 0) ? r : 0;
 }
 
 void wait_event(wait_queue_t *wq, bool (*cond)(void *), void *arg) {
@@ -262,7 +244,7 @@ void wait_event(wait_queue_t *wq, bool (*cond)(void *), void *arg) {
 }
 
 // ---------------------------------------------------------------------------
-// wake_up_all_locked y amigos (sin cambios)
+// Despertar por la cola
 // ---------------------------------------------------------------------------
 // Despierta todos los waiters de `wq`. wq->lock debe estar cogido.
 static void wake_all_waiters_locked(wait_queue_t *wq) {
@@ -271,24 +253,18 @@ static void wake_all_waiters_locked(wait_queue_t *wq) {
   wq->nr_waiting = 0;
   while (e) {
     wait_queue_entry_t *next = e->next;
-    task_t *t = e->task;
-    e->task = NULL;
-    e->next = NULL;
-    if (!t) {
-      LOG_ERR("[WAIT] entrada sin tarea en wake_up_all");
-      e = next;
-      continue;
+    task_t *t = entry_release(e);
+    if (t) {
+      sched_make_ready(t);
+      task_put(t);
     }
-    t->waiting_on = NULL;
-    t->wake_reason = 0;
-    sched_make_ready(t);
-    task_put(t);
     e = next;
   }
 }
 
-// [epoll] Cascada a los suscriptores. Un nivel: los subscribers (ep->wq) no
-// tienen subs propios. Incrementa además el contador por suscripción (EPOLLET).
+// [epoll] Cascada a los suscriptores, y a los de estos: poll() sobre un epoll,
+// o epoll dentro de epoll (epoll_ctl impide los ciclos y limita el anidado).
+// Incrementa además el contador por suscripción (EPOLLET).
 static void wake_subscribers_locked(wait_queue_t *wq) {
   for (wait_queue_sub_t *s = wq->subs; s; s = s->next) {
     if (s->seq)
@@ -296,6 +272,7 @@ static void wake_subscribers_locked(wait_queue_t *wq) {
     if (s->target && s->target != wq) {
       unsigned long f = spin_lock_irqsave(&s->target->lock);
       wake_all_waiters_locked(s->target);
+      wake_subscribers_locked(s->target);
       spin_unlock_irqrestore(&s->target->lock, f);
     }
   }
@@ -318,44 +295,29 @@ void wake_up_one(wait_queue_t *wq) {
   spin_unlock_irqrestore(&wq->lock, flags);
 }
 
+// Despierta a todos para que vuelvan a mirar su condicion y sus senales.
 void wake_up_interruptible_all(wait_queue_t *wq) {
   unsigned long flags = spin_lock_irqsave(&wq->lock);
-  wait_queue_entry_t *e = wq->head;
-  wq->head = NULL;
-  wq->nr_waiting = 0;
-
-  while (e) {
-    wait_queue_entry_t *next = e->next;
-    task_t *t = e->task;
-    e->task = NULL;
-    e->next = NULL;
-    if (!t) {
-      LOG_ERR("[WAIT] entrada sin tarea en wake_up_interruptible_all");
-      e = next;
-      continue;
-    }
-    t->waiting_on = NULL;
-    t->wake_reason = -EINTR;
-    sched_make_ready(t);
-    task_put(t);
-    e = next;
-  }
-
+  wake_all_waiters_locked(wq);
   spin_unlock_irqrestore(&wq->lock, flags);
 }
 
+// Al mas antiguo que siga dormido. Uno que ya desperto por plazo o senal puede
+// irse sin mirar: darle a el el aviso lo perderia para los demas (Linux hace lo
+// mismo en autoremove_wake_function).
 void wake_up_one_direct_locked(wait_queue_t *wq) {
-  if (wq->head) {
-    wait_queue_entry_t *e = wq->head;
-    wq->head = e->next;
-    wq->nr_waiting--;
+  wait_queue_entry_t **pp = &wq->head;
+  while (*pp) {
+    wait_queue_entry_t *e = *pp;
     task_t *t = e->task;
-    t->waiting_on = NULL;
-    t->wake_reason = 0;
-    e->task = NULL;
-    e->next = NULL;
-    sched_make_ready(t);
-    task_put(t);
+    if (t && sched_make_ready(t)) {
+      *pp = e->next;
+      wq->nr_waiting--;
+      entry_release(e);
+      task_put(t);
+      return;
+    }
+    pp = &e->next;
   }
 }
 
@@ -365,120 +327,40 @@ void wake_up_one_locked(wait_queue_t *wq) {
   wake_subscribers_locked(wq);
 }
 
-void wait_queue_wake_timeout_task(wait_queue_t *wq, task_t *task,
-                                  uint64_t wait_seq) {
-  if (!wq || !task)
-    return;
-  int removed = 0;
-  unsigned long flags = spin_lock_irqsave(&wq->lock);
-  if (task->waiting_on == wq &&
-      __atomic_load_n(&task->wait_seq, __ATOMIC_ACQUIRE) == wait_seq &&
-      task->state == TASK_BLOCKED) {
-    wait_queue_entry_t **pp = &wq->head;
-    while (*pp) {
-      if ((*pp)->task == task) {
-        wait_queue_entry_t *victim = *pp;
-        *pp = victim->next;
-        wq->nr_waiting--;
-        task->waiting_on = NULL;
-        victim->task = NULL;
-        victim->next = NULL;
-        removed = 1;
-        break;
-      }
-      pp = &(*pp)->next;
-    }
-  }
-  int match_wq = (task->waiting_on == wq);
-  int st = (int)task->state;
-  uint64_t seq_now = __atomic_load_n(&task->wait_seq, __ATOMIC_ACQUIRE);
-  spin_unlock_irqrestore(&wq->lock, flags);
-  if (removed) {
-    sched_make_ready(task);
-    task_put(task);
-  } else if (seq_now == wait_seq) {
-    // [DIAG] Plazo vencido que no desperto a nadie en la MISMA espera: si una
-    // tarea se queda dormida para siempre, aqui queda el rastro. Si seq ya
-    // avanzo, otro evento se adelanto y la tarea esta en una espera nueva
-    // (lo normal: no se avisa, llenaba el log de hilos del kernel).
-    static volatile int g_nomatch_logs;
-    if (__atomic_fetch_add(&g_nomatch_logs, 1, __ATOMIC_RELAXED) < 40)
-      LOG_WARN("[WAIT] timeout sin efecto: pid=%u state=%d en_cola=%d "
-               "seq=%lu/%lu",
-               task->proc ? task->proc->pid : 0, st, match_wq,
-               (unsigned long)wait_seq, (unsigned long)seq_now);
-  }
-}
-
 void wait_queue_wake_task(task_t *task) {
   if (!task)
     return;
-
-  // [FIX despertar perdido] waiting_on se lee sin wq->lock. Si el que espera
-  // ya evaluo su condicion (falsa) pero aun no se ha encolado, aqui se lee
-  // NULL y el aviso se perdia: el padre en waitpid() se dormia para siempre
-  // aunque el hijo ya fuese zombi (cuelgue de bash/wl-copy en
-  // primary-icons.sh y clipboard-x11.sh). Dekker con wait_common: primero
-  // wake_pending y luego leer waiting_on; alguno de los dos ve al otro.
+  // Pareja de wait_common: ella se marca BLOCKED y luego lee wake_pending;
+  // aqui se escribe wake_pending y luego se mira si esta BLOCKED.
   __atomic_store_n(&task->wake_pending, 1, __ATOMIC_SEQ_CST);
-  __atomic_thread_fence(__ATOMIC_SEQ_CST);
-
-  wait_queue_t *wq = __atomic_load_n(&task->waiting_on, __ATOMIC_SEQ_CST);
-  if (!wq)
-    return;
-
-  unsigned long flags = spin_lock_irqsave(&wq->lock);
-  if (task->waiting_on == wq && task->state == TASK_BLOCKED) {
-    wait_queue_entry_t **pp = &wq->head;
-    while (*pp) {
-      if ((*pp)->task == task) {
-        wait_queue_entry_t *victim = *pp;
-        *pp = victim->next;
-        wq->nr_waiting--;
-        task->waiting_on = NULL;
-        task->wake_reason = 0;
-        victim->task = NULL;
-        victim->next = NULL;
-        sched_make_ready(task);
-        spin_unlock_irqrestore(&wq->lock, flags);
-        task_put(task);
-        return;
-      }
-      pp = &(*pp)->next;
-    }
-  }
-  spin_unlock_irqrestore(&wq->lock, flags);
+  (void)sched_make_ready(task);
 }
 
 void wait_queue_interrupt_task(task_t *task) {
-  if (!task)
-    return;
+  // wait_common mira las senales pendientes tras marcarse BLOCKED: basta con
+  // que quien llama ya las haya publicado.
+  (void)sched_make_ready(task);
+}
 
-  wait_queue_t *wq = task->waiting_on;
-  if (!wq)
-    return;
+void wait_queue_sub_attach(wait_queue_t *target, wait_queue_sub_t *s,
+                           wait_queue_t *sub, uint32_t *seq) {
+  s->target = sub;
+  s->seq = seq;
+  unsigned long flags = spin_lock_irqsave(&target->lock);
+  s->next = target->subs;
+  target->subs = s;
+  spin_unlock_irqrestore(&target->lock, flags);
+}
 
-  unsigned long flags = spin_lock_irqsave(&wq->lock);
-  if (task->waiting_on == wq && task->state == TASK_BLOCKED) {
-    wait_queue_entry_t **pp = &wq->head;
-    while (*pp) {
-      if ((*pp)->task == task) {
-        wait_queue_entry_t *victim = *pp;
-        *pp = victim->next;
-        wq->nr_waiting--;
-        task->waiting_on = NULL;
-        task->wake_reason = -EINTR;
-        victim->task = NULL;
-        victim->next = NULL;
-        sched_make_ready(task);
-        spin_unlock_irqrestore(&wq->lock, flags);
-        task_put(task);
-        return;
-      }
-      pp = &(*pp)->next;
+void wait_queue_sub_detach(wait_queue_t *target, wait_queue_sub_t *s) {
+  unsigned long flags = spin_lock_irqsave(&target->lock);
+  for (wait_queue_sub_t **pp = &target->subs; *pp; pp = &(*pp)->next) {
+    if (*pp == s) {
+      *pp = s->next;
+      break;
     }
   }
-  spin_unlock_irqrestore(&wq->lock, flags);
+  spin_unlock_irqrestore(&target->lock, flags);
 }
 
 int wait_queue_subscribe(wait_queue_t *target, wait_queue_t *sub) {
@@ -496,12 +378,7 @@ int wait_queue_subscribe_seq(wait_queue_t *target, wait_queue_t *sub,
   wait_queue_sub_t *s = (wait_queue_sub_t *)kmalloc(sizeof(*s));
   if (!s)
     return -ENOMEM;
-  s->target = sub;
-  s->seq = seq;
-  unsigned long flags = spin_lock_irqsave(&target->lock);
-  s->next = target->subs;
-  target->subs = s;
-  spin_unlock_irqrestore(&target->lock, flags);
+  wait_queue_sub_attach(target, s, sub, seq);
   return 0;
 }
 

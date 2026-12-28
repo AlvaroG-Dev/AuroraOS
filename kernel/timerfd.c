@@ -1,13 +1,18 @@
 // kernel/timerfd.c
 //
-// timerfd_create / timerfd_settime / timerfd_gettime. Resolucion de 1 tick
-// (1 ms). Un kthread unico duerme hasta el siguiente vencimiento y despierta
-// las wait queues de los timerfd vencidos (lo que necesitan poll/epoll).
+// timerfd_create / timerfd_settime / timerfd_gettime sobre ktimer.h: resolucion
+// de ns. El vencimiento se atiende en la IRQ del LAPIC, que despierta la wait
+// queue del timerfd (lo que necesitan poll/epoll).
+//
+// Como en Linux, uno periodico no se rearma solo: lo hace quien lo lee, que
+// recibe cuantos periodos han pasado. Un intervalo minusculo no puede inundar
+// la CPU de interrupciones.
 
 #include "timerfd.h"
 #include "heap.h"
 #include "klog.h"
-#include "kthread.h"
+#include "ktime.h"
+#include "ktimer.h"
 #include "mutex.h"
 #include "process.h"
 #include "sched.h"
@@ -23,7 +28,9 @@
 #define TFD_CLOEXEC 0x80000
 #define TFD_TIMER_ABSTIME 1
 #define TFD_TIMER_CANCEL_ON_SET 2
-#define TFD_MAX 256
+#ifndef ECANCELED
+#define ECANCELED 125
+#endif
 
 struct k_ts {
   int64_t sec;
@@ -35,88 +42,115 @@ struct k_its {
 };
 
 typedef struct tfd {
+  ktimer_t timer;
+  spinlock_t lock; // lo que sigue; tambien se coge en la IRQ
   int clockid;
   int flags;
   bool armed;
-  uint64_t expiry;   // tick absoluto
-  uint64_t interval; // ticks, 0 = one-shot
+  bool expired;      // vencio y nadie lo ha leido: el ktimer no esta armado
+  bool abs_real;     // instante absoluto del reloj de pared
+  bool cancel_on_set;
+  bool canceled;     // cambiaron el reloj (TFD_TIMER_CANCEL_ON_SET)
+  uint64_t expiry;   // ktime_ns() absoluto
+  uint64_t interval; // ns, 0 = una vez
   uint64_t count;    // expiraciones sin leer
   wait_queue_t wq;
+  struct tfd *next;  // g_list
 } tfd_t;
 
-static spinlock_t g_lock;
-static tfd_t *g_list[TFD_MAX];
-static wait_queue_t g_kick_wq;
-static uint32_t g_kick_gen;
-static int g_started;
+// Serializa settime, close y el cambio de hora (no la lectura ni la IRQ).
+static mutex_t g_mutex;
+static tfd_t *g_list;
 
 static vfs_ops_t tfd_ops;
 
-// Con g_lock cogido.
-static void tfd_update(tfd_t *t, uint64_t now) {
-  if (!t->armed || now < t->expiry)
+static inline bool clock_is_real(int id) { return id == 0 || id == 8; }
+
+// IRQ del LAPIC.
+static void tfd_fire(ktimer_t *kt) {
+  tfd_t *t = (tfd_t *)((char *)kt - offsetof(tfd_t, timer));
+  unsigned long fl = spin_lock_irqsave(&t->lock);
+  if (t->armed && !t->expired) {
+    t->expired = true;
+    t->count++;
+    if (!t->interval)
+      t->armed = false;
+    wake_up_all(&t->wq);
+  }
+  spin_unlock_irqrestore(&t->lock, fl);
+}
+
+// Con t->lock cogido: suma los periodos que han pasado desde que vencio y
+// vuelve a armar el siguiente.
+static void tfd_forward(tfd_t *t) {
+  if (!t->expired || !t->armed)
     return;
-  if (t->interval) {
-    uint64_t n = 1 + (now - t->expiry) / t->interval;
-    t->count += n;
-    t->expiry += n * t->interval;
-  } else {
-    t->count += 1;
-    t->armed = false;
-  }
-  wake_up_all(&t->wq);
+  uint64_t now = ktime_ns(), n = 1;
+  if (now > t->expiry)
+    n += (now - t->expiry) / t->interval;
+  t->count += n - 1;
+  t->expiry += n * t->interval;
+  t->expired = false;
+  ktimer_start(&t->timer, t->expiry);
 }
 
-typedef struct {
-  uint32_t gen;
-} kick_arg_t;
-
-static bool kick_changed(void *a) {
-  return __atomic_load_n(&g_kick_gen, __ATOMIC_ACQUIRE) !=
-         ((kick_arg_t *)a)->gen;
-}
-
-static void kick(void) {
-  __atomic_fetch_add(&g_kick_gen, 1, __ATOMIC_ACQ_REL);
-  wake_up_all(&g_kick_wq);
-}
-
-static int tfd_thread(void *arg) {
-  (void)arg;
-  for (;;) {
-    kick_arg_t ka;
-    ka.gen = __atomic_load_n(&g_kick_gen, __ATOMIC_ACQUIRE);
-    uint64_t now = sched_get_ticks();
-    uint64_t next = 0;
-    unsigned long fl = spin_lock_irqsave(&g_lock);
-    for (int i = 0; i < TFD_MAX; i++) {
-      tfd_t *t = g_list[i];
-      if (!t)
-        continue;
-      tfd_update(t, now);
-      if (t->armed && (next == 0 || t->expiry < next))
-        next = t->expiry;
-    }
-    spin_unlock_irqrestore(&g_lock, fl);
-    uint64_t timeout = 0; // 0 = indefinido
-    if (next) {
-      now = sched_get_ticks();
-      timeout = next > now ? next - now : 1;
-    }
-    wait_event_timeout(&g_kick_wq, kick_changed, &ka, timeout);
-  }
+static int ts_to_ns(const struct k_ts *ts, uint64_t *ns) {
+  if (ts->sec < 0 || ts->nsec < 0 || ts->nsec >= 1000000000LL)
+    return -EINVAL;
+  *ns = ktime_from_ts(ts->sec, ts->nsec);
   return 0;
 }
 
-static uint64_t ts_to_ticks(const struct k_ts *ts) {
-  if (ts->sec < 0 || ts->nsec < 0 || ts->nsec >= 1000000000LL)
-    return (uint64_t)-1;
-  return (uint64_t)ts->sec * 1000ULL + ((uint64_t)ts->nsec + 999999) / 1000000;
+static void ns_to_ts(uint64_t ns, struct k_ts *ts) {
+  ts->sec = (int64_t)(ns / 1000000000ULL);
+  ts->nsec = (int64_t)(ns % 1000000000ULL);
 }
 
-static void ticks_to_ts(uint64_t t, struct k_ts *ts) {
-  ts->sec = (int64_t)(t / 1000);
-  ts->nsec = (int64_t)(t % 1000) * 1000000;
+// Con t->lock cogido.
+static void tfd_get(tfd_t *t, struct k_its *out) {
+  memset(out, 0, sizeof(*out));
+  if (!t->armed)
+    return;
+  tfd_forward(t);
+  uint64_t now = ktime_ns();
+  ns_to_ts(t->expiry > now ? t->expiry - now : 1, &out->value);
+  ns_to_ts(t->interval, &out->interval);
+}
+
+// Con g_mutex cogido. Al volver, ni la IRQ ni un lector pueden armarlo.
+static void tfd_disarm(tfd_t *t) {
+  unsigned long fl = spin_lock_irqsave(&t->lock);
+  t->armed = false;
+  t->expired = false;
+  spin_unlock_irqrestore(&t->lock, fl);
+  ktimer_cancel_sync(&t->timer);
+}
+
+// clock_settime/settimeofday: el reloj de pared ha saltado `delta` ns.
+void timerfd_clock_was_set(int64_t delta) {
+  mutex_lock(&g_mutex);
+  for (tfd_t *t = g_list; t; t = t->next) {
+    if (!clock_is_real(t->clockid))
+      continue;
+    unsigned long fl = spin_lock_irqsave(&t->lock);
+    bool move = t->abs_real && t->armed && !t->expired;
+    uint64_t exp = t->expiry;
+    if (t->cancel_on_set) {
+      t->canceled = true;
+      wake_up_all(&t->wq);
+    }
+    spin_unlock_irqrestore(&t->lock, fl);
+    if (!move)
+      continue;
+    tfd_disarm(t);
+    int64_t e = (int64_t)exp - delta;
+    fl = spin_lock_irqsave(&t->lock);
+    t->armed = true;
+    t->expiry = e > 0 ? (uint64_t)e : 0;
+    ktimer_start(&t->timer, t->expiry);
+    spin_unlock_irqrestore(&t->lock, fl);
+  }
+  mutex_unlock(&g_mutex);
 }
 
 // ---- ops -------------------------------------------------------------
@@ -124,23 +158,23 @@ static int tfd_close(vfs_node_t *node) {
   tfd_t *t = (tfd_t *)node->priv;
   if (!t)
     return 0;
-  unsigned long fl = spin_lock_irqsave(&g_lock);
-  for (int i = 0; i < TFD_MAX; i++)
-    if (g_list[i] == t)
-      g_list[i] = NULL;
-  spin_unlock_irqrestore(&g_lock, fl);
+  mutex_lock(&g_mutex);
+  for (tfd_t **pp = &g_list; *pp; pp = &(*pp)->next)
+    if (*pp == t) {
+      *pp = t->next;
+      break;
+    }
+  tfd_disarm(t);
+  mutex_unlock(&g_mutex);
   node->priv = NULL;
   kfree(t);
   return 0;
 }
 
-// Sin g_lock: puede evaluarse con el lock de una wait queue cogido y
-// tfd_update() despierta wait queues con g_lock cogido (orden inverso).
 static bool tfd_ready(void *a) {
   tfd_t *t = (tfd_t *)a;
   return __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) != 0 ||
-         (__atomic_load_n(&t->armed, __ATOMIC_ACQUIRE) &&
-          sched_get_ticks() >= __atomic_load_n(&t->expiry, __ATOMIC_ACQUIRE));
+         __atomic_load_n(&t->canceled, __ATOMIC_ACQUIRE);
 }
 
 static int64_t tfd_read(vfs_node_t *node, uint64_t off, size_t sz, void *buf) {
@@ -149,16 +183,24 @@ static int64_t tfd_read(vfs_node_t *node, uint64_t off, size_t sz, void *buf) {
   if (!t || sz < 8)
     return -EINVAL;
   for (;;) {
-    unsigned long fl = spin_lock_irqsave(&g_lock);
-    tfd_update(t, sched_get_ticks());
+    unsigned long fl = spin_lock_irqsave(&t->lock);
+    if (t->canceled) {
+      t->canceled = false;
+      t->count = 0;
+      tfd_forward(t);
+      t->count = 0;
+      spin_unlock_irqrestore(&t->lock, fl);
+      return -ECANCELED;
+    }
     if (t->count) {
+      tfd_forward(t);
       uint64_t c = t->count;
       t->count = 0;
-      spin_unlock_irqrestore(&g_lock, fl);
+      spin_unlock_irqrestore(&t->lock, fl);
       memcpy(buf, &c, 8);
       return 8;
     }
-    spin_unlock_irqrestore(&g_lock, fl);
+    spin_unlock_irqrestore(&t->lock, fl);
     if (t->flags & TFD_NONBLOCK)
       return -EAGAIN;
     int rc = wait_event_interruptible(&t->wq, tfd_ready, t);
@@ -179,7 +221,18 @@ static wait_queue_t *tfd_poll_wq(vfs_node_t *node) {
   return t ? &t->wq : NULL;
 }
 
+// fcntl(F_SETFL): O_NONBLOCK tambien despues de crearlo.
+static int tfd_setfl(file_descriptor_t *f, int flags) {
+  tfd_t *t = (tfd_t *)f->node->priv;
+  if (flags & TFD_NONBLOCK)
+    __atomic_fetch_or(&t->flags, TFD_NONBLOCK, __ATOMIC_RELAXED);
+  else
+    __atomic_fetch_and(&t->flags, ~TFD_NONBLOCK, __ATOMIC_RELAXED);
+  return 0;
+}
+
 static vfs_ops_t tfd_ops = {
+    .setfl = tfd_setfl,
     .read = tfd_read,
     .close = tfd_close,
     .poll = tfd_poll,
@@ -207,15 +260,12 @@ int64_t k_timerfd_create(uint64_t clockid, uint64_t flags, uint64_t a3,
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  if (clockid != 0 && clockid != 1 && clockid != 7)
+  // REALTIME, MONOTONIC, BOOTTIME y los *_ALARM (sin despertar el equipo).
+  if (clockid != 0 && clockid != 1 && clockid != 7 && clockid != 8 &&
+      clockid != 9)
     return -EINVAL;
   if (flags & ~(uint64_t)(TFD_NONBLOCK | TFD_CLOEXEC))
     return -EINVAL;
-
-  if (!__atomic_exchange_n(&g_started, 1, __ATOMIC_ACQ_REL)) {
-    wait_queue_init(&g_kick_wq);
-    kthread_run(tfd_thread, NULL, "timerfd");
-  }
 
   tfd_t *t = (tfd_t *)kzalloc(sizeof(*t));
   vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(*n));
@@ -229,6 +279,8 @@ int64_t k_timerfd_create(uint64_t clockid, uint64_t flags, uint64_t a3,
       kfree(f);
     return -ENOMEM;
   }
+  ktimer_init(&t->timer, tfd_fire);
+  spin_init(&t->lock);
   wait_queue_init(&t->wq);
   t->clockid = (int)clockid;
   t->flags = (int)flags;
@@ -248,31 +300,14 @@ int64_t k_timerfd_create(uint64_t clockid, uint64_t flags, uint64_t a3,
   wait_queue_init(&f->read_wq);
   wait_queue_init(&f->write_wq);
 
-  // Registrar antes de instalar para que el kthread lo vea.
-  int slot = -1;
-  unsigned long fl = spin_lock_irqsave(&g_lock);
-  for (int i = 0; i < TFD_MAX; i++)
-    if (!g_list[i]) {
-      g_list[i] = t;
-      slot = i;
-      break;
-    }
-  spin_unlock_irqrestore(&g_lock, fl);
-  if (slot < 0) {
-    kfree(t);
-    kfree(n);
-    kfree(f);
-    return -EMFILE;
-  }
+  mutex_lock(&g_mutex);
+  t->next = g_list;
+  g_list = t;
+  mutex_unlock(&g_mutex);
   int fd = vfs_fd_install_ref(proc, f, (flags & TFD_CLOEXEC) != 0);
   if (fd < 0) {
-    fl = spin_lock_irqsave(&g_lock);
-    g_list[slot] = NULL;
-    spin_unlock_irqrestore(&g_lock, fl);
-    kfree(t);
-    kfree(n);
+    vfs_node_free(n); // tfd_close
     kfree(f);
-    return fd;
   }
   return fd;
 }
@@ -289,9 +324,8 @@ int64_t k_timerfd_settime(uint64_t fd, uint64_t flags, uint64_t new_uptr,
   if (!new_uptr || !access_ok((void *)new_uptr, sizeof(nw)) ||
       copy_from_user(&nw, (void *)new_uptr, sizeof(nw)) < 0)
     return -EFAULT;
-  uint64_t val = ts_to_ticks(&nw.value);
-  uint64_t itv = ts_to_ticks(&nw.interval);
-  if (val == (uint64_t)-1 || itv == (uint64_t)-1)
+  uint64_t val, itv;
+  if (ts_to_ns(&nw.value, &val) < 0 || ts_to_ns(&nw.interval, &itv) < 0)
     return -EINVAL;
 
   file_descriptor_t *f;
@@ -299,42 +333,39 @@ int64_t k_timerfd_settime(uint64_t fd, uint64_t flags, uint64_t new_uptr,
   if (!t)
     return -EBADF;
 
-  uint64_t now = sched_get_ticks();
-  uint64_t expiry = 0;
-  bool arm = (nw.value.sec != 0 || nw.value.nsec != 0);
-  if (arm) {
-    if (flags & TFD_TIMER_ABSTIME) {
-      int64_t delta;
-      if (t->clockid == 0)
-        delta = (int64_t)val - kernel_realtime_ms();
-      else
-        delta = (int64_t)val - (int64_t)now;
-      expiry = delta > 0 ? now + (uint64_t)delta : now;
-    } else {
-      expiry = now + (val ? val : 1);
-    }
-  }
-
   struct k_its old;
-  memset(&old, 0, sizeof(old));
-  unsigned long fl = spin_lock_irqsave(&g_lock);
-  tfd_update(t, now);
-  if (t->armed) {
-    ticks_to_ts(t->expiry > now ? t->expiry - now : 0, &old.value);
-    ticks_to_ts(t->interval, &old.interval);
+  mutex_lock(&g_mutex);
+  unsigned long fl = spin_lock_irqsave(&t->lock);
+  tfd_get(t, &old);
+  spin_unlock_irqrestore(&t->lock, fl);
+  tfd_disarm(t);
+
+  bool abs = (flags & TFD_TIMER_ABSTIME) != 0;
+  bool real = clock_is_real(t->clockid);
+  uint64_t expiry = val;
+  if (!abs) {
+    expiry = ktime_after(val);
+  } else if (real) {
+    int64_t e = (int64_t)val - ktime_real_offset_ns();
+    expiry = e > 0 ? (uint64_t)e : 0; // en el pasado: vence ya
   }
-  t->armed = arm;
-  t->expiry = expiry;
-  t->interval = arm ? itv : 0;
+  fl = spin_lock_irqsave(&t->lock);
   t->count = 0;
-  if (arm && expiry <= now) // absoluto en el pasado: vence ya
-    tfd_update(t, now);
-  spin_unlock_irqrestore(&g_lock, fl);
-  kick();
+  t->canceled = false;
+  t->abs_real = abs && real;
+  t->cancel_on_set = abs && real && (flags & TFD_TIMER_CANCEL_ON_SET);
+  t->expiry = expiry;
+  t->interval = itv;
+  t->armed = val != 0;
+  if (t->armed)
+    ktimer_start(&t->timer, expiry);
+  spin_unlock_irqrestore(&t->lock, fl);
+  mutex_unlock(&g_mutex);
   vfs_fd_put_ref(f);
 
-  if (old_uptr && access_ok((void *)old_uptr, sizeof(old)))
-    (void)copy_to_user((void *)old_uptr, &old, sizeof(old));
+  if (old_uptr && (!access_ok((void *)old_uptr, sizeof(old)) ||
+                   copy_to_user((void *)old_uptr, &old, sizeof(old)) < 0))
+    return -EFAULT;
   return 0;
 }
 
@@ -351,15 +382,9 @@ int64_t k_timerfd_gettime(uint64_t fd, uint64_t cur_uptr, uint64_t a3,
   if (!t)
     return -EBADF;
   struct k_its cur;
-  memset(&cur, 0, sizeof(cur));
-  uint64_t now = sched_get_ticks();
-  unsigned long fl = spin_lock_irqsave(&g_lock);
-  tfd_update(t, now);
-  if (t->armed) {
-    ticks_to_ts(t->expiry > now ? t->expiry - now : 0, &cur.value);
-    ticks_to_ts(t->interval, &cur.interval);
-  }
-  spin_unlock_irqrestore(&g_lock, fl);
+  unsigned long fl = spin_lock_irqsave(&t->lock);
+  tfd_get(t, &cur);
+  spin_unlock_irqrestore(&t->lock, fl);
   vfs_fd_put_ref(f);
   if (!cur_uptr || !access_ok((void *)cur_uptr, sizeof(cur)) ||
       copy_to_user((void *)cur_uptr, &cur, sizeof(cur)) < 0)

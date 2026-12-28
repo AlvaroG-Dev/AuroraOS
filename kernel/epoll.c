@@ -18,12 +18,14 @@
 #include "epoll.h"
 #include "heap.h"
 #include "klog.h"
+#include "ktime.h"
 #include "mutex.h"
 #include "process.h"
 #include "sched.h"
 #include "signal.h"
 #include "spinlock.h"
 #include "string.h"
+#include "syscall.h"
 #include "uaccess.h"
 #include "vfs.h"
 #include "wait.h"
@@ -59,17 +61,22 @@
 #define EFD_NONBLOCK 0x800
 #define EFD_CLOEXEC 0x80000
 
-// Cap de espera por iteración: si un wake se pierde, re-poll a los
-// 1000 ms. Con wakeups funcionando, es irrelevante.
-#define EPOLL_WAIT_CAP_TICKS 1000
+// Red de seguridad: volver a mirar aunque nadie avise. Mas corta si se observa
+// un fence de la GPU (ver do_poll_common).
+#define EPOLL_NET_NS 1000000000ULL
+#define EPOLL_NET_FENCE_NS 1000000ULL
+extern wait_queue_t *drm_syncobj_wq(void);
+
+#define EPOLL_MAX_NEST 5 // como Linux
 
 // ============ estructuras ============
 typedef struct epoll_entry {
   int fd;
   uint32_t events;
   uint64_t data;
-  file_descriptor_t *target;   // ref extra
+  file_descriptor_t *target;   // con referencia (contada tambien en ep_refs)
   wait_queue_t *subscribed_wq; // wq a la que estamos suscritos
+  wait_queue_sub_t sub;        // enlace en ella
   uint32_t wake_seq;           // despertares de subscribed_wq (atómico)
   uint32_t seen_seq;           // wake_seq en el último reporte ET
   bool disabled;               // EPOLLONESHOT ya disparado
@@ -80,7 +87,15 @@ typedef struct epoll_instance {
   spinlock_t lock;
   wait_queue_t wq;
   epoll_entry_t *entries;
+  int nr_fence; // entradas que observan un fence de la GPU
+  struct epoll_instance *next; // g_epolls
 } epoll_t;
+
+// Todas las instancias. El cerrojo protege tambien ep_refs de los ficheros y
+// los cambios en las listas de entradas (que ademas exigen ep->lock).
+// Orden: g_ep_lock -> ep->lock -> wq->lock.
+static spinlock_t g_ep_lock;
+static epoll_t *g_epolls;
 
 typedef struct eventfd_ctx {
   spinlock_t lock;
@@ -89,27 +104,59 @@ typedef struct eventfd_ctx {
   int flags;
 } eventfd_ctx_t;
 
-// ============ helpers fd ============
-static int fd_get_ref(process_t *proc, int fd, file_descriptor_t **out) {
-  if (!proc || fd < 0 || fd >= MAX_PROCESS_FDS)
-    return -EBADF;
-  file_descriptor_t *f = proc->fds[fd];
-  if (!f)
-    return -EBADF;
-  __atomic_fetch_add(&f->ref_count, 1, __ATOMIC_ACQ_REL);
-  *out = f;
-  return 0;
+// ============ entradas ============
+// Con g_ep_lock y ep->lock. Desenlaza *pp y la deja en `dead`: soltar el fichero
+// puede cerrarlo (y dormir), asi que se hace luego, sin cerrojos.
+static void epoll_unlink(epoll_t *ep, epoll_entry_t **pp, epoll_entry_t **dead) {
+  epoll_entry_t *e = *pp;
+  *pp = e->next;
+  wait_queue_sub_detach(e->subscribed_wq, &e->sub);
+  if (e->subscribed_wq == drm_syncobj_wq())
+    ep->nr_fence--;
+  __atomic_sub_fetch(&e->target->ep_refs, 1, __ATOMIC_ACQ_REL);
+  e->next = *dead;
+  *dead = e;
 }
 
-static void fd_put_ref(file_descriptor_t *f) {
-  if (!f)
-    return;
-  int left = __atomic_sub_fetch(&f->ref_count, 1, __ATOMIC_ACQ_REL);
-  if (left == 0) {
-    if (f->node)
-      vfs_node_free(f->node);
-    kfree(f);
+static void epoll_free_entries(epoll_entry_t *dead) {
+  while (dead) {
+    epoll_entry_t *n = dead->next;
+    vfs_fd_put_ref(dead->target);
+    kfree(dead);
+    dead = n;
   }
+}
+
+// Suelta una referencia de un fichero observado por algun epoll. Si solo quedan
+// las de epoll, el usuario ya lo cerro: se quita de todos, como en Linux. Antes
+// seguia abierto (el otro extremo de un pipe o socket no veia el cierre) y al
+// reutilizarse el numero, EPOLL_CTL_ADD fallaba con EEXIST.
+// false: ya no lo observa nadie; soltar por la via normal.
+bool epoll_file_put(file_descriptor_t *f) {
+  epoll_entry_t *dead = NULL;
+  unsigned long fl = spin_lock_irqsave(&g_ep_lock);
+  int er = f->ep_refs;
+  if (er == 0) {
+    spin_unlock_irqrestore(&g_ep_lock, fl);
+    return false;
+  }
+  if (__atomic_sub_fetch(&f->ref_count, 1, __ATOMIC_ACQ_REL) == er) {
+    for (epoll_t *ep = g_epolls; ep && er; ep = ep->next) {
+      unsigned long fl2 = spin_lock_irqsave(&ep->lock);
+      for (epoll_entry_t **pp = &ep->entries; *pp;) {
+        if ((*pp)->target == f) {
+          epoll_unlink(ep, pp, &dead);
+          er--;
+        } else {
+          pp = &(*pp)->next;
+        }
+      }
+      spin_unlock_irqrestore(&ep->lock, fl2);
+    }
+  }
+  spin_unlock_irqrestore(&g_ep_lock, fl);
+  epoll_free_entries(dead);
+  return true;
 }
 
 static uint32_t epoll_entry_eval(struct epoll_entry *e, bool consume);
@@ -119,15 +166,19 @@ static int epoll_node_close(vfs_node_t *node) {
   epoll_t *ep = (epoll_t *)node->priv;
   if (!ep)
     return 0;
-  epoll_entry_t *e = ep->entries;
-  while (e) {
-    epoll_entry_t *next = e->next;
-    if (e->subscribed_wq)
-      wait_queue_unsubscribe_seq(e->subscribed_wq, &ep->wq, &e->wake_seq);
-    fd_put_ref(e->target);
-    kfree(e);
-    e = next;
-  }
+  epoll_entry_t *dead = NULL;
+  unsigned long fl = spin_lock_irqsave(&g_ep_lock);
+  for (epoll_t **pp = &g_epolls; *pp; pp = &(*pp)->next)
+    if (*pp == ep) {
+      *pp = ep->next;
+      break;
+    }
+  unsigned long fl2 = spin_lock_irqsave(&ep->lock);
+  while (ep->entries)
+    epoll_unlink(ep, &ep->entries, &dead);
+  spin_unlock_irqrestore(&ep->lock, fl2);
+  spin_unlock_irqrestore(&g_ep_lock, fl);
+  epoll_free_entries(dead);
   kfree(ep);
   node->priv = NULL;
   return 0;
@@ -217,6 +268,11 @@ static int64_t epoll_create_internal(int flags) {
   wait_queue_init(&fd->read_wq);
   wait_queue_init(&fd->write_wq);
 
+  unsigned long fl = spin_lock_irqsave(&g_ep_lock);
+  ep->next = g_epolls;
+  g_epolls = ep;
+  spin_unlock_irqrestore(&g_ep_lock, fl);
+
   // El fd se instala bajo fd_lock: dos hilos creando fds a la vez recibian
   // el mismo numero (cierre doble -> EBADF; Chromium/perfetto abortaba).
   free_fd = vfs_fd_install_ref(proc, fd, (flags & EPOLL_CLOEXEC) ? 1 : 0);
@@ -274,6 +330,7 @@ static uint32_t epoll_entry_eval(epoll_entry_t *e, bool consume) {
     req |= 4;
   if (e->events & EPOLLPRI)
     req |= 2;
+  req |= (short)(e->events & EPOLLRDHUP);
   uint64_t t0 = __builtin_ia32_rdtsc();
   int rev = vfs_node_poll(e->target->node, req);
   __atomic_fetch_add(&g_prof_ep_cyc, __builtin_ia32_rdtsc() - t0, __ATOMIC_RELAXED);
@@ -292,6 +349,7 @@ static uint32_t epoll_entry_eval(epoll_entry_t *e, bool consume) {
     reported |= EPOLLERR;
   if (rev & 16)
     reported |= EPOLLHUP;
+  reported |= (uint32_t)rev & e->events & EPOLLRDHUP;
   if (reported == 0)
     return 0;
   if (consume) {
@@ -303,162 +361,171 @@ static uint32_t epoll_entry_eval(epoll_entry_t *e, bool consume) {
   return reported;
 }
 
-static epoll_entry_t *epoll_find(epoll_t *ep, int fd) {
-  for (epoll_entry_t *e = ep->entries; e; e = e->next) {
-    if (e->fd == fd)
-      return e;
-  }
-  return NULL;
+// Como Linux, la entrada es la pareja (numero de fd, fichero): el mismo numero
+// con otro fichero detras es otra.
+static epoll_entry_t **epoll_find(epoll_t *ep, int fd, file_descriptor_t *f) {
+  epoll_entry_t **pp = &ep->entries;
+  while (*pp && ((*pp)->fd != fd || (*pp)->target != f))
+    pp = &(*pp)->next;
+  return pp;
 }
 
-static void epoll_remove_locked(epoll_t *ep, epoll_entry_t *prev,
-                                epoll_entry_t *victim) {
-  if (prev)
-    prev->next = victim->next;
-  else
-    ep->entries = victim->next;
-  if (victim->subscribed_wq)
-    wait_queue_unsubscribe_seq(victim->subscribed_wq, &ep->wq,
-                               &victim->wake_seq);
-  fd_put_ref(victim->target);
-  kfree(victim);
+static epoll_t *epoll_of(file_descriptor_t *f) {
+  return f->node && f->node->ops == &epoll_node_ops ? (epoll_t *)f->node->priv
+                                                    : NULL;
+}
+
+// Con g_ep_lock. Niveles de epoll por debajo de `ep`, o -1 si por ahi se llega a
+// `top` (ciclo) o es demasiado hondo.
+static int epoll_depth(epoll_t *ep, epoll_t *top, int level) {
+  if (ep == top || level > EPOLL_MAX_NEST)
+    return -1;
+  int max = 0;
+  for (epoll_entry_t *e = ep->entries; e; e = e->next) {
+    epoll_t *in = epoll_of(e->target);
+    int d = in ? epoll_depth(in, top, level + 1) : -2;
+    if (d == -1)
+      return -1;
+    if (d + 1 > max)
+      max = d + 1;
+  }
+  return max;
+}
+
+// Referencia al fichero de un fd de epoll; soltar con vfs_fd_put_ref.
+static int epoll_get(int fd, file_descriptor_t **out, epoll_t **ep) {
+  file_descriptor_t *f = vfs_fd_get_ref(process_current(), fd);
+  if (!f)
+    return -EBADF;
+  *ep = epoll_of(f);
+  if (!*ep) {
+    vfs_fd_put_ref(f);
+    return -EINVAL;
+  }
+  *out = f;
+  return 0;
+}
+
+static int epoll_add(epoll_t *ep, int fd, file_descriptor_t *target,
+                     const struct k_epoll_event *uev) {
+  if ((uev->events & EPOLLEXCLUSIVE) &&
+      ((uev->events & ~EPOLL_EXCL_ALLOWED) || epoll_of(target)))
+    return -EINVAL;
+  epoll_entry_t *e = (epoll_entry_t *)kzalloc(sizeof(*e));
+  if (!e)
+    return -ENOMEM;
+  e->fd = fd;
+  e->events = uev->events;
+  e->data = uev->data;
+  e->target = target;
+  epoll_entry_arm(e);
+  // Preferimos poll_wq (contrato explícito); si el nodo no la implementa, la
+  // read_wq del propio fd (mismo criterio que do_poll_common).
+  wait_queue_t *wq = NULL;
+  if (target->node && target->node->ops && target->node->ops->poll_wq)
+    wq = target->node->ops->poll_wq(target->node);
+  e->subscribed_wq = wq ? wq : &target->read_wq;
+
+  int rc = 0;
+  unsigned long fl = spin_lock_irqsave(&g_ep_lock);
+  epoll_t *in = epoll_of(target);
+  if (in && epoll_depth(in, ep, 1) < 0)
+    rc = -ELOOP;
+  unsigned long fl2 = spin_lock_irqsave(&ep->lock);
+  epoll_entry_t **pp = &ep->entries;
+  for (; rc == 0 && *pp; pp = &(*pp)->next)
+    if ((*pp)->fd == fd && (*pp)->target == target)
+      rc = -EEXIST;
+  if (rc == 0) {
+    __atomic_add_fetch(&target->ref_count, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&target->ep_refs, 1, __ATOMIC_ACQ_REL);
+    wait_queue_sub_attach(e->subscribed_wq, &e->sub, &ep->wq, &e->wake_seq);
+    if (e->subscribed_wq == drm_syncobj_wq())
+      ep->nr_fence++;
+    e->next = NULL;
+    *pp = e;
+  }
+  spin_unlock_irqrestore(&ep->lock, fl2);
+  spin_unlock_irqrestore(&g_ep_lock, fl);
+  if (rc < 0)
+    kfree(e);
+  return rc;
+}
+
+static int epoll_del(epoll_t *ep, int fd, file_descriptor_t *target) {
+  epoll_entry_t *dead = NULL;
+  unsigned long fl = spin_lock_irqsave(&g_ep_lock);
+  unsigned long fl2 = spin_lock_irqsave(&ep->lock);
+  epoll_entry_t **pp = epoll_find(ep, fd, target);
+  if (*pp)
+    epoll_unlink(ep, pp, &dead);
+  spin_unlock_irqrestore(&ep->lock, fl2);
+  spin_unlock_irqrestore(&g_ep_lock, fl);
+  if (!dead)
+    return -ENOENT;
+  epoll_free_entries(dead);
+  return 0;
+}
+
+static int epoll_mod(epoll_t *ep, int fd, file_descriptor_t *target,
+                     const struct k_epoll_event *uev) {
+  if (uev->events & EPOLLEXCLUSIVE)
+    return -EINVAL; // solo válido en EPOLL_CTL_ADD
+  int rc = 0;
+  unsigned long fl = spin_lock_irqsave(&ep->lock);
+  epoll_entry_t *e = *epoll_find(ep, fd, target);
+  if (!e) {
+    rc = -ENOENT;
+  } else if (e->events & EPOLLEXCLUSIVE) {
+    rc = -EINVAL;
+  } else {
+    e->events = uev->events;
+    e->data = uev->data;
+    epoll_entry_arm(e);
+  }
+  spin_unlock_irqrestore(&ep->lock, fl);
+  return rc;
 }
 
 int64_t k_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t fd,
                     uint64_t event_uptr, uint64_t a5) {
   (void)a5;
-  process_t *proc = process_current();
-  if (!proc)
+  int op32 = (int)op;
+  struct k_epoll_event uev = {0};
+  if (op32 != EPOLL_CTL_DEL &&
+      (!event_uptr || !access_ok((void *)event_uptr, sizeof(uev)) ||
+       copy_from_user(&uev, (void *)event_uptr, sizeof(uev)) < 0))
     return -EFAULT;
 
-  int epfd_n = (int)epfd;
-  if (epfd_n < 0 || epfd_n >= MAX_PROCESS_FDS || !proc->fds[epfd_n])
-    return -EBADF;
-  file_descriptor_t *epfd_fd = proc->fds[epfd_n];
-  if (epfd_fd->node->ops != &epoll_node_ops)
-    return -EINVAL;
-  epoll_t *ep = (epoll_t *)epfd_fd->node->priv;
-
-  int target_fd_num = (int)fd;
-  if (target_fd_num < 0 || target_fd_num >= MAX_PROCESS_FDS)
-    return -EBADF;
-  // No permitir un self-loop (epoll observándose a sí mismo).
-  if (target_fd_num == epfd_n)
-    return -EINVAL;
-
-  struct k_epoll_event uev;
-  int has_ev = 0;
-  if (event_uptr) {
-    if (!access_ok((void *)event_uptr, sizeof(uev)))
-      return -EFAULT;
-    if (copy_from_user(&uev, (void *)event_uptr, sizeof(uev)) < 0)
-      return -EFAULT;
-    has_ev = 1;
-  }
-
-  int op32 = (int)op;
-
-  if (op32 == EPOLL_CTL_ADD) {
-    if (!has_ev)
-      return -EFAULT;
-    if ((uev.events & EPOLLEXCLUSIVE) && (uev.events & ~EPOLL_EXCL_ALLOWED))
-      return -EINVAL;
-    file_descriptor_t *target;
-    int rc = fd_get_ref(proc, target_fd_num, &target);
-    if (rc != 0)
-      return rc;
-
-    unsigned long flags = spin_lock_irqsave(&ep->lock);
-    if (epoll_find(ep, target_fd_num)) {
-      spin_unlock_irqrestore(&ep->lock, flags);
-      fd_put_ref(target);
-      return -EEXIST;
-    }
-    epoll_entry_t *e = (epoll_entry_t *)kzalloc(sizeof(*e));
-    if (!e) {
-      spin_unlock_irqrestore(&ep->lock, flags);
-      fd_put_ref(target);
-      return -ENOMEM;
-    }
-    e->fd = target_fd_num;
-    e->events = uev.events;
-    e->data = uev.data;
-    e->target = target;
-    epoll_entry_arm(e);
-
-    // Suscribir ep->wq a la wq natural del fd. Preferimos poll_wq
-    // (contrato explícito); si el nodo no la implementa, caemos al
-    // read_wq del propio fd (mismo criterio que do_poll_common).
-    wait_queue_t *wq = NULL;
-    if (target->node && target->node->ops && target->node->ops->poll_wq)
-      wq = target->node->ops->poll_wq(target->node);
-    if (!wq)
-      wq = &target->read_wq;
-    e->subscribed_wq = wq;
-    if (wq)
-      wait_queue_subscribe_seq(wq, &ep->wq, &e->wake_seq);
-
-    e->next = ep->entries;
-    ep->entries = e;
-    spin_unlock_irqrestore(&ep->lock, flags);
+  file_descriptor_t *ef, *target;
+  epoll_t *ep;
+  int rc = epoll_get((int)epfd, &ef, &ep);
+  if (rc < 0)
+    return rc;
+  target = vfs_fd_get_ref(process_current(), (int)fd);
+  if (!target)
+    rc = -EBADF;
+  else if (target == ef)
+    rc = -EINVAL; // epoll observandose a si mismo
+  else if (op32 == EPOLL_CTL_ADD)
+    rc = epoll_add(ep, (int)fd, target, &uev);
+  else if (op32 == EPOLL_CTL_DEL)
+    rc = epoll_del(ep, (int)fd, target);
+  else if (op32 == EPOLL_CTL_MOD)
+    rc = epoll_mod(ep, (int)fd, target, &uev);
+  else
+    rc = -EINVAL;
+  if (rc == 0 && op32 != EPOLL_CTL_DEL)
     wake_up_all(&ep->wq);
-    return 0;
-  }
-
-  if (op32 == EPOLL_CTL_DEL) {
-    unsigned long flags = spin_lock_irqsave(&ep->lock);
-    epoll_entry_t *prev = NULL;
-    epoll_entry_t *victim = NULL;
-    for (epoll_entry_t *e = ep->entries; e; e = e->next) {
-      if (e->fd == target_fd_num) {
-        victim = e;
-        break;
-      }
-      prev = e;
-    }
-    if (!victim) {
-      spin_unlock_irqrestore(&ep->lock, flags);
-      return -ENOENT;
-    }
-    epoll_remove_locked(ep, prev, victim);
-    spin_unlock_irqrestore(&ep->lock, flags);
-    return 0;
-  }
-
-  if (op32 == EPOLL_CTL_MOD) {
-    if (!has_ev)
-      return -EFAULT;
-    if (uev.events & EPOLLEXCLUSIVE)
-      return -EINVAL; // solo válido en EPOLL_CTL_ADD
-    unsigned long flags = spin_lock_irqsave(&ep->lock);
-    epoll_entry_t *e = epoll_find(ep, target_fd_num);
-    if (!e) {
-      spin_unlock_irqrestore(&ep->lock, flags);
-      return -ENOENT;
-    }
-    if (e->events & EPOLLEXCLUSIVE) {
-      spin_unlock_irqrestore(&ep->lock, flags);
-      return -EINVAL;
-    }
-    e->events = uev.events;
-    e->data = uev.data;
-    epoll_entry_arm(e);
-    spin_unlock_irqrestore(&ep->lock, flags);
-    wake_up_all(&ep->wq);
-    return 0;
-  }
-
-  return -EINVAL;
+  if (target)
+    vfs_fd_put_ref(target);
+  vfs_fd_put_ref(ef);
+  return rc;
 }
 
 // ============ epoll_wait ============
-struct epoll_wait_ctx {
-  epoll_t *ep;
-};
-
 static bool epoll_any_ready(void *arg) {
-  struct epoll_wait_ctx *ctx = (struct epoll_wait_ctx *)arg;
-  epoll_t *ep = ctx->ep;
+  epoll_t *ep = (epoll_t *)arg;
   unsigned long flags = spin_lock_irqsave(&ep->lock);
   bool ready = false;
   for (epoll_entry_t *e = ep->entries; e; e = e->next) {
@@ -471,22 +538,37 @@ static bool epoll_any_ready(void *arg) {
   return ready;
 }
 
-int64_t k_epoll_wait(uint64_t epfd, uint64_t events_uptr, uint64_t maxevents,
-                     uint64_t timeout, uint64_t a5) {
-  (void)a5;
-  process_t *proc = process_current();
-  if (!proc)
-    return -EFAULT;
+static int epoll_collect(epoll_t *ep, struct k_epoll_event *out, int max) {
+  int n = 0;
+  unsigned long flags = spin_lock_irqsave(&ep->lock);
+  epoll_entry_t **pp = &ep->entries;
+  for (; *pp && n < max; pp = &(*pp)->next) {
+    uint32_t reported = epoll_entry_eval(*pp, true);
+    if (reported == 0)
+      continue;
+    out[n].events = reported;
+    out[n].data = (*pp)->data;
+    n++;
+  }
+  // No cabian mas: la proxima vez se empieza por donde se quedo, para que unos
+  // fds muy activos no tapen a los demas.
+  if (*pp && pp != &ep->entries) {
+    epoll_entry_t *first = *pp, *last = first;
+    while (last->next)
+      last = last->next;
+    last->next = ep->entries;
+    *pp = NULL;
+    ep->entries = first;
+  }
+  spin_unlock_irqrestore(&ep->lock, flags);
+  return n;
+}
 
-  int epfd_n = (int)epfd;
-  if (epfd_n < 0 || epfd_n >= MAX_PROCESS_FDS || !proc->fds[epfd_n])
-    return -EBADF;
-  file_descriptor_t *epfd_fd = proc->fds[epfd_n];
-  if (epfd_fd->node->ops != &epoll_node_ops)
-    return -EINVAL;
-  epoll_t *ep = (epoll_t *)epfd_fd->node->priv;
+#define EPOLL_STACK_EVENTS 32
 
-  int maxev = (int)maxevents;
+// deadline: ktime_ns(), 0 = sin plazo.
+static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
+                             uint64_t deadline) {
   if (maxev <= 0)
     return -EINVAL;
   if (maxev > 1024)
@@ -494,121 +576,102 @@ int64_t k_epoll_wait(uint64_t epfd, uint64_t events_uptr, uint64_t maxevents,
   if (!access_ok((void *)events_uptr,
                  (size_t)maxev * sizeof(struct k_epoll_event)))
     return -EFAULT;
+  file_descriptor_t *ef;
+  epoll_t *ep;
+  int rc = epoll_get(epfd, &ef, &ep);
+  if (rc < 0)
+    return rc;
 
-  int32_t timeout_ms = (int32_t)timeout;
-  uint64_t deadline = 0;
-  if (timeout_ms >= 0)
-    deadline = sched_get_ticks() + (uint64_t)timeout_ms;
-
-  struct k_epoll_event *kout = (struct k_epoll_event *)kmalloc(
-      (size_t)maxev * sizeof(struct k_epoll_event));
-  if (!kout)
-    return -ENOMEM;
-
-  struct epoll_wait_ctx wctx = {.ep = ep};
-
-  for (;;) {
-    int ready = 0;
-    unsigned long flags = spin_lock_irqsave(&ep->lock);
-    for (epoll_entry_t *e = ep->entries; e && ready < maxev; e = e->next) {
-      uint32_t reported = epoll_entry_eval(e, true);
-      if (reported == 0)
-        continue;
-      kout[ready].events = reported;
-      kout[ready].data = e->data;
-      ready++;
+  struct k_epoll_event small[EPOLL_STACK_EVENTS], *kout = small;
+  if (maxev > EPOLL_STACK_EVENTS) {
+    kout = (struct k_epoll_event *)kmalloc((size_t)maxev * sizeof(*kout));
+    if (!kout) {
+      vfs_fd_put_ref(ef);
+      return -ENOMEM;
     }
-    spin_unlock_irqrestore(&ep->lock, flags);
-
-    if (ready > 0) {
-      if (copy_to_user((void *)events_uptr, kout,
-                       (size_t)ready * sizeof(struct k_epoll_event)) < 0) {
-        kfree(kout);
-        return -EFAULT;
-      }
-      kfree(kout);
-      return ready;
-    }
-
-    if (timeout_ms == 0) {
-      kfree(kout);
-      return 0;
-    }
-
-    uint64_t wait_ticks;
-    if (timeout_ms < 0) {
-      wait_ticks = EPOLL_WAIT_CAP_TICKS;
-    } else {
-      uint64_t now = sched_get_ticks();
-      if (now >= deadline) {
-        kfree(kout);
-        return 0;
-      }
-      wait_ticks = deadline - now;
-      if (wait_ticks > EPOLL_WAIT_CAP_TICKS)
-        wait_ticks = EPOLL_WAIT_CAP_TICKS;
-    }
-
-    // Bloquea en ep->wq hasta que un fd observado se vuelva listo
-    // (cascada desde su poll_wq) o hasta el timeout.
-    long rc = wait_event_interruptible_timeout(&ep->wq, epoll_any_ready, &wctx,
-                                               wait_ticks);
-    if (rc < 0) {
-      kfree(kout);
-      return -EINTR;
-    }
-    // rc >= 0 → re-poll y devolver si hay algo.
   }
+
+  int64_t ret;
+  for (;;) {
+    int n = epoll_collect(ep, kout, maxev);
+    if (n > 0) {
+      ret = copy_to_user((void *)events_uptr, kout,
+                         (size_t)n * sizeof(*kout)) < 0
+                ? -EFAULT
+                : n;
+      break;
+    }
+    if (deadline && ktime_ns() >= deadline) {
+      ret = 0;
+      break;
+    }
+    // Duerme en ep->wq hasta que un fd observado avise (cascada desde su
+    // poll_wq) o venza el plazo.
+    uint64_t until =
+        ktime_after(ep->nr_fence ? EPOLL_NET_FENCE_NS : EPOLL_NET_NS);
+    if (deadline && deadline < until)
+      until = deadline;
+    if (wait_event_interruptible_until(&ep->wq, epoll_any_ready, ep, until) <
+        0) {
+      ret = -EINTR;
+      break;
+    }
+  }
+  if (kout != small)
+    kfree(kout);
+  vfs_fd_put_ref(ef);
+  return ret;
+}
+
+static uint64_t epoll_ms_deadline(uint64_t timeout) {
+  int32_t ms = (int32_t)timeout;
+  return ms < 0 ? 0 : ktime_after((uint64_t)ms * 1000000ULL);
+}
+
+int64_t k_epoll_wait(uint64_t epfd, uint64_t events_uptr, uint64_t maxevents,
+                     uint64_t timeout, uint64_t a5) {
+  (void)a5;
+  return do_epoll_wait((int)epfd, events_uptr, (int)maxevents,
+                       epoll_ms_deadline(timeout));
 }
 
 // ============ epoll_pwait / epoll_pwait2 ============
+static int64_t epoll_pwait_until(uint64_t epfd, uint64_t events_uptr,
+                                 uint64_t maxevents, uint64_t deadline,
+                                 uint64_t sigmask_uptr) {
+  // Sexto argumento: sigsetsize.
+  registers_t *regs = syscall_current_regs();
+  int64_t rc = sigmask_push(sigmask_uptr, regs ? regs->r9 : 8);
+  if (rc < 0)
+    return rc;
+  rc = do_epoll_wait((int)epfd, events_uptr, (int)maxevents, deadline);
+  sigmask_pop(rc);
+  return rc;
+}
+
 int64_t k_epoll_pwait(uint64_t epfd, uint64_t events_uptr, uint64_t maxevents,
                       uint64_t timeout, uint64_t sigmask_uptr) {
-  task_t *cur = sched_current();
-  if (!cur || !cur->proc)
-    return -EFAULT;
-  uint64_t saved_mask = cur->sig_blocked;
-  int changed = 0;
-  if (sigmask_uptr) {
-    if (!access_ok((void *)sigmask_uptr, 8))
-      return -EFAULT;
-    uint64_t m = 0;
-    if (copy_from_user(&m, (void *)sigmask_uptr, 8) < 0)
-      return -EFAULT;
-    m = sigset_from_user(m) & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
-    cur->sig_blocked = m;
-    changed = 1;
-  }
-  int64_t rc = k_epoll_wait(epfd, events_uptr, maxevents, timeout, 0);
-  if (changed)
-    cur->sig_blocked = saved_mask;
-  return rc;
+  return epoll_pwait_until(epfd, events_uptr, maxevents,
+                           epoll_ms_deadline(timeout), sigmask_uptr);
 }
 
 int64_t k_epoll_pwait2(uint64_t epfd, uint64_t events_uptr, uint64_t maxevents,
                        uint64_t ts_ptr, uint64_t sigmask_uptr) {
-  uint64_t timeout_ms = 0;
-  int infinite = 0;
+  uint64_t deadline = 0;
   if (ts_ptr) {
-    if (!access_ok((void *)ts_ptr, 16))
-      return -EFAULT;
     struct {
       int64_t sec;
       int64_t nsec;
     } ts;
-    if (copy_from_user(&ts, (void *)ts_ptr, 16) < 0)
+    if (!access_ok((void *)ts_ptr, sizeof(ts)) ||
+        copy_from_user(&ts, (void *)ts_ptr, sizeof(ts)) < 0)
       return -EFAULT;
-    if (ts.sec < 0 || ts.nsec < 0)
+    if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1000000000LL)
       return -EINVAL;
-    int64_t ms = ts.sec * 1000 + ts.nsec / 1000000;
-    if (ms > 0x7FFFFFFF)
-      ms = 0x7FFFFFFF;
-    timeout_ms = (uint64_t)ms;
-  } else {
-    infinite = 1;
+    deadline = ktime_after(ktime_from_ts(ts.sec, ts.nsec));
   }
-  uint64_t t = infinite ? (uint64_t)(int64_t)-1 : timeout_ms;
-  return k_epoll_pwait(epfd, events_uptr, maxevents, t, sigmask_uptr);
+  return epoll_pwait_until(epfd, events_uptr, maxevents, deadline,
+                           sigmask_uptr);
 }
 
 // ============ eventfd ============
@@ -632,25 +695,26 @@ static int64_t eventfd_read_op(vfs_node_t *node, uint64_t off, size_t sz,
   if (!ctx)
     return -EINVAL;
 
-  if (ctx->flags & EFD_NONBLOCK) {
-    if (__atomic_load_n(&ctx->counter, __ATOMIC_ACQUIRE) == 0)
+  uint64_t v;
+  for (;;) {
+    // Se vuelve a mirar con el cerrojo: otro lector pudo adelantarse, y en modo
+    // semaforo el contador daba la vuelta a 2^64 - 1.
+    unsigned long flags = spin_lock_irqsave(&ctx->lock);
+    v = ctx->counter;
+    if (v) {
+      if (ctx->flags & EFD_SEMAPHORE)
+        v = 1;
+      ctx->counter -= v;
+    }
+    spin_unlock_irqrestore(&ctx->lock, flags);
+    if (v)
+      break;
+    if (ctx->flags & EFD_NONBLOCK)
       return -EAGAIN;
-  } else {
     int rc = wait_event_interruptible(&ctx->wq, eventfd_has_data, ctx);
     if (rc < 0)
       return rc;
   }
-
-  unsigned long flags = spin_lock_irqsave(&ctx->lock);
-  uint64_t v;
-  if (ctx->flags & EFD_SEMAPHORE) {
-    v = 1;
-    ctx->counter -= 1;
-  } else {
-    v = ctx->counter;
-    ctx->counter = 0;
-  }
-  spin_unlock_irqrestore(&ctx->lock, flags);
 
   // buf ya viene del kernel (vfs_read_for_proc copió el chunk). No
   // hacemos copy_to_user aquí: escribimos directo al buffer de kernel.
@@ -717,7 +781,18 @@ static int eventfd_close_op(vfs_node_t *node) {
   return 0;
 }
 
+// fcntl(F_SETFL): O_NONBLOCK tambien despues de crearlo.
+static int eventfd_setfl_op(file_descriptor_t *f, int flags) {
+  eventfd_ctx_t *ctx = (eventfd_ctx_t *)f->node->priv;
+  if (flags & EFD_NONBLOCK)
+    __atomic_fetch_or(&ctx->flags, EFD_NONBLOCK, __ATOMIC_RELAXED);
+  else
+    __atomic_fetch_and(&ctx->flags, ~EFD_NONBLOCK, __ATOMIC_RELAXED);
+  return 0;
+}
+
 static vfs_ops_t eventfd_node_ops = {
+    .setfl = eventfd_setfl_op,
     .read = eventfd_read_op,
     .write = eventfd_write_op,
     .poll = eventfd_poll_op,

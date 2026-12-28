@@ -13,6 +13,7 @@
 #include "../heap.h"
 #include "../klog.h"
 #include "../kthread.h"
+#include "../ktime.h"
 #include "../mutex.h"
 #include "../paging.h"
 #include "../spinlock.h"
@@ -629,7 +630,7 @@ static int vbl_thread(void *arg) {
     }
     wait_event_timeout(&g_tick_wq, never, NULL, 16);
 
-    uint64_t ms = tick_count;
+    uint64_t us = ktime_ns() / 1000;
     unsigned long fl = spin_lock_irqsave(&g_ev_lock);
     g_vbl_seq++;
     g_flip_busy = 0;
@@ -641,8 +642,8 @@ static int vbl_thread(void *arg) {
       e.type = p->type;
       e.length = sizeof(e);
       e.user_data = p->user_data;
-      e.tv_sec = (uint32_t)(ms / 1000);
-      e.tv_usec = (uint32_t)(ms % 1000) * 1000;
+      e.tv_sec = (uint32_t)(us / 1000000);
+      e.tv_usec = (uint32_t)(us % 1000000);
       e.sequence = g_vbl_seq;
       e.crtc_id = DRM_CRTC_ID;
       ring_push_locked(p->f, &e);
@@ -1520,10 +1521,10 @@ static int ioctl_wait_vblank(drm_file_t *f, uint64_t arg) {
         return (int)w;
     }
   }
-  uint64_t ms = tick_count;
+  uint64_t us = ktime_ns() / 1000;
   v.sequence = g_vbl_seq;
-  v.signal_or_tval_sec = ms / 1000;
-  v.tval_usec = (ms % 1000) * 1000;
+  v.signal_or_tval_sec = us / 1000000;
+  v.tval_usec = us % 1000000;
   return drm_put_user(arg, &v, sizeof(v));
 }
 

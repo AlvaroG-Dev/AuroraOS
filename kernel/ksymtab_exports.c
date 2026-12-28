@@ -18,6 +18,7 @@ extern void (*kur_unload_hook)(const char *name, uint64_t base, uint64_t size);
 #include "klog.h"    // klog_printf, klog_puts
 #include "paging.h"  // vmm_alloc_pages, vmm_free_pages, paging_map_page
 #include "pci.h"     // pci_id_match (Fase 2.1b: API para .kur)
+#include "ktime.h"
 #include "sched.h"   // sched_get_ticks, sched_current
 #include "aur_loader.h"
 #include "firmware.h"
@@ -84,6 +85,11 @@ KEXPORT_SYMBOL(panic_noctx);
 #include "wait.h"
 KEXPORT_SYMBOL(sched_yield);
 KEXPORT_SYMBOL(sched_set_blocked_deadline);
+KEXPORT_SYMBOL(sched_set_blocked_deadline_ns);
+KEXPORT_SYMBOL(sched_block);
+KEXPORT_SYMBOL(ktime_ns);
+KEXPORT_SYMBOL(ktime_real_ns);
+KEXPORT_SYMBOL(ktime_hres);
 KEXPORT_SYMBOL(sched_rcu_qs_count);
 KEXPORT_SYMBOL(preempt_count);
 KEXPORT_SYMBOL(sched_preempt_fix);

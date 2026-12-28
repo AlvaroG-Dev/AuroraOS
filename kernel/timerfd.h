@@ -16,4 +16,8 @@ int64_t k_timerfd_gettime(uint64_t fd, uint64_t cur_uptr, uint64_t a3,
 // CLOCK_REALTIME.
 int64_t kernel_realtime_ms(void);
 
+// El reloj de pared ha saltado `delta` ns (contexto de tarea).
+void timerfd_clock_was_set(int64_t delta);
+
+
 #endif
