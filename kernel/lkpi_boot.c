@@ -26,6 +26,7 @@
 #include "completion.h"
 #include "kthread.h"
 #include "vfs.h"
+#include "acpi_crs.h"
 
 #include "lkpi_nic_ids.h" // PCI ID de NIC -> modulo (scripts/gen-lkpi-nic-ids.py)
 #include "lkpi_usb_ids.h" // USB vendor:product -> modulos (scripts/gen-lkpi-usb-ids.py)
@@ -274,6 +275,21 @@ static void lkpi_snd_add(char *list, size_t cap, const char *a, const char *b, c
     list_add_module(list, cap, c);
 }
 
+// Amplificadores de altavoces en I2C/SPI: la BIOS los declara por ACPI. Debe coincidir con la tabla
+// de kernel/linuxkpi/drivers/lkpi_snd_amps/amps_bus.c.
+static int lkpi_have_amps(void) {
+  static const char *const hids[] = {"CSC3551", "CLSA0100", "CLSA0101", "CSC3554",
+                                     "CSC3556", "CSC3557",  "TXNW2781", "TIAS2781",
+                                     "INT8866", "TXNW2770", "TXNW5825"};
+  char path[96];
+  for (size_t i = 0; i < sizeof(hids) / sizeof(hids[0]); i++)
+    if (!acpi_dev_find(hids[i], 0, path, sizeof(path))) {
+      LOG_INFO("[LKPI] amplificador %s en %s: driver de Linux", hids[i], path);
+      return 1;
+    }
+  return 0;
+}
+
 static int lkpi_autodetect_audio(char *list, size_t cap) {
   char v[16];
   if ((cmdline_get("snd.auto", v, sizeof(v)) && !strcmp(v, "off")) ||
@@ -303,6 +319,8 @@ static int lkpi_autodetect_audio(char *list, size_t cap) {
       found++;
     }
   }
+  if (list_has_module(list, "lkpi_snd_hda") && lkpi_have_amps())
+    lkpi_snd_add(list, cap, "lkpi_snd_amps", NULL, NULL);
   // virtio-sound moderno (1af4:1059) lo anuncia como clase 0x04/0x01; por si no, se busca por id.
   bus = slot = func = 0;
   while (pci_find_next_device(0xFF, 0xFF, &bus, &slot, &func, &dev) == 0) {

@@ -371,3 +371,8 @@ mediatek/mt7916_wm.bin  64d86cfa4f00f9452b4706389d648d4ce0e563ddd512cc9845ba4e44
 
 # Creative CA0132 (Sound Blaster Recon3D/Z/AE-5): programa del DSP (sound/hda/codecs/ca0132.c).
 ctefx.bin  dcf71cabbdf7f0febbb091fe3ee88d772b64cc6fb515e1ecc780d514f1440c9f
+
+# Amplificadores de altavoces (lkpi_snd_amps): DSP y ajuste de cada modelo de portatil.
+# Familias enteras, ver scripts/install-firmware-set.py.
+@set cirrus/cs35l(41|54|56|57).* 4ad6a267cae21788e6b1cb2821ec855ee3ff385aa50e3b824c4a6aef75c83da2
+@set (ti/audio/tas2781/)?(TAS2XXX|TIAS|TXNW|INT8866|tas2).* 40e8e45e1d13ae3a0d24a83462656185e7dabdeb1a9ba9dcd2cdd842a531170c

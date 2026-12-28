@@ -36,8 +36,12 @@ resolve() {
     echo "$p"
 }
 
-while read -r path sum _; do
+while read -r path sum set_sum _; do
     case "$path" in ''|'#'*) continue ;; esac
+    if [ "$path" = "@set" ]; then # familia entera: "@set <ERE> <sha256 del grupo>"
+        python3 -I "$ROOT/scripts/install-firmware-set.py" "$SRC" "$DEST" "$sum" "$set_sum"
+        continue
+    fi
     real=$(resolve "$path") || { echo "[firmware] ERROR: $path no esta en linux-firmware" >&2; exit 1; }
     got=$(sha256sum "$SRC/$real" | cut -d' ' -f1)
     if [ "$got" != "$sum" ]; then

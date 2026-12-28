@@ -300,9 +300,19 @@ static inline struct i2c_client *i2c_new_ancillary_device(struct i2c_client *cli
 /* ACPI: sin handles por dispositivo (ver linux/acpi.h) */
 struct acpi_resource;
 struct acpi_resource_i2c_serialbus;
+#ifdef LKPI_ACPI_DEV
+static inline bool i2c_acpi_get_i2c_resource(struct acpi_resource *ares, struct acpi_resource_i2c_serialbus **i2c)
+{
+	if (ares->type != ACPI_RESOURCE_TYPE_SERIAL_BUS)
+		return false;
+	*i2c = &ares->data.i2c_serial_bus;
+	return true;
+}
+#else
 static inline bool i2c_acpi_get_i2c_resource(struct acpi_resource *ares, struct acpi_resource_i2c_serialbus **i2c)
 {
 	return false;
 }
+#endif
 static inline struct i2c_adapter *i2c_acpi_find_adapter_by_handle(void *handle) { return NULL; }
 #endif

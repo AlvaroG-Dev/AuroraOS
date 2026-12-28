@@ -74,11 +74,11 @@ linuxkpi-build: $(LKPI_BUILD)/linuxkpi.kur linuxkpi-tests linuxkpi-modules linux
 
 # Modulos de infraestructura de Linux sobre la capa (kernel/linuxkpi/drivers/<n>.mk):
 # el nucleo virtio (L5) y, mas adelante, el de DRM. Se cargan bajo demanda.
-LKPI_MODULES := lkpi_virtio lkpi_drm lkpi_ttm lkpi_drm_display lkpi_i915 lkpi_bochs lkpi_simpledrm lkpi_virtio_gpu lkpi_r8169 lkpi_e1000e lkpi_igc lkpi_cfg80211 lkpi_mac80211 lkpi_iwlwifi lkpi_iwlmvm lkpi_e1000 lkpi_igb lkpi_alx lkpi_tg3 lkpi_mii lkpi_atl1c lkpi_atl1e lkpi_sky2 lkpi_forcedeth lkpi_8139too lkpi_8139cp lkpi_via_rhine lkpi_via_velocity lkpi_pcnet32 lkpi_e100 lkpi_bnx2 lkpi_vmxnet3 lkpi_rtw88 lkpi_rtw88_8822b lkpi_rtw88_8822c lkpi_rtw88_8821c lkpi_rtw88_8723d lkpi_rtw89 lkpi_rtw89_8852a lkpi_rtw89_8852b lkpi_rtw89_8852bt lkpi_rtw89_8852c lkpi_rtw89_8851b lkpi_rtw89_8922a lkpi_mt76 lkpi_mt7921e lkpi_mt7925e lkpi_mt7915e lkpi_ath lkpi_ath9k lkpi_ath10k lkpi_usbcore lkpi_usbnet lkpi_cdc_ether lkpi_rndis_host lkpi_ax88179 lkpi_dm9601 lkpi_cdc_subset lkpi_r8152 lkpi_asix lkpi_smsc95xx lkpi_bt lkpi_btusb lkpi_btsim lkpi_virtio_net lkpi_wlansim lkpi_snd lkpi_snd_hda lkpi_snd_pci lkpi_snd_virtio lkpi_snd_usb
+LKPI_MODULES := lkpi_virtio lkpi_drm lkpi_ttm lkpi_drm_display lkpi_i915 lkpi_bochs lkpi_simpledrm lkpi_virtio_gpu lkpi_r8169 lkpi_e1000e lkpi_igc lkpi_cfg80211 lkpi_mac80211 lkpi_iwlwifi lkpi_iwlmvm lkpi_e1000 lkpi_igb lkpi_alx lkpi_tg3 lkpi_mii lkpi_atl1c lkpi_atl1e lkpi_sky2 lkpi_forcedeth lkpi_8139too lkpi_8139cp lkpi_via_rhine lkpi_via_velocity lkpi_pcnet32 lkpi_e100 lkpi_bnx2 lkpi_vmxnet3 lkpi_rtw88 lkpi_rtw88_8822b lkpi_rtw88_8822c lkpi_rtw88_8821c lkpi_rtw88_8723d lkpi_rtw89 lkpi_rtw89_8852a lkpi_rtw89_8852b lkpi_rtw89_8852bt lkpi_rtw89_8852c lkpi_rtw89_8851b lkpi_rtw89_8922a lkpi_mt76 lkpi_mt7921e lkpi_mt7925e lkpi_mt7915e lkpi_ath lkpi_ath9k lkpi_ath10k lkpi_usbcore lkpi_usbnet lkpi_cdc_ether lkpi_rndis_host lkpi_ax88179 lkpi_dm9601 lkpi_cdc_subset lkpi_r8152 lkpi_asix lkpi_smsc95xx lkpi_bt lkpi_btusb lkpi_btsim lkpi_virtio_net lkpi_wlansim lkpi_snd lkpi_snd_hda lkpi_snd_pci lkpi_snd_virtio lkpi_snd_usb lkpi_snd_amps
 .PHONY: linuxkpi-modules
 linuxkpi-modules: tools/kurbuild
 	@# Se comprueba un fichero de cada familia anadida con el tiempo (igb, atheros,
-	@# bluetooth, USB, mt76, sonido): un arbol extraido por una version vieja del script
+	@# bluetooth, USB, mt76, sonido, amplificadores): un arbol extraido por una version vieja del script
 	@# tenia igb pero no atl1c ("No rule to make target atl1c_main.o").
 	@for f in drivers/net/ethernet/intel/igb/igb_main.c \
 		drivers/net/ethernet/atheros/atl1c/atl1c_main.c \
@@ -86,7 +86,8 @@ linuxkpi-modules: tools/kurbuild
 		drivers/net/usb/r8152.c drivers/bluetooth/btusb.c \
 		drivers/net/wireless/realtek/rtw89/core.c \
 		drivers/net/wireless/mediatek/mt76/mt7915/main.c \
-		sound/core/pcm_native.c sound/usb/card.c; do \
+		sound/core/pcm_native.c sound/usb/card.c \
+		drivers/firmware/cirrus/cs_dsp.c; do \
 		[ -f $(LKPI_LINUX)/$$f ] || { \
 			echo "[LKPI] falta $$f: las fuentes de Linux son de una version vieja del script; se vuelven a extraer"; \
 			scripts/fetch-linux-drivers.sh --no-nvidia || exit 1; break; }; \

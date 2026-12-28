@@ -6,5 +6,10 @@
 #include <linux/device.h>
 struct acpi_device;
 struct spi_device { struct device dev; };
+#ifdef LKPI_ACPI_DEV
+int lkpi_acpi_count_serial(struct acpi_device *adev, bool spi);
+static inline int acpi_spi_count_resources(struct acpi_device *adev) { return lkpi_acpi_count_serial(adev, true); }
+#else
 static inline int acpi_spi_count_resources(struct acpi_device *adev) { return 0; }
+#endif
 #endif

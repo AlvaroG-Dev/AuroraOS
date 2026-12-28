@@ -9,7 +9,7 @@ LKPI_DRV_CFLAGS := -DCONFIG_PM=1 -DCONFIG_PM_SLEEP=1 -I$(LKPI_LINUX)/sound/core 
                    -DCONFIG_SND_HWDEP=1 -DCONFIG_SND_RAWMIDI=1 -DCONFIG_SND_DYNAMIC_MINORS=1 \
                    -DCONFIG_SND_MAX_CARDS=8 -DCONFIG_HAS_DMA=1 -DCONFIG_X86=1 -DCONFIG_SND_MAJOR=116 -DCONFIG_SND_DEBUG=0 -DCONFIG_SND_PCM_ELD=1 -DCONFIG_SND_PCM_IEC958=1 \
                    -DCONFIG_SND_CTL_INPUT_VALIDATION=1 \
-                   -DCONFIG_SND_SUPPORT_OLD_API=1 -DCONFIG_SND_PROC_FS=1 -DCONFIG_SND_VERBOSE_PROCFS=1 -DLKPI_REAL_PROC=1
+                   -DCONFIG_SND_SUPPORT_OLD_API=1 -DCONFIG_SND_PROC_FS=1 -DCONFIG_SND_VERBOSE_PROCFS=1 -DLKPI_REAL_PROC=1 -DLKPI_ACPI_DEV=1
 # Ganchos del puente de volumen (mixer_bridge.c) en snd_card_register/snd_card_disconnect: se renombran
 # las originales y se exportan envoltorios (sed, no un .patch: los parches se aplican por nombre de
 # fichero y "init.c" lo comparten otros drivers).

@@ -114,14 +114,9 @@ static inline void input_report_switch(struct input_dev *d, unsigned int code, i
 static inline void input_sync(struct input_dev *d) {}
 #define BUS_HOST 0x19
 
-/* ACPI: los amplificadores por I2C/SPI descritos en ACPI (CS35L41/56, TAS2781) no se soportan; los codecs
- * HDA consultan estas funciones para decidir y reciben "no hay". */
+/* ACPI: los codecs HDA preguntan por los amplificadores I2C/SPI (CS35L41/56, TAS2781) que lleva
+ * lkpi_snd_amps.kur; con LKPI_ACPI_DEV las respuestas salen del DSDT/SSDT de verdad. */
 #include <linux/acpi.h>
-typedef void (*acpi_notify_handler)(acpi_handle handle, u32 event, void *data);
-static inline struct acpi_device *acpi_dev_get_first_match_dev(const char *hid, const char *uid, s64 hrv)
-{ return NULL; }
-static inline void acpi_dev_put(struct acpi_device *adev) {}
-static inline int i2c_acpi_client_count(struct acpi_device *adev) { return 0; }
 #include <linux/ctype.h>
 #include <linux/cleanup.h>
 #ifndef __lkpi_snd_free_defs

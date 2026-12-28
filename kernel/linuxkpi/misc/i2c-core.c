@@ -294,8 +294,9 @@ struct i2c_client *lkpi_i2c_new_client_device(struct i2c_adapter *adap,
 	client->dev.parent = &adap->dev;
 	client->dev.bus = &lkpi_i2c_bus_type;
 	client->dev.type = &lkpi_i2c_client_type;
+	client->dev.fwnode = info->fwnode;
 	if (info->dev_name)
-		dev_set_name(&client->dev, "%s", info->dev_name);
+		dev_set_name(&client->dev, "i2c-%s", info->dev_name);
 	else
 		dev_set_name(&client->dev, "%d-%04x", i2c_adapter_id(adap),
 			     client->addr | ((client->flags & I2C_CLIENT_TEN) ? 0xa000 : 0));
