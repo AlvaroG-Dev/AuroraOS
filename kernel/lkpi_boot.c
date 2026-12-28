@@ -286,7 +286,7 @@ static int lkpi_autodetect_audio(char *list, size_t cap) {
     if (dev.subclass_id == 0x03) { // HDA (Intel, AMD, NVIDIA HDMI...)
       LOG_INFO("[LKPI] audio HDA %02x:%02x.%x %04x:%04x: driver de Linux", bus, slot, func,
                dev.vendor_id, dev.device_id);
-      lkpi_snd_add(list, cap, "lkpi_snd_hda", "lkpi_snd_hda_codecs", NULL);
+      lkpi_snd_add(list, cap, "lkpi_snd_hda", NULL, NULL);
       found++;
     } else if (dev.subclass_id == 0x01 || dev.subclass_id == 0x00) { // AC97/ICH, ES137x
       if (dev.vendor_id == 0x1af4) { // virtio-sound
