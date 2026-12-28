@@ -113,6 +113,7 @@ sleep 2
 snap > /tmp/ffl/s2.txt; cp /proc/aurora-prof /tmp/ffl/p2.txt 2>/dev/null; grep -E "^cpu " /proc/stat > /tmp/ffl/c2.txt
 for i in $(seq 1 30); do [ -s /tmp/ffl/result.txt ] && break; sleep 1; done
 sec "GPU: frecuencia MUESTREADA durante la prueba (cur act, cada 0,5 s; si todo es ~200-400 la GPU va frenada)"; awk '{n++; if(n==1||$1<cm)cm=$1; if($1>cx)cx=$1; if(n==1||$2<am)am=$2; if($2>ax)ax=$2; sc+=$1; sa+=$2} END{if(n)print "muestras",n,"| cur min",cm,"media",int(sc/n),"max",cx,"| act min",am,"media",int(sa/n),"max",ax}' /tmp/ffl/gpufreq.txt 2>/dev/null
+sec "LOG DEL KERNEL: quien lo inunda (lineas mas repetidas del final del log y tamano de /data/aurora.log)"; ls -l /data/aurora.log 2>&1; dmesg 2>/dev/null | tail -n 3000 | sed -E 's/^\[ *[0-9.]+\] //; s/[0-9a-fx]{4,}/N/g' | cut -c1-110 | sort | uniq -c | sort -rn | head -n 12; echo "-- ultimas 15 lineas"; dmesg 2>/dev/null | tail -n 15 | cut -c1-160
 sec "RESULTADOS (fps, tirones, JS, DOM)"; cat /tmp/ffl/result.txt 2>&1 || echo "SIN RESULTADO"
 sec "CPU total durante la animacion (user nice sys idle ...)"; cat /tmp/ffl/c1.txt /tmp/ffl/c2.txt
 sec "hilos que mas CPU gastaron en 14 s (ticks: utime+stime; pid tid nombre)"

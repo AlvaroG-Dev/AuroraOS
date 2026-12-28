@@ -9,3 +9,20 @@
  
  #define BUSY_MAX_EI	20u /* ms */
  
+@@ -2023,6 +2023,16 @@
+ 	rps->min_freq_softlimit = rps->min_freq;
+ 	rps_to_gt(rps)->defaults.min_freq = rps->min_freq_softlimit;
+ 
++	/* Aurora: el escalado por interrupciones casi nunca sube la GPU (el
++	 * compositor espera al fence sin ocupar la GPU): se quedaba a 200-350 MHz
++	 * de 1150 y cada fotograma de Firefox tardaba 25-40 ms. Se parte de la
++	 * frecuencia garantizada (RP1) como minimo; sigue pudiendo subir a RP0. */
++	if (GRAPHICS_VER(i915) >= 6 && rps->rp1_freq > rps->min_freq &&
++	    rps->rp1_freq < rps->max_freq) {
++		rps->min_freq_softlimit = rps->rp1_freq;
++		rps_to_gt(rps)->defaults.min_freq = rps->min_freq_softlimit;
++	}
++
+ 	/* After setting max-softlimit, find the overclock max freq */
+ 	if (GRAPHICS_VER(i915) == 6 || IS_IVYBRIDGE(i915) || IS_HASWELL(i915)) {
+ 		u32 params = 0;
