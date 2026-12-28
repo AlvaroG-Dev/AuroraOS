@@ -561,7 +561,14 @@ static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
   }
   struct wl_array states;
   wl_array_init(&states);
-  if (!tl_is_ssd(tl) && wl_resource_get_version(tl->res) >= 2) {
+  // Firefox pide la decoracion por el protocolo de KDE (GTK3), pero sigue
+  // redondeando el mismo las esquinas de arriba (browser.css) salvo que la
+  // ventana este "tiled": con GPU salian negras o blancas bajo la barra de
+  // Aurora. Solo con la ventana ya creada: GTK ignora los cambios de tamano que
+  // pide la propia app mientras esta tiled, y Firefox fija el suyo al abrir.
+  int ff = !tl->ssd && tl->xs->win_id >= 0 && !tl->xs->is_popup &&
+           strcasestr(tl->app_id, "firefox") != NULL;
+  if ((!tl_is_ssd(tl) || ff) && wl_resource_get_version(tl->res) >= 2) {
     static const uint32_t edges[4] = {
         XDG_TOPLEVEL_STATE_TILED_LEFT, XDG_TOPLEVEL_STATE_TILED_RIGHT,
         XDG_TOPLEVEL_STATE_TILED_TOP, XDG_TOPLEVEL_STATE_TILED_BOTTOM};

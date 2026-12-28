@@ -655,8 +655,11 @@ void window_redraw_surface(window_t *win) {
           opq = 0;
           break;
         }
-    if (opq != win->content_opaque)
+    if (opq != win->content_opaque) {
       win->dirty = 1; /* cambia cristal <-> opaco: se repinta el cuerpo entero */
+      compositor_invalidate_rect((rect_t){win->x - SH, win->y - SH + win->anim_dy,
+                                          win->surface_w, win->surface_h});
+    }
     win->content_opaque = opq;
   }
 
@@ -729,7 +732,26 @@ rect_t window_visual_rect(const window_t *win) {
                   win->surface_h};
 }
 
+/* Zona de la ventana que tapa del todo lo que hay debajo: el contenido opaco de
+ * las apps ajenas (Firefox, Wine...), bajo la barra de titulo y sin la banda de
+ * las esquinas inferiores. Ahi draw_window() pinta el contenido sobre
+ * AURORA_WIN_BG (opaco) y no aplica el cristal. Vacio si no hay. */
+rect_t window_opaque_rect(const window_t *win) {
+  rect_t none = {0, 0, 0, 0};
+  if (!win || !win->surface || !win->content_opaque ||
+      (win->flags & (WIN_FLAGS_HIDDEN | WIN_FLAGS_NODECORATION | WIN_FLAGS_OVERLAY)) ||
+      win->anim_state != WIN_ANIM_NONE || win->anim_alpha < 255 ||
+      win->anim_scale < 256)
+    return none;
+  int tb = window_titlebar_h(win);
+  rect_t o = {win->x, win->y + win->anim_dy + tb, win->width, win->height - tb - R};
+  return (o.w > 0 && o.h > 0) ? o : none;
+}
+
 int window_covers(const window_t *win, rect_t r) {
+  rect_t op = window_opaque_rect(win);
+  if (op.w > 0 && rect_contains(op, r))
+    return 1;
   /* Pantalla de bloqueo: opaca y a pantalla completa. */
   if (win && (win->flags & WIN_FLAGS_LOCK))
     return !(win->flags & WIN_FLAGS_HIDDEN) && win->anim_state == WIN_ANIM_NONE &&
@@ -840,19 +862,18 @@ static void blit_surface(const window_t *win, uint32_t *dst, int dst_stride,
                                       win->surface_h});
   if (r.w <= 0 || r.h <= 0)
     return;
-  /* Con Mica el cuerpo es translúcido: no hay tramo opaco que copiar. */
-  int opaque = 0;
-  int wx = surf_x + SH, wy = surf_y + SH;
+  /* Con Mica el cuerpo es translúcido: solo se copia tal cual el contenido
+   * opaco de las apps ajenas (Firefox, Wine...). */
+  const rect_t op = window_opaque_rect(win);
   for (int y = r.y; y < r.y + r.h; y++) {
     uint32_t *drow = &dst[y * dst_stride];
     /* srow[x] = píxel de la superficie bajo la columna de pantalla x. */
     const uint32_t *sbase = &win->surface[(y - surf_y) * win->surface_w];
 #define srow(x) (&sbase[(x) - surf_x])
     int o0 = 0, o1 = 0; /* tramo opaco [o0, o1) en coordenadas de pantalla */
-    if (opaque && y >= wy && y < wy + win->height) {
-      int band = (y < wy + R) || (y >= wy + win->height - R);
-      o0 = band ? wx + R : wx;
-      o1 = band ? wx + win->width - R : wx + win->width;
+    if (y >= op.y && y < op.y + op.h) {
+      o0 = op.x;
+      o1 = op.x + op.w;
     }
     o0 = imax(o0, r.x);
     o1 = imin(o1, r.x + r.w);

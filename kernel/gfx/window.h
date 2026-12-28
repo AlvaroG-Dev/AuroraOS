@@ -174,6 +174,8 @@ rect_t window_visual_rect(const window_t *win);
 // 1 si la ventana es opaca en todo `r` (coordenadas de pantalla): lo que haya
 // debajo no se ve y el compositor puede no pintarlo.
 int window_covers(const window_t *win, rect_t r);
+/* Zona de pantalla donde el contenido opaco tapa todo lo de debajo (o vacia). */
+rect_t window_opaque_rect(const window_t *win);
 
 // Marca como cambiada la zona `r` del contenido (coordenadas del
 // content_buffer). Llamar con content_lock cogido.

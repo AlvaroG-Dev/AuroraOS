@@ -2569,10 +2569,18 @@ static void glass_blur(rect_t clip, rect_t r, int radius) {
                           glass_tmp_px);
 }
 
+/* ¿Tapa `w` todo `e`? Con la cortina o el bloqueo puestos solo cuenta la
+ * ventana de bloqueo: las demas no se pintan. */
+static int scene_covered_by(const window_t *w, rect_t e) {
+  if ((g_curtain || g_lock_win) && w != g_lock_win)
+    return 0;
+  return window_covers(w, e);
+}
+
 static void compose_scene(rect_t e) {
   window_t *cover = NULL;
   for (window_t *w = window_stack; w; w = w->next) {
-    if (window_covers(w, e)) {
+    if (scene_covered_by(w, e)) {
       cover = w;
       break;
     }
@@ -2815,6 +2823,10 @@ static void render_rect(rect_t clip) {
     if (s0.w > 0 && s0.h > 0)
       e = rect_bounding_box(e, s0);
     for (window_t *w = window_stack; w; w = w->next) {
+      /* Lo que queda debajo de una ventana que tapa todo no se ve: su cristal
+       * no debe ampliar la zona a recomponer. */
+      if (scene_covered_by(w, e))
+        break;
       rect_t s1 = gfx_glass_source_rect(clip, glass_win_rect(w),
                                         GLASS_WIN_PASSES * GLASS_WIN_BLUR);
       if (s1.w > 0 && s1.h > 0)
@@ -2856,6 +2868,64 @@ static void render_rect(rect_t clip) {
   g_ph_cur[PH_BLIT] += t4 - t3;
 }
 
+static void render_nonempty(int x0, int y0, int x1, int y1) {
+  if (x1 > x0 && y1 > y0)
+    render_rect((rect_t){x0, y0, x1 - x0, y1 - y0});
+}
+
+/* Quita de `a` la franja que ocupa `g` y devuelve el trozo mayor que queda. */
+static rect_t rect_cut(rect_t a, rect_t g) {
+  int ax1 = a.x + a.w, ay1 = a.y + a.h;
+  rect_t c[4] = {{a.x, a.y, a.w, g.y - a.y},
+                 {a.x, g.y + g.h, a.w, ay1 - (g.y + g.h)},
+                 {a.x, a.y, g.x - a.x, a.h},
+                 {g.x + g.w, a.y, ax1 - (g.x + g.w), a.h}};
+  rect_t best = {0, 0, 0, 0};
+  for (int i = 0; i < 4; i++)
+    if (c[i].w > 0 && c[i].h > 0 && rect_area(c[i]) > rect_area(best))
+      best = c[i];
+  return best;
+}
+
+/* Un fotograma de Firefox daña todo su contenido, esquinas y zona del Dock
+ * incluidas. Entero obligaria a recomponer fondo, ventanas de debajo y sus
+ * desenfoques; partido, la zona opaca (casi todo) es una simple copia y solo
+ * los bordes pasan por el camino completo. Cada trozo se compone por separado
+ * igual que cualquier otro rectangulo dañado. */
+static void render_damage(rect_t r) {
+  if (rect_area(r) >= 128 * 128 && !g_curtain && !g_lock_win) {
+    for (window_t *w = window_stack; w; w = w->next) {
+      if (w->flags & WIN_FLAGS_HIDDEN)
+        continue;
+      if (w->content_opaque) /* al dia: el contenido puede dejar de ser opaco */
+        window_redraw_surface(w);
+      rect_t in = rect_clip(window_opaque_rect(w), r);
+      if (in.w <= 0 || in.h <= 0)
+        continue;
+      if (!aurora_kiosk()) {
+        glass_rect_t g[8];
+        int ng = dock_glass_rects(g, 4);
+        ng += menubar_glass_rects(g + ng, 8 - ng);
+        ng += notify_glass_rects(g + ng, 8 - ng);
+        ng += switcher_glass_rects(g + ng, 8 - ng);
+        for (int i = 0; i < ng; i++)
+          if (rect_intersects(in, g[i].r))
+            in = rect_cut(in, g[i].r);
+      }
+      if (rect_area(in) * 2 < rect_area(r))
+        break;
+      int x1 = r.x + r.w, y1 = r.y + r.h, ix1 = in.x + in.w, iy1 = in.y + in.h;
+      render_rect(in);
+      render_nonempty(r.x, r.y, x1, in.y);
+      render_nonempty(r.x, iy1, x1, y1);
+      render_nonempty(r.x, in.y, in.x, iy1);
+      render_nonempty(ix1, in.y, x1, iy1);
+      return;
+    }
+  }
+  render_rect(r);
+}
+
 /* Devuelve 1 si se pintó algo. */
 static int compositor_render(void) {
   rect_t list[DAMAGE_MAX];
@@ -2891,7 +2961,7 @@ static int compositor_render(void) {
   for (int i = 0; i < n; i++) {
     rect_t r = rect_clip(list[i], screen_rect());
     if (r.w > 0 && r.h > 0)
-      render_rect(r);
+      render_damage(r);
   }
   if (kms)
     kms_frame_end();

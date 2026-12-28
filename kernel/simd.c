@@ -28,6 +28,9 @@ static row_blend_fn_t s_blend = NULL;
 static row_copy_fn_t s_copy_vram = NULL;
 static row_copy_fn_t s_copy_norm = NULL;
 static row_fill_fn_t s_fill = NULL;
+static void (*s_blur_h)(uint32_t *, const uint32_t *, int, int, int, int, int, uint32_t) = NULL;
+static void (*s_blur_acc)(uint16_t *, const uint32_t *, const uint32_t *, int) = NULL;
+static void (*s_blur_out)(uint32_t *, const uint16_t *, int, uint32_t, int) = NULL;
 
 // ============================================================================
 // SCALAR implementations (baseline, siempre disponibles)
@@ -333,6 +336,163 @@ fill_avx512(uint32_t *dst, uint32_t color, size_t n) {
     dst[i] = color;
 }
 
+// ============================================================================
+// Desenfoque (box blur separable) con sumas de 16 bits por canal.
+// Con radio <= 128 la suma de 2r+1 bytes cabe en 16 bits, y
+// mulhi_epu16(suma, 65536/(2r+1)) es exactamente (suma * mul) >> 16: mismo
+// resultado, bit a bit, que la version escalar de gfx.c.
+// ============================================================================
+#define PX_LOAD(p)                                                             \
+  _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)(p)), _mm_setzero_si128())
+
+__attribute__((target("sse2"), optimize("O2"))) static void
+blur_h_sse2(uint32_t *out, const uint32_t *row, int ox, int ow, int xl, int xr,
+            int br, uint32_t mul) {
+#define CL(v) ((v) < xl ? xl : ((v) > xr ? xr : (v)))
+  const __m128i m = _mm_set1_epi16((short)mul);
+  const uint32_t ff = 0xFF000000u;
+  __m128i s = _mm_setzero_si128();
+  for (int i = -br; i <= br; i++)
+    s = _mm_add_epi16(s, PX_LOAD(row[CL(ox + i)]));
+  /* [a, b): columnas en las que ni el pixel que entra ni el que sale se
+   * salen del panel, y no hace falta acotar los indices. */
+  int a = xl - ox + br, b = xr - ox - br;
+  a = a < 0 ? 0 : (a > ow ? ow : a);
+  b = b < a ? a : (b > ow ? ow : b);
+  int x = 0;
+#define EDGE(lim)                                                              \
+  for (; x < (lim); x++) {                                                     \
+    __m128i o = _mm_mulhi_epu16(s, m);                                         \
+    out[x] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(o, o)) | ff;         \
+    s = _mm_sub_epi16(_mm_add_epi16(s, PX_LOAD(row[CL(ox + x + br + 1)])),     \
+                      PX_LOAD(row[CL(ox + x - br)]));                          \
+  }
+  EDGE(a)
+  const uint32_t *pa = &row[ox + br + 1], *ps = &row[ox - br];
+  const __m128i z = _mm_setzero_si128(), vff = _mm_set1_epi32((int)ff);
+  for (; x + 4 <= b; x += 4) {
+    __m128i va = _mm_loadu_si128((const __m128i *)&pa[x]);
+    __m128i vs = _mm_loadu_si128((const __m128i *)&ps[x]);
+    __m128i d0 = _mm_sub_epi16(_mm_unpacklo_epi8(va, z), _mm_unpacklo_epi8(vs, z));
+    __m128i d1 = _mm_sub_epi16(_mm_unpackhi_epi8(va, z), _mm_unpackhi_epi8(vs, z));
+    /* sumas de los pixeles x..x+3 y la de x+4 para la siguiente vuelta */
+    __m128i s1 = _mm_add_epi16(s, d0);
+    __m128i s2 = _mm_add_epi16(s1, _mm_unpackhi_epi64(d0, d0));
+    __m128i s3 = _mm_add_epi16(s2, d1);
+    __m128i o0 = _mm_mulhi_epu16(_mm_unpacklo_epi64(s, s1), m);
+    __m128i o1 = _mm_mulhi_epu16(_mm_unpacklo_epi64(s2, s3), m);
+    _mm_storeu_si128((__m128i *)&out[x], _mm_or_si128(_mm_packus_epi16(o0, o1), vff));
+    s = _mm_add_epi16(s3, _mm_unpackhi_epi64(d1, d1));
+  }
+  EDGE(ow)
+#undef EDGE
+#undef CL
+}
+
+/* sum[4*i + canal] += a[i] - b[i] (b == NULL: solo suma) */
+__attribute__((target("sse2"), optimize("O2"))) static void
+blur_acc_sse2(uint16_t *sum, const uint32_t *a, const uint32_t *b, int n) {
+  const __m128i z = _mm_setzero_si128();
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    __m128i va = _mm_loadu_si128((const __m128i *)&a[i]);
+    __m128i vb = b ? _mm_loadu_si128((const __m128i *)&b[i]) : z;
+    __m128i *p = (__m128i *)&sum[4 * i];
+    _mm_storeu_si128(p, _mm_sub_epi16(_mm_add_epi16(_mm_loadu_si128(p), _mm_unpacklo_epi8(va, z)),
+                                      _mm_unpacklo_epi8(vb, z)));
+    _mm_storeu_si128(p + 1,
+                     _mm_sub_epi16(_mm_add_epi16(_mm_loadu_si128(p + 1), _mm_unpackhi_epi8(va, z)),
+                                   _mm_unpackhi_epi8(vb, z)));
+  }
+  for (; i < n; i++)
+    for (int c = 0; c < 4; c++)
+      sum[4 * i + c] = (uint16_t)(sum[4 * i + c] + ((a[i] >> (8 * c)) & 0xFF) -
+                                  (b ? (b[i] >> (8 * c)) & 0xFF : 0));
+}
+
+__attribute__((target("avx2"), optimize("O2"))) static void
+blur_acc_avx2(uint16_t *sum, const uint32_t *a, const uint32_t *b, int n) {
+  int i = 0;
+  if (b)
+    for (; i + 4 <= n; i += 4) {
+      __m256i va = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)&a[i]));
+      __m256i vb = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)&b[i]));
+      __m256i *p = (__m256i *)&sum[4 * i];
+      _mm256_storeu_si256(
+          p, _mm256_sub_epi16(_mm256_add_epi16(_mm256_loadu_si256(p), va), vb));
+    }
+  if (i < n)
+    blur_acc_sse2(&sum[4 * i], &a[i], b ? &b[i] : NULL, n - i);
+}
+
+/* Un pixel de la salida vertical (colas): igual que blur_pack de gfx.c. */
+static inline uint32_t blur_out_px(const uint16_t *s, uint32_t mul, int sat256) {
+  int b = (int)((s[0] * mul) >> 16), g = (int)((s[1] * mul) >> 16),
+      r = (int)((s[2] * mul) >> 16);
+  if (sat256 != 256) {
+    int lum = (77 * r + 150 * g + 29 * b) >> 8;
+    r = lum + ((r - lum) * sat256) / 256;
+    g = lum + ((g - lum) * sat256) / 256;
+    b = lum + ((b - lum) * sat256) / 256;
+    r = r < 0 ? 0 : (r > 255 ? 255 : r);
+    g = g < 0 ? 0 : (g > 255 ? 255 : g);
+    b = b < 0 ? 0 : (b > 255 ? 255 : b);
+  }
+  return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+__attribute__((target("sse2"), optimize("O2"))) static void
+blur_out_sse2(uint32_t *out, const uint16_t *sum, int n, uint32_t mul, int sat256) {
+  int i = 0;
+  if (sat256 == 256) {
+    const __m128i m = _mm_set1_epi16((short)mul), ff = _mm_set1_epi32((int)0xFF000000);
+    for (; i + 4 <= n; i += 4) {
+      const __m128i *p = (const __m128i *)&sum[4 * i];
+      __m128i o = _mm_packus_epi16(_mm_mulhi_epu16(_mm_loadu_si128(p), m),
+                                   _mm_mulhi_epu16(_mm_loadu_si128(p + 1), m));
+      _mm_storeu_si128((__m128i *)&out[i], _mm_or_si128(o, ff));
+    }
+  }
+  for (; i < n; i++)
+    out[i] = blur_out_px(&sum[4 * i], mul, sat256);
+}
+
+/* Saturacion: v' = lum + (v - lum) * sat / 256 truncando hacia cero; se hace
+ * con |v - lum| y se repone el signo. */
+__attribute__((target("avx2"), optimize("O2"))) static inline __m256i
+blur_sat_avx2(__m256i v, __m256i sat) {
+  const __m256i w = _mm256_setr_epi16(29, 150, 77, 0, 29, 150, 77, 0, 29, 150, 77, 0,
+                                      29, 150, 77, 0);
+  __m256i t = _mm256_madd_epi16(v, w); /* b*29+g*150 | r*77 (32 bits) */
+  t = _mm256_srli_epi32(_mm256_add_epi32(t, _mm256_srli_epi64(t, 32)), 8);
+  __m256i lum = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(t, 0), 0);
+  __m256i d = _mm256_sub_epi16(v, lum);
+  __m256i q = _mm256_mulhi_epu16(_mm256_slli_epi16(_mm256_abs_epi16(d), 8), sat);
+  return _mm256_add_epi16(lum, _mm256_sign_epi16(q, d));
+}
+
+__attribute__((target("avx2"), optimize("O2"))) static void
+blur_out_avx2(uint32_t *out, const uint16_t *sum, int n, uint32_t mul, int sat256) {
+  const __m256i m = _mm256_set1_epi16((short)mul), ff = _mm256_set1_epi32((int)0xFF000000);
+  const __m256i sat = _mm256_set1_epi16((short)sat256);
+  int i = 0;
+  /* sat256 <= 1024: |d| * sat / 256 <= 1020, lejos de desbordar 16 bits */
+  if (sat256 >= 0 && sat256 <= 1024)
+    for (; i + 8 <= n; i += 8) {
+      const __m256i *p = (const __m256i *)&sum[4 * i];
+      __m256i a = _mm256_mulhi_epu16(_mm256_loadu_si256(p), m);
+      __m256i b = _mm256_mulhi_epu16(_mm256_loadu_si256(p + 1), m);
+      if (sat256 != 256) {
+        a = blur_sat_avx2(a, sat);
+        b = blur_sat_avx2(b, sat);
+      }
+      __m256i o = _mm256_permute4x64_epi64(_mm256_packus_epi16(a, b), 0xD8);
+      _mm256_storeu_si256((__m256i *)&out[i], _mm256_or_si256(o, ff));
+    }
+  if (i < n)
+    blur_out_sse2(&out[i], &sum[4 * i], n - i, mul, sat256);
+}
+
 #endif // HAVE_X86_SIMD
 
 // ============================================================================
@@ -346,24 +506,36 @@ void simd_init(void) {
     s_copy_vram = copy_nt_avx512;
     s_copy_norm = copy_avx512;
     s_fill = fill_avx512;
+    s_blur_h = blur_h_sse2;
+    s_blur_acc = blur_acc_avx2;
+    s_blur_out = blur_out_avx2;
     break;
   case CPU_SIMD_AVX2:
     s_blend = blend_avx2;
     s_copy_vram = copy_nt_avx2;
     s_copy_norm = copy_avx2;
     s_fill = fill_avx2;
+    s_blur_h = blur_h_sse2;
+    s_blur_acc = blur_acc_avx2;
+    s_blur_out = blur_out_avx2;
     break;
   case CPU_SIMD_SSE41:
     s_blend = blend_sse41;
     s_copy_vram = copy_nt_sse2;
     s_copy_norm = copy_sse2;
     s_fill = fill_sse2;
+    s_blur_h = blur_h_sse2;
+    s_blur_acc = blur_acc_sse2;
+    s_blur_out = blur_out_sse2;
     break;
   case CPU_SIMD_SSE2:
     s_blend = blend_sse2;
     s_copy_vram = copy_nt_sse2;
     s_copy_norm = copy_sse2;
     s_fill = fill_sse2;
+    s_blur_h = blur_h_sse2;
+    s_blur_acc = blur_acc_sse2;
+    s_blur_out = blur_out_sse2;
     break;
   default:
     s_blend = blend_scalar;
@@ -407,4 +579,19 @@ void simd_fill_row(uint32_t *dst, uint32_t color, size_t n) {
   if (n == 0)
     return;
   s_fill(dst, color, n);
+}
+
+int simd_blur_ok(int radius) { return s_blur_h && radius >= 1 && radius <= 128; }
+
+void simd_blur_h(uint32_t *out, const uint32_t *row, int ox, int ow, int xl, int xr,
+                 int radius, uint32_t mul) {
+  s_blur_h(out, row, ox, ow, xl, xr, radius, mul);
+}
+
+void simd_blur_acc(uint16_t *sum, const uint32_t *add, const uint32_t *sub, int n) {
+  s_blur_acc(sum, add, sub, n);
+}
+
+void simd_blur_out(uint32_t *out, const uint16_t *sum, int n, uint32_t mul, int sat256) {
+  s_blur_out(out, sum, n, mul, sat256);
 }
