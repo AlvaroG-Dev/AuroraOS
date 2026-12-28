@@ -2984,7 +2984,7 @@ static const char *strrchr_slash(const char *s) {
   return leaf;
 }
 
-static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
+static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
   (void)fs_priv;
   if (!path || path[0] != '/')
     return NULL;
@@ -3749,6 +3749,27 @@ static int procfs_statfs(void *fs_priv, struct vfs_statfs *out) {
   out->f_frsize = 4096;
   out->f_namelen = 255;
   return 0;
+}
+
+static bool procfs_is_fd_path(const char *path) {
+  for (; *path; path++)
+    if (strncmp(path, "/fd/", 4) == 0)
+      return true;
+  return false;
+}
+
+// Los nodos de /proc se crean en cada lookup sin numero de inodo; con st_ino 0
+// en todos, "ls -R" y find creen que cada subdirectorio es un bucle. Se deriva
+// de la ruta. /proc/<pid>/fd/N devuelve nodos ajenos: no se tocan.
+static vfs_node_t *procfs_lookup(void *fs_priv, const char *path) {
+  vfs_node_t *n = procfs_lookup_path(fs_priv, path);
+  if (n && n->inode == 0 && !procfs_is_fd_path(path)) {
+    uint32_t h = 2166136261u; // FNV-1a
+    for (const char *p = path; *p; p++)
+      h = (h ^ (uint8_t)*p) * 16777619u;
+    n->inode = h ? h : 1;
+  }
+  return n;
 }
 
 static vfs_fs_ops_t procfs_fs_ops = {
