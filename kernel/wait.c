@@ -39,8 +39,14 @@ void wait_queue_add_locked(wait_queue_t *wq, task_t *t) {
 
   e->task = t;
   __atomic_fetch_add(&t->wait_seq, 1, __ATOMIC_ACQ_REL);
-  e->next = wq->head;
-  wq->head = e;
+  // FIFO (como Linux): wake_one despierta al que lleva mas esperando. Antes
+  // se insertaba en cabeza (LIFO) y un mutex/semaforo/cond con varios hilos
+  // dejaba sin servir al mas antiguo.
+  e->next = NULL;
+  wait_queue_entry_t **pp = &wq->head;
+  while (*pp)
+    pp = &(*pp)->next;
+  *pp = e;
   wq->nr_waiting++;
   t->waiting_on = wq;
   task_get(t);

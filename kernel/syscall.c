@@ -4037,7 +4037,10 @@ static uint64_t ts_to_ticks(int64_t sec, int64_t nsec) {
   uint64_t s = (uint64_t)sec;
   uint64_t ns = (uint64_t)nsec;
   // KERNEL_HZ = 1000 en Aurora.
-  uint64_t ticks = s * 1000ULL + ns / 1000000ULL;
+  // Redondeo hacia arriba: dormir MENOS de lo pedido es un error (usleep(500)
+  // antes valia 0 ticks = espera activa; poll con 0.5 ms no esperaba nada).
+  // 0 solo si el plazo es exactamente 0.
+  uint64_t ticks = s * 1000ULL + (ns + 999999ULL) / 1000000ULL;
   return ticks;
 }
 
@@ -8900,8 +8903,16 @@ static int64_t k_clock_nanosleep(uint64_t clockid, uint64_t flags,
                                  uint64_t req_ptr, uint64_t rem_ptr,
                                  uint64_t a5) {
   (void)a5;
-  if (clockid != 0 && clockid != 1)
+  // 0 REALTIME, 1 MONOTONIC, 7 BOOTTIME, 9 TAI(~realtime). Los relojes de CPU
+  // de proceso/hilo no admiten clock_nanosleep (Linux: ENOTSUP).
+  if (clockid == 2 || clockid == 3)
+    return -95; // EOPNOTSUPP
+  if (clockid != 0 && clockid != 1 && clockid != 7 && clockid != 11)
     return -EINVAL;
+  if (clockid == 7)
+    clockid = 1;
+  if (clockid == 11)
+    clockid = 0;
   if (flags & ~1ULL) // TIMER_ABSTIME=1
     return -EINVAL;
   if (flags & 1ULL) {
@@ -8914,7 +8925,7 @@ static int64_t k_clock_nanosleep(uint64_t clockid, uint64_t flags,
       return -EFAULT;
     if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
       return -EINVAL;
-    int64_t target_ms = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    int64_t target_ms = ts.tv_sec * 1000LL + (ts.tv_nsec + 999999LL) / 1000000LL;
     int64_t now_ms = (clockid == 0) ? realtime_now_ms()
                                     : (int64_t)sched_get_ticks();
     if (target_ms <= now_ms)

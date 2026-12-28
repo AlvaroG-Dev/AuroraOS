@@ -112,7 +112,8 @@ void futex_init(void) {
 // ---------------------------------------------------------------------------
 extern int64_t kernel_realtime_ms(void);
 static int64_t futex_do_wait_impl(uint64_t uaddr, uint32_t val,
-                                  int64_t timeout_ns, int absolute) {
+                                  int64_t timeout_ns, int absolute,
+                                  uint32_t bitset) {
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
@@ -141,7 +142,7 @@ static int64_t futex_do_wait_impl(uint64_t uaddr, uint32_t val,
     if (absolute) {
       // timeout_ns es tiempo absoluto (ns) desde CLOCK_MONOTONIC.
       // sched_get_ticks() está en ms, así que ns/1e6 = ticks.
-      uint64_t target_ticks = (uint64_t)timeout_ns / 1000000ULL;
+      uint64_t target_ticks = ((uint64_t)timeout_ns + 999999ULL) / 1000000ULL;
       if (absolute == 2) {
         // FUTEX_CLOCK_REALTIME: el plazo es epoch en ns. Contra el reloj
         // monotonico era "dentro de 50 años": el timedwait nunca vencia.
@@ -154,7 +155,8 @@ static int64_t futex_do_wait_impl(uint64_t uaddr, uint32_t val,
         return -ETIMEDOUT;
       deadline = target_ticks;
     } else {
-      uint64_t ticks = (uint64_t)timeout_ns / 1000000ULL;
+      // Hacia arriba: nunca esperar menos de lo pedido.
+      uint64_t ticks = ((uint64_t)timeout_ns + 999999ULL) / 1000000ULL;
       if (ticks == 0)
         ticks = 1;
       deadline = now + ticks;
@@ -176,6 +178,7 @@ static int64_t futex_do_wait_impl(uint64_t uaddr, uint32_t val,
   }
 
   self->wake_reason = 0;
+  self->futex_bitset = bitset;
   wait_queue_add_locked(&entry->wq, self);
   sched_set_blocked_deadline(self, deadline);
 
@@ -192,21 +195,125 @@ static int64_t futex_do_wait_impl(uint64_t uaddr, uint32_t val,
 
 // Wrapper para FUTEX_WAIT (timeout relativo).
 static int64_t futex_do_wait(uint64_t uaddr, uint32_t val, int64_t timeout_ns) {
-  return futex_do_wait_impl(uaddr, val, timeout_ns, /*absolute=*/0);
+  return futex_do_wait_impl(uaddr, val, timeout_ns, /*absolute=*/0,
+                            0xffffffffu);
 }
 
-static int futex_do_wake(uint64_t uaddr, uint32_t nr_wake, uint64_t pml4) {
+// Despierta (FIFO) hasta nr_wake esperadores cuyo bitset intersecte con `mask`.
+// wq->lock cogido. Devuelve cuantos desperto.
+static int futex_wake_locked(futex_entry_t *entry, uint32_t nr_wake,
+                             uint32_t mask) {
+  int woken = 0;
+  wait_queue_entry_t **pp = &entry->wq.head;
+  while (*pp && woken < (int)nr_wake) {
+    wait_queue_entry_t *e = *pp;
+    task_t *t = e->task;
+    if (!t) {
+      pp = &e->next;
+      continue;
+    }
+    if (!(t->futex_bitset & mask)) {
+      pp = &e->next;
+      continue;
+    }
+    *pp = e->next;
+    entry->wq.nr_waiting--;
+    t->waiting_on = NULL;
+    t->wake_reason = 0;
+    e->task = NULL;
+    e->next = NULL;
+    sched_make_ready(t);
+    task_put(t);
+    woken++;
+  }
+  return woken;
+}
+
+static int futex_do_wake_bitset(uint64_t uaddr, uint32_t nr_wake, uint32_t mask,
+                                uint64_t pml4) {
   futex_entry_t *entry = futex_lookup(uaddr, pml4);
   if (!entry)
     return 0;
-  int woken = 0;
   unsigned long flags = spin_lock_irqsave(&entry->wq.lock);
-  while (woken < (int)nr_wake && entry->wq.head) {
-    wake_up_one_locked(&entry->wq);
-    woken++;
-  }
+  int woken = futex_wake_locked(entry, nr_wake, mask);
   spin_unlock_irqrestore(&entry->wq.lock, flags);
   return woken;
+}
+
+static int futex_do_wake(uint64_t uaddr, uint32_t nr_wake, uint64_t pml4) {
+  return futex_do_wake_bitset(uaddr, nr_wake, 0xffffffffu, pml4);
+}
+
+// FUTEX_(CMP_)REQUEUE: despierta `nr_wake` en uaddr y MUEVE hasta `nr_requeue`
+// de los restantes a uaddr2 sin despertarlos (evita la estampida de
+// pthread_cond_broadcast). Si cmp_val != NULL se compara *uaddr antes.
+static int64_t futex_requeue(uint64_t uaddr, uint32_t nr_wake, uint64_t uaddr2,
+                             uint32_t nr_requeue, const uint32_t *cmp_val,
+                             uint64_t pml4) {
+  if (uaddr == uaddr2) {
+    if (cmp_val) {
+      uint32_t cur;
+      if (get_user_u32(&cur, (const uint32_t *)uaddr) < 0)
+        return -EFAULT;
+      if (cur != *cmp_val)
+        return -EAGAIN;
+    }
+    return futex_do_wake(uaddr, nr_wake, pml4);
+  }
+  futex_entry_t *a = futex_lookup(uaddr, pml4);
+  futex_entry_t *b = futex_get_or_create(uaddr2, pml4);
+  if (!b)
+    return -ENOMEM;
+  if (!a) {
+    if (cmp_val) {
+      uint32_t cur;
+      if (get_user_u32(&cur, (const uint32_t *)uaddr) < 0)
+        return -EFAULT;
+      if (cur != *cmp_val)
+        return -EAGAIN;
+    }
+    return 0;
+  }
+  // Orden de cerrojos por direccion para evitar AB-BA entre requeues cruzados.
+  futex_entry_t *first = (a < b) ? a : b, *second = (a < b) ? b : a;
+  unsigned long fl = spin_lock_irqsave(&first->wq.lock);
+  unsigned long fl2 = spin_lock_irqsave(&second->wq.lock);
+  int64_t ret;
+  if (cmp_val) {
+    uint32_t cur;
+    if (get_user_u32(&cur, (const uint32_t *)uaddr) < 0) {
+      ret = -EFAULT;
+      goto out;
+    }
+    if (cur != *cmp_val) {
+      ret = -EAGAIN;
+      goto out;
+    }
+  }
+  ret = futex_wake_locked(a, nr_wake, 0xffffffffu);
+  {
+    int64_t moved = 0;
+    wait_queue_entry_t **tail = &b->wq.head;
+    while (*tail)
+      tail = &(*tail)->next;
+    while (a->wq.head && moved < (int64_t)nr_requeue) {
+      wait_queue_entry_t *e = a->wq.head;
+      a->wq.head = e->next;
+      a->wq.nr_waiting--;
+      e->next = NULL;
+      *tail = e;
+      tail = &e->next;
+      b->wq.nr_waiting++;
+      if (e->task)
+        e->task->waiting_on = &b->wq;
+      moved++;
+    }
+    ret += moved;
+  }
+out:
+  spin_unlock_irqrestore(&second->wq.lock, fl2);
+  spin_unlock_irqrestore(&first->wq.lock, fl);
+  return ret;
 }
 
 void futex_wake_user(uint64_t uaddr, int nr_wake, uint64_t pml4) {
@@ -349,7 +456,7 @@ static int64_t futex_lock_pi(uint64_t uaddr, int64_t abs_ns, int realtime,
       if (rel <= 0)
         return -ETIMEDOUT;
     }
-    int64_t w = futex_do_wait_impl(uaddr, v, rel, /*absolute=*/0);
+    int64_t w = futex_do_wait_impl(uaddr, v, rel, /*absolute=*/0, 0xffffffffu);
     if (w == -ETIMEDOUT)
       return -ETIMEDOUT;
     if (w == -EINTR) {
@@ -454,13 +561,14 @@ int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
     if ((uint32_t)val3 == 0)
       return -EINVAL;
     return futex_do_wait_impl(uaddr, (uint32_t)val, timeout_ns,
-                              (op & FUTEX_CLOCK_REALTIME) ? 2 : 1);
+                              (op & FUTEX_CLOCK_REALTIME) ? 2 : 1,
+                              (uint32_t)val3);
   }
 
   case FUTEX_WAKE_BITSET: {
     if ((uint32_t)val3 == 0)
       return -EINVAL;
-    return futex_do_wake(uaddr, (uint32_t)val, pml4);
+    return futex_do_wake_bitset(uaddr, (uint32_t)val, (uint32_t)val3, pml4);
   }
 
   // val2 (nr_requeue / nr_wake2) viaja en el argumento de timeout.
@@ -468,24 +576,15 @@ int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
     return futex_wake_op(uaddr, (uint32_t)val, uaddr2, (uint32_t)timeout_uptr,
                          (uint32_t)val3, pml4);
 
-  // REQUEUE: despierta `val` y *reencola* hasta `val2` en uaddr2. Sin colas
-  // transferibles entre futex, se despiertan tambien los que habria que
-  // reencolar: es correcto (los esperadores revalidan la palabra y vuelven a
-  // dormir) y solo cuesta una estampida.
+  // REQUEUE: despierta `val` y reencola hasta `val2` (timeout_uptr) en uaddr2.
   case FUTEX_CMP_REQUEUE: {
-    uint32_t cur;
-    if (get_user_u32(&cur, (const uint32_t *)uaddr) < 0)
-      return -EFAULT;
-    if (cur != (uint32_t)val3)
-      return -EAGAIN;
+    uint32_t cmp = (uint32_t)val3;
+    return futex_requeue(uaddr, (uint32_t)val, uaddr2, (uint32_t)timeout_uptr,
+                         &cmp, pml4);
   }
-  // fallthrough
-  case FUTEX_REQUEUE: {
-    uint64_t total = (uint64_t)(uint32_t)val + (uint64_t)(uint32_t)timeout_uptr;
-    if (total > 0x7fffffff)
-      total = 0x7fffffff;
-    return futex_do_wake(uaddr, (uint32_t)total, pml4);
-  }
+  case FUTEX_REQUEUE:
+    return futex_requeue(uaddr, (uint32_t)val, uaddr2, (uint32_t)timeout_uptr,
+                         NULL, pml4);
 
   case FUTEX_LOCK_PI:
   case FUTEX_LOCK_PI2:

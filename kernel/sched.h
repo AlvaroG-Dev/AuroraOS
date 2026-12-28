@@ -122,6 +122,7 @@ typedef struct task {
   uint64_t sig_saved_mask; // mascara previa a sigsuspend
   uint64_t sig_waiting;    // las que espera en sigtimedwait (si no, 0)
   int sig_suspend_active;
+  uint32_t futex_bitset; // FUTEX_WAIT_BITSET: mascara del esperador
 } task_t;
 
 void sched_init(void);
