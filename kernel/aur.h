@@ -209,6 +209,12 @@ _Static_assert(sizeof(struct aur_blk_done) == 32,
 #define AUR_USB_OP_XFER 6         // bulk/interrupt: ep_addr, len, is_in
 #define AUR_USB_OP_PORT_STATUS 7  // out0=conectado, out1=velocidad
 #define AUR_USB_OP_PORT_RESET 8   // out1=velocidad tras el reset
+// Isócrona: el buffer es una tabla de iso_pkts aur_usb_iso_pkt seguida de los
+// datos (paquetes contiguos según su len pedida); len = tabla + datos. OUT:
+// FETCH trae todo y COMPLETE devuelve la tabla. IN: FETCH trae la tabla y
+// COMPLETE tabla + datos, con len = bytes recibidos. Varias a la vez por
+// endpoint, en orden.
+#define AUR_USB_OP_ISOC 9
 
 #define AUR_USB_EVT_PORT_CHANGE 1
 
@@ -235,7 +241,7 @@ struct aur_usb_req {
   uint16_t max_packet;
   uint8_t is_in;
   uint8_t ep_addr;
-  uint8_t ep_type; // USB_EP_* de usb_core.h (2 bulk, 3 interrupt)
+  uint8_t ep_type; // USB_EP_* de usb_core.h (1 isoc, 2 bulk, 3 interrupt)
   uint8_t interval;
   uint8_t speed; // usb_speed_t de usb_core.h
   uint8_t port;  // puerto del padre (NEW_DEVICE) / puerto raíz (PORT_*)
@@ -244,7 +250,13 @@ struct aur_usb_req {
   uint8_t parent_speed;
   uint8_t num_ports; // SET_HUB
   uint8_t setup[8];
-  uint8_t _pad[16];
+  uint16_t iso_pkts; // ISOC: paquetes
+  uint8_t _pad[14];
+};
+
+struct aur_usb_iso_pkt {
+  uint32_t len;   // pedida -> transferida
+  int32_t status; // 0 o -errno
 };
 
 struct aur_usb_fetch {

@@ -6,6 +6,8 @@
  * mezclador cuyo volumen y silencio son controles ALSA normales del tipo mixer:
  *   - Si existe "Master Playback Volume" se usa solo ese.
  *   - Si no, se aplica a todos los que existan: Speaker, Headphone, PCM, Front, Line Out, Digital.
+ *   - Si tampoco (USB: el nombre lo pone el fabricante), cualquier "... Playback Volume/Switch" de
+ *     salida, sin contar los de microfono/monitor.
  * El silencio es "Master Playback Switch" (o los switches de las mismas salidas).
  * Al registrar la tarjeta se desactiva el silencio de las salidas y, si el volumen esta a 0, se
  * sube a un nivel audible (alsactl no existe en AuroraOS, el estado inicial manda el codec).
@@ -53,6 +55,30 @@ static struct snd_kcontrol *br_find(struct snd_card *card, const char *name)
 	return snd_ctl_find_id_mixer(card, name);
 }
 
+static int br_pick_any(struct snd_card *card, const char *suffix, struct snd_kcontrol **out, int max)
+{
+	static const char *const skip[] = { "Mic", "Capture", "Monitor", "Sidetone", "Loopback", "Input" };
+	size_t sl = strlen(suffix);
+	struct snd_kcontrol *k;
+	int n = 0, i;
+
+	down_read(&card->controls_rwsem);
+	list_for_each_entry(k, &card->controls, list) {
+		size_t l = strnlen(k->id.name, sizeof(k->id.name));
+
+		if (k->id.iface != SNDRV_CTL_ELEM_IFACE_MIXER || l < sl ||
+		    strncmp(k->id.name + l - sl, suffix, sl))
+			continue;
+		for (i = 0; i < (int)ARRAY_SIZE(skip); i++)
+			if (strstr(k->id.name, skip[i]))
+				break;
+		if (i == (int)ARRAY_SIZE(skip) && n < max)
+			out[n++] = k;
+	}
+	up_read(&card->controls_rwsem);
+	return n;
+}
+
 /* Lee la primera lista que tenga algun control; devuelve cuantos hay en *n. */
 static int br_pick(struct snd_card *card, const char *const *m, const char *const *o,
 		   struct snd_kcontrol **out, int max)
@@ -73,7 +99,10 @@ static int br_pick(struct snd_card *card, const char *const *m, const char *cons
 		if (k)
 			out[n++] = k;
 	}
-	return n;
+	if (n)
+		return n;
+	return br_pick_any(card, strstr(m[0], "Volume") ? " Playback Volume" : " Playback Switch",
+			   out, max);
 }
 
 static int br_info(struct snd_kcontrol *k, struct snd_ctl_elem_info *info)
@@ -286,6 +315,9 @@ static void br_defaults(struct snd_card *card)
 		if (s)
 			br_sw_set(card, s, 1);
 	}
+	n = br_pick(card, master_sw, out_sw, k, 8);
+	for (i = 0; i < n; i++)
+		br_sw_set(card, k[i], 1);
 	n = br_pick(card, master_vol, out_vol, k, 8);
 	for (i = 0; i < n; i++)
 		if (br_vol_get(k[i]) <= 0)

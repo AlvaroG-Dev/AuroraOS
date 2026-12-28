@@ -18,22 +18,6 @@
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 
-/* Tipos de la UAPI que asound.h espera (en Linux los trae uapi/linux/time.h y posix_types.h). */
-#ifndef __kernel_off_t
-typedef __kernel_long_t __lkpi_snd_off_t;
-#define __kernel_off_t __lkpi_snd_off_t
-#endif
-#ifndef __kernel_pid_t
-#define __kernel_pid_t int
-#endif
-struct timespec {
-	long tv_sec;
-	long tv_nsec;
-};
-struct __kernel_timespec {
-	long long tv_sec;
-	long long tv_nsec;
-};
 #define MODULE_ALIAS_CHARDEV(major, minor)
 
 /* Los modulos de sonido se cargan todos a la vez (lkpi.load / autocarga): sin demand-loading. */

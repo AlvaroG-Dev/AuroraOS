@@ -49,6 +49,8 @@ void lkpi_usb_ep_forget(void *h) __asm__("lkpi_usb_ep_forget");
 int lkpi_usb_xfer(void *h, u8 addr, u8 type, u16 maxpkt, u8 interval, void *buf, int len,
 		  int timeout_ms, int *actual) __asm__("lkpi_usb_xfer");
 /* de linuxkpi.kur (net/netdev.c): el interfaz se abre al acabar el probe */
+int lkpi_usb_iso_submit(void *h, u8 addr, u16 maxpkt, u8 interval, void *buf, int len, int npkts,
+			void (*done)(void *ctx, int status), void *ctx) __asm__("lkpi_usb_iso_submit");
 void lkpi_netdev_probe_begin(struct device *parent);
 void lkpi_netdev_probe_end(struct device *parent);
 
@@ -63,6 +65,8 @@ struct lkpi_ep {
 	wait_queue_head_t wq;
 	struct task_struct *th;
 	bool stop;
+	struct list_head iso;	/* isocrono: struct lkpi_iso en vuelo, en orden (solo su hilo) */
+	int iso_n;
 };
 
 struct lkpi_usbdev {
@@ -340,6 +344,167 @@ static void ep_run_urb(struct lkpi_ep *ep, struct urb *urb)
 	urb_giveback(ud, urb, rc, rc ? 0 : act);
 }
 
+/*
+ * Isocronas (audio USB). El sonido necesita varios URB en el anillo a la vez: con uno cada vez
+ * habria un hueco entre URB y URB. Este hilo los envia segun llegan y los devuelve en orden.
+ * Formato del buffer: AUR_USB_OP_ISOC en kernel/aur.h (tabla de paquetes + datos contiguos).
+ */
+#define LKPI_ISO_INFLIGHT 8
+
+struct lkpi_iso_pkt {	/* struct aur_usb_iso_pkt */
+	u32 len;
+	s32 status;
+};
+
+struct lkpi_iso {
+	struct list_head node;
+	struct lkpi_ep *ep;
+	struct urb *urb;
+	struct lkpi_iso_pkt *tab;
+	int status;
+	int done;
+};
+
+static void iso_done(void *ctx, int status)
+{
+	struct lkpi_iso *io = ctx;
+	struct lkpi_ep *ep = io->ep;
+
+	io->status = status;
+	/* tras esto el hilo puede liberar io; ep vive hasta que el hilo acaba */
+	smp_store_release(&io->done, 1);
+	wake_up(&ep->wq);
+}
+
+static void iso_giveback(struct lkpi_usbdev *ud, struct urb *urb, struct lkpi_iso_pkt *tab, int status)
+{
+	bool in = usb_pipein(urb->pipe);
+	u8 *data = (u8 *)(tab + urb->number_of_packets);
+	u32 total = 0;
+	int i;
+
+	urb->error_count = 0;
+	for (i = 0; i < urb->number_of_packets; i++) {
+		struct usb_iso_packet_descriptor *d = &urb->iso_frame_desc[i];
+		u32 want = d->length;
+
+		if (status) {
+			d->status = status;
+			d->actual_length = 0;
+		} else {
+			d->status = tab[i].status;
+			d->actual_length = min(tab[i].len, want);
+			if (in && d->actual_length)
+				memcpy((u8 *)urb->transfer_buffer + d->offset, data, d->actual_length);
+		}
+		if (d->status)
+			urb->error_count++;
+		total += d->actual_length;
+		data += want;
+	}
+	if (urb->unlinked)
+		status = urb->unlinked;
+	else if (ud->gone)
+		status = -ESHUTDOWN;
+	urb_giveback(ud, urb, status, total);
+}
+
+static void iso_send(struct lkpi_ep *ep, struct urb *urb)
+{
+	struct lkpi_iso *io;
+	size_t len = (size_t)urb->number_of_packets * sizeof(struct lkpi_iso_pkt);
+	u8 *data;
+	int i, rc = -ENOMEM;
+
+	for (i = 0; i < urb->number_of_packets; i++)
+		len += urb->iso_frame_desc[i].length;
+	io = kzalloc(sizeof(*io), GFP_KERNEL);
+	if (io)
+		io->tab = kzalloc(len, GFP_KERNEL);
+	if (!io || !io->tab)
+		goto fail;
+	data = (u8 *)(io->tab + urb->number_of_packets);
+	for (i = 0; i < urb->number_of_packets; i++) {
+		struct usb_iso_packet_descriptor *d = &urb->iso_frame_desc[i];
+
+		io->tab[i].len = d->length;
+		if (usb_pipeout(urb->pipe) && d->length)
+			memcpy(data, (u8 *)urb->transfer_buffer + d->offset, d->length);
+		data += d->length;
+	}
+	io->ep = ep;
+	io->urb = urb;
+	list_add_tail(&io->node, &ep->iso);
+	ep->iso_n++;
+	rc = lkpi_usb_iso_submit(ep->ud->h, ep->addr, le16_to_cpu(urb->ep->desc.wMaxPacketSize),
+				 urb->ep->desc.bInterval, io->tab, len, urb->number_of_packets,
+				 iso_done, io);
+	if (!rc)
+		return;
+	list_del(&io->node);
+	ep->iso_n--;
+fail:
+	dev_warn_ratelimited(&ep->ud->udev.dev, "isocrono ep %02x: %d\n", ep->addr, rc);
+	for (i = 0; i < urb->number_of_packets; i++) {
+		urb->iso_frame_desc[i].status = rc;
+		urb->iso_frame_desc[i].actual_length = 0;
+	}
+	urb->error_count = urb->number_of_packets;
+	if (io)
+		kfree(io->tab);
+	kfree(io);
+	/* sin este limite un driver que reenvia desde complete() giraria sin descanso */
+	msleep(1);
+	urb_giveback(ep->ud, urb, rc, 0);
+}
+
+static struct lkpi_iso *iso_head_done(struct lkpi_ep *ep)
+{
+	struct lkpi_iso *io = list_first_entry_or_null(&ep->iso, struct lkpi_iso, node);
+
+	return io && smp_load_acquire(&io->done) ? io : NULL;
+}
+
+static int iso_thread(void *data)
+{
+	struct lkpi_ep *ep = data;
+
+	for (;;) {
+		struct lkpi_iso *io;
+		struct urb *urb = NULL;
+		unsigned long flags;
+
+		wait_event(ep->wq, iso_head_done(ep) || (ep->stop && !ep->iso_n) ||
+				   (ep->iso_n < LKPI_ISO_INFLIGHT && !list_empty(&ep->q)));
+		io = iso_head_done(ep);
+		if (io) {
+			list_del(&io->node);
+			ep->iso_n--;
+			iso_giveback(ep->ud, io->urb, io->tab, io->status);
+			kfree(io->tab);
+			kfree(io);
+			continue;
+		}
+		if (ep->iso_n < LKPI_ISO_INFLIGHT) {
+			spin_lock_irqsave(&ep->lock, flags);
+			urb = list_first_entry_or_null(&ep->q, struct urb, urb_list);
+			if (urb)
+				list_del_init(&urb->urb_list);
+			spin_unlock_irqrestore(&ep->lock, flags);
+		}
+		if (!urb) {
+			if (ep->stop && !ep->iso_n)
+				break;
+			continue;
+		}
+		if (urb->unlinked || ep->ud->gone)
+			urb_giveback(ep->ud, urb, urb->unlinked ? urb->unlinked : -ESHUTDOWN, 0);
+		else
+			iso_send(ep, urb);
+	}
+	return 0;
+}
+
 static int ep_thread(void *data)
 {
 	struct lkpi_ep *ep = data;
@@ -390,7 +555,11 @@ static struct lkpi_ep *ep_get(struct lkpi_usbdev *ud, u8 addr, u8 type)
 	INIT_LIST_HEAD(&ep->q);
 	spin_lock_init(&ep->lock);
 	init_waitqueue_head(&ep->wq);
-	ep->th = kthread_run(ep_thread, ep, "lkpi-usb-ep%02x", addr);
+	INIT_LIST_HEAD(&ep->iso);
+	ep->th = kthread_run(type == USB_ENDPOINT_XFER_ISOC ? iso_thread : ep_thread, ep,
+			     "lkpi-usb-ep%02x", addr);
+	if (type == USB_ENDPOINT_XFER_ISOC && !IS_ERR(ep->th))
+		sched_set_fifo(ep->th);
 	if (IS_ERR(ep->th)) {
 		kfree(ep);
 		return NULL;
@@ -436,6 +605,8 @@ int usb_submit_urb(struct urb *urb, gfp_t mem_flags)
 		type = usb_endpoint_type(&he->desc);
 		addr = he->desc.bEndpointAddress;
 	}
+	if (type == USB_ENDPOINT_XFER_ISOC && urb->number_of_packets <= 0)
+		return -EINVAL;
 	urb->ep = he;
 	urb->status = -EINPROGRESS;
 	urb->actual_length = 0;
@@ -758,7 +929,7 @@ int usb_set_interface(struct usb_device *dev, int ifnum, int alternate)
 	struct lkpi_usbdev *ud = to_ud(dev);
 	struct usb_interface *intf = usb_ifnum_to_if(dev, ifnum);
 	struct usb_host_interface *alt;
-	int rc;
+	int rc, i;
 
 	if (!intf)
 		return -EINVAL;
@@ -772,6 +943,10 @@ int usb_set_interface(struct usb_device *dev, int ifnum, int alternate)
 	intf->cur_altsetting = alt;
 	set_active_endpoints(dev, alt);
 	lkpi_usb_ep_forget(ud->h);
+	/* ALSA envia los URB isocronos con las IRQ cerradas: el hilo del endpoint se crea ya */
+	for (i = 0; i < alt->desc.bNumEndpoints; i++)
+		if (usb_endpoint_xfer_isoc(&alt->endpoint[i].desc))
+			ep_get(ud, alt->endpoint[i].desc.bEndpointAddress, USB_ENDPOINT_XFER_ISOC);
 	return 0;
 }
 EXPORT_SYMBOL(usb_set_interface);
@@ -899,9 +1074,10 @@ bool usb_check_int_endpoints(const struct usb_interface *intf, const u8 *ep_addr
 }
 EXPORT_SYMBOL(usb_check_int_endpoints);
 
+/* Tramas de 1 ms: snd-usb-audio solo usa la diferencia (retardo entre URB). */
 int usb_get_current_frame_number(struct usb_device *dev)
 {
-	return 0;
+	return (int)(ktime_to_ms(ktime_get()) & 0x7ff);
 }
 EXPORT_SYMBOL(usb_get_current_frame_number);
 

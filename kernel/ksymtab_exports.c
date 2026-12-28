@@ -315,3 +315,5 @@ KEXPORT_SYMBOL(lkpi_usb_info_get);
 KEXPORT_SYMBOL(lkpi_usb_ctrl);
 KEXPORT_SYMBOL(lkpi_usb_ep_forget);
 KEXPORT_SYMBOL(lkpi_usb_xfer);
+extern int lkpi_usb_iso_submit(void *, uint8_t, uint16_t, uint8_t, void *, int, int, void (*)(void *, int), void *);
+KEXPORT_SYMBOL(lkpi_usb_iso_submit);

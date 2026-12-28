@@ -224,3 +224,20 @@ int lkpi_usb_xfer(void *hh, uint8_t addr, uint8_t type, uint16_t maxpkt,
     *actual = rc;
   return 0;
 }
+
+// Isócrona asíncrona (formato de `buf`: AUR_USB_OP_ISOC en aur.h). 0 = en curso
+// (done() se llamará una vez, en contexto de proceso) o -errno (no se llamará).
+int lkpi_usb_iso_submit(void *hh, uint8_t addr, uint16_t maxpkt,
+                        uint8_t interval, void *buf, int len, int npkts,
+                        void (*done)(void *ctx, int status), void *ctx) {
+  lkpi_usbh_t *h = hh;
+  usb_hcd_t *hcd = h->dev->hcd;
+  if (!hcd)
+    return -ENODEV;
+  if (!hcd->iso_submit)
+    return -EOPNOTSUPP;
+  usb_endpoint_t *ep = h_ep(h, addr, USB_EP_ISOCHRONOUS, maxpkt, interval);
+  if (!ep)
+    return -EIO;
+  return hcd->iso_submit(h->dev, ep, buf, len, npkts, done, ctx);
+}

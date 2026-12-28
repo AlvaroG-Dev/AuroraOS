@@ -54,9 +54,11 @@ static int worker(void *arg) {
     g_pending_vol = g_pending_mute = -1;
     for (int i = 0; i < KSND_MAX; i++) {
       ksnd_t *x = &g_mx[i];
-      if (!x->used)
-        continue;
       mutex_lock(&g_apply);
+      if (!x->used) { // con el mutex: ksnd_unregister lo espera antes de liberar ctx
+        mutex_unlock(&g_apply);
+        continue;
+      }
       if (v >= 0 && x->ops.set_volume && x->ops.set_volume(x->ctx, v) == 0)
         x->vol = v;
       if (m >= 0 && x->ops.set_mute && x->ops.set_mute(x->ctx, m) == 0)

@@ -18,7 +18,7 @@ for d in /sys/bus/usb/devices/*; do [ -r $d/idVendor ] && echo "$(basename $d) $
 sec "modulos cargados (lkpi_snd*, i915, virtio)"
 grep -E "lkpi_snd|lkpi_i915|lkpi_usbcore|lkpi_virtio|^linuxkpi" /proc/modules
 sec "informe de carga de LinuxKPI"
-cat /proc/lkpi 2>/dev/null | head -n 60
+cat /proc/lkpi_boot 2>&1 | head -n 60
 sec "/dev/snd"
 ls -l /dev/snd 2>&1
 sec "tarjetas y controles ALSA (snd_test list)"
@@ -26,7 +26,7 @@ snd_test list 2>&1 | head -n 150
 sec "tono de prueba por la primera tarjeta con salida (1 s, 440 Hz)"
 snd_test 2>&1 | tail -n 12
 sec "mensajes del nucleo sobre sonido (dmesg)"
-dmesg 2>/dev/null | grep -iE "snd|hda|hdaudio|codec|alsa|audio|ac97|ens137|intel8x0|virtio_snd|hdmi|eld" | tail -n 120
+{ grep -aiE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld" /data/aurora.log 2>/dev/null; dmesg 2>/dev/null | grep -iE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld"; } | tail -n 150
 sec "brillo: /sys/class/backlight"
 ls -l /sys/class/backlight 2>&1
 for b in /sys/class/backlight/*; do
@@ -43,8 +43,10 @@ for b in /sys/class/backlight/*; do
   echo $old > $b/brightness 2>&1; sleep 1; echo "   restaurado -> $(cat $b/brightness)"
 done
 sec "mensajes del nucleo sobre brillo y ACPI video (dmesg)"
-dmesg 2>/dev/null | grep -iE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|bl_|panel" | tail -n 60
+{ grep -aiE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel" /data/aurora.log 2>/dev/null; dmesg 2>/dev/null | grep -iE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel"; } | tail -n 80
 sec "tablas ACPI con interfaz de video/EC (nombres)"
 ls /sys/firmware/acpi/tables 2>&1 | head -n 40
+sec "audio_ctl (volumen que ve el Centro de control)"
+grep -a "\[audio\]" /data/aurora.log 2>/dev/null | tail -n 10; dmesg 2>/dev/null | grep "\[audio\]" | tail -n 10
 sec "listo"
 echo "Fichero: $OUT"

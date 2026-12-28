@@ -130,9 +130,10 @@ static int play_tone(int card, int dev) {
 		close(fd);
 		return -1;
 	}
-	enum { N = 48000 };
+	// 1 s redondeado a periodos enteros, como aplay: drain solo espera periodos completos
+	const long N = period ? (48000 + period - 1) / period * period : 48000;
 	int16_t *buf = malloc(N * 4);
-	for (int i = 0; i < N; i++) {
+	for (long i = 0; i < N; i++) {
 		int16_t s = (int16_t)(12000.0 * sin(2 * 3.14159265358979 * 440.0 * i / 48000.0));
 		buf[2 * i] = buf[2 * i + 1] = s;
 	}
@@ -157,7 +158,7 @@ static int play_tone(int card, int dev) {
 	printf("SND-TEST: drain=%d errno=%d\n", dr, dr < 0 ? errno : 0);
 	close(fd);
 	free(buf);
-	return done >= N ? 0 : -1;
+	return done >= N && dr == 0 ? 0 : -1;
 }
 
 int main(int argc, char **argv) {

@@ -312,27 +312,13 @@ static int lkpi_autodetect_audio(char *list, size_t cap) {
       found++;
     }
   }
-  for (struct device *d = usb_bus.devices; d; d = d->next) {
-    const usb_device_t *u = (const usb_device_t *)d->priv;
-    if (!u || d->driver)
+  // USB Audio: con xHCI se carga siempre, aunque no haya nada enchufado: el bus enlaza el driver
+  // cuando se conecten unos auriculares, y no hay udev que cargue modulos entonces.
+  bus = slot = func = 0;
+  while (pci_find_next_device(0x0C, 0x03, &bus, &slot, &func, &dev) == 0) {
+    if (dev.prog_if != 0x30)
       continue;
-    int uac = 0;
-    for (int c = 0; c < 8 && !uac; c++) {
-      if (!u->configs[c])
-        continue;
-      for (int i = 0; i < u->configs[c]->num_interface_structs; i++) {
-        const usb_interface_t *it = &u->configs[c]->interfaces[i];
-        if (it->class == 0x01 && (it->subclass == 0x01 || it->subclass == 0x02)) {
-          uac = 1; // Audio Control / Audio Streaming
-          break;
-        }
-      }
-    }
-    if (!uac)
-      continue;
-    LOG_INFO("[LKPI] audio USB %04x:%04x: driver de Linux", u->vendor_id, u->product_id);
-    list_add_module(list, cap, "lkpi_usbcore");
-    lkpi_snd_add(list, cap, "lkpi_snd_usb", NULL, NULL);
+    lkpi_snd_add(list, cap, "lkpi_usbcore", "lkpi_snd_usb", NULL);
     found++;
     break;
   }
