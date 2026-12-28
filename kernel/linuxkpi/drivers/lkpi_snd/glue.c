@@ -17,6 +17,8 @@ int lkpi_snd_pcm_init(void);
 void lkpi_snd_pcm_exit(void);
 int lkpi_snd_hwdep_init(void);
 void lkpi_snd_hwdep_exit(void);
+int lkpi_snd_rawmidi_init(void);
+void lkpi_snd_rawmidi_exit(void);
 
 static int __init lkpi_snd_init(void)
 {
@@ -36,7 +38,12 @@ static int __init lkpi_snd_init(void)
 	ret = lkpi_snd_hwdep_init();
 	if (ret)
 		goto err_pcm;
+	ret = lkpi_snd_rawmidi_init();
+	if (ret)
+		goto err_hwdep;
 	return 0;
+err_hwdep:
+	lkpi_snd_hwdep_exit();
 err_pcm:
 	lkpi_snd_pcm_exit();
 err_timer:
@@ -50,6 +57,7 @@ err_core:
 
 static void __exit lkpi_snd_exit(void)
 {
+	lkpi_snd_rawmidi_exit();
 	lkpi_snd_hwdep_exit();
 	lkpi_snd_pcm_exit();
 	lkpi_snd_timer_exit();

@@ -93,6 +93,24 @@ static inline int param_set_int(const char *val, const struct kernel_param *kp)
 	*(int *)kp->arg = (int)(neg ? -v : v);
 	return 0;
 }
+static inline int param_set_charp(const char *val, const struct kernel_param *kp)
+{
+	*(const char **)kp->arg = val;
+	return 0;
+}
+static inline int param_get_charp(char *buffer, const struct kernel_param *kp)
+{
+	const char *v = *(const char **)kp->arg;
+	int i = 0;
+
+	while (v && v[i] && i < 4094) {
+		buffer[i] = v[i];
+		i++;
+	}
+	buffer[i++] = '\n';
+	return i;
+}
+static inline void param_free_charp(void *arg) { }
 static inline int param_get_int(char *buffer, const struct kernel_param *kp)
 {
 	int v = *(int *)kp->arg, n = 0, i = 0;
