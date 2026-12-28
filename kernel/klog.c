@@ -481,8 +481,26 @@ static int klog_budget_ok(klog_level_t level) {
   return 1;
 }
 
+// Descarte rapido SIN tomar el cerrojo de serial: con el presupuesto agotado y
+// sin tiempo para reponerlo, la linea se pierde igual. Antes cada linea
+// descartada (millones por minuto con un bucle de logs) seguia peleando por el
+// cerrojo y formateando: serial_lock_release era el 1.o del kernel.
+static int klog_fast_drop(klog_level_t level) {
+  if (!g_klog_throttle_on || level <= KLOG_PANIC || level == KLOG_ERR)
+    return 0;
+  if (__atomic_load_n(&g_klog_tokens, __ATOMIC_RELAXED) != 0)
+    return 0;
+  uint64_t now = rdtsc();
+  if (now - g_klog_tok_tsc >= tsc_freq_hz / 300 + 1)
+    return 0; // toca reponer: que lo decida el camino normal
+  __atomic_fetch_add(&g_klog_dropped_total, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
 void klog_vprintf(klog_level_t level, const char *fmt, va_list ap) {
   if (!klog_ready || level > min_level)
+    return;
+  if (klog_fast_drop(level))
     return;
 
   unsigned long flags;
@@ -502,6 +520,8 @@ void klog_vprintf(klog_level_t level, const char *fmt, va_list ap) {
 
 void klog_printf(klog_level_t level, const char *fmt, ...) {
   if (!klog_ready || level > min_level)
+    return;
+  if (klog_fast_drop(level))
     return;
 
   va_list ap;
