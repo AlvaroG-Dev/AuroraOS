@@ -2,6 +2,7 @@
 // Ver backlight.h.
 #include "backlight.h"
 #include "acpi_aml.h"
+#include "acpi_hotkeys.h"
 #include "cmdline.h"
 #include "heap.h"
 #include "klog.h"
@@ -12,7 +13,7 @@
 #include "sysfs_dyn.h"
 #include "wait.h"
 
-#define KBL_MAX 6
+#define KBL_MAX 10
 
 typedef struct {
   int used;
@@ -190,6 +191,17 @@ int kbl_set_percent(int pct) {
   return 0;
 }
 
+int kbl_step(int dir) {
+  int p = kbl_get_percent();
+  if (p < 0)
+    return -19;
+  int id = active();
+  int max = id >= 0 ? g_bl[id].max : 100;
+  int step = max < 10 ? (100 + max - 1) / max : 10; // al menos un nivel
+  // Con cached ya actualizado, varias pulsaciones seguidas se acumulan.
+  return kbl_set_percent(p + (dir > 0 ? step : -step));
+}
+
 static bool has_work(void *a) {
   (void)a;
   return g_pending >= 0;
@@ -227,7 +239,8 @@ typedef struct {
   int cur;
   int has_bqc;
 } acpi_bl_t;
-static acpi_bl_t g_acpi;
+#define ACPI_BL_MAX 4
+static acpi_bl_t g_acpi[ACPI_BL_MAX];
 
 static int acpi_get(void *ctx) {
   acpi_bl_t *a = ctx;
@@ -266,47 +279,71 @@ static int acpi_set(void *ctx, int val) {
   return 0;
 }
 
+// Panel interno segun _ADR (ACPI 6 B.4.2: tipo 4 = digital interno; 0x110 es el
+// codigo heredado de los portatiles antiguos). Sin _ADR no se sabe: 0.
+static int acpi_is_internal(const char *path) {
+  char p[110];
+  uint64_t adr = 0;
+  snprintf(p, sizeof(p), "%s._ADR", path);
+  aml_scratch_begin();
+  int rc = aml_get_integer(p, &adr);
+  aml_scratch_end();
+  return !rc && (((adr >> 8) & 0xF) == 4 || (adr & 0xFFFF) == 0x110);
+}
+
+static int acpi_load(acpi_bl_t *a, const char *path) {
+  memset(a, 0, sizeof(*a));
+  strncpy(a->path, path, sizeof(a->path) - 1);
+  char p[110];
+  snprintf(p, sizeof(p), "%s._BCL", a->path);
+  aml_scratch_begin();
+  aml_object_t *r = aml_eval(p);
+  int cnt = r && r->type == AML_PACKAGE ? aml_package_count(r) : 0;
+  for (int i = 2; i < cnt && a->nlevels < ACPI_BL_MAX_LEVELS; i++) {
+    int v = (int)aml_to_integer(r->package.elems[i]);
+    if (v >= 0 && v <= 1000)
+      a->levels[a->nlevels++] = v;
+  }
+  aml_scratch_end();
+  if (a->nlevels < 2)
+    return -1;
+  for (int i = 1; i < a->nlevels; i++) { // insercion
+    int v = a->levels[i], j = i - 1;
+    for (; j >= 0 && a->levels[j] > v; j--)
+      a->levels[j + 1] = a->levels[j];
+    a->levels[j + 1] = v;
+  }
+  a->max = a->levels[a->nlevels - 1];
+  snprintf(p, sizeof(p), "%s._BQC", a->path);
+  a->has_bqc = aml_method_exists(p);
+  a->cur = a->max;
+  return a->max > 0 ? 0 : -1;
+}
+
+// Todas las salidas con _BCL/_BCM. Primero los paneles internos: entre
+// proveedores del mismo tipo manda el primero que se registra.
 static void acpi_probe(void) {
-  char paths[4][96];
-  int n = aml_find_backlight(paths, 4);
+  char paths[8][96];
   char opt[8];
   if (cmdline_get("acpi.video", opt, sizeof(opt)) && !strcmp(opt, "0"))
     return;
-  for (int k = 0; k < n; k++) {
-    acpi_bl_t *a = &g_acpi;
-    memset(a, 0, sizeof(*a));
-    strncpy(a->path, paths[k], sizeof(a->path) - 1);
-    char p[110];
-    snprintf(p, sizeof(p), "%s._BCL", a->path);
-    aml_scratch_begin();
-    aml_object_t *r = aml_eval(p);
-    int cnt = r && r->type == AML_PACKAGE ? aml_package_count(r) : 0;
-    for (int i = 2; i < cnt && a->nlevels < ACPI_BL_MAX_LEVELS; i++) {
-      int v = (int)aml_to_integer(r->package.elems[i]);
-      if (v >= 0 && v <= 1000)
-        a->levels[a->nlevels++] = v;
-    }
-    aml_scratch_end();
-    if (a->nlevels < 2)
-      continue;
-    for (int i = 1; i < a->nlevels; i++) { // insercion
-      int v = a->levels[i], j = i - 1;
-      for (; j >= 0 && a->levels[j] > v; j--)
-        a->levels[j + 1] = a->levels[j];
-      a->levels[j + 1] = v;
-    }
-    a->max = a->levels[a->nlevels - 1];
-    snprintf(p, sizeof(p), "%s._BQC", a->path);
-    a->has_bqc = aml_method_exists(p);
-    a->cur = a->max;
-    static const kbl_ops_t ops = {acpi_get, acpi_set};
-    int id = kbl_register("acpi_video0", KBL_FIRMWARE, a->max, &ops, a, 0);
-    if (id >= 0) {
+  int n = aml_find_backlight(paths, 8), used = 0;
+  static const kbl_ops_t ops = {acpi_get, acpi_set};
+  for (int pass = 1; pass >= 0; pass--)
+    for (int k = 0; k < n && used < ACPI_BL_MAX; k++) {
+      if (acpi_is_internal(paths[k]) != pass || acpi_load(&g_acpi[used], paths[k]))
+        continue;
+      acpi_bl_t *a = &g_acpi[used];
+      char name[24];
+      snprintf(name, sizeof(name), "acpi_video%d", used);
+      int id = kbl_register(name, KBL_FIRMWARE, a->max, &ops, a, 0);
+      if (id < 0)
+        return;
+      used++;
       g_bl[id].cached = acpi_get(a);
-      LOG_INFO("[backlight] ACPI video %s: %d niveles, max %d", a->path, a->nlevels, a->max);
+      LOG_INFO("[backlight] ACPI video %s: %d niveles, max %d%s", a->path, a->nlevels, a->max,
+               pass ? " (panel interno)" : "");
     }
-    return; // una salida basta (la del panel interno suele ser la primera con _BCL)
-  }
 }
 
 /* aur.fakebl=1: panel simulado (pruebas del Centro de control y de sysfs en QEMU). */
@@ -324,6 +361,7 @@ void backlight_start(void) {
     return;
   g_started = 1;
   acpi_probe();
+  acpi_hotkeys_start(); // teclas del EC/BIOS y brillo de Toshiba
   char fb[8];
   if (cmdline_get("aur.fakebl", fb, sizeof(fb)) > 0 && fb[0] == '1') {
     static const kbl_ops_t fops = {fake_get, fake_set};

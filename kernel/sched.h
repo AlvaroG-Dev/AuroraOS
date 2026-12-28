@@ -152,6 +152,8 @@ task_t *sched_signal_target_get(struct process *proc, task_t *prefer,
 task_t *sched_next_thread_get(struct process *proc, task_t *except,
                               uint64_t sigbit);
 
+// Bytes que quedan en la pila de kernel de la tarea actual (el total si aun corre en la de arranque).
+size_t sched_stack_left(void);
 uint64_t sched_get_ticks(void);
 
 void sched_make_ready(task_t *t);

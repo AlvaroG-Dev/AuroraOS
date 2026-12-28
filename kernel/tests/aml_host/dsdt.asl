@@ -16,6 +16,12 @@ DefinitionBlock ("", "DSDT", 2, "TEST", "TESTDSDT", 1)
         Device (PCI0)
         {
             Name (_HID, EisaId ("PNP0A08"))
+            Device (GFX0)
+            {
+                Name (_ADR, 0x00020000)
+                Method (_DOS, 1, NotSerialized) { }
+                Device (LCD0) { Name (_ADR, 0x0400) }
+            }
             Device (LPCB)
             {
                 Name (_ADR, 0x001F0000)
@@ -41,6 +47,21 @@ DefinitionBlock ("", "DSDT", 2, "TEST", "TESTDSDT", 1)
                         Offset (0x40), WTST, 8, WBIT, 1,
                         Offset (0xA0), B0RC, 16, B0FC, 16, B0DC, 16, B0VO, 16
                     }
+                    Method (_Q11, 0, NotSerialized)
+                    {
+                        // Profundo a proposito: metodo dentro de metodo con Ifs.
+                        Store (0x05, Local0)
+                        If (LGreater (Local0, One)) { If (_OSI ("Windows 2012")) { BRUP (0x86) } }
+                    }
+                    Method (BRUP, 1, NotSerialized)
+                    {
+                        If (LNot (_OSI ("Linux")))
+                        {
+                            Sleep (0x0A)
+                            Notify (\_SB.PCI0.GFX0.LCD0, Arg0)
+                        }
+                    }
+                    Method (_Q12, 0, NotSerialized) { Notify (\_SB.VALZ, 0x80) }
                     Method (_Q20, 0, NotSerialized) { Notify (BAT0, 0x80) }
                     Device (BAT0)
                     {
@@ -91,6 +112,32 @@ DefinitionBlock ("", "DSDT", 2, "TEST", "TESTDSDT", 1)
                     }
                 }
             }
+        }
+    }
+    Scope (\_SB)
+    {
+        Device (VALZ)
+        {
+            Name (_HID, EisaId ("TOS6208"))
+            Name (LCDB, 0xE000)
+            Method (GHCI, 6, Serialized)
+            {
+                Name (RV, Package (0x06) { Zero, Zero, Zero, Zero, Zero, Zero })
+                Store (0x8000, Index (RV, Zero))
+                If (LEqual (Arg1, 0x2A))
+                {
+                    Store (Zero, Index (RV, Zero))
+                    If (LEqual (Arg0, 0xFF00)) { Store (Arg2, LCDB) }
+                    Store (LCDB, Index (RV, 0x02))
+                }
+                Return (RV)
+            }
+            Name (_WDG, Buffer (0x14)
+            {
+                0x00, 0x24, 0x14, 0x59, 0xA3, 0xC6, 0xFA, 0x40,
+                0xBA, 0xDB, 0x8A, 0x26, 0x52, 0x83, 0x41, 0x00,
+                0x80, 0x00, 0x01, 0x08
+            })
         }
     }
     Method (TWRT, 0, NotSerialized)

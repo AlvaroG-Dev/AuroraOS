@@ -21,6 +21,15 @@ void evdev_publish_udev(void);
 
 // Teclado. `value`: 1 = pulsada, 0 = soltada (2 = autorepeat, se deduce solo).
 void evdev_kbd_key(uint16_t linux_key, int value);
+// Pulsar y soltar (teclas que solo avisan una vez: EC, ACPI video, Toshiba).
+void evdev_kbd_tap(uint16_t linux_key);
+#define LKEY_MUTE 113
+#define LKEY_VOLUMEDOWN 114
+#define LKEY_VOLUMEUP 115
+#define LKEY_BRIGHTNESSDOWN 224
+#define LKEY_BRIGHTNESSUP 225
+// 1 si el codigo PS/2 es una tecla multimedia (no debe llegar al TTY).
+int evdev_ps2_is_media(uint8_t code, int ext);
 // ¿Está pulsada la tecla (KEY_*)? Estado común de PS/2 y USB.
 int evdev_key_down(uint16_t linux_key);
 // Atajos del escritorio (Alt+Tab, Super): el compositor recibe cada cambio

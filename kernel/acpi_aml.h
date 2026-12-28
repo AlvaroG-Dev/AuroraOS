@@ -17,7 +17,7 @@
 //
 // NO soporta (documentado):
 //   - OperationRegions no-SystemMemory (SMBus, PCI_Config, ...)
-//   - Notify / GPE methods
+//   - metodos de GPE (los _Qxx del EC y Notify si: ver acpi_hotkeys.c)
 //   - Some advanced opcodes
 // ---------------------------------------------------------------------------
 
@@ -123,6 +123,7 @@ void aml_diag_power(void);
 // hace Notify(<PNP0C0C>, 0x80), es decir, las que son el boton de encendido.
 typedef struct {
   int found;
+  char path[96];         // ruta ACPI del dispositivo
   uint16_t data_port, cmd_port;
   int crs_ok;            // puertos leidos de _CRS
   int nq;                // numero de metodos _Qxx
@@ -146,6 +147,17 @@ int aml_find_battery(char *path, size_t cap);
 
 // Salidas de video con brillo (_BCL+_BCM): rutas ACPI, hasta `max`. Devuelve cuantas.
 int aml_find_backlight(char (*paths)[96], int max);
+
+// Avisos Notify(objeto, valor) de los metodos que se evaluen. `fn` se llama con
+// el interprete en marcha: debe apuntar el aviso y volver, sin evaluar AML.
+void aml_set_notify_handler(void (*fn)(const char *path, uint32_t value));
+
+// Primer dispositivo cuyo _HID es `hid` ("TOS6208", como texto o EISA): ruta en
+// `path`. 0 si existe.
+int aml_find_hid(const char *hid, char *path, size_t cap);
+
+// 1 si el firmware declara ese GUID de WMI (16 bytes, orden de _WDG).
+int aml_wmi_has_guid(const uint8_t guid[16]);
 
 // 1 si `path` existe y es un metodo.
 int aml_method_exists(const char *path);

@@ -4,6 +4,8 @@
 // hardware de entrada (PS/2 y USB HID).
 
 #include "evdev.h"
+#include "audio_ctl.h"
+#include "backlight.h"
 #include "devtmpfs.h"
 #include "heap.h"
 #include "klog.h"
@@ -155,6 +157,32 @@ int evdev_key_is_shortcut(uint16_t key) {
   return 0;
 }
 
+// Volumen y brillo: vengan de PS/2, USB, el EC o la BIOS, todas las teclas
+// pasan por evdev_kbd_key y aqui se aplican. No duerme: los dos registros
+// solo apuntan el valor y despiertan a su hilo.
+static void media_key(uint16_t key, int repeat) {
+  int v;
+  switch (key) {
+  case LKEY_MUTE:
+    if (!repeat)
+      ksnd_set_mute(ksnd_get_mute() != 1);
+    break;
+  case LKEY_VOLUMEDOWN:
+  case LKEY_VOLUMEUP:
+    v = ksnd_get_volume();
+    if (v < 0)
+      break;
+    if (key == LKEY_VOLUMEUP && ksnd_get_mute() == 1)
+      ksnd_set_mute(0);
+    ksnd_set_volume(key == LKEY_VOLUMEUP ? v + 5 : v - 5);
+    break;
+  case LKEY_BRIGHTNESSDOWN:
+  case LKEY_BRIGHTNESSUP:
+    kbl_step(key == LKEY_BRIGHTNESSUP ? 1 : -1);
+    break;
+  }
+}
+
 void evdev_kbd_key(uint16_t key, int value) {
   if (key == 0 || key >= KEY_BITS_BYTES * 8)
     return;
@@ -181,6 +209,13 @@ void evdev_kbd_key(uint16_t key, int value) {
   make_ev(&e, EV_KEY, key, value);
   emit_locked(d, &e, 1);
   spin_unlock_irqrestore(&d->lock, fl);
+  if (value)
+    media_key(key, value == 2);
+}
+
+void evdev_kbd_tap(uint16_t key) {
+  evdev_kbd_key(key, 1);
+  evdev_kbd_key(key, 0);
 }
 
 // PS/2 set 1 -> KEY_*. Para codigos < 0x59 sin prefijo, KEY_* == scancode.
@@ -194,7 +229,19 @@ static const uint8_t ps2_ext_map[128] = {
     [0x51] = 109, /* PGDN */     [0x52] = 110, /* INSERT */
     [0x53] = 111, /* DELETE */   [0x5B] = 125, /* LMETA */
     [0x5C] = 126, /* RMETA */    [0x5D] = 127, /* COMPOSE */
+    /* Multimedia (atkbd de Linux, juego 1). */
+    [0x10] = 165, /* PREVIOUSSONG */ [0x19] = 163, /* NEXTSONG */
+    [0x20] = LKEY_MUTE,          [0x22] = 164, /* PLAYPAUSE */
+    [0x24] = 166, /* STOPCD */   [0x2E] = LKEY_VOLUMEDOWN,
+    [0x30] = LKEY_VOLUMEUP,      [0x4C] = LKEY_BRIGHTNESSDOWN,
+    [0x54] = LKEY_BRIGHTNESSUP,
 };
+
+int evdev_ps2_is_media(uint8_t code, int ext) {
+  uint16_t k = ext ? ps2_ext_map[code & 0x7F] : 0;
+  return (k >= 163 && k <= 166) || (k >= LKEY_MUTE && k <= LKEY_VOLUMEUP) ||
+         k == LKEY_BRIGHTNESSDOWN || k == LKEY_BRIGHTNESSUP;
+}
 
 void evdev_ps2_key(uint8_t code, int ext, int pressed) {
   code &= 0x7F;
@@ -207,7 +254,7 @@ void evdev_ps2_key(uint8_t code, int ext, int pressed) {
     evdev_kbd_key(key, pressed ? 1 : 0);
 }
 
-static const uint8_t hid2key[0x74] = {
+static const uint8_t hid2key[0x82] = {
     [0x04] = 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25,
     16, 19, 31, 20, 22, 47, 17, 45, 21, 44, /* 0x04..0x1D: a..z */
     [0x1E] = 2,  3,  4,  5,  6,  7,  8,  9,  10, 11, /* 1..9,0 */
@@ -217,6 +264,7 @@ static const uint8_t hid2key[0x74] = {
     [0x46] = 99, 70, 119, 110, 102, 104, 111, 107, 109, 106, 105, 108, 103,
     [0x53] = 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71, 72, 73, 82,
     83, 86, 127, 116, 117,
+    [0x7F] = LKEY_MUTE, LKEY_VOLUMEUP, LKEY_VOLUMEDOWN,
 };
 
 static const uint8_t hid_mod2key[8] = {29, 42, 56, 125, 97, 54, 100, 126};
@@ -551,6 +599,11 @@ void evdev_init(void) {
   bit_set(g_kbd.evbits, EV_KEY);
   for (int k = 1; k < 128; k++)
     bit_set(g_kbd.keybits, k);
+  static const uint16_t extra[] = {128, 142, 149, 150, 152, 155, 163, 164, 165,
+                                   166, 205, 224, 225, 226, 227, 228, 236, 238,
+                                   247, 418, 419, 420, 0x1d0, 0x212};
+  for (unsigned i = 0; i < sizeof(extra) / sizeof(extra[0]); i++)
+    bit_set(g_kbd.keybits, extra[i]);
   spin_init(&g_kbd.lock);
 
   g_mouse.magic = EVDEV_DEV_MAGIC;

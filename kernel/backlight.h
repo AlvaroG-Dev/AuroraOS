@@ -33,6 +33,7 @@ void kbl_unregister(int id);
 int kbl_present(void);
 int kbl_get_percent(void); // -1 si no hay
 int kbl_set_percent(int pct); // limita a 5..100; 0 si OK. No bloquea: lo aplica un hilo.
+int kbl_step(int dir); // teclas de brillo: +1 sube un paso, -1 lo baja
 // Sube cada vez que cambia el conjunto de proveedores o el brillo.
 uint32_t kbl_generation(void);
 

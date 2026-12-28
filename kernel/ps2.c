@@ -5,6 +5,7 @@
 // circular. La tarea ps2_thread procesa los bytes, produce eventos de
 // input normalizados y (para teclado) traduce a ASCII para el TTY.
 
+#include "acpi_hotkeys.h"
 #include "cmdline.h"
 #include "ps2.h"
 #include "idt.h"
@@ -258,6 +259,12 @@ static void process_keyboard_byte(uint8_t sc) {
   // evdev: pulsaciones y liberaciones con prefijo extendido (0xE1 ignorado).
   if (sc != 0xE1)
     evdev_ps2_key(code, extended_pending, pressed);
+  if (evdev_ps2_is_media(code, extended_pending)) {
+    extended_pending = 0; // E0 2E (bajar volumen) no es una 'c' para el TTY
+    return;
+  }
+  if (!extended_pending && code == 0x6E && acpi_hotkeys_fn_key())
+    return; // tecla Fn de los Toshiba TOS1900
 
   // [6.1] Publicar evento en input subsystem solo en press. Es lo que
   // consume el compositor (aunque hoy solo mira el ratón; el teclado
