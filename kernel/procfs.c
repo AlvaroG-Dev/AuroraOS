@@ -2824,10 +2824,21 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     }
 
     if (has_pid) {
+      // task/<tid>[/x]: lo mismo que <pid>[/x], sin "task" dentro.
+      int in_task = 0;
+      if (strncmp(slash, "/task/", 6) == 0 && slash[6]) {
+        in_task = 1;
+        slash += 6;
+        while (*slash && *slash != '/')
+          slash++;
+      }
       if (strcmp(slash, "/fd") == 0)
         return procfs_readdir_fd(pid_v, index, out);
 
       if (*slash == '\0') {
+        for (uint64_t k = 0; in_task && k <= index && k < PROCFS_N_PID_ENTRIES; k++)
+          if (strcmp(procfs_pid_entries[k], "task") == 0)
+            index++;
         if (index >= PROCFS_N_PID_ENTRIES) {
           out->name[0] = '\0';
           out->type = 0;
@@ -2857,6 +2868,11 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         }
         return 0;
       }
+      // fdinfo (vacio) y lo que no se sepa listar: nunca la raiz de /proc.
+      out->name[0] = '\0';
+      out->type = 0;
+      out->size = 0;
+      return 0;
     }
   }
 
