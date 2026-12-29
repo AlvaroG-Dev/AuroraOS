@@ -7,6 +7,7 @@ OUT=$D/aurora-diag-ext.txt
 EXT="${1:-vscode-icons-team.vscode-icons}"
 UD=$D/vsc
 say() { echo "[diag-ext] $*"; }
+dmesg_mark() { echo "$1" > /dev/kmsg 2>/dev/null; }
 LINK=/tmp/diag-ext-link.txt; : > $LINK
 GW=$(ip route 2>/dev/null | awk '/default/ {print $3; exit}')
 ( while :; do
@@ -30,14 +31,38 @@ timeout 120 curl -sSL --compressed -m 100 -o /tmp/diag-ext.vsix -w "http=%{http_
   "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/$P/vsextensions/$N/latest/vspackage" 2>&1
 ls -la /tmp/diag-ext.vsix 2>&1
 if command -v unzip >/dev/null; then rm -rf /tmp/diag-ext-x; mkdir -p /tmp/diag-ext-x; timeout 60 unzip -q /tmp/diag-ext.vsix -d /tmp/diag-ext-x 2>&1 | tail -3; echo "unzip rc=$? ficheros=$(find /tmp/diag-ext-x -type f | wc -l)"; fi
-echo "=== instalacion con la CLI de code ==="
+echo "=== vsce-sign (verificador de firmas de VS Code, .NET) ==="
+VS=$(ls /usr/share/code/resources/app/node_modules.asar.unpacked/@vscode/vsce-sign/bin/vsce-sign 2>/dev/null)
+echo "binario: $VS"
+# Funciona si sale con un codigo 3-15 (argumento o paquete invalido). >=128 = muerto por senal.
+try() { # nombre, variables...
+  n="$1"; shift
+  dmesg_mark "diag-ext: vsce-sign $n"
+  env "$@" timeout 60 "$VS" verify --package /tmp/diag-ext.vsix --signaturearchive /tmp/no-existe.zip >/tmp/vs-$n.out 2>&1
+  echo "vsce-sign [$n] rc=$? salida: $(head -c 300 /tmp/vs-$n.out | tr '\n' ' ')"
+}
+try normal A=1
+try sin-WX DOTNET_EnableWriteXorExecute=0
+try sin-diag DOTNET_EnableDiagnostics=0
+try sin-WX-diag DOTNET_EnableWriteXorExecute=0 DOTNET_EnableDiagnostics=0
+try sin-WX-diag-tiered DOTNET_EnableWriteXorExecute=0 DOTNET_EnableDiagnostics=0 DOTNET_TieredCompilation=0 DOTNET_gcConcurrent=0
+echo "=== instalacion con la CLI de code (verifySignature=false como remedio) ==="
 } > "$OUT" 2>&1
 pkill -9 code 2>/dev/null
 say "instalando $EXT con code (puede tardar 2-3 min)..."
-dmesg_mark() { echo "$1" > /dev/kmsg 2>/dev/null; }
 dmesg_mark "diag-ext: inicio install"
 ELECTRON_ENABLE_LOGGING=1 timeout 240 code --no-sandbox --disable-gpu --user-data-dir $UD --extensions-dir $UD/ext \
   --verbose --install-extension "$EXT" >> "$OUT" 2>&1
+rc1=$?
+if [ $rc1 -ne 0 ]; then
+  echo "--- reintento con DOTNET_EnableWriteXorExecute=0 DOTNET_EnableDiagnostics=0 ---" >> "$OUT"
+  DOTNET_EnableWriteXorExecute=0 DOTNET_EnableDiagnostics=0 ELECTRON_ENABLE_LOGGING=1 timeout 240 code --no-sandbox --disable-gpu --user-data-dir $UD --extensions-dir $UD/ext --verbose --install-extension "$EXT" 2>&1 | grep -i "signature\|installed\|error" >> "$OUT"
+fi
+if [ ! -d "$UD"/ext/${EXT%%.*}* ] 2>/dev/null; then
+  echo "--- reintento con extensions.verifySignature=false ---" >> "$OUT"
+  mkdir -p $UD/User; echo '{"extensions.verifySignature": false}' > $UD/User/settings.json
+  timeout 240 code --no-sandbox --disable-gpu --user-data-dir $UD --extensions-dir $UD/ext --install-extension "$EXT" 2>&1 | grep -i "signature\|installed\|error" >> "$OUT"
+fi
 echo "code --install-extension rc=$?" >> "$OUT"
 dmesg_mark "diag-ext: fin install"
 {
