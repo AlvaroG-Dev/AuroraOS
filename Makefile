@@ -572,6 +572,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 755 installer/aurora-diag-pc sysroot/usr/bin/aurora-diag-pc; \
 		install -m 755 installer/aurora-diag-firefox sysroot/usr/bin/aurora-diag-firefox; \
 		install -m 755 installer/aurora-diag-chrome sysroot/usr/bin/aurora-diag-chrome; \
+		install -m 755 installer/aurora-chrome-flags sysroot/usr/bin/aurora-chrome-flags; \
 		install -m 755 installer/aurora-arranque sysroot/usr/bin/aurora-arranque; \
 		install -m 755 installer/aurora-diag-lag sysroot/usr/bin/aurora-diag-lag; \
 		install -m 755 installer/aurora-diag-red sysroot/usr/bin/aurora-diag-red; \

@@ -1,0 +1,24 @@
+#!/bin/sh
+# aurora-chrome-flags: deja Google Chrome / Chromium abrible desde el Dock y la terminal.
+# Chrome, lanzado a pelo, muere con int3 (SIGTRAP) porque su sandbox no arranca en
+# AuroraOS, y como root se niega a abrir. aurora-run ya anade --no-sandbox, pero el Dock
+# y "google-chrome" ejecutan el script de Google directamente: aqui se le ponen los mismos
+# flags que aurora-run (--no-sandbox --disable-gpu). Idempotente. Lo llama el envoltorio de
+# dpkg tras cada instalacion o actualizacion (el paquete nuevo trae el script original).
+# Uso: sudo aurora-chrome-flags            (deshacer: sudo aurora-chrome-flags quitar)
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+FL='--no-sandbox --disable-gpu'
+MARK='# AURORA-FLAGS'
+for s in /opt/google/chrome*/google-chrome* /opt/chromium*/chromium* /usr/lib/chromium*/chromium* ; do
+  [ -f "$s" ] && [ ! -L "$s" ] || continue
+  head -c 2 "$s" | grep -q '#!' || continue
+  grep -q 'HERE/chrome\|HERE/chromium' "$s" || continue
+  if [ "$1" = quitar ]; then
+    sed -i -E "s% $FL \"\\\$@\" $MARK% \"\\\$@\"%" "$s" && echo "aurora-chrome-flags: $s sin flags"
+    continue
+  fi
+  grep -q "$MARK" "$s" && continue
+  sed -i -E "s%^(exec .*\"\\\$HERE/chrom(e|ium)\") \"\\\$@\" *\$%\\1 $FL \"\\\$@\" $MARK%" "$s"
+  grep -q "$MARK" "$s" && echo "aurora-chrome-flags: $s -> $FL"
+done
+exit 0
