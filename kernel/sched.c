@@ -253,6 +253,8 @@ static void task_init_common(task_t *task, uint64_t *sp, uint64_t cr3) {
   task->rq_next = task->rq_prev = NULL;
   task->on_rq = 0;
   task->last_cpu = -1;
+  task->lo_head = task->lo_tail = NULL;
+  task->lo_busy = 0;
   task->refcount = 1;
   task->need_resched = 0;
   task->cpu_affinity = -1;

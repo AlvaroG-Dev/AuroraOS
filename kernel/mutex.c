@@ -16,6 +16,7 @@ typedef struct {
   mutex_t *m;
   uint32_t id;
   int looks;
+  volatile int *stop;
 } mutex_wait_t;
 
 static bool mutex_mine(void *arg) {
@@ -34,6 +35,8 @@ static bool mutex_mine(void *arg) {
          !__atomic_compare_exchange_n(&w->m->locked, &l, MUTEX_CONTENDED, false,
                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
     ;
+  if (w->stop && __atomic_load_n(w->stop, __ATOMIC_SEQ_CST))
+    return true;
   if (l == MUTEX_LOCKED)
     return false; // recien marcado
   return l == MUTEX_FREE ||
@@ -74,31 +77,59 @@ static int mutex_spin(mutex_t *m) {
   }
 }
 
+// Un intento de tomarlo estando en la cola. Se toma como CONTENDED: puede haber mas.
+static int mutex_grab(mutex_t *m, uint32_t id, uint64_t ra) {
+  int expected = MUTEX_FREE;
+  int got = __atomic_compare_exchange_n(&m->locked, &expected, MUTEX_CONTENDED,
+                                        false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+  uint32_t h = __atomic_load_n(&m->handoff, __ATOMIC_ACQUIRE);
+  if (!got && id && h == id && expected == MUTEX_RESERVED) {
+    // solo puede ser mio
+    __atomic_store_n(&m->locked, MUTEX_CONTENDED, __ATOMIC_RELAXED);
+    got = 1;
+  }
+  if (!got)
+    return 0;
+  if (id && h == id)
+    __atomic_store_n(&m->handoff, 0, __ATOMIC_RELEASE);
+  m->owner = sched_current();
+  m->owner_ra = ra;
+  return 1;
+}
+
+int mutex_lock_unless(mutex_t *m, volatile int *stop, uint32_t ms) {
+  if (mutex_trylock(m))
+    return 1;
+  uint64_t end = ktime_ns() + (uint64_t)ms * 1000000;
+  mutex_wait_t w = {m, sched_current_id(), 0, stop};
+  for (;;) {
+    if (mutex_grab(m, w.id, 0))
+      return 1;
+    int st = __atomic_load_n(stop, __ATOMIC_SEQ_CST);
+    if (st || ktime_ns() >= end) {
+      // Quitar la reserva, si la pedimos; si ya nos lo entregaron, es nuestro.
+      unsigned long flags = spin_lock_irqsave(&m->waiters.lock);
+      int own = w.id && m->handoff == w.id && m->locked == MUTEX_RESERVED;
+      if (!own && w.id && m->handoff == w.id)
+        __atomic_store_n(&m->handoff, 0, __ATOMIC_SEQ_CST);
+      spin_unlock_irqrestore(&m->waiters.lock, flags);
+      if (own)
+        continue;
+      return st ? 0 : -1;
+    }
+    (void)wait_event_timeout(&m->waiters, mutex_mine, &w, 1000);
+  }
+}
+
 void mutex_lock_slow(mutex_t *m, uint64_t ra) {
   if (mutex_spin(m)) {
     m->owner_ra = ra;
     return;
   }
-  mutex_wait_t w = {m, sched_current_id(), 0};
+  mutex_wait_t w = {m, sched_current_id(), 0, NULL};
   for (;;) {
-    // Se toma como CONTENDED: puede haber mas en la cola.
-    int expected = MUTEX_FREE;
-    int got = __atomic_compare_exchange_n(&m->locked, &expected, MUTEX_CONTENDED,
-                                          false, __ATOMIC_ACQUIRE,
-                                          __ATOMIC_RELAXED);
-    uint32_t h = __atomic_load_n(&m->handoff, __ATOMIC_ACQUIRE);
-    if (!got && w.id && h == w.id && expected == MUTEX_RESERVED) {
-      // solo puede ser mio
-      __atomic_store_n(&m->locked, MUTEX_CONTENDED, __ATOMIC_RELAXED);
-      got = 1;
-    }
-    if (got) {
-      if (w.id && h == w.id)
-        __atomic_store_n(&m->handoff, 0, __ATOMIC_RELEASE);
-      m->owner = sched_current();
-      m->owner_ra = ra;
+    if (mutex_grab(m, w.id, ra))
       return;
-    }
     // Espera con plazo: si pasa de 10 s se informa de quien lo tiene.
     if (wait_event_timeout(&m->waiters, mutex_mine, &w, 10000) == 0 &&
         !mutex_mine(&w))

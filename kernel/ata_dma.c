@@ -550,7 +550,7 @@ int ata_dma_submit_async(struct ata_device *dev, struct bio *bio) {
   dma->xfer_buf = (uint8_t *)bio->buf;
   dma->xfer_left = bio->count;
   dma->xfer_is_read = (bio->op == BIO_READ) ? 1 : 0;
-  dma->xfer_need_flush = (bio->op == BIO_WRITE) ? 1 : 0;
+  dma->xfer_need_flush = 0; // la barrera la pide quien la necesita (BIO_FLUSH)
   dma->xfer_error = 0;
   dma->xfer_state = XFS_RUNNING;
   dma->xfer_chunk_sectors = 0;

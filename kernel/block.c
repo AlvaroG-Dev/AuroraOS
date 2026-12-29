@@ -247,6 +247,9 @@ int bdev_write(block_device_t *bdev, uint64_t lba, uint32_t count,
 int bdev_flush(block_device_t *bdev) {
   if (!bdev)
     return -EINVAL;
+  // La cache que se vacia es la del disco entero.
+  while (bdev->is_partition && bdev->parent)
+    bdev = bdev->parent;
   if (bdev->is_read_only)
     return 0;
   if (!bdev->ops || !bdev->ops->flush)

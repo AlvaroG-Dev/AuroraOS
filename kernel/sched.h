@@ -156,6 +156,9 @@ typedef struct task {
   int last_cpu; // ultima en la que corrio (-1 = ninguna): su cache
   uint64_t charge_ns;           // hasta cuando esta apuntado en run_ns
   uint64_t tick_user, tick_sys; // ticks en usuario y en syscalls (reparto)
+  // Entregando un paquete por `lo`: los que salgan mientras, a la cola (loopback.c).
+  struct skb *lo_head, *lo_tail;
+  int lo_busy;
 } task_t;
 
 void sched_init(void);

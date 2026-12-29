@@ -28,6 +28,9 @@ uint32_t sched_current_id(void);
 void mutex_stall_report(mutex_t *m);
 void mutex_lock_slow(mutex_t *m, uint64_t ra); // mutex.c
 void mutex_unlock_slow(mutex_t *m);
+// Como mutex_lock, pero se rinde si *stop deja de ser 0 (quien lo cambie despierta
+// a m->waiters) o pasan `ms`. 1 = tomado, 0 = rendido por *stop, -1 = plazo.
+int mutex_lock_unless(mutex_t *m, volatile int *stop, uint32_t ms);
 
 static inline void mutex_init(mutex_t *m) {
   wait_queue_init(&m->waiters);

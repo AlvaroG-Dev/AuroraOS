@@ -127,6 +127,10 @@ void vma_readers_unlock(struct process *p, unsigned long flags);
 vma_t *vma_first(struct process *p, uint64_t addr); // el mas bajo con end > addr
 void vma_link(struct process *p, vma_t *v);
 void vma_unlink(struct process *p, vma_t *v);
+void vma_cut(struct process *p, vma_t *a, vma_t *b);
+void vma_link_split(struct process *p, vma_t *v, vma_t *r, uint64_t at);
+void vma_absorb_next(struct process *p, vma_t *v);
+void vma_move_edge(struct process *p, vma_t *v, uint64_t at);
 void vma_set_range(struct process *p, vma_t *v, uint64_t start, uint64_t end);
 // Primera direccion libre >= lo con `len` bytes antes de hi (0 = no hay).
 uint64_t vma_find_gap(struct process *p, uint64_t lo, uint64_t hi, uint64_t len);
