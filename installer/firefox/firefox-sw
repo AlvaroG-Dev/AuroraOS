@@ -1,0 +1,3 @@
+#!/bin/sh
+# Firefox dibujando por software, sin la GPU (por si con ella algo va mal).
+exec /usr/bin/firefox --aurora-sw "$@"

@@ -32,16 +32,26 @@ case "${XDG_CONFIG_HOME:-}" in /tmp/*) [ -n "$HOME" ] && [ -d "$HOME" ] && expor
 export MOZ_SHM_NO_SEALS=1
 # Sin bus de sesion ni accesibilidad (no hay dbus): evita avisos y esperas.
 export GTK_A11Y=none NO_AT_BRIDGE=1
-# Modo iGPU (prueba): `firefox-gpu`, `firefox --aurora-gpu` o AURORA_FIREFOX_GPU=1.
-# Por omision Firefox dibuja por software (aurora.js). El modo se fija en el
-# user.js de cada perfil, que Firefox aplica en cada arranque: asi al volver al
-# modo normal no quedan restos del de iGPU en prefs.js.
-gpu=${AURORA_FIREFOX_GPU:-0}
-if [ "$1" = "--aurora-gpu" ]; then gpu=1; shift; fi
-if [ "$gpu" = 1 ] && ! grep -qsE 'DRIVER=(i915|xe)' /sys/class/drm/card0/device/uevent; then
-  echo "firefox: no hay driver i915 cargado; sigo por software" >&2
-  gpu=0
+# Firefox dibuja con la iGPU de Intel (i915/xe) si la hay; con cualquier otra tarjeta,
+# por software. Para forzar software: `firefox-sw`, `firefox --aurora-sw` o
+# AURORA_FIREFOX_GPU=0 (lo pone aurora-run si Firefox cae al abrir con la GPU).
+# El modo llega a Firefox por dos sitios: aurora.cfg (valores por omision, tambien en
+# un perfil recien creado) y el user.js de cada perfil, que ademas borra los restos
+# del otro modo que hubiera en prefs.js.
+gpu=${AURORA_FIREFOX_GPU:-auto}
+case "${1:-}" in
+  --aurora-gpu) gpu=1; shift ;;
+  --aurora-sw) gpu=0; shift ;;
+esac
+if [ "$gpu" != 0 ]; then
+  if grep -qsE 'DRIVER=(i915|xe)$' /sys/class/drm/card0/device/uevent; then
+    gpu=1
+  else
+    [ "$gpu" = 1 ] && echo "firefox: no hay driver i915/xe cargado; sigo por software" >&2
+    gpu=0
+  fi
 fi
+export AURORA_FIREFOX_GPU=$gpu
 if [ "$gpu" = 1 ]; then sw=false; else sw=true; fi
 # Los perfiles pueden estar en sitios distintos segun quien lance Firefox (terminal,
 # Dock con XDG_CONFIG_HOME=/tmp/.config, root...): se buscan todos, si no el user.js
@@ -74,12 +84,13 @@ user_pref("media.rdd-process.enabled", true);
 user_pref("media.utility-process.enabled", true);
 user_pref("media.mediasource.enabled", true);
 // Video por hardware (VA-API, i965) solo en modo iGPU.
+user_pref("media.hardware-video-decoding.enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
 user_pref("media.ffmpeg.vaapi.enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
 user_pref("media.hardware-video-decoding.force-enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
 user_pref("widget.dmabuf.force-enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
-// El compositor de Aurora pone el alfa a opaco: las esquinas transparentes que Firefox
-// dibuja con la GPU salian NEGRAS. Ventana opaca y sin esquinas inferiores propias.
-user_pref("widget.transparent-windows", false);
+// Menus y paneles con transparencia: sin ella su margen y sus esquinas redondeadas
+// salian blancos. La ventana principal la redondea Aurora: sin esquinas propias.
+user_pref("widget.transparent-windows", true);
 user_pref("widget.gtk.rounded-bottom-corners.enabled", false);
 EOF2
   done
@@ -92,7 +103,7 @@ if [ "$gpu" = 1 ]; then
   [ -e /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so ] && export LIBVA_DRIVER_NAME=${LIBVA_DRIVER_NAME:-i965}
   exec /usr/lib/firefox/firefox "$@" 2>>/tmp/firefox-gpu.log
 fi
-# Firefox dibuja por software (gfx.webrender.software en aurora.js); sin esto
+# Firefox dibuja por software (gfx.webrender.software); sin esto
 # igualmente lanzaba gfxtest al abrir, que con el driver de la iGPU cargado
 # inicializa Mesa (crocus/llvmpipe) y retrasaba la primera ventana varios segundos.
 export MOZ_AVOID_OPENGL_ALTOGETHER=1

@@ -25,6 +25,13 @@
  * mezclan encima), aparece y desaparece con un fundido y no es una ventana
  * normal (sin sombra ni genie). El Dock y la barra siguen visibles. */
 #define WIN_FLAGS_OVERLAY (1 << 9)
+/* Popup con transparencia (menus de Firefox/GTK): el contenido lleva alfa y se
+ * mezcla con lo de debajo en vez de darse por opaco. Solo con NODECORATION. */
+#define WIN_FLAGS_ALPHA (1 << 10)
+/* Popup que ya trae su propia sombra dentro del contenido: sin la de Aurora. */
+#define WIN_FLAGS_NOSHADOW (1 << 11)
+/* Aparece sin animacion: sustituye a otra ventana (popup que cambia de tamano). */
+#define WIN_FLAGS_NOANIM (1 << 12)
 
 #define ALIGN_LEFT (1 << 0)
 #define ALIGN_RIGHT (1 << 1)

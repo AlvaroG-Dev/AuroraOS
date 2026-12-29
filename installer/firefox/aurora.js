@@ -1,9 +1,12 @@
 // Valores por omision de Firefox en AuroraOS (browser/defaults/preferences).
-// Sin GPU de Linux en todos los equipos: dibujo por software (WebRender software,
-// sin GL ni VA-API ni dmabuf), estable en QEMU y en el hardware real.
+// Dibujo por software (WebRender software, sin GL ni VA-API ni dmabuf): es lo que se usa
+// en QEMU y sin iGPU de Intel. Con iGPU, aurora.cfg cambia estos valores.
 pref("gfx.webrender.software", true);
 pref("layers.acceleration.disabled", true);
 pref("gfx.webrender.compositor", false);
+// Menus con esquinas transparentes; las de la ventana las pone Aurora.
+pref("widget.transparent-windows", true);
+pref("widget.gtk.rounded-bottom-corners.enabled", false);
 pref("widget.dmabuf.force-enabled", false);
 pref("media.hardware-video-decoding.enabled", false);
 pref("media.ffmpeg.vaapi.enabled", false);
