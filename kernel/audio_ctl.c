@@ -5,6 +5,7 @@
 #include "mutex.h"
 #include "spinlock.h"
 #include "string.h"
+#include "gfx/compositor.h"
 #include "wait.h"
 
 #define KSND_MAX 4
@@ -59,13 +60,16 @@ static int worker(void *arg) {
         mutex_unlock(&g_apply);
         continue;
       }
-      if (v >= 0 && x->ops.set_volume && x->ops.set_volume(x->ctx, v) == 0)
+      if (v >= 0 && x->ops.set_volume && x->ops.set_volume(x->ctx, v) == 0 &&
+          g_pending_vol < 0) // si ya se pidio otro valor, la barra muestra ese
         x->vol = v;
-      if (m >= 0 && x->ops.set_mute && x->ops.set_mute(x->ctx, m) == 0)
+      if (m >= 0 && x->ops.set_mute && x->ops.set_mute(x->ctx, m) == 0 &&
+          g_pending_mute < 0)
         x->mute = m;
       mutex_unlock(&g_apply);
     }
     g_gen++;
+    compositor_notify_clock_tick(); // teclas de volumen con el panel abierto
   }
   return 0;
 }

@@ -281,6 +281,7 @@ KEXPORT_SYMBOL(power_request);
 #include "gfx/sysstatus.h"
 #include "backlight.h"
 KEXPORT_SYMBOL(kbl_register);
+KEXPORT_SYMBOL(kbl_note);
 KEXPORT_SYMBOL(kbl_unregister);
 #include "dmi.h"
 KEXPORT_SYMBOL(kdmi_get);

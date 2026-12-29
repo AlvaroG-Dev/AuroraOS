@@ -29,7 +29,10 @@ int kbl_register(const char *name, int type, int max, const kbl_ops_t *ops,
                  void *ctx, int published);
 void kbl_unregister(int id);
 
-// Proveedor activo (el de mayor prioridad: raw > platform > firmware).
+// El proveedor `id` cambio a `val` por su cuenta (escritura en sysfs, el propio driver).
+void kbl_note(int id, int val);
+
+// Proveedor activo (el de mayor prioridad: raw > firmware > platform, como Linux).
 int kbl_present(void);
 int kbl_get_percent(void); // -1 si no hay
 int kbl_set_percent(int pct); // limita a 5..100; 0 si OK. No bloquea: lo aplica un hilo.
