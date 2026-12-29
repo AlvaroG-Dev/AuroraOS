@@ -5711,6 +5711,119 @@ extern volatile uint64_t tick_count;
 volatile uint64_t g_execve_since = 0;
 volatile uint32_t g_execve_holder = 0;
 
+// ¿Es una app grafica? (kernel -> aurora-run). Reconoce Chromium/Electron por el
+// icudtl.dat de su carpeta y el resto de apps por las bibliotecas graficas de sus
+// DT_NEEDED (Wayland, X11, GTK, Qt, SDL, EGL/GL, Vulkan). Los comandos (ls, bash...)
+// no enlazan ninguna: no se tocan. Si falla cualquier lectura, devuelve 0.
+static int exec_needs_gui_lib(const char *name) {
+  static const char *const pre[] = {
+      "libwayland-client", "libX11.so", "libxcb.so", "libgtk-", "libgdk-",
+      "libQt5Gui", "libQt6Gui", "libSDL2", "libSDL3", "libglfw", "libEGL.so",
+      "libGL.so", "libvulkan", NULL};
+  for (int i = 0; pre[i]; i++)
+    if (!strncmp(name, pre[i], strlen(pre[i])))
+      return 1;
+  return 0;
+}
+
+static int exec_is_gui_app(const char *path) {
+  char probe[VFS_PATH_MAX];
+  size_t pl = strlen(path);
+  if (pl < 2 || pl + 16 >= VFS_PATH_MAX)
+    return 0;
+  memcpy(probe, path, pl + 1);
+  char *sl = NULL;
+  for (char *q = probe; *q; q++)
+    if (*q == '/')
+      sl = q;
+  if (!sl)
+    return 0;
+  strcpy(sl + 1, "icudtl.dat");
+  vfs_node_t *pn = vfs_lookup(probe);
+  if (pn) {
+    vfs_node_free(pn);
+    return 1;
+  }
+  vfs_node_t *n = vfs_lookup(path);
+  if (!n)
+    return 0;
+  int res = 0;
+  uint8_t *buf = NULL;
+  if ((n->flags & VFS_DIRECTORY) || !n->ops || !n->ops->read)
+    goto out;
+  buf = (uint8_t *)kmalloc(4096 + 8192 + 8192);
+  if (!buf)
+    goto out;
+  uint8_t *ph = buf, *dyn = buf + 4096, *str = buf + 4096 + 8192;
+  uint8_t eh[64];
+  if (n->ops->read(n, 0, 64, (char *)eh) < 64 || memcmp(eh, "\x7f" "ELF", 4) || eh[4] != 2)
+    goto out;
+  uint64_t phoff = *(uint64_t *)(eh + 0x20);
+  uint16_t phsz = *(uint16_t *)(eh + 0x36), phn = *(uint16_t *)(eh + 0x38);
+  if (phsz != 56 || phn == 0 || phn > 70 || phoff > (1u << 20))
+    goto out;
+  if (n->ops->read(n, phoff, (size_t)phn * 56, (char *)ph) < (int64_t)phn * 56)
+    goto out;
+  uint64_t dyn_off = 0, dyn_sz = 0;
+  for (int i = 0; i < phn; i++) {
+    uint8_t *h = ph + i * 56;
+    if (*(uint32_t *)h == 2) { // PT_DYNAMIC
+      dyn_off = *(uint64_t *)(h + 8);
+      dyn_sz = *(uint64_t *)(h + 32);
+    }
+  }
+  if (!dyn_sz)
+    goto out;
+  if (dyn_sz > 8192)
+    dyn_sz = 8192;
+  int64_t dr = n->ops->read(n, dyn_off, dyn_sz, (char *)dyn);
+  if (dr < 16)
+    goto out;
+  uint64_t strtab = 0, strsz = 0;
+  for (int64_t i = 0; i + 16 <= dr; i += 16) {
+    uint64_t tag = *(uint64_t *)(dyn + i), val = *(uint64_t *)(dyn + i + 8);
+    if (tag == 0)
+      break;
+    if (tag == 5)
+      strtab = val;
+    else if (tag == 10)
+      strsz = val;
+  }
+  if (!strtab || !strsz)
+    goto out;
+  if (strsz > 8191)
+    strsz = 8191;
+  uint64_t stroff = 0; // vaddr -> offset del fichero (PT_LOAD)
+  for (int i = 0; i < phn; i++) {
+    uint8_t *h = ph + i * 56;
+    uint64_t off = *(uint64_t *)(h + 8), va = *(uint64_t *)(h + 16), fsz = *(uint64_t *)(h + 32);
+    if (*(uint32_t *)h == 1 && strtab >= va && strtab < va + fsz) {
+      stroff = strtab - va + off;
+      break;
+    }
+  }
+  if (!stroff)
+    goto out;
+  int64_t sr = n->ops->read(n, stroff, strsz, (char *)str);
+  if (sr <= 0)
+    goto out;
+  str[sr] = 0;
+  for (int64_t i = 0; i + 16 <= dr; i += 16) {
+    uint64_t tag = *(uint64_t *)(dyn + i), val = *(uint64_t *)(dyn + i + 8);
+    if (tag == 0)
+      break;
+    if (tag == 1 && val < (uint64_t)sr && exec_needs_gui_lib((const char *)str + val)) {
+      res = 1;
+      break;
+    }
+  }
+out:
+  if (buf)
+    kfree(buf);
+  vfs_node_free(n);
+  return res;
+}
+
 static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
                         uint64_t a4, uint64_t a5) {
   (void)a4;
@@ -5967,13 +6080,15 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     LOG_INFO("[EXECVE] #! -> %s", path);
   }
 
-  // Navegadores y apps Electron/Chromium (Chrome, Chromium, Brave, VS Code...): SIEMPRE
-  // pasan por aurora-run, se abran desde el Dock, un script de Google (google-chrome),
-  // una terminal o sudo. aurora-run les pone --no-sandbox/--disable-gpu y el entorno de
-  // escritorio; sin eso Chrome muere con int3 (su sandbox no arranca aqui). Se reconocen
-  // por el icudtl.dat junto al binario. aurora-run marca AURORA_RUN=1 en el entorno que
-  // hereda toda la familia (zygote, GPU, crashpad), asi que solo se redirige el primero;
-  // los hijos de Chromium (--type=) tampoco se tocan.
+  // Apps graficas (Chrome, Chromium, VS Code, Firefox, apps GTK/Qt/SDL...): SIEMPRE
+  // pasan por aurora-run, se abran desde el Dock, un script (google-chrome), una
+  // terminal o sudo. aurora-run les pone los parametros comunes de /etc/aurora/run-
+  // defaults.conf (hoy --no-sandbox y --disable-gpu para Chromium: su sandbox no
+  // arranca aqui y muere con int3) y el entorno de escritorio. Cuando haya GPU y
+  // sandbox para todos, se vacia ese fichero. Los comandos (ls, bash...) no enlazan
+  // bibliotecas graficas y no se tocan. aurora-run marca AURORA_RUN=1 en el entorno
+  // que hereda toda la familia (zygote, GPU, crashpad): solo se redirige el primero;
+  // los hijos de Chromium (--type=) tampoco.
   {
     static const char runner[] = "/usr/bin/aurora-run";
     int skip = !strcmp(path, runner);
@@ -5984,39 +6099,27 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       if (!strncmp(kargv[i], "--type=", 7))
         skip = 1;
     size_t pl = strlen(path);
-    if (!skip && pl > 1 && pl + 16 < VFS_PATH_MAX && argc + 1 <= PROCESS_ARGV_MAX &&
-        pool_used + pl + 1 + sizeof(runner) <= PROCESS_ARGENV_POOL) {
-      char probe[VFS_PATH_MAX];
-      memcpy(probe, path, pl + 1);
-      char *sl = NULL;
-      for (char *q = probe; *q; q++)
-        if (*q == '/')
-          sl = q;
-      if (sl) {
-        strcpy(sl + 1, "icudtl.dat");
-        vfs_node_t *pn = vfs_lookup(probe);
-        vfs_node_t *rn = pn ? vfs_lookup(runner) : NULL;
-        if (pn)
-          vfs_node_free(pn);
-        if (rn) {
-          vfs_node_free(rn);
-          char *spath = &pool[pool_used];
-          memcpy(spath, path, pl + 1);
-          pool_used += pl + 1;
-          char *rpool = &pool[pool_used];
-          memcpy(rpool, runner, sizeof(runner));
-          pool_used += sizeof(runner);
-          if (argc == 0)
-            argc = 1;
-          for (int i = argc - 1; i >= 1; i--)
-            kargv[i + 1] = kargv[i];
-          kargv[0] = rpool;
-          kargv[1] = spath; // aurora-run PROGRAMA args...
-          argc += 1;
-          memcpy(path, runner, sizeof(runner));
-          process_set_exe_path(proc, path);
-          LOG_INFO("[EXECVE] Chromium/Electron -> %s", path);
-        }
+    if (!skip && pl > 1 && argc + 1 <= PROCESS_ARGV_MAX &&
+        pool_used + pl + 1 + sizeof(runner) <= PROCESS_ARGENV_POOL && exec_is_gui_app(path)) {
+      vfs_node_t *rn = vfs_lookup(runner);
+      if (rn) {
+        vfs_node_free(rn);
+        char *spath = &pool[pool_used];
+        memcpy(spath, path, pl + 1);
+        pool_used += pl + 1;
+        char *rpool = &pool[pool_used];
+        memcpy(rpool, runner, sizeof(runner));
+        pool_used += sizeof(runner);
+        if (argc == 0)
+          argc = 1;
+        for (int i = argc - 1; i >= 1; i--)
+          kargv[i + 1] = kargv[i];
+        kargv[0] = rpool;
+        kargv[1] = spath; // aurora-run PROGRAMA args...
+        argc += 1;
+        memcpy(path, runner, sizeof(runner));
+        process_set_exe_path(proc, path);
+        LOG_INFO("[EXECVE] app grafica -> %s", path);
       }
     }
   }

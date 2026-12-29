@@ -230,7 +230,9 @@ static enum kind rules_lookup(const char *path) {
 }
 
 // ---- Entorno del escritorio (el que pone el Dock) ----
+static void load_defaults(void);
 static void desktop_env(void) {
+  load_defaults();
   setenv("XDG_RUNTIME_DIR", "/run/user/0", 0);
   setenv("WAYLAND_DISPLAY", "wayland-0", 0);
   setenv("DISPLAY", ":0", 0);
@@ -406,6 +408,54 @@ static volatile pid_t g_child_pg;
 static void fwd_term(int sig) {
   if (g_child_pg > 0)
     kill(-g_child_pg, sig);
+}
+
+// ---- Parametros comunes (/etc/aurora/run-defaults.conf) ----
+// "env NOMBRE=VALOR": variable para toda app grafica (sin pisar la que ya exista).
+// "args chromium FLAG...": flags para Chromium/Electron (si el usuario no puso ya el
+// mismo flag). Son muletas temporales: cuando haya GPU y sandbox para todos, se vacia.
+#define RUN_DEFAULTS "/etc/aurora/run-defaults.conf"
+#define MAX_DEF_ARGS 16
+static char g_def_args[MAX_DEF_ARGS][96];
+static int g_def_nargs;
+static void load_defaults(void) {
+  static int done;
+  if (done)
+    return;
+  done = 1;
+  FILE *f = fopen(RUN_DEFAULTS, "r");
+  if (!f) { // sin fichero: los valores de siempre
+    snprintf(g_def_args[0], sizeof(g_def_args[0]), "--no-sandbox");
+    snprintf(g_def_args[1], sizeof(g_def_args[1]), "--disable-gpu");
+    g_def_nargs = 2;
+    return;
+  }
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    char *nlp = strchr(line, '\n');
+    if (nlp)
+      *nlp = 0;
+    char *p = line;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (!strncmp(p, "env ", 4)) {
+      p += 4;
+      while (*p == ' ')
+        p++;
+      char *eq = strchr(p, '=');
+      if (eq) {
+        *eq = 0;
+        setenv(p, eq + 1, 0);
+      }
+    } else if (!strncmp(p, "args chromium", 13)) {
+      char *sv = NULL;
+      strtok_r(p, " \t", &sv); // args
+      strtok_r(NULL, " \t", &sv); // chromium
+      for (char *t = strtok_r(NULL, " \t", &sv); t && g_def_nargs < MAX_DEF_ARGS; t = strtok_r(NULL, " \t", &sv))
+        snprintf(g_def_args[g_def_nargs++], sizeof(g_def_args[0]), "%s", t);
+    }
+  }
+  fclose(f);
 }
 
 // Electron/Chromium: junto al binario hay resources.pak / icudtl.dat.
@@ -667,19 +717,22 @@ int main(int argc, char **argv) {
   // que pasaba al reabrir VS Code desde el lanzador. Aurora corre todo como
   // root y no tiene sandbox de usuario: se anaden los flags que necesita.
   if (k == K_LINUX && is_electron(path)) { // root y usuarios: el sandbox de Chromium no funciona aun (sin userns/seccomp completos)
-    int has_sb = 0, has_ud = 0, has_gpu = 0;
-    for (int j = i + 1; j < argc; j++) {
-      if (!strcmp(argv[j], "--no-sandbox"))
-        has_sb = 1;
-      else if (!strncmp(argv[j], "--user-data-dir", 15))
-        has_ud = 1;
-      else if (!strncmp(argv[j], "--disable-gpu", 13))
-        has_gpu = 1;
+    int has_ud = 0;
+    load_defaults();
+    for (int d = 0; d < g_def_nargs; d++) {
+      size_t fl = strcspn(g_def_args[d], "=");
+      int has = 0;
+      for (int j = i + 1; j < argc; j++)
+        if (!strncmp(argv[j], g_def_args[d], fl))
+          has = 1;
+      if (!strcmp(g_def_args[d], "--disable-gpu") && gpu == 1)
+        has = 1; // app con GPU (lista gpu-apps)
+      if (!has && nc < MAX_ARGS + 4)
+        nargv[nc++] = g_def_args[d];
     }
-    if (!has_sb && nc < MAX_ARGS + 4)
-      nargv[nc++] = "--no-sandbox";
-    if (!has_gpu && gpu != 1 && nc < MAX_ARGS + 4) // con GPU solo si esta en la lista
-      nargv[nc++] = "--disable-gpu";
+    for (int j = i + 1; j < argc; j++)
+      if (!strncmp(argv[j], "--user-data-dir", 15))
+        has_ud = 1;
     if (!has_ud && nc < MAX_ARGS + 4 && getuid() == 0 && access("/data", W_OK) == 0 &&
         strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
       nargv[nc++] = "--user-data-dir=/data/vsc";

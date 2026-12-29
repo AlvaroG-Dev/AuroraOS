@@ -603,6 +603,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # es de Aurora, Linux o Windows. Sus reglas por programa: /etc/aurora/run.conf.
 	@mkdir -p sysroot/etc/aurora
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
+	@install -m 644 installer/aurora-run/run-defaults.conf sysroot/etc/aurora/run-defaults.conf
 
 # ---------------------------------------------------------------------------
 # Wine 11 de Arch (WoW64: programas Windows de 32 y 64 bits con un solo ntdll.so
