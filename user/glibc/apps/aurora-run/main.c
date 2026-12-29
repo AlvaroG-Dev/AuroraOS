@@ -243,7 +243,8 @@ static void desktop_env(void) {
       {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},
       {"QT_QPA_PLATFORMTHEME", "aurora"}, {"SDL_VIDEODRIVER", "wayland"},
       {"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0"}, {"MOZ_ENABLE_WAYLAND", "1"},
-      {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"GTK_MODULES", "aurora-theme"},
+      {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"DOTNET_EnableDiagnostics", "0"},
+      {"GTK_MODULES", "aurora-theme"},
       {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"GSETTINGS_BACKEND", "memory"},
       {"GSETTINGS_SCHEMA_DIR", "/usr/share/glib-2.0/schemas"},
       {"GDK_PIXBUF_MODULE_FILE", "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"},
@@ -420,112 +421,6 @@ static int is_electron(const char *path) {
     return 1;
   snprintf(f, sizeof(f), "%s/resources.pak", dir);
   return is_file(f);
-}
-
-// ---- Identidad: AuroraOS, no "Linux" (installer/aurora-identidad) ----
-// Firefox/Thunderbird (Gecko) y Chrome/Electron llevan "Linux" fijo de fabrica en el
-// user agent. aurora-identidad lo cambia (prefs por omision en Gecko, la cadena del
-// binario en Chromium). El envoltorio de dpkg lo hace al instalar; aqui se cubre lo que
-// no pasa por dpkg (tarballs en el home, autoactualizaciones) antes de abrirlo.
-#ifndef IDENT_TOOL
-#define IDENT_TOOL "/usr/bin/aurora-identidad"
-#endif
-#define IDENT_STAMP ".aurora-identidad"
-enum ident_kind { ID_NONE, ID_GECKO, ID_CHROMIUM };
-
-static int path_in(const char *dir, const char *name, struct stat *st) {
-  char f[4400];
-  struct stat tmp;
-  snprintf(f, sizeof(f), "%s/%s", dir, name);
-  return stat(f, st ? st : &tmp) == 0;
-}
-
-static enum ident_kind ident_kind_of(const char *dir) {
-  if (path_in(dir, "application.ini", NULL) && path_in(dir, "omni.ja", NULL))
-    return ID_GECKO;
-  if (path_in(dir, "icudtl.dat", NULL) &&
-      (path_in(dir, "v8_context_snapshot.bin", NULL) || path_in(dir, "snapshot_blob.bin", NULL)))
-    return ID_CHROMIUM;
-  return ID_NONE;
-}
-
-// Hace falta (re)aplicar? Gecko: las prefs son mas viejas que application.ini.
-// Chromium: algun binario grande se escribio despues del estado (ctime: el rename del
-// parche lo pone antes de escribir el estado; una actualizacion, despues).
-static int ident_stale(const char *dir, enum ident_kind k) {
-  struct stat a, b;
-  if (k == ID_GECKO) {
-    if (!path_in(dir, "defaults/pref/aurora-identidad.js", &a) || !path_in(dir, "application.ini", &b))
-      return 1;
-    return a.st_mtime < b.st_mtime;
-  }
-  if (!path_in(dir, IDENT_STAMP, &a))
-    return 1;
-  DIR *d = opendir(dir);
-  if (!d)
-    return 0;
-  struct dirent *e;
-  int stale = 0;
-  while (!stale && (e = readdir(d))) {
-    if (strstr(e->d_name, ".so") || e->d_name[0] == '.')
-      continue;
-    char f[4400];
-    snprintf(f, sizeof(f), "%s/%s", dir, e->d_name);
-    if (lstat(f, &b) == 0 && S_ISREG(b.st_mode) && (b.st_mode & 0111) && b.st_size >= (20 << 20) &&
-        b.st_ctime > a.st_mtime)
-      stale = 1;
-  }
-  closedir(d);
-  return stale;
-}
-
-static void ident_fix(const char *dir) {
-  if (access(IDENT_TOOL, X_OK) != 0 || access(dir, W_OK) != 0)
-    return;
-  pid_t c = fork();
-  if (c == 0) {
-    int nul = open("/dev/null", O_WRONLY);
-    if (nul >= 0)
-      dup2(nul, STDOUT_FILENO);
-    execl(IDENT_TOOL, IDENT_TOOL, "arreglar", dir, (char *)NULL);
-    _exit(127);
-  }
-  if (c > 0)
-    while (waitpid(c, NULL, 0) < 0 && errno == EINTR) {
-    }
-}
-
-// Navegador Chromium: user agent completo guardado por aurora-identidad ("ua=...").
-static int ident_browser_ua(const char *dir, char *ua, size_t n) {
-  if (path_in(dir, "resources/app.asar", NULL) || path_in(dir, "resources/app", NULL))
-    return 0; // Electron (VS Code...): basta con el binario, sin flags de navegador
-  char f[4400];
-  snprintf(f, sizeof(f), "%s/%s", dir, IDENT_STAMP);
-  FILE *fp = fopen(f, "r");
-  if (!fp)
-    return 0;
-  char line[1024];
-  int ok = 0;
-  while (fgets(line, sizeof(line), fp)) {
-    if (!strncmp(line, "ua=", 3)) {
-      line[strcspn(line, "\n")] = 0;
-      snprintf(ua, n, "%s", line + 3);
-      ok = ua[0] != 0;
-    }
-  }
-  fclose(fp);
-  return ok;
-}
-
-// Quien prefiera el de serie: AURORA_UA=linux o ~/.config/aurora/ua-linux.
-static int ident_optout(void) {
-  const char *e = getenv("AURORA_UA");
-  if (e && !strcmp(e, "linux"))
-    return 1;
-  const char *h = getenv("HOME");
-  char f[1024];
-  snprintf(f, sizeof(f), "%s/.config/aurora/ua-linux", h ? h : "/root");
-  return access(f, F_OK) == 0;
 }
 
 // ---- GPU por app ----
@@ -785,39 +680,6 @@ int main(int argc, char **argv) {
     if (!has_ud && nc < MAX_ARGS + 4 && getuid() == 0 && access("/data", W_OK) == 0 &&
         strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
       nargv[nc++] = "--user-data-dir=/data/vsc";
-  }
-  if (k == K_LINUX) {
-    static char real[4096]; // realpath exige PATH_MAX
-    if (realpath(path, real)) {
-      char *sl = strrchr(real, '/');
-      if (sl && sl != real) {
-        *sl = 0;
-        enum ident_kind ik = ident_kind_of(real);
-        char *up = strrchr(real, '/');
-        if (ik == ID_NONE && up && up != real && !strcmp(up, "/bin")) { // VS Code: <app>/bin/code
-          *up = 0;
-          ik = ident_kind_of(real);
-          if (ik == ID_NONE)
-            *up = '/';
-        }
-        if (ik != ID_NONE && ident_stale(real, ik))
-          ident_fix(real);
-        static char ua_arg[1100];
-        char ua[1024];
-        int has_ua = 0;
-        for (int j = i + 1; j < argc; j++)
-          if (!strncmp(argv[j], "--user-agent", 12) || !strncmp(argv[j], "--enable-features", 17))
-            has_ua = 1;
-        if (ik == ID_CHROMIUM && !has_ua && !ident_optout() && ident_browser_ua(real, ua, sizeof(ua)) &&
-            nc < MAX_ARGS + 3) {
-          // El user agent ya va sin "Linux" (binario); las client hints (Sec-CH-UA-Platform)
-          // solo se pueden dejar en blanco, y Chromium lo permite con un user agent propio.
-          snprintf(ua_arg, sizeof(ua_arg), "--user-agent=%s", ua);
-          nargv[nc++] = ua_arg;
-          nargv[nc++] = "--enable-features=UACHOverrideBlank";
-        }
-      }
-    }
   }
   for (int j = i + 1; j < argc && nc < MAX_ARGS + 6; j++)
     nargv[nc++] = argv[j];
