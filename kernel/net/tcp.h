@@ -22,7 +22,7 @@
 // ---------------------------------------------------------------------------
 #define TCP_HDR_MIN_LEN 20
 #define TCP_HDR_MAX_LEN 60
-#define TCP_ACCEPT_MAX 8
+#define TCP_ACCEPT_MAX 128
 
 // MSS para TAP + MTU 1500. Con SLiRP usa 1300.
 #define TCP_RX_MSS 1460
@@ -122,6 +122,11 @@ struct tcp_conn {
   uint16_t remote_port;
   tcp_conn_handler_t handler;
   struct tcp_conn *next;
+  int refs;            // tabla/dueno + usos en curso
+  int orphan;          // la aplicacion la cerro; la libera el temporizador
+  int embryo;          // creada por un oyente, aun sin accept()
+  uint64_t close_tick;  // cuando se cerro
+  uint64_t orphan_tick; // entrada en FIN_WAIT_2 / TIME_WAIT
 
   // Espacio de secuencia
   uint32_t snd_isn;
@@ -248,7 +253,8 @@ int tcp_recv_nonblock_flags(tcp_conn_t *c, void *buf, size_t len, int peek);
 int tcp_is_readable(tcp_conn_t *c);
 int tcp_peer_closed(tcp_conn_t *c);
 
-void tcp_timer_tick(void);
+void tcp_timer_tick(void); // hilo tcp-timer
+void tcp_timer_kick(void); // IRQ del reloj
 
 // Contadores globales de TCP para diagnosticar descargas lentas
 // (/proc/net/tcpstats).

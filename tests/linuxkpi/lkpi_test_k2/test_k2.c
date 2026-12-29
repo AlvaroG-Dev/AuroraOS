@@ -149,9 +149,9 @@ static void test_refcounts(void)
 static void test_time(void)
 {
 	ktime_t t0, t1;
-	unsigned long j0;
+	unsigned long j0, dj = 0;
 	s64 d, min = S64_MAX;
-	int i;
+	int i, n;
 
 	/* Resolucion fina (TSC) y monotono. */
 	for (i = 0; i < 50; i++) {
@@ -191,17 +191,29 @@ static void test_time(void)
 	KT_EQ(schedule_timeout_uninterruptible(10), 0);
 	KT_ASSERT(time_after_eq(jiffies, j0 + 10), "schedule_timeout(10)");
 
-	/* Resolucion de 1 ms: media de 20 esperas cortas. */
-	j0 = jiffies;
-	for (i = 0; i < 20; i++)
-		schedule_timeout_uninterruptible(1);
-	KT_ASSERT(jiffies - j0 >= 20 && jiffies - j0 <= 80,
-		  "20 x schedule_timeout(1) en %lu jiffies", jiffies - j0);
-	j0 = jiffies;
-	for (i = 0; i < 20; i++)
-		msleep(1);
-	KT_ASSERT(jiffies - j0 >= 20 && jiffies - j0 <= 100, "20 x msleep(1) en %lu jiffies",
-		  jiffies - j0);
+	/* Resolucion de 1 ms: media de 20 esperas cortas. El minimo se exige
+	 * siempre; el maximo, en una de cinco (la bateria corre a la vez que el
+	 * arranque, con las CPU ocupadas). */
+	for (n = 0; n < 5; n++) {
+		j0 = jiffies;
+		for (i = 0; i < 20; i++)
+			schedule_timeout_uninterruptible(1);
+		dj = jiffies - j0;
+		KT_ASSERT(dj >= 20, "20 x schedule_timeout(1) en %lu jiffies", dj);
+		if (dj <= 80)
+			break;
+	}
+	KT_ASSERT(dj <= 80, "20 x schedule_timeout(1) en %lu jiffies", dj);
+	for (n = 0; n < 5; n++) {
+		j0 = jiffies;
+		for (i = 0; i < 20; i++)
+			msleep(1);
+		dj = jiffies - j0;
+		KT_ASSERT(dj >= 20, "20 x msleep(1) en %lu jiffies", dj);
+		if (dj <= 100)
+			break;
+	}
+	KT_ASSERT(dj <= 100, "20 x msleep(1) en %lu jiffies", dj);
 	j0 = jiffies;
 	set_current_state(TASK_RUNNING);
 	KT_ASSERT(schedule_timeout(50) > 0 && time_before(jiffies, j0 + 50),

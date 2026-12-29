@@ -2,6 +2,8 @@
 # aurora-diag-audio: UN solo comando para diagnosticar sonido y brillo (Portege R30-A, PC con Z790/RTX 4060...).
 # Uso: aurora-diag-audio            (tarda ~1 min; graba 3 s de cada microfono y solo apunta el nivel; suenan varios tonos de 1 s, uno por salida; sube y baja el brillo una vez)
 # Deja todo en /data/aurora-diag-audio.txt. Manda ese fichero y di si OIAS el tono y si CAMBIO el brillo.
+# El brillo solo lo puede cambiar root.
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
 OUT=/data/aurora-diag-audio.txt
 : > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-audio.txt
 exec > "$OUT" 2>&1

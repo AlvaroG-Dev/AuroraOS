@@ -48,6 +48,7 @@
 #include "gfx_filter.h"
 #include "menubar.h"
 #include "notify.h"
+#include "osd.h"
 #include "../evdev.h"
 #include "sysstatus.h"
 #include "taskbar.h"
@@ -703,7 +704,7 @@ static void reload_wallpaper(void);
 #define HOSTNAME_FILE "/data/aurora-hostname"
 
 /* Escribe un fichero de ajuste pequeño en /data (lo crea o lo trunca). */
-static void setting_save(const char *path, const char *txt) {
+void compositor_setting_save(const char *path, const char *txt) {
   vfs_node_t *n = vfs_lookup(path);
   if (!n) {
     if (vfs_create(path, 0644) != 0)
@@ -722,7 +723,7 @@ static void setting_save(const char *path, const char *txt) {
 }
 
 static void theme_save(void) {
-  setting_save(THEME_FILE, theme_is_light() ? "light\n" : "dark\n");
+  compositor_setting_save(THEME_FILE, theme_is_light() ? "light\n" : "dark\n");
 }
 
 /* ---- Fondo de escritorio elegido (Configuracion / Imagenes) ------------
@@ -778,7 +779,7 @@ int compositor_set_wallpaper(const char *path) {
   /* Recordarlo (aquí, en el proceso que lo pide, no en el compositor). */
   char line[200];
   snprintf(line, sizeof(line), "%s\n", path && path[0] ? path : "");
-  setting_save(WALLPAPER_FILE, line);
+  compositor_setting_save(WALLPAPER_FILE, line);
   unsigned long f = spin_lock_irqsave(&wall_path_lock);
   strncpy(custom_wall_path, path ? path : "", sizeof(custom_wall_path) - 1);
   custom_wall_path[sizeof(custom_wall_path) - 1] = 0;
@@ -892,6 +893,12 @@ static int wifi_launch_thread(void *arg) {
   const char *argv[] = {"/usr/bin/configuracion", "Wi-Fi", "--ssid",
                         wifi_ssid_arg};
   process_load_args("/usr/bin/configuracion", 4, argv);
+  return 0;
+}
+static int sound_launch_thread(void *arg) {
+  (void)arg;
+  const char *argv[] = {"/usr/bin/configuracion", "Sonido"};
+  process_load_args("/usr/bin/configuracion", 2, argv);
   return 0;
 }
 static void launch_wifi_password(const char *ssid) {
@@ -1207,6 +1214,9 @@ static void run_menu_action(menu_action_t act) {
     break;
   case MENU_ACT_LAUNCH_NOTAS:
     launch_app("/usr/bin/notas");
+    break;
+  case MENU_ACT_SOUND_SETTINGS:
+    kthread_run(sound_launch_thread, NULL, "launch");
     break;
   case MENU_ACT_WIFI_PASSWORD:
     launch_wifi_password(menubar_wifi_ssid());
@@ -2036,7 +2046,7 @@ static void update_cursor_shape(void) {
   if (resize_window) {
     s = shape_for_edges(resize_edge);
   } else if (!drag_window && !pressed_win && !menubar_is_open() &&
-             cursor_y >= MBAR_H &&
+             cursor_y >= MBAR_H && !osd_contains(cursor_x, cursor_y) &&
              !dock_hit_test(cursor_x, cursor_y)) {
     win_hit_t h;
     window_t *w = window_at_cursor(&h);
@@ -2176,7 +2186,8 @@ static void route_raw_pointer(int mouse_moved, uint8_t buttons) {
   if (grab) {
     target = raw_ptr_win;
   } else if (!buttons && !drag_window && !resize_window && !pressed_win &&
-             !menubar_is_open()) {
+             !menubar_is_open() && !osd_contains(cursor_x, cursor_y) &&
+             !notify_mouse_move(cursor_x, cursor_y)) {
     win_hit_t h;
     window_t *w = window_at_cursor(&h);
     if (w && h == WIN_HIT_CLIENT && (w->flags & WIN_FLAGS_RAW_INPUT))
@@ -2241,11 +2252,14 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   if (mouse_moved) {
     menubar_mouse_move(cursor_x, cursor_y);
     notify_mouse_move(cursor_x, cursor_y);
+    osd_mouse_move(cursor_x, cursor_y, pressed);
     if (pressed && menubar_dragging())
       menubar_mouse_drag(cursor_x, cursor_y);
   }
   if (!pressed && menubar_dragging())
     menubar_mouse_release();
+  if (!pressed)
+    osd_mouse_release();
 
   /* ---------- 0.5 Hover de los semáforos ---------- */
   for (window_t *w = window_stack; w; w = w->next) {
@@ -2266,7 +2280,9 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   /* ---------- 1. Press izquierdo ---------- */
   if (pressed && !(last_mouse_buttons & 0x01)) {
     menu_action_t act = MENU_ACT_NONE;
-    if (notify_mouse_press(cursor_x, cursor_y)) {
+    if (osd_mouse_press(cursor_x, cursor_y)) {
+      /* indicador de volumen/brillo: se arrastra o silencia */
+    } else if (notify_mouse_press(cursor_x, cursor_y)) {
       /* clic en una notificación: se cierra */
     } else if (menubar_mouse_press(cursor_x, cursor_y, &act)) {
       if (act != MENU_ACT_NONE)
@@ -2468,6 +2484,9 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
  * WIN_FLAGS_RAW_INPUT (Wayland) leen la rueda de /dev/input por su cuenta. */
 static void compositor_handle_wheel(int v) {
   if (!v || g_curtain)
+    return;
+  if (osd_wheel(cursor_x, cursor_y, v) ||
+      (!g_lock_win && menubar_wheel(cursor_x, cursor_y, v)))
     return;
   window_t *target = NULL;
   if (g_lock_win) {
@@ -2807,11 +2826,12 @@ static void render_rect(rect_t clip) {
    * recién compuesto también en un margen del radio de desenfoque. Solo se
    * compone ese margen extra; el cristal y la UI se pintan y vuelcan solo
    * dentro del clip. */
-  glass_rect_t glass[8];
+  glass_rect_t glass[10];
   int ng = dock_glass_rects(glass, 4);
-  ng += menubar_glass_rects(glass + ng, 8 - ng);
-  ng += notify_glass_rects(glass + ng, 8 - ng);
-  ng += switcher_glass_rects(glass + ng, 8 - ng);
+  ng += menubar_glass_rects(glass + ng, 10 - ng);
+  ng += notify_glass_rects(glass + ng, 10 - ng);
+  ng += switcher_glass_rects(glass + ng, 10 - ng);
+  ng += osd_glass_rects(glass + ng, 10 - ng);
   rect_t e = clip;
   for (int i = 0; i < ng; i++) {
     rect_t s = gfx_glass_source_rect(clip, glass[i].r, glass[i].blur);
@@ -2852,6 +2872,7 @@ static void render_rect(rect_t clip) {
     notify_render(backbuffer, fb_width, clip);
     switcher_render(backbuffer, fb_width, clip);
   }
+  osd_render(backbuffer, fb_width, clip); /* tambien sobre la pantalla de bloqueo */
   if (resize_window)
     draw_resize_outline(backbuffer, fb_width, clip);
   draw_snap_preview(backbuffer, fb_width, clip);
@@ -2907,11 +2928,12 @@ static void render_damage(rect_t r) {
       if (in.w <= 0 || in.h <= 0)
         continue;
       if (!aurora_kiosk()) {
-        glass_rect_t g[8];
+        glass_rect_t g[10];
         int ng = dock_glass_rects(g, 4);
-        ng += menubar_glass_rects(g + ng, 8 - ng);
-        ng += notify_glass_rects(g + ng, 8 - ng);
-        ng += switcher_glass_rects(g + ng, 8 - ng);
+        ng += menubar_glass_rects(g + ng, 10 - ng);
+        ng += notify_glass_rects(g + ng, 10 - ng);
+        ng += switcher_glass_rects(g + ng, 10 - ng);
+        ng += osd_glass_rects(g + ng, 10 - ng);
         for (int i = 0; i < ng; i++)
           if (rect_intersects(in, g[i].r))
             in = rect_cut(in, g[i].r);
@@ -3168,6 +3190,8 @@ void compositor_init(void) {
   dock_init((int)fb_width, (int)fb_height);
   menubar_init((int)fb_width, (int)fb_height);
   notify_init((int)fb_width, (int)fb_height);
+  osd_init((int)fb_width);
+  levels_start();
   {
     char b[8];
     /* Con la raiz en el medio (root=) init lanza el bloqueo; aur.lock=0 lo quita. */
@@ -3393,6 +3417,7 @@ void compositor_thread(void) {
     int splash_anim = compositor_splash_tick();
     int notif_anim = notify_tick(dt);
     int sw_open = switcher_tick();
+    int osd_anim = osd_tick(dt);
 
     rect_t r;
     if (dock_take_damage(&r))
@@ -3403,7 +3428,7 @@ void compositor_thread(void) {
     /* 6. Render */
     int rendered = compositor_render();
 
-    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim || sw_open || splash_anim) ? 1 : 0;
+    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim || sw_open || osd_anim || splash_anim) ? 1 : 0;
 
     /* Ritmo de frames (~62 fps). Sin esto, con un ratón a 1000 Hz cada
      * evento provoca un volcado a VRAM y, si el frame tarda, el compositor

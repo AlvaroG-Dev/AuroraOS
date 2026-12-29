@@ -58,6 +58,12 @@ int compositor_desktop_update(const uint32_t *src, int sw, int sh, int rx, int r
 void compositor_thread(void);
 void compositor_notify_event(void);
 void compositor_notify_clock_tick(void);
+// Guarda un ajuste pequeño en /data (contexto de proceso).
+/* 1 mientras el logo de arranque o el velo tapan el escritorio. */
+int compositor_curtain_active(void);
+void compositor_setting_save(const char *path, const char *txt);
+// Hilo que recuerda volumen y brillo entre arranques (levels.c).
+void levels_start(void);
 
 // Llamada desde time_tick() (CPU 0, cada tick): despierta al compositor a
 // ~62 fps mientras haya animaciones, sin busy-wait ni escanear tareas.

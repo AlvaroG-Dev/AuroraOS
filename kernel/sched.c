@@ -247,9 +247,11 @@ static void task_init_common(task_t *task, uint64_t *sp, uint64_t cr3) {
   ktimer_init(&task->sleep_timer, sleep_timer_fn);
   task->sleep_timer_on = 0;
   task->wake_boost = 0;
+  task->boost_next = task->boost_prev = NULL;
   task->pf_disabled = 0;
   task->run_ns = 0;
   task->run_start_ns = 0;
+  task->slice_ns = 0;
   task->robust_list = 0;
 
   task->wait_entry.task = NULL;
@@ -373,6 +375,18 @@ task_t *sched_create_task(void (*fn)(void)) {
 // esperen el lock durante milisegundos.
 // Solo se liberan tareas con on_cpu == 0 (otra CPU ya no las usa).
 // ---------------------------------------------------------------------------
+// Por CPU: tarea que un despertar expulso con el turno a medias. Lo termina antes
+// de que la rueda avance. Bajo sched_lock.
+static task_t *g_resume[MAX_CPUS];
+
+static inline void boost_clear(task_t *t);
+static void resume_forget(task_t *t) {
+  boost_clear(t);
+  for (int i = 0; i < MAX_CPUS; i++)
+    if (g_resume[i] == t)
+      g_resume[i] = NULL;
+}
+
 static void reap_dead_tasks(void) {
   if (!task_list_head)
     return;
@@ -387,6 +401,7 @@ static void reap_dead_tasks(void) {
       task_list_head = NULL;
       LOG_TRACE("[SCHED] Limpiando última tarea zombie ID=%u (refcount=%d)",
                 dead->id, dead->refcount);
+      resume_forget(dead);
       task_put(dead);
     }
     return;
@@ -402,6 +417,7 @@ static void reap_dead_tasks(void) {
         __atomic_load_n(&target->on_cpu, __ATOMIC_ACQUIRE) == 0) {
       if (target->next == target) {
         task_list_head = NULL;
+        resume_forget(target);
         task_put(target);
         break;
       }
@@ -411,6 +427,7 @@ static void reap_dead_tasks(void) {
       }
       LOG_TRACE("[SCHED] Limpiando tarea zombie ID=%u (refcount=%d)",
                 target->id, target->refcount);
+      resume_forget(target);
       task_put(target);
     } else {
       prev = prev->next;
@@ -655,50 +672,103 @@ void sched_tick(void) {
 // futex o un poll corre ya, no tras un quantum de cada tarea lista. Para que
 // no dejen sin CPU a las que solo calculan, tras WAKE_STREAK seguidas en una
 // CPU le toca a la rueda normal.
+//
+// Y ese turno tiene que servir: con miles de despertares por segundo, cada plazo
+// que vencia expulsaba en el acto a la que calculaba y la mandaba al final de la
+// rueda. Avanzaba microsegundos por vuelta, y si tenia un cerrojo (mm, un
+// fichero) arrastraba a todo el proceso. Ahora, agotada la racha, corre al menos
+// WAKE_PROTECT_NS sin que un despertar la expulse, y conserva lo que le quede
+// de turno (g_resume).
 // ---------------------------------------------------------------------------
 #define WAKE_STREAK 4
+#define WAKE_PROTECT_NS 1000000ull
+static uint64_t g_protect_until[MAX_CPUS]; // cada CPU, solo la suya
 static int g_nr_boost; // bajo sched_lock
 static uint8_t g_boost_streak[MAX_CPUS];
 
+// Recien despertadas, en orden de llegada: buscandolas por la lista general
+// ganaba siempre la mas cercana a la cabeza y las demas no corrian nunca.
+static task_t *g_boost_head, *g_boost_tail;
+
+static inline void boost_set(task_t *t) {
+  if (t->wake_boost || t->is_idle)
+    return;
+  t->wake_boost = 1;
+  g_nr_boost++;
+  t->boost_next = NULL;
+  t->boost_prev = g_boost_tail;
+  if (g_boost_tail)
+    g_boost_tail->boost_next = t;
+  else
+    g_boost_head = t;
+  g_boost_tail = t;
+}
+
 static inline void boost_clear(task_t *t) {
-  if (t->wake_boost) {
-    t->wake_boost = 0;
-    g_nr_boost--;
+  if (!t->wake_boost)
+    return;
+  t->wake_boost = 0;
+  g_nr_boost--;
+  if (t->boost_prev)
+    t->boost_prev->boost_next = t->boost_next;
+  else
+    g_boost_head = t->boost_next;
+  if (t->boost_next)
+    t->boost_next->boost_prev = t->boost_prev;
+  else
+    g_boost_tail = t->boost_prev;
+  t->boost_next = t->boost_prev = NULL;
+}
+
+static task_t *resume_take(int cpu) {
+  task_t *t = g_resume[cpu];
+  g_resume[cpu] = NULL;
+  if (t && t->state == TASK_READY &&
+      __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) == 0 &&
+      (t->cpu_affinity < 0 || t->cpu_affinity == cpu))
+    return t;
+  return NULL; // ya la eligio otra CPU, o se durmio
+}
+
+// READY y fuera de cualquier CPU, para `cpu`. *busy: lista, pero aun saliendo de
+// otra CPU.
+static inline int task_pickable(const task_t *p, int cpu, int *busy) {
+  if (p->state != TASK_READY || p->is_idle ||
+      (p->cpu_affinity >= 0 && p->cpu_affinity != cpu))
+    return 0;
+  if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) != 0) {
+    *busy = 1;
+    return 0;
   }
+  return 1;
 }
 
 static task_t *sched_pick(int cpu, int *busy) {
-  task_t *start = task_list_head, *first = NULL, *boosted = NULL;
   *busy = 0;
-  if (!start)
+  if (!task_list_head)
     return NULL;
-  int want_boost = g_nr_boost > 0 && g_boost_streak[cpu] < WAKE_STREAK;
-  task_t *p = start;
-  do {
-    if (p->state == TASK_READY && !p->is_idle &&
-        (p->cpu_affinity < 0 || p->cpu_affinity == cpu)) {
-      if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) != 0) {
-        *busy = 1; // lista, pero aun saliendo de otra CPU
-      } else if (p->wake_boost && want_boost) {
-        boosted = p;
-        break;
-      } else if (!first) {
-        first = p;
-        if (!want_boost)
-          break;
+
+  if (g_boost_streak[cpu] < WAKE_STREAK) {
+    for (task_t *p = g_boost_head; p; p = p->boost_next)
+      if (task_pickable(p, cpu, busy)) {
+        g_boost_streak[cpu]++;
+        return p; // la rueda no avanza: no era su turno
       }
+  }
+
+  g_boost_streak[cpu] = 0;
+  task_t *r = resume_take(cpu);
+  if (r)
+    return r;
+  task_t *p = task_list_head, *start = p;
+  do {
+    if (task_pickable(p, cpu, busy)) {
+      task_list_head = p->next;
+      return p;
     }
     p = p->next;
   } while (p && p != start);
-
-  if (boosted) {
-    g_boost_streak[cpu]++;
-    return boosted; // la rueda no avanza: no era su turno
-  }
-  g_boost_streak[cpu] = 0;
-  if (first)
-    task_list_head = first->next;
-  return first;
+  return NULL;
 }
 
 static void sched_switch(int how) {
@@ -712,6 +782,14 @@ static void sched_switch(int how) {
   if (how == SCHED_TICK && !force &&
       this_cpu(ticks_since_resched) < sched_quantum(curr))
     return;
+
+  // Turno protegido (ver WAKE_STREAK): el aviso queda para la proxima IRQ.
+  if (how == SCHED_TICK && force && !curr->is_idle &&
+      curr->state == TASK_RUNNING &&
+      ktime_ns() < g_protect_until[smp_processor_id()]) {
+    __atomic_store_n((int *)&curr->need_resched, 1, __ATOMIC_RELEASE);
+    return;
+  }
 
   if (curr->preempt_count > 0) {
     if (force || how == SCHED_TICK) // pendiente para el proximo tick
@@ -735,10 +813,12 @@ static void sched_switch(int how) {
     sched_unlock_irqrestore(flags);
     return;
   }
+  int expired = this_cpu(ticks_since_resched) >= sched_quantum(curr);
   this_cpu(ticks_since_resched) = 0;
 
   int busy = 0;
   task_t *next = sched_pick(cpu, &busy);
+  g_protect_until[cpu] = 0;
 
   if (!next) {
     if (curr->is_idle) {
@@ -778,6 +858,8 @@ static void sched_switch(int how) {
     old->state = TASK_READY;
   }
   next->state = TASK_RUNNING;
+  if (!next->wake_boost && !next->is_idle && g_nr_boost > 0)
+    g_protect_until[cpu] = ktime_ns() + WAKE_PROTECT_NS;
   boost_clear(next);
   __atomic_store_n((task_t *volatile *)&this_cpu(current_task), next,
                    __ATOMIC_RELEASE);
@@ -796,8 +878,18 @@ static void sched_switch(int how) {
       __atomic_fetch_add(&old->proc->ru_nvcsw, 1, __ATOMIC_RELAXED);
   }
   uint64_t now_ns = ktime_ns();
-  if (now_ns > old->run_start_ns) {
-    uint64_t ran = now_ns - old->run_start_ns;
+  uint64_t ran = now_ns > old->run_start_ns ? now_ns - old->run_start_ns : 0;
+  // Expulsada por un despertar con turno por gastar: lo acabara en esta CPU.
+  if (how == SCHED_TICK && force && !expired && old->state == TASK_READY &&
+      !old->is_idle) {
+    old->slice_ns += ran;
+    if (!g_resume[cpu])
+      g_resume[cpu] = old;
+  } else {
+    old->slice_ns = 0;
+  }
+  this_cpu(ticks_since_resched) = next->slice_ns / 1000000;
+  if (ran) {
     __atomic_store_n(&old->run_ns, old->run_ns + ran, __ATOMIC_RELAXED);
     if (old->proc)
       __atomic_fetch_add(&old->proc->run_ns, ran, __ATOMIC_RELAXED);
@@ -1085,10 +1177,7 @@ int sched_make_ready(task_t *t) {
   int was_blocked = (t->state == TASK_BLOCKED);
   if (was_blocked) {
     t->state = TASK_READY;
-    if (!t->is_idle && !t->wake_boost) {
-      t->wake_boost = 1;
-      g_nr_boost++;
-    }
+    boost_set(t);
   }
   sched_unlock_irqrestore(flags);
 

@@ -141,6 +141,9 @@ typedef struct task {
   // instante en que entro (CLOCK_THREAD_CPUTIME_ID).
   uint64_t run_ns;
   uint64_t run_start_ns;
+  // Parte ya gastada de su turno cuando un despertar la expulso a medias.
+  uint64_t slice_ns;
+  struct task *boost_next, *boost_prev; // cola de recien despertadas
 } task_t;
 
 void sched_init(void);

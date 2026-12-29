@@ -20,6 +20,7 @@ struct kbl_ops {
 extern int kbl_register(const char *name, int type, int max, const struct kbl_ops *ops,
 			void *ctx, int published);
 extern void kbl_unregister(int id);
+extern void kbl_note(int id, int val);
 
 static int lkpi_kbl_get(void *ctx)
 {
@@ -121,6 +122,8 @@ static ssize_t brightness_store(struct device *dev, struct device_attribute *att
 	if (rc)
 		return rc;
 	rc = lkpi_backlight_device_set_brightness(to_backlight_device(dev), brightness);
+	if (!rc)
+		kbl_note(to_backlight_device(dev)->kbl_id, (int)brightness);
 	return rc ? rc : count;
 }
 static DEVICE_ATTR_RW(brightness);
@@ -199,6 +202,7 @@ struct backlight_device *lkpi_backlight_device_register(const char *name, struct
 		return ERR_PTR(-ENOMEM);
 	mutex_init(&bd->update_lock);
 	mutex_init(&bd->ops_lock);
+	bd->kbl_id = -1; /* sysfs puede escribir antes de kbl_register() */
 	bd->dev.class = &lkpi_backlight_class;
 	bd->dev.parent = parent;
 	bd->dev.release = lkpi_bl_release;

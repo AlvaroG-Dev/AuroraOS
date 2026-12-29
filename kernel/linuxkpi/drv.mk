@@ -27,6 +27,8 @@ $(error no hay descriptor para $(DRV): kernel/linuxkpi/drivers/$(DRV).mk ni test
 endif
 LKPI_DRV_INSTALL := linuxkpi
 include $(LKPI_DRV_DESC)
+# El descriptor y los *_cflags.mk que incluye: al cambiar un flag hay que recompilar.
+LKPI_DRV_DEPS := $(LKPI_DRV_DESC) $(sort $(filter %_cflags.mk,$(MAKEFILE_LIST)))
 
 D       := build/linuxkpi/drv/$(DRV)
 OBJS    := $(patsubst %.c,$(D)/%.o,$(LKPI_DRV_SRCS)) $(D)/__kur_manifest.o \
@@ -40,7 +42,7 @@ all: $(D)/$(DRV).kur
 
 # Con parche (kernel/linuxkpi/patches/<fichero>.patch): copia + patch; sin
 # parche: el fichero del arbol.
-$(D)/%.o: $(LKPI_DRV_SRCDIR)/%.c $(HDRS) $(LKPI_DRV_DESC) $(wildcard kernel/linuxkpi/patches/*.patch)
+$(D)/%.o: $(LKPI_DRV_SRCDIR)/%.c $(HDRS) $(LKPI_DRV_DEPS) $(wildcard kernel/linuxkpi/patches/*.patch)
 	@mkdir -p $(dir $@)
 	@echo "[LKPI-DRV] $(DRV): $<"
 	@src=$<; \
@@ -53,7 +55,7 @@ $(D)/%.o: $(LKPI_DRV_SRCDIR)/%.c $(HDRS) $(LKPI_DRV_DESC) $(wildcard kernel/linu
 		src=$(D)/src/$(notdir $<); fi; \
 	$(LKPI_CC) $(CFLAGS) -I$(dir $<) $(LKPI_DRV_CFLAGS_$(notdir $<)) -c $$src -o $@
 
-$(D)/local/%.o: %.c $(HDRS) $(LKPI_DRV_DESC)
+$(D)/local/%.o: %.c $(HDRS) $(LKPI_DRV_DEPS)
 	@mkdir -p $(dir $@)
 	@echo "[LKPI-DRV] $(DRV): $<"
 	@$(LKPI_CC) $(CFLAGS) $(LKPI_DRV_CFLAGS_$(notdir $<)) -c $< -o $@

@@ -29,11 +29,18 @@ int kbl_register(const char *name, int type, int max, const kbl_ops_t *ops,
                  void *ctx, int published);
 void kbl_unregister(int id);
 
-// Proveedor activo (el de mayor prioridad: raw > platform > firmware).
+// El proveedor `id` cambio a `val` por su cuenta (escritura en sysfs, el propio driver).
+void kbl_note(int id, int val);
+
+// Proveedor activo (el de mayor prioridad: raw > firmware > platform, como Linux).
 int kbl_present(void);
 int kbl_get_percent(void); // -1 si no hay
 int kbl_set_percent(int pct); // limita a 5..100; 0 si OK. No bloquea: lo aplica un hilo.
 int kbl_step(int dir); // teclas de brillo: +1 sube un paso, -1 lo baja
+// Porcentaje elegido por el usuario (-1 = ninguno todavia) y su restauracion al
+// arrancar: vale tambien para el proveedor nativo, que se registra tarde.
+int kbl_wanted(void);
+void kbl_restore(int pct);
 // Sube cada vez que cambia el conjunto de proveedores o el brillo.
 uint32_t kbl_generation(void);
 

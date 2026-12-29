@@ -10,6 +10,7 @@
 #include "mutex.h"
 #include "spinlock.h"
 #include "string.h"
+#include "gfx/compositor.h"
 #include "sysfs_dyn.h"
 #include "wait.h"
 
@@ -32,6 +33,8 @@ static int g_inited;
 static int g_started;
 static wait_queue_t g_wq;
 static volatile int g_pending = -1; // porcentaje pedido, -1 = nada
+static volatile int g_want = -1;    // porcentaje elegido por el usuario
+static volatile int g_refresh;      // hay proveedores nuevos sin leer
 static mutex_t g_set_mutex;
 
 static void kbl_init_once(void) {
@@ -42,6 +45,14 @@ static void kbl_init_once(void) {
   wait_queue_init(&g_wq);
   mutex_init(&g_set_mutex);
 }
+
+// El brillo cambio sin que lo pidiera el panel: repinta el deslizador si se ve.
+static void kbl_changed(void) {
+  g_gen++;
+  compositor_notify_clock_tick();
+}
+
+static int active(void);
 
 static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -86,7 +97,9 @@ static long sysfs_store(void *ctx, const char *buf, size_t len) {
   if (!b->ops.set || b->ops.set(b->ctx, (int)v))
     return -5;
   b->cached = (int)v;
-  g_gen++;
+  if (id == active())
+    g_want = kbl_get_percent();
+  kbl_changed();
   return (long)len;
 }
 
@@ -135,7 +148,10 @@ int kbl_register(const char *name, int type, int max, const kbl_ops_t *ops, void
   spin_unlock_irqrestore(&g_lock, fl);
   if (!published)
     publish_sysfs(id);
+  // El valor inicial lo lee el hilo: aqui el driver puede tener sus cerrojos.
+  g_refresh = 1;
   g_gen++;
+  wake_up_all(&g_wq);
   LOG_INFO("[backlight] %s (tipo %d, max %d)", name, type, max);
   return id;
 }
@@ -146,6 +162,8 @@ void kbl_unregister(int id) {
   unsigned long fl = spin_lock_irqsave(&g_lock);
   g_bl[id].used = 0;
   spin_unlock_irqrestore(&g_lock, fl);
+  mutex_lock(&g_set_mutex); // espera a que acabe una escritura en curso
+  mutex_unlock(&g_set_mutex);
   if (!g_bl[id].published) {
     char p[64];
     snprintf(p, sizeof(p), "class/backlight/%s", g_bl[id].name);
@@ -154,13 +172,26 @@ void kbl_unregister(int id) {
   g_gen++;
 }
 
+void kbl_note(int id, int val) {
+  if (id < 0 || id >= KBL_MAX || !g_bl[id].used || g_bl[id].cached == val)
+    return;
+  g_bl[id].cached = val;
+  if (id == active())
+    g_want = kbl_get_percent();
+  kbl_changed();
+}
+
 uint32_t kbl_generation(void) { return g_gen; }
 
-// Proveedor activo: tipo mas bajo (raw=1 gana a platform=2 y a firmware=3).
+// Proveedor activo, con el orden de Linux (video_detect.c): el nativo del driver
+// grafico, luego ACPI video y por ultimo el del fabricante.
+static int rank(int type) {
+  return type == KBL_RAW ? 0 : type == KBL_FIRMWARE ? 1 : 2;
+}
 static int active(void) {
   int best = -1;
   for (int i = 0; i < KBL_MAX; i++)
-    if (g_bl[i].used && (best < 0 || g_bl[i].type < g_bl[best].type))
+    if (g_bl[i].used && (best < 0 || rank(g_bl[i].type) < rank(g_bl[best].type)))
       best = i;
   return best;
 }
@@ -172,9 +203,7 @@ int kbl_get_percent(void) {
   if (id < 0)
     return -1;
   kbl_t *b = &g_bl[id];
-  int v = b->cached;
-  if (v < 0 && b->ops.get)
-    v = b->cached = b->ops.get(b->ctx);
+  int v = b->cached; // sin tocar el hardware: tambien se llama desde el teclado (IRQ)
   if (v < 0)
     return -1;
   return clamp((v * 100 + b->max / 2) / b->max, 0, 100);
@@ -184,11 +213,18 @@ int kbl_set_percent(int pct) {
   int id = active();
   if (id < 0)
     return -19;
-  g_pending = clamp(pct, 5, 100);
+  g_pending = g_want = clamp(pct, 5, 100);
   g_bl[id].cached = (g_pending * g_bl[id].max + 50) / 100; // la barra se mueve al instante
   g_gen++;
   wake_up_all(&g_wq);
   return 0;
+}
+
+int kbl_wanted(void) { return g_want; }
+
+void kbl_restore(int pct) {
+  if (pct >= 0 && g_want < 0 && kbl_set_percent(pct))
+    g_want = clamp(pct, 5, 100); // sin proveedor aun: se aplica al registrarlo
 }
 
 int kbl_step(int dir) {
@@ -199,18 +235,37 @@ int kbl_step(int dir) {
   int max = id >= 0 ? g_bl[id].max : 100;
   int step = max < 10 ? (100 + max - 1) / max : 10; // al menos un nivel
   // Con cached ya actualizado, varias pulsaciones seguidas se acumulan.
-  return kbl_set_percent(p + (dir > 0 ? step : -step));
+  int rc = kbl_set_percent(p + (dir > 0 ? step : -step));
+  compositor_notify_clock_tick();
+  return rc;
 }
 
 static bool has_work(void *a) {
   (void)a;
-  return g_pending >= 0;
+  return g_pending >= 0 || g_refresh;
 }
 
 static int worker(void *arg) {
   (void)arg;
   for (;;) {
     wait_event(&g_wq, has_work, NULL);
+    if (g_refresh) {
+      g_refresh = 0;
+      mutex_lock(&g_set_mutex);
+      for (int i = 0; i < KBL_MAX; i++)
+        if (g_bl[i].used && g_bl[i].cached < 0 && g_bl[i].ops.get) {
+          int v = g_bl[i].ops.get(g_bl[i].ctx);
+          if (g_bl[i].cached < 0)
+            g_bl[i].cached = v;
+        }
+      mutex_unlock(&g_set_mutex);
+      int id = active();
+      if (id >= 0 && g_want >= 0 && g_pending < 0) {
+        g_pending = g_want;
+        g_bl[id].cached = (g_want * g_bl[id].max + 50) / 100;
+      }
+      kbl_changed();
+    }
     int pct = g_pending;
     g_pending = -1; // si llega otro valor durante la escritura, se aplica en la vuelta siguiente
     int id = active();
@@ -221,10 +276,19 @@ static int worker(void *arg) {
     if (v < 1)
       v = 1;
     mutex_lock(&g_set_mutex);
-    if (b->ops.set && b->ops.set(b->ctx, v) == 0)
-      b->cached = v;
+    if (b->used) { // con el mutex: kbl_unregister lo espera antes de liberar ctx
+      int rc = b->ops.set ? b->ops.set(b->ctx, v) : -19;
+      if (rc) {
+        LOG_WARN("[backlight] %s: escribir %d/%d fallo (%d)", b->name, v, b->max, rc);
+        v = b->ops.get ? b->ops.get(b->ctx) : -1;
+      }
+      // Escribir puede tardar (AML, SMI): si mientras tanto se pidio otro valor,
+      // la barra ya muestra ese y no debe volver a este, ya viejo.
+      if (g_pending < 0 && v >= 0)
+        b->cached = v;
+    }
     mutex_unlock(&g_set_mutex);
-    g_gen++;
+    kbl_changed();
   }
   return 0;
 }
@@ -346,11 +410,15 @@ static void acpi_probe(void) {
     }
 }
 
-/* aur.fakebl=1: panel simulado (pruebas del Centro de control y de sysfs en QEMU). */
-static int g_fake_val = 80;
+/* aur.fakebl=1: panel simulado (pruebas del Centro de control y de sysfs en QEMU).
+ * aur.fakebl=N con N > 1: cada escritura tarda N ms, como el AML de algunos portatiles. */
+static int g_fake_val = 80, g_fake_ms;
+static bool never(void *a) { (void)a; return false; }
 static int fake_get(void *ctx) { (void)ctx; return g_fake_val; }
 static int fake_set(void *ctx, int v) {
   (void)ctx;
+  if (g_fake_ms)
+    wait_event_timeout(&g_wq, never, NULL, (uint64_t)g_fake_ms); // tick de 1 ms
   g_fake_val = v;
   return 0;
 }
@@ -363,7 +431,11 @@ void backlight_start(void) {
   acpi_probe();
   acpi_hotkeys_start(); // teclas del EC/BIOS y brillo de Toshiba
   char fb[8];
-  if (cmdline_get("aur.fakebl", fb, sizeof(fb)) > 0 && fb[0] == '1') {
+  if (cmdline_get("aur.fakebl", fb, sizeof(fb)) > 0 && fb[0] >= '1' && fb[0] <= '9') {
+    int ms = 0;
+    for (const char *q = fb; *q >= '0' && *q <= '9'; q++)
+      ms = ms * 10 + (*q - '0');
+    g_fake_ms = ms > 1 ? ms : 0;
     static const kbl_ops_t fops = {fake_get, fake_set};
     int id = kbl_register("fake_backlight", KBL_RAW, 100, &fops, NULL, 0);
     if (id >= 0)

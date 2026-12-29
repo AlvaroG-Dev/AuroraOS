@@ -25,6 +25,11 @@ int ksnd_get_volume(void);    // 0..100 (ultimo valor conocido), -1 si no hay
 int ksnd_set_volume(int pct); // no bloquea: lo aplica un hilo
 int ksnd_get_mute(void);      // 0/1, -1 si no hay
 int ksnd_set_mute(int mute);
+const char *ksnd_name(void); // nombre del dispositivo activo, "" si no hay
+// Valores elegidos por el usuario (-1 = ninguno todavia) y su restauracion al
+// arrancar: valen tambien para las tarjetas que se registren despues.
+void ksnd_wanted(int *vol, int *mute);
+void ksnd_restore(int vol, int mute);
 uint32_t ksnd_generation(void); // sube con cada cambio visible
 
 #endif

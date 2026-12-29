@@ -143,8 +143,8 @@ int wait_check_signals(task_t *self, bool peek) {
 //   - Quien despierta por plazo o por senal solo cambia el estado de la tarea.
 //     Nunca toca la cola, que puede estar en la pila de quien espera.
 // ---------------------------------------------------------------------------
-static int wait_common(wait_queue_t *wq, bool (*cond)(void *), void *arg,
-                       bool interruptible, uint64_t deadline_ns) {
+static int wait_once(wait_queue_t *wq, bool (*cond)(void *), void *arg,
+                     bool interruptible, uint64_t deadline_ns) {
   task_t *self = sched_current();
   if (!self)
     return -1;
@@ -172,6 +172,10 @@ static int wait_common(wait_queue_t *wq, bool (*cond)(void *), void *arg,
     bool ok = cond && cond(arg);
     bool stay = ok || __atomic_load_n(&self->wake_pending, __ATOMIC_SEQ_CST) ||
                 (interruptible && wait_check_signals(self, true));
+    // Volver a RUNNING antes de permitir la expulsion: un tick aqui en medio
+    // nos dejaba dormidos con la condicion ya cumplida, y nadie avisa otra vez.
+    if (stay)
+      sched_cancel_block();
     preempt_enable();
 
     if (!stay)
@@ -185,6 +189,18 @@ static int wait_common(wait_queue_t *wq, bool (*cond)(void *), void *arg,
     if (deadline_ns && ktime_ns() >= deadline_ns)
       return 0;
   }
+}
+
+// La cola suele vivir en la pila de quien espera o en un objeto que libera al
+// volver. Quien avisa puede estar aun dentro de wake_up_*(), con wq->lock
+// cogido, aunque ya se vea la condicion cumplida: hay que esperar a que suelte.
+// Si no, su unlock escribe en memoria que ya es de otro.
+static int wait_common(wait_queue_t *wq, bool (*cond)(void *), void *arg,
+                       bool interruptible, uint64_t deadline_ns) {
+  int r = wait_once(wq, cond, arg, interruptible, deadline_ns);
+  unsigned long flags = spin_lock_irqsave(&wq->lock);
+  spin_unlock_irqrestore(&wq->lock, flags);
+  return r;
 }
 
 int wait_event_interruptible_until(wait_queue_t *wq, bool (*cond)(void *),
@@ -318,6 +334,20 @@ void wake_up_one_direct_locked(wait_queue_t *wq) {
       return;
     }
     pp = &e->next;
+  }
+}
+
+void wake_up_task_locked(wait_queue_t *wq, uint32_t id) {
+  for (wait_queue_entry_t **pp = &wq->head; *pp; pp = &(*pp)->next) {
+    wait_queue_entry_t *e = *pp;
+    if (!e->task || e->task->id != id)
+      continue;
+    *pp = e->next;
+    wq->nr_waiting--;
+    task_t *t = entry_release(e);
+    sched_make_ready(t);
+    task_put(t);
+    return;
   }
 }
 

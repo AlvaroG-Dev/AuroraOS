@@ -43,7 +43,7 @@ LDFLAGS = -nostdlib -T linker.ld -no-pie -Wl,--build-id=none
 
 OBJS = boot.o isr_stubs.o switch.o syscall.o syscall_entry.o main.o string.o serial.o plog.o gdt.o idt.o paging.o pmm.o \
         buddy.o spinlock.o heap.o slab.o sched.o ktime.o ktimer.o ps2.o rtc.o tarfs.o vfs.o ipc.o bmp.o pci.o cpu.o simd.o boot_console.o\
-        process.o elf.o klog.o pf.o panic.o driver.o input.o wait.o tty.o test.o acpi.o apic.o time.o block.o blkcow.o ata_pio.o \
+        process.o elf.o klog.o pf.o panic.o driver.o input.o wait.o mutex.o tty.o test.o acpi.o apic.o time.o block.o blkcow.o ata_pio.o \
         ata_common.o atapi.o ata_dma.o ahci.o nvme.o completion.o part.o fat32.o bcache.o fsprobe.o bootdev.o ext2.o pipe.o pty.o gfx/gfx.o gfx/window.o \
         ipi.o gfx/compositor.o gfx/taskbar.o gfx/font_aa.o gfx/font_manager.o gfx/winsrv.o gfx/gfx_filter.o iso9660.o \
         uaccess.o uaccess_asm.o uaccess_faults.o signal.o procfs.o futex.o swap.o sysctl.o epoll.o signalfd.o unix_socket.o devtmpfs.o evdev.o drm/drm_core.o drm/drm_dumb.o drm/drm_prime.o drm/drm_syncobj.o display_edid.o rseq.o firmware.o drm/drm_sysfs.o drm/drm_linux_scanout.o lkpi_boot.o iommu.o vt.o sysfs_dyn.o procfs_dyn.o cmdline.o nl_uevent.o timerfd.o ptimer.o pidfd_inotify.o \
@@ -53,7 +53,7 @@ OBJS = boot.o isr_stubs.o switch.o syscall.o syscall_entry.o main.o string.o ser
 		net/socket.o net/inet_socket.o net/socket_tests.o net/tcp.o net/tcp_tests.o net/dhcp.o acpi_aml.o acpi_pm.o acpi_button.o acpi_hotkeys.o acpi_crs.o dmi.o power.o efi_rt.o \
 		usb/usb_dma.o usb/usb_core.o usb/usb_urb.o usb/xhci/xhci_ring.o usb/xhci/xhci.o usb/xhci/xhci_cmd.o usb/xhci/xhci_port.o \
 		usb/xhci/xhci_control.o usb/usb_hid.o usb/usb_storage.o usb/usb_hub.o usb/hid_parser.o usb/usb_uas.o boot_splash.o kthread.o workqueue.o \
-		irq_threaded.o ksymtab.o ksymtab_exports.o flight.o nmi_wd.o hangdump.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/uiprefs.o gfx/notify.o gfx/sysstatus.o backlight.o audio_ctl.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o usb/usb_lkpi.o kmod_sys.o vmap.o random.o seccomp.o userns.o
+		irq_threaded.o ksymtab.o ksymtab_exports.o flight.o nmi_wd.o hangdump.o kur_loader.o sha256.o bus.o aur_loader.o dma_user.o gfx/dock.o gfx/menubar.o gfx/uiprefs.o gfx/notify.o gfx/osd.o gfx/levels.o gfx/sysstatus.o backlight.o audio_ctl.o gfx/cursor.o gfx/about.o gfx/brand.o gfx/theme.o irq_user.o aur_bus.o block_proxy.o input_proxy.o gpu_proxy.o msi_user.o usb/usb_proxy.o usb/usb_lkpi.o kmod_sys.o vmap.o random.o seccomp.o userns.o
 
 		 
 TARGET  = kernel.elf

@@ -28,6 +28,7 @@ typedef enum {
   MENU_ACT_ZOOM,
   MENU_ACT_CLOSE,
   MENU_ACT_WIFI_PASSWORD, /* abrir Configuración > Wi-Fi para la clave de menubar_wifi_ssid() */
+  MENU_ACT_SOUND_SETTINGS, /* abrir Configuración > Sonido */
   MENU_ACT_HIDE_OTHERS,
   MENU_ACT_QUIT,       /* cierra todas las ventanas de la app activa */
   MENU_ACT_NEW_WINDOW, /* vuelve a lanzar la app activa */
@@ -119,3 +120,11 @@ int menubar_mouse_press(int x, int y, menu_action_t *act);
 void menubar_mouse_drag(int x, int y);
 void menubar_mouse_release(void);
 int menubar_dragging(void);
+// Rueda sobre el icono de volumen o los deslizadores. 1 si la consumió.
+int menubar_wheel(int x, int y, int v);
+// ¿Hay un panel abierto que ya enseña ese nivel (OSD_*)?
+int menubar_shows_level(int kind);
+
+// Iconos compartidos con el indicador (osd.c).
+void menubar_draw_speaker(uint32_t *d, int st, rect_t c, float x, float y, float k, int pct, int muted, uint32_t col);
+void menubar_draw_sun(uint32_t *d, int st, rect_t c, float cx, float cy, float k, uint32_t col);

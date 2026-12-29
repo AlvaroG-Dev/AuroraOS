@@ -40,7 +40,7 @@ extern void compositor_notify_clock_tick(void);
 extern void compositor_frame_tick(void);
 extern void ahci_poll_ports(void);
 extern void arp_timer_tick(void);
-extern void tcp_timer_tick(void);
+extern void tcp_timer_kick(void);
 extern void ip_frag_timer_tick(void);
 extern volatile uint64_t g_pf_per_pid[128];
 
@@ -97,7 +97,7 @@ void time_tick(void) {
   // [FIX] El tick "global" (tick_count, wake_expired, ahci_poll) solo
   // desde CPU 0. El resto solo actualiza su contador y hace sched_tick.
   if (cpu == 0) {
-    tcp_timer_tick();
+    tcp_timer_kick();
     ip_frag_timer_tick();
     ahci_poll_ports();
 
