@@ -73,7 +73,7 @@ fi
 LTB="linux-$LINUX_VERSION.tar.xz"
 fetch "https://cdn.kernel.org/pub/linux/kernel/v${LINUX_SERIES%%.*}.x/$LTB" "$DL/$LTB"
 if [ ! -f "$OUT/linux/.aurora-version" ] ||
-   [ "$(cat "$OUT/linux/.aurora-version")" != "$LINUX_VERSION full=$FULL virtio=1 dmabuf=1 video=1 net=6 sound=2" ]; then
+   [ "$(cat "$OUT/linux/.aurora-version")" != "$LINUX_VERSION full=$FULL virtio=1 dmabuf=1 video=1 net=6 sound=2 misc=1" ]; then
     rm -rf "$OUT/linux"; mkdir -p "$OUT/linux"
     if [ "$FULL" = 1 ]; then
         tar -xJf "$DL/$LTB" -C "$OUT/linux" --strip-components=1
@@ -81,10 +81,10 @@ if [ ! -f "$OUT/linux/.aurora-version" ] ||
         P="linux-$LINUX_VERSION"
         tar -xJf "$DL/$LTB" -C "$OUT/linux" --strip-components=1 \
             "$P/COPYING" "$P/LICENSES" "$P/Makefile" "$P/drivers/gpu" "$P/drivers/virtio" "$P/drivers/dma-buf" "$P/drivers/video" "$P/drivers/net/ethernet/realtek" "$P/drivers/net/ethernet/intel/e1000e" "$P/drivers/net/ethernet/intel/igc" "$P/drivers/net/ethernet/intel/e1000" "$P/drivers/net/ethernet/intel/igb" "$P/drivers/net/ethernet/broadcom/tg3.c" "$P/drivers/net/ethernet/broadcom/tg3.h" "$P/drivers/net/ethernet/atheros" "$P/drivers/net/ethernet/marvell/sky2.c" "$P/drivers/net/ethernet/marvell/sky2.h" "$P/drivers/net/ethernet/nvidia" "$P/drivers/net/ethernet/via" "$P/drivers/net/ethernet/amd/pcnet32.c" "$P/drivers/net/ethernet/intel/e100.c" "$P/drivers/net/ethernet/broadcom/b44.c" "$P/drivers/net/ethernet/broadcom/b44.h" "$P/drivers/net/ethernet/broadcom/bnx2.c" "$P/drivers/net/ethernet/broadcom/bnx2.h" "$P/drivers/net/ethernet/broadcom/bnx2_fw.h" "$P/drivers/net/vmxnet3" "$P/drivers/net/mii.c" "$P/drivers/net/usb" "$P/drivers/net/wireless/realtek" "$P/drivers/net/wireless/ath" "$P/drivers/net/wireless/mediatek/mt76" "$P/drivers/bluetooth" "$P/drivers/net/virtio_net.c" "$P/drivers/net/wireless/intel/iwlwifi" "$P/net/wireless" "$P/net/mac80211" "$P/sound" \
-            "$P/drivers/base/regmap" "$P/drivers/firmware/cirrus" "$P/drivers/i2c/busses" "$P/drivers/mfd/intel-lpss.c" "$P/drivers/mfd/intel-lpss.h" "$P/drivers/mfd/intel-lpss-pci.c" "$P/drivers/pinctrl/intel" "$P/drivers/pinctrl/pinctrl-amd.h" "$P/drivers/pinctrl/pinctrl-amd.c" "$P/drivers/spi" "$P/lib/crc" \
+            "$P/drivers/base/regmap" "$P/drivers/firmware/cirrus" "$P/drivers/i2c/busses" "$P/drivers/mfd/intel-lpss.c" "$P/drivers/mfd/intel-lpss.h" "$P/drivers/mfd/intel-lpss-pci.c" "$P/drivers/pinctrl/intel" "$P/drivers/pinctrl/pinctrl-amd.h" "$P/drivers/pinctrl/pinctrl-amd.c" "$P/drivers/spi" "$P/lib/crc" "$P/drivers/misc/cardreader" "$P/drivers/misc/mei" "$P/drivers/mmc" \
             "$P/include" "$P/arch/x86/include" "$P/scripts"
     fi
-    echo "$LINUX_VERSION full=$FULL virtio=1 dmabuf=1 video=1 net=6 sound=2" > "$OUT/linux/.aurora-version"
+    echo "$LINUX_VERSION full=$FULL virtio=1 dmabuf=1 video=1 net=6 sound=2 misc=1" > "$OUT/linux/.aurora-version"
 fi
 echo "OK: Linux $LINUX_VERSION en $OUT/linux"
 

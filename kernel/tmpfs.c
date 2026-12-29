@@ -1161,6 +1161,10 @@ static tmpfs_seed_t g_etc_seeds[] = {
     {"/etc/fstab", NULL, NULL, 0},
     {"/etc/mke2fs.conf", NULL, NULL, 0},
     {"/etc/ssl/certs/ca-certificates.crt", NULL, NULL, 0},
+    // Identidad del sistema (Qt, GTK, Electron, Python platform, neofetch...).
+    // AuroraOS no es una distro Linux: la compatibilidad es una capa del kernel.
+    {"/etc/os-release", "NAME=\"AuroraOS\"\nPRETTY_NAME=\"AuroraOS 0.1\"\nID=aurora\nVERSION=\"0.1.0\"\nVERSION_ID=\"0.1\"\nHOME_URL=\"https://github.com/AlvaroG-Dev/AuroraOS\"\nLOGO=aurora\nANSI_COLOR=\"38;2;62;232;155\"\n", NULL, 0},
+    {"/etc/lsb-release", "DISTRIB_ID=AuroraOS\nDISTRIB_RELEASE=0.1\nDISTRIB_DESCRIPTION=\"AuroraOS 0.1\"\n", NULL, 0},
 };
 #define N_ETC_SEEDS (sizeof(g_etc_seeds) / sizeof(g_etc_seeds[0]))
 

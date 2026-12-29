@@ -500,8 +500,8 @@ static const char *dm_type_name(const char *t) {
   static const struct { const char *id, *name; } k[] = {
     {"21686148-6449-6E6F-744E-656564454649", "BIOS boot"}, {"C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "EFI (ESP)"},
     {"0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", "swap"}, {"E3C9E316-0B5C-4DB8-817D-F92DF00215AE", "Reservada MS"},
-    {"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "Datos básicos"}, {"0FC63DAF-8483-4772-8E79-3D69D8477DE4", "Linux"},
-    {"83", "Linux"}, {"82", "swap"}, {"c", "FAT32"}, {"b", "FAT32"}, {"7", "NTFS/exFAT"}, {"ef", "EFI (ESP)"}, {"ee", "GPT protectora"}};
+    {"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", "Datos básicos"}, {"0FC63DAF-8483-4772-8E79-3D69D8477DE4", "ext4"},
+    {"83", "ext4"}, {"82", "swap"}, {"c", "FAT32"}, {"b", "FAT32"}, {"7", "NTFS/exFAT"}, {"ef", "EFI (ESP)"}, {"ee", "GPT protectora"}};
   for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (dm_seq(t, k[i].id)) return k[i].name;
   return t[0] ? "sin formato" : "-";
 }

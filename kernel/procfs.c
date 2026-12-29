@@ -519,7 +519,7 @@ static char *gen_aurora_prof(size_t *out_len) {
 }
 
 static char *gen_version(size_t *out_len) {
-  static const char v[] = "Aurora OS version 0.1.0 (x86_64) "
+  static const char v[] = "AuroraOS version 0.1.0 (x86_64) "
                           "(built with aurora-gcc, glibc userland)\n";
   size_t n = sizeof(v) - 1;
   char *buf = (char *)kmalloc(n + 1);

@@ -269,6 +269,7 @@ static inline int device_trylock(struct device *dev) { return mutex_trylock(&dev
 static inline void device_unlock(struct device *dev) { mutex_unlock(&dev->mutex); }
 static inline void device_lock_assert(struct device *dev) { }
 DEFINE_GUARD(device, struct device *, device_lock(_T), device_unlock(_T))
+enum device_removable { DEVICE_REMOVABLE_NOT_SUPPORTED = 0, DEVICE_REMOVABLE, DEVICE_FIXED };
 static inline void dev_set_removable(struct device *dev, int removable) { }
 static inline void device_enable_async_suspend(struct device *dev) { }
 static inline void device_disable_async_suspend(struct device *dev) { }

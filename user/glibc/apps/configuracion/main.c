@@ -164,7 +164,7 @@ static void load_static_info(void) {
       *nl = 0;
     char *par = strstr(g_version, " (");
     if (par)
-      *par = 0; // "Aurora OS version 0.1.0"
+      *par = 0; // "AuroraOS version 0.1.0"
   }
 }
 
@@ -595,6 +595,7 @@ typedef struct {
   uint8_t bus, slot, func, cls, sub;
   uint16_t ven, dev;
   char drv[32];
+  uint8_t pif;
 } pci_row_t;
 static pci_row_t g_pci[PCI_MAXR];
 static int g_npci, g_nlkpi;
@@ -617,6 +618,25 @@ static int pci_bucket(const pci_row_t *d) { // 1 red, 2 gráficos, 3 almacenamie
   if (d->cls == 1)
     return 3;
   return 4;
+}
+
+// Dispositivos sin driver que no lo necesitan (o que no es un fallo): texto
+// para la etiqueta, o NULL si de verdad falta un driver.
+static const char *pci_nodrv_note(const pci_row_t *d) {
+  if (d->cls == 6)
+    return NULL; // puentes: sin etiqueta
+  if (d->cls == 0x0c && d->sub == 0x03 && d->pif == 0x20)
+    return "EHCI: por xHCI"; // los puertos USB2 los lleva el xHCI
+  if (d->ven == 0x8086 && d->cls == 0x07 && d->sub == 0x80)
+    return "No necesario"; // Intel MEI/HECI
+  return NULL;
+}
+
+// Lector de tarjetas Realtek (rtsx): hoy no hay driver de verdad.
+static int pci_is_rtsx(const pci_row_t *d) {
+  return d->ven == 0x10ec && (d->dev == 0x5209 || d->dev == 0x5227 || d->dev == 0x5229 || d->dev == 0x522a ||
+                              d->dev == 0x5249 || d->dev == 0x524a || d->dev == 0x525a || d->dev == 0x5260 ||
+                              d->dev == 0x5261 || d->dev == 0x5228 || d->dev == 0x5287 || d->dev == 0x5286);
 }
 
 static int pci_rank(const pci_row_t *d) {
@@ -649,6 +669,7 @@ static void load_pci(void) {
           uint8_t c[16];
           long n = syscall(SYS_READ, (uint64_t)fd, (uint64_t)c, 16, 0, 0);
           if (n >= 12) {
+            d->pif = c[0x09];
             d->sub = c[0x0A];
             d->cls = c[0x0B];
           }
@@ -1761,13 +1782,13 @@ static void draw_disp(void) {
     int b = pci_bucket(&g_pci[i]);
     if (g_pci[i].drv[0])
       bound++;
-    else if (b <= 3 && g_pci[i].cls != 6)
+    else if ((b <= 3 && g_pci[i].cls != 6 && !pci_nodrv_note(&g_pci[i])) || pci_is_rtsx(&g_pci[i]))
       nodrv++;
   }
   card(CX, BODY_Y, w, 56);
   char s1[128], s2[128];
   snprintf(s1, sizeof(s1), "%d dispositivos PCI  -  %d con driver", g_npci, bound);
-  snprintf(s2, sizeof(s2), "%d drivers LinuxKPI cargados  -  %d sin driver (red, gráficos o disco)", g_nlkpi, nodrv);
+  snprintf(s2, sizeof(s2), "%d drivers LinuxKPI cargados  -  %d sin driver", g_nlkpi, nodrv);
   text(CX + 16, BODY_Y + 9, s1, P->text);
   text_fit(CX + 16, BODY_Y + 9 + fh + 3, s2, w - 32, nodrv ? P->warn : P->dim);
   // Filtros
@@ -1822,10 +1843,11 @@ static void draw_disp(void) {
     if (d->drv[0]) {
       cw = ui_text_width(g_font, d->drv) + 22;
       chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, d->drv, mix(P->card, C, 70), P->text, NULL);
-    } else if (b <= 3 && d->cls != 6) {
-      const char *l = "Sin driver";
+    } else if ((b <= 3 && d->cls != 6) || pci_nodrv_note(d) || pci_is_rtsx(d)) {
+      const char *nt = pci_nodrv_note(d);
+      const char *l = nt ? nt : "Sin driver";
       cw = ui_text_width(g_font, l) + 22;
-      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, l, mix(P->card, P->warn, 70), P->text, NULL);
+      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, l, nt ? P->card : mix(P->card, P->warn, 70), P->text, NULL);
     }
     y += rh + gap;
   }
@@ -2011,7 +2033,7 @@ static void draw_acerca(void) {
   fill_round(CX + 12, 30, 20, 20, 10, 0xFF0F3D2A);
   fill_round(CX + 17, 35, 10, 10, 5, 0xFF3EE89B);
   text(CX + 58, 22, "Aurora OS", P->text);
-  text(CX + 58, 22 + fh + 4, g_version[0] ? g_version : "Aurora OS", P->dim);
+  text(CX + 58, 22 + fh + 4, g_version[0] ? g_version : "AuroraOS", P->dim);
 
   int y = HOST_Y;
   card(CX, y, w, 36);
