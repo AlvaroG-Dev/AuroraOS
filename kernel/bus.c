@@ -52,6 +52,10 @@ void bus_unregister(struct bus_type *bus) {
 static void bus_sysfs_driver_link(struct device *dev, int add) {
   if (!dev->bus || !dev->bus->name || strcmp(dev->bus->name, "pci") != 0)
     return;
+  // Los drivers de LinuxKPI ("lkpi:nombre") crean y quitan su propio enlace.
+  if (dev->driver && dev->driver->name &&
+      strncmp(dev->driver->name, "lkpi:", 5) == 0)
+    return;
   char path[SYSFS_DYN_PATH_MAX], tgt[96];
   snprintf(path, sizeof(path), "bus/pci/devices/%s/driver", dev->name);
   if (add && dev->driver && dev->driver->name) {
