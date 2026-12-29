@@ -7,6 +7,13 @@ OUT=$D/aurora-diag-ext.txt
 EXT="${1:-vscode-icons-team.vscode-icons}"
 UD=$D/vsc
 say() { echo "[diag-ext] $*"; }
+LINK=/tmp/diag-ext-link.txt; : > $LINK
+GW=$(ip route 2>/dev/null | awk '/default/ {print $3; exit}')
+( while :; do
+    echo "$(date +%T) gw=$GW ping=$(ping -c1 -W1 ${GW:-1.1.1.1} >/dev/null 2>&1 && echo ok || echo FALLA) dns=$(getent hosts marketplace.visualstudio.com >/dev/null 2>&1 && echo ok || echo FALLA) wifi=$(aurora-wifi status 2>&1 | tr '\n' ' ' | cut -c1-120)" >> $LINK
+    sleep 2
+  done ) &
+MON=$!
 {
 echo "=== fecha/mem/disco ==="; date; free -m; df -h / /data /tmp /root 2>&1
 echo "=== red: DNS y TLS contra los mercados ==="
@@ -19,10 +26,9 @@ timeout 30 curl -sS -m 25 -X POST -H 'Content-Type: application/json' -H 'Accept
   -w '\nhttp=%{http_code} t=%{time_total}s\n' https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery 2>&1 | tail -c 600
 echo "=== descarga directa del VSIX y descompresion ==="
 P=${EXT%%.*}; N=${EXT#*.}
-timeout 120 curl -sSL -m 100 -o /tmp/diag-ext.vsix -w "http=%{http_code} bytes=%{size_download} t=%{time_total}s\n" \
+timeout 120 curl -sSL --compressed -m 100 -o /tmp/diag-ext.vsix -w "http=%{http_code} bytes=%{size_download} t=%{time_total}s\n" \
   "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/$P/vsextensions/$N/latest/vspackage" 2>&1
 ls -la /tmp/diag-ext.vsix 2>&1
-file /tmp/diag-ext.vsix 2>&1 | head -2
 if command -v unzip >/dev/null; then rm -rf /tmp/diag-ext-x; mkdir -p /tmp/diag-ext-x; timeout 60 unzip -q /tmp/diag-ext.vsix -d /tmp/diag-ext-x 2>&1 | tail -3; echo "unzip rc=$? ficheros=$(find /tmp/diag-ext-x -type f | wc -l)"; fi
 echo "=== instalacion con la CLI de code ==="
 } > "$OUT" 2>&1
@@ -35,12 +41,14 @@ ELECTRON_ENABLE_LOGGING=1 timeout 240 code --no-sandbox --disable-gpu --user-dat
 echo "code --install-extension rc=$?" >> "$OUT"
 dmesg_mark "diag-ext: fin install"
 {
+kill $MON 2>/dev/null
+echo "=== estado del enlace cada 2 s (ping/DNS/wifi) ==="; cat $LINK
 echo "=== extensiones instaladas ==="; ls -la $UD/ext 2>&1; cat $UD/ext/extensions.json 2>&1 | head -c 800; echo
 echo "=== registros de VS Code ==="
 for f in $(find $UD/logs -type f -name '*.log' 2>/dev/null | sort | tail -12); do
   echo "--- $f"; tail -n 60 "$f"
 done
 echo "=== aurora.log ==="
-[ -r /data/aurora.log ] && grep -E 'CONNECT-ERR|SYSCALL-ERR|\[SIG\]|PF\]|ENOSYS|unimpl|MUTEX-STALL|diag-ext' /data/aurora.log | grep -v PF-SLOW | tail -80
+[ -r /data/aurora.log ] && grep -E 'iwl|wlan|wifi|deauth|disassoc|beacon|CONNECT-ERR|SYSCALL-ERR|\[SIG\]|PF\]|ENOSYS|unimpl|MUTEX-STALL|diag-ext' /data/aurora.log | grep -v 'PF-SLOW\|num=61\|num=257' | tail -120
 } >> "$OUT" 2>&1
 say "Listo: $OUT ($(wc -l < $OUT) lineas)"
