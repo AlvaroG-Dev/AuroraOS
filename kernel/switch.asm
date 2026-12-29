@@ -13,6 +13,16 @@
 %define MSR_FS_BASE 0xC0000100
 %define MSR_KERNEL_GS_BASE 0xC0000102
 
+%define CPU_CURRENT_TASK 24          ; CPU_LOCAL_CURRENT_TASK_OFFSET (cpu.h)
+
+; Primer paso de una tarea nueva: XMM/MXCSR/x87 iniciales, o los que heredo del
+; padre (sched_inherit_fpu).
+%macro LOAD_FPU 0
+    mov rax, [gs:CPU_CURRENT_TASK]
+    mov rax, [rax + TASK_OFF_FPU_STATE]
+    fxrstor64 [rax]
+%endmacro
+
 section .text
 bits 64
 
@@ -53,11 +63,9 @@ task_switch:
 .fs_sel_saved:
     pop rdx
 
-    mov rax, [rdi + TASK_OFF_FPU_STATE]
-    test rax, rax
-    jz .skip_fxsave
-    fxsave64 [rax]
-.skip_fxsave:
+    ; FPU/SSE/AVX: el estado del usuario ya esta en la pila del kernel (lo guarda
+    ; cada entrada) y el del kernel no sobrevive a una llamada (ABI SysV). Una tarea
+    ; nueva carga el suyo en su trampolin.
 
     ; Publicar el nuevo propietario de la CPU ANTES de soltar sched_lock.
     ;
@@ -83,12 +91,6 @@ task_switch:
     mov dword [rdx], 0
 .skip_unlock:
 
-    mov rax, [rsi + TASK_OFF_FPU_STATE]
-    test rax, rax
-    jz .skip_fxrstor
-    fxrstor64 [rax]
-.skip_fxrstor:
-
     mov rsp, [rsi + TASK_OFF_RSP]
 
     ; Ya estamos ejecutando sobre la pila de new_task. A partir de aquí
@@ -97,14 +99,7 @@ task_switch:
     xor eax, eax
     xchg eax, [rdi + TASK_OFF_ON_CPU]
 
-    mov rax, [rsi + TASK_OFF_CR3]
-    test rax, rax
-    jz .skip_cr3
-    mov rcx, cr3
-    cmp rax, rcx
-    je .skip_cr3
-    mov cr3, rax
-.skip_cr3:
+    ; El espacio de direcciones lo ha cargado ya tlb_switch() (ipi.c).
 
     ; ------------------------------------------------------------------
     ; [fs_base] Escribir SIEMPRE, con validación de canonicidad.
@@ -154,25 +149,6 @@ task_switch:
     mov ecx, MSR_FS_BASE
     wrmsr
 
-    ; Verificación: leer el MSR de vuelta y comparar.
-    push rdx
-    mov ecx, MSR_FS_BASE
-    rdmsr
-    shl rdx, 32
-    or rax, rdx
-    pop rdx
-    cmp rax, [rsi + TASK_OFF_FS_BASE]
-    je .fs_ok
-    ; mismatch: log por serial
-    push rax
-    push rdx
-    mov al, '!'
-    mov dx, 0x3F8
-    out dx, al
-    pop rdx
-    pop rax
-.fs_ok:
-
     ; [gs_base] La de new_task, para cuando vuelva a userland (swapgs).
     ; ARCH_SET_GS solo acepta direcciones de usuario canónicas.
     mov rax, [rsi + TASK_OFF_GS_BASE]
@@ -192,12 +168,6 @@ task_switch:
 
 global task_jump_to
 task_jump_to:
-    mov rax, [rdi + TASK_OFF_FPU_STATE]
-    test rax, rax
-    jz .skip_fxrstor_jump
-    fxrstor64 [rax]
-.skip_fxrstor_jump:
-
     mov rsp, [rdi + TASK_OFF_RSP]
 
     mov rax, [rdi + TASK_OFF_CR3]
@@ -263,6 +233,7 @@ global task_trampoline
 extern task_entry_wrapper
 
 task_trampoline:
+    LOAD_FPU
     sti
     mov rdi, r12
     call task_entry_wrapper
@@ -282,6 +253,7 @@ user_fork_return:
     je .no_vzu
     vzeroupper
 .no_vzu:
+    LOAD_FPU
     mov ax, USER_DS_RING3
     mov ds, ax
     mov es, ax
@@ -317,6 +289,7 @@ user_fork_return:
 global user_trampoline
 
 user_trampoline:
+    LOAD_FPU
     mov ax, USER_DS_RING3
     mov ds, ax
     mov es, ax

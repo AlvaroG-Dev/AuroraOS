@@ -184,6 +184,15 @@ struct k_rusage {
   int64_t ru_nvcsw;             // 0x80
   int64_t ru_nivcsw;            // 0x88
 };
+
+// Unidad de times(), /proc/<pid>/stat y siginfo: 100 por segundo (AT_CLKTCK).
+#define USER_HZ_NS 10000000ULL
+
+static struct k_timeval_rs ns_to_tv(uint64_t ns) {
+  struct k_timeval_rs tv = {(int64_t)(ns / 1000000000ULL),
+                            (int64_t)(ns % 1000000000ULL / 1000)};
+  return tv;
+}
 _Static_assert(sizeof(struct k_rusage) == 144, "rusage layout x86_64");
 
 // ---------------------------------------------------------------------------
@@ -247,6 +256,7 @@ static uint32_t syscall_lookup_service(const char *name) {
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
+static void prof_sys_init(int cpu);
 void syscall_init(void) {
   for (int i = 0; i < KERNEL_SERVICES_MAX; i++) {
     g_services[i].name[0] = '\0';
@@ -263,6 +273,7 @@ void syscall_init(void) {
 
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
   wrmsr(MSR_SFMASK, MSR_SFMASK_BITS);
+  prof_sys_init(smp_processor_id());
 
   LOG_INFO("[SYSCALL] Syscalls inicializados (SCE, STAR, LSTAR).");
 }
@@ -276,6 +287,7 @@ void syscall_init_ap(void) {
   wrmsr(MSR_STAR, star);
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
   wrmsr(MSR_SFMASK, MSR_SFMASK_BITS);
+  prof_sys_init(smp_processor_id());
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,17 +1342,37 @@ static int64_t k_msync(uint64_t addr, uint64_t len, uint64_t flags, uint64_t a4,
   uint64_t end = addr + len;
   if (end < addr)
     return -ENOMEM;
+  // El fsync va sin mm_lock (es E/S), y se sigue por direccion: entre medias otro
+  // hilo puede cambiar los mapeos.
   int rc = 0;
-  for (vma_t *v = proc->vma_list; v; v = v->next) {
-    if (v->end <= addr || v->start >= end)
-      continue;
-    if (v->type == VMA_SHARED && v->file_fd && v->file_fd->node &&
-        v->file_fd->node->ops && v->file_fd->node->ops->fsync) {
-      int r = v->file_fd->node->ops->fsync(v->file_fd->node);
-      if (r != 0)
-        rc = r;
+  vfs_node_t *last = NULL;
+  for (uint64_t at = addr; at < end;) {
+    mm_lock(proc);
+    vma_t *v = vma_first(proc, at);
+    vfs_node_t *n = NULL;
+    if (v && v->start < end) {
+      at = v->end;
+      if (v->type == VMA_SHARED && v->file_fd && v->file_fd->node &&
+          v->file_fd->node->ops && v->file_fd->node->ops->fsync &&
+          v->file_fd->node != last) {
+        n = v->file_fd->node;
+        vfs_node_ref(n);
+      }
+    } else {
+      at = end;
     }
+    mm_unlock(proc);
+    if (!n)
+      continue;
+    int r = n->ops->fsync(n);
+    if (r != 0)
+      rc = r;
+    if (last)
+      vfs_node_free(last);
+    last = n;
   }
+  if (last)
+    vfs_node_free(last);
   return rc;
 }
 
@@ -2512,6 +2544,9 @@ static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
         continue;
       if (!access_ok((void *)local[i].iov_base, (size_t)local[i].iov_len))
         return total > 0 ? total : -EFAULT;
+      // Con algo ya leido, un flujo vacio termina la llamada: no se espera a mas.
+      if (total > 0 && vfs_fd_would_block(proc, (int)fd))
+        return total;
       int64_t r = vfs_read_for_proc(proc, (int)fd, (void *)local[i].iov_base,
                                     (size_t)local[i].iov_len);
       if (r < 0)
@@ -3869,15 +3904,6 @@ static int put_timespec(uint64_t uptr, uint64_t ns) {
   return 0;
 }
 
-// CPU de un hilo y de su proceso, con lo que el hilo actual lleva sin apuntar.
-static uint64_t cpu_running_ns(void) {
-  task_t *self = sched_current();
-  preempt_disable();
-  uint64_t now = ktime_ns(), st = self->run_start_ns;
-  preempt_enable();
-  return now > st ? now - st : 0;
-}
-
 // Reloj de CPU: 2 = proceso actual, 3 = hilo actual, negativo = el de
 // clock_getcpuclockid()/pthread_getcpuclockid(): (~id << 3) | hilo << 2 | tipo.
 static int cpu_clock_ns(int clockid, uint64_t *out) {
@@ -3892,7 +3918,7 @@ static int cpu_clock_ns(int clockid, uint64_t *out) {
   task_t *self = sched_current();
   if (thread) {
     if (id == 0 || id == task_tid(self)) {
-      *out = self->run_ns + cpu_running_ns();
+      sched_self_run_ns(out, NULL);
       return 0;
     }
     task_t *t = sched_find_tid_get(id);
@@ -3913,8 +3939,7 @@ static int cpu_clock_ns(int clockid, uint64_t *out) {
     *out = __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED);
     return 0;
   }
-  *out = p ? __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED) + cpu_running_ns()
-           : 0;
+  sched_self_run_ns(NULL, out);
   return 0;
 }
 
@@ -4068,78 +4093,99 @@ struct poll_ent {
   file_descriptor_t *file;
   wait_queue_t *target;
   wait_queue_sub_t sub;
+  uint32_t seq;  // avisos de `target`
+  uint32_t seen; // `seq` la ultima vez que se miro el fd
 };
 
 struct poll_ctx {
   struct k_pollfd *fds;
-  struct poll_ent *ents; // NULL hasta la primera espera
+  struct poll_ent *ents;
   uint32_t nfds;
   process_t *proc;
   int ready;
+  bool full; // mirar todos, no solo los que han avisado
 };
 
-// Evalua todos. Con `ents` usa los ficheros ya referenciados: corre desde
-// wait_event_*() con la tarea ya BLOCKED y no debe coger mutex ni soltar la
-// ultima referencia de un fichero.
+// Evalua los fds y dice si alguno tiene eventos. Corre desde wait_event_*() con
+// la tarea ya BLOCKED: no debe coger mutex ni soltar la ultima referencia de un
+// fichero. Tras la primera vuelta dormido solo se miran los que han avisado: con
+// cientos de fds, repasarlos todos por cada aviso era casi todo el coste.
 static bool poll_scan(void *arg) {
   struct poll_ctx *ctx = (struct poll_ctx *)arg;
-  ctx->ready = 0;
+  bool full = ctx->full;
+  int ready = 0;
+  ctx->full = false;
   for (uint32_t i = 0; i < ctx->nfds; i++) {
     struct k_pollfd *p = &ctx->fds[i];
-    int32_t fd = p->fd;
-    p->revents = 0;
-    if (fd < 0)
+    struct poll_ent *e = &ctx->ents[i];
+    if (p->fd < 0) {
+      p->revents = 0;
       continue;
-    file_descriptor_t *f = NULL;
-    if (ctx->ents) {
-      // Cerrado por otro hilo durante la espera: POLLNVAL.
-      if (ctx->ents[i].file && ctx->proc->fds[fd])
-        f = ctx->ents[i].file;
-    } else {
-      f = vfs_fd_get_ref(ctx->proc, fd);
     }
-    p->revents = f ? (int16_t)vfs_node_poll(f->node, p->events) : POLLNVAL;
-    if (f && !ctx->ents)
-      vfs_fd_put_ref(f);
+    uint32_t seq = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (!full && seq == e->seen) {
+      if (p->revents)
+        ready++;
+      continue;
+    }
+    e->seen = seq;
+    // Cerrado por otro hilo durante la espera: POLLNVAL.
+    p->revents = e->file && ctx->proc->fds[p->fd]
+                     ? (int16_t)vfs_node_poll(e->file->node, p->events)
+                     : POLLNVAL;
     if (p->revents)
-      ctx->ready++;
+      ready++;
   }
-  return ctx->ready > 0;
+  ctx->ready = ready;
+  return ready > 0;
 }
 
 #define POLL_STACK_FDS 16
 #define POLL_NET_NS 1000000000ULL       // red de seguridad: volver a mirar
 #define POLL_NET_NOWQ_NS 100000000ULL   // el nodo no dice en que cola avisa
-#define POLL_NET_FENCE_NS 1000000ULL    // fence de la GPU
 extern wait_queue_t *drm_syncobj_wq(void);
 
-// deadline: ktime_ns(), 0 = sin plazo. Devuelve cuantos fds tienen eventos.
-static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
-                              uint64_t deadline) {
+// Repaso mientras se espera un fence de la GPU, por si el hardware no llega a
+// avisar: cada 1 ms al principio (un fotograma), y cada vez mas espaciado. Un
+// programa parado con un fence pendiente despertaba 1000 veces por segundo.
+uint64_t poll_fence_net_ns(uint64_t waited_ns) {
+  if (waited_ns < 20000000ULL)
+    return 1000000ULL;
+  return waited_ns < 100000000ULL ? 4000000ULL : 16000000ULL;
+}
+
+// `ents` sin inicializar, nfds elementos. deadline: ktime_ns(), 0 = sin plazo.
+// Devuelve cuantos fds tienen eventos.
+static int64_t do_poll_common(struct k_pollfd *kfds, struct poll_ent *ents,
+                              uint32_t nfds, uint64_t deadline) {
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  struct poll_ctx ctx = {.fds = kfds, .nfds = nfds, .proc = proc};
   if (nfds == 0)
     return sleep_until_interruptible(deadline);
-  if (poll_scan(&ctx))
-    return ctx.ready;
-  if (deadline && ktime_ns() >= deadline)
-    return 0;
-
-  struct poll_ent small[POLL_STACK_FDS], *ents = small;
-  if (nfds > POLL_STACK_FDS) {
-    ents = (struct poll_ent *)kmalloc(nfds * sizeof(*ents));
-    if (!ents)
-      return -ENOMEM;
+  struct poll_ctx ctx = {
+      .fds = kfds, .ents = ents, .nfds = nfds, .proc = proc, .full = true};
+  for (uint32_t i = 0; i < nfds; i++) {
+    ents[i].file = kfds[i].fd < 0 ? NULL : vfs_fd_get_ref(proc, kfds[i].fd);
+    ents[i].target = NULL;
+    ents[i].seq = ents[i].seen = 0;
   }
+
+  int64_t ret = 0;
+  if (poll_scan(&ctx)) {
+    ret = ctx.ready;
+    goto out;
+  }
+  uint64_t start = ktime_ns();
+  if (deadline && start >= deadline)
+    goto out;
+
   wait_queue_t wq;
   wait_queue_init(&wq);
   uint64_t net = POLL_NET_NS;
+  bool fence = false;
   wait_queue_t *fence_wq = drm_syncobj_wq();
   for (uint32_t i = 0; i < nfds; i++) {
-    ents[i].target = NULL;
-    ents[i].file = kfds[i].fd < 0 ? NULL : vfs_fd_get_ref(proc, kfds[i].fd);
     file_descriptor_t *f = ents[i].file;
     if (!f || !f->node || !f->node->ops || !f->node->ops->poll)
       continue;
@@ -4147,23 +4193,22 @@ static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
                                             : NULL;
     if (!t) {
       t = &f->read_wq;
-      if (net > POLL_NET_NOWQ_NS)
-        net = POLL_NET_NOWQ_NS;
+      net = POLL_NET_NOWQ_NS;
     }
     // La interrupcion de la GPU despierta esta cola en cuanto el fence se
     // cumple; el sondeo cubre un aviso que el hardware no llegue a dar.
     if (t == fence_wq)
-      net = POLL_NET_FENCE_NS;
+      fence = true;
     ents[i].target = t;
-    wait_queue_sub_attach(t, &ents[i].sub, &wq, NULL);
+    wait_queue_sub_attach(t, &ents[i].sub, &wq, &ents[i].seq);
   }
-  ctx.ents = ents;
 
-  int64_t ret;
   for (;;) {
-    uint64_t until = ktime_after(net);
+    uint64_t now = ktime_ns();
+    uint64_t until = now + (fence ? poll_fence_net_ns(now - start) : net);
     if (deadline && deadline < until)
       until = deadline;
+    ctx.full = true;
     int r = wait_event_interruptible_until(&wq, poll_scan, &ctx, until);
     if (r < 0) {
       ret = -EINTR;
@@ -4173,20 +4218,17 @@ static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
       ret = ctx.ready;
       break;
     }
-    if (deadline && ktime_ns() >= deadline) {
-      ret = 0;
+    if (deadline && ktime_ns() >= deadline)
       break;
-    }
   }
 
-  for (uint32_t i = 0; i < nfds; i++) {
+  for (uint32_t i = 0; i < nfds; i++)
     if (ents[i].target)
       wait_queue_sub_detach(ents[i].target, &ents[i].sub);
+out:
+  for (uint32_t i = 0; i < nfds; i++)
     if (ents[i].file)
       vfs_fd_put_ref(ents[i].file);
-  }
-  if (ents != small)
-    kfree(ents);
   return ret;
 }
 
@@ -4198,19 +4240,21 @@ static int64_t do_poll_user(uint64_t fds_ptr, uint64_t nfds,
   if (nfds && !access_ok((void *)fds_ptr, bytes))
     return -EFAULT;
   struct k_pollfd small[POLL_STACK_FDS], *kfds = small;
+  struct poll_ent small_ents[POLL_STACK_FDS], *ents = small_ents;
   if (nfds > POLL_STACK_FDS) {
-    kfds = (struct k_pollfd *)kmalloc(bytes);
-    if (!kfds)
+    ents = (struct poll_ent *)kmalloc_dirty(nfds * sizeof(*ents) + bytes);
+    if (!ents)
       return -ENOMEM;
+    kfds = (struct k_pollfd *)(ents + nfds);
   }
   int64_t r = -EFAULT;
   if (!nfds || copy_from_user(kfds, (void *)fds_ptr, bytes) >= 0) {
-    r = do_poll_common(kfds, (uint32_t)nfds, deadline);
+    r = do_poll_common(kfds, ents, (uint32_t)nfds, deadline);
     if (r >= 0 && nfds && copy_to_user((void *)fds_ptr, kfds, bytes) < 0)
       r = -EFAULT;
   }
-  if (kfds != small)
-    kfree(kfds);
+  if (ents != small_ents)
+    kfree(ents);
   return r;
 }
 
@@ -4780,93 +4824,76 @@ static int64_t do_select_common(uint64_t nfds, uint64_t readfds,
   if ((int64_t)nfds < 0)
     return -EINVAL;
   if (nfds == 0)
-    return do_poll_common(NULL, 0, deadline);
+    return do_poll_common(NULL, NULL, 0, deadline);
   if (nfds > 1024)
     nfds = 1024;
 
-  uint8_t kr[FD_SET_BYTES], kw[FD_SET_BYTES], ke[FD_SET_BYTES];
-  memset(kr, 0, sizeof(kr));
-  memset(kw, 0, sizeof(kw));
-  memset(ke, 0, sizeof(ke));
-  if (readfds)
-    if (copy_from_user(kr, (void *)readfds, sizeof(kr)) < 0)
-      return -EFAULT;
-  if (writefds)
-    if (copy_from_user(kw, (void *)writefds, sizeof(kw)) < 0)
-      return -EFAULT;
-  if (exceptfds)
-    if (copy_from_user(ke, (void *)exceptfds, sizeof(ke)) < 0)
-      return -EFAULT;
-
-  // Contar fds únicos y construir pollfds.
-  struct k_pollfd *pfds = (struct k_pollfd *)kmalloc(nfds * sizeof(*pfds));
-  if (!pfds)
-    return -ENOMEM;
+  // Solo lo que ocupan nfds bits, en palabras de 64 como Linux: con menos de
+  // 1024, el resto del fd_set no es del usuario (puede ni estar reservado).
+  size_t bytes = (nfds + 63) / 64 * 8;
+  uint64_t kset[3][FD_SET_BYTES / 8];
+  uint64_t uset[3] = {readfds, writefds, exceptfds};
+  static const short set_ev[3] = {POLLIN, POLLOUT, POLLPRI};
   uint32_t npfd = 0;
-  for (uint64_t i = 0; i < nfds; i++) {
-    short ev = 0;
-    if (readfds && (kr[i / 8] & (1u << (i % 8))))
-      ev |= POLLIN;
-    if (writefds && (kw[i / 8] & (1u << (i % 8))))
-      ev |= POLLOUT;
-    if (exceptfds && (ke[i / 8] & (1u << (i % 8))))
-      ev |= POLLPRI;
-    if (!ev)
-      continue;
-    pfds[npfd].fd = (int32_t)i;
-    pfds[npfd].events = ev;
-    pfds[npfd].revents = 0;
-    npfd++;
+  for (int k = 0; k < 3; k++) {
+    memset(kset[k], 0, bytes);
+    if (uset[k] && copy_from_user(kset[k], (void *)uset[k], bytes) < 0)
+      return -EFAULT;
+  }
+  if (nfds % 64)
+    for (int k = 0; k < 3; k++)
+      kset[k][nfds / 64] &= (1ULL << (nfds % 64)) - 1;
+  for (size_t w = 0; w < bytes / 8; w++)
+    for (uint64_t any = kset[0][w] | kset[1][w] | kset[2][w]; any; any &= any - 1)
+      npfd++;
+
+  struct poll_ent small_ents[POLL_STACK_FDS], *ents = small_ents;
+  struct k_pollfd small[POLL_STACK_FDS], *pfds = small;
+  if (npfd > POLL_STACK_FDS) {
+    ents =
+        (struct poll_ent *)kmalloc_dirty(npfd * (sizeof(*ents) + sizeof(*pfds)));
+    if (!ents)
+      return -ENOMEM;
+    pfds = (struct k_pollfd *)(ents + npfd);
+  }
+  uint32_t np = 0;
+  for (size_t w = 0; w < bytes / 8; w++) {
+    uint64_t any = kset[0][w] | kset[1][w] | kset[2][w];
+    for (; any; any &= any - 1) {
+      int bit = __builtin_ctzll(any);
+      short ev = 0;
+      for (int k = 0; k < 3; k++)
+        if (kset[k][w] >> bit & 1)
+          ev |= set_ev[k];
+      pfds[np++] = (struct k_pollfd){(int32_t)(w * 64 + (size_t)bit), ev, 0};
+    }
   }
 
-  int64_t r = do_poll_common(pfds, npfd, deadline);
+  int64_t r = do_poll_common(pfds, ents, npfd, deadline);
   // Un fd no abierto es EBADF, no "listo".
   for (uint32_t k = 0; r > 0 && k < npfd; k++)
     if (pfds[k].revents & POLLNVAL)
       r = -EBADF;
-  if (r < 0) {
-    kfree(pfds);
-    return r;
+  if (r >= 0) {
+    static const short set_rev[3] = {POLLIN | POLLHUP | POLLERR,
+                                     POLLOUT | POLLERR | POLLHUP, POLLPRI};
+    int64_t total = 0;
+    for (int k = 0; k < 3; k++)
+      memset(kset[k], 0, bytes);
+    for (uint32_t i = 0; i < npfd; i++)
+      for (int k = 0; k < 3; k++)
+        if ((pfds[i].events & set_ev[k]) && (pfds[i].revents & set_rev[k])) {
+          kset[k][pfds[i].fd / 64] |= 1ULL << (pfds[i].fd % 64);
+          total++;
+        }
+    r = total;
+    for (int k = 0; k < 3; k++)
+      if (uset[k] && copy_to_user((void *)uset[k], kset[k], bytes) < 0)
+        r = -EFAULT;
   }
-
-  // Escribir de vuelta los fd_sets.
-  uint8_t or_[FD_SET_BYTES], ow[FD_SET_BYTES], oe[FD_SET_BYTES];
-  memset(or_, 0, sizeof(or_));
-  memset(ow, 0, sizeof(ow));
-  memset(oe, 0, sizeof(oe));
-  int total = 0;
-  for (uint32_t k = 0; k < npfd; k++) {
-    int fd = pfds[k].fd;
-    int rev = pfds[k].revents;
-    if (!rev)
-      continue;
-    if ((rev & (POLLIN | POLLHUP | POLLERR)) && readfds) {
-      or_[fd / 8] |= (1u << (fd % 8));
-      total++;
-    }
-    if ((rev & POLLOUT) && writefds) {
-      ow[fd / 8] |= (1u << (fd % 8));
-      total++;
-    }
-    if ((rev & POLLPRI) && exceptfds) {
-      oe[fd / 8] |= (1u << (fd % 8));
-      total++;
-    }
-  }
-  if (readfds && copy_to_user((void *)readfds, or_, sizeof(or_)) < 0) {
-    kfree(pfds);
-    return -EFAULT;
-  }
-  if (writefds && copy_to_user((void *)writefds, ow, sizeof(ow)) < 0) {
-    kfree(pfds);
-    return -EFAULT;
-  }
-  if (exceptfds && copy_to_user((void *)exceptfds, oe, sizeof(oe)) < 0) {
-    kfree(pfds);
-    return -EFAULT;
-  }
-  kfree(pfds);
-  return total;
+  if (ents != small_ents)
+    kfree(ents);
+  return r;
 }
 
 static int64_t k_select(uint64_t nfds, uint64_t r, uint64_t w, uint64_t e,
@@ -5674,12 +5701,8 @@ static int64_t k_wait4(uint64_t pid, uint64_t status_ptr, uint64_t options,
       struct k_rusage kr;
       memset(&kr, 0, sizeof(kr));
 
-      // Kernel HZ = 1000 (LAPIC a 1 kHz).
-      //   ticks → timeval = (sec = ticks/1000, usec = (ticks%1000)*1000)
-      kr.ru_utime.tv_sec = (int64_t)(ru.utime_ticks / 1000);
-      kr.ru_utime.tv_usec = (int64_t)((ru.utime_ticks % 1000) * 1000);
-      kr.ru_stime.tv_sec = (int64_t)(ru.stime_ticks / 1000);
-      kr.ru_stime.tv_usec = (int64_t)((ru.stime_ticks % 1000) * 1000);
+      kr.ru_utime = ns_to_tv(ru.utime_ns);
+      kr.ru_stime = ns_to_tv(ru.stime_ns);
       kr.ru_maxrss = ru.maxrss_kb;
       kr.ru_minflt = (int64_t)ru.minflt;
       kr.ru_majflt = (int64_t)ru.majflt;
@@ -5710,6 +5733,119 @@ static mutex_t g_execve_lock = {0};
 extern volatile uint64_t tick_count;
 volatile uint64_t g_execve_since = 0;
 volatile uint32_t g_execve_holder = 0;
+
+// ¿Es una app grafica? (kernel -> aurora-run). Reconoce Chromium/Electron por el
+// icudtl.dat de su carpeta y el resto de apps por las bibliotecas graficas de sus
+// DT_NEEDED (Wayland, X11, GTK, Qt, SDL, EGL/GL, Vulkan). Los comandos (ls, bash...)
+// no enlazan ninguna: no se tocan. Si falla cualquier lectura, devuelve 0.
+static int exec_needs_gui_lib(const char *name) {
+  static const char *const pre[] = {
+      "libwayland-client", "libX11.so", "libxcb.so", "libgtk-", "libgdk-",
+      "libQt5Gui", "libQt6Gui", "libSDL2", "libSDL3", "libglfw", "libEGL.so",
+      "libGL.so", "libvulkan", NULL};
+  for (int i = 0; pre[i]; i++)
+    if (!strncmp(name, pre[i], strlen(pre[i])))
+      return 1;
+  return 0;
+}
+
+static int exec_is_gui_app(const char *path) {
+  char probe[VFS_PATH_MAX];
+  size_t pl = strlen(path);
+  if (pl < 2 || pl + 16 >= VFS_PATH_MAX)
+    return 0;
+  memcpy(probe, path, pl + 1);
+  char *sl = NULL;
+  for (char *q = probe; *q; q++)
+    if (*q == '/')
+      sl = q;
+  if (!sl)
+    return 0;
+  strcpy(sl + 1, "icudtl.dat");
+  vfs_node_t *pn = vfs_lookup(probe);
+  if (pn) {
+    vfs_node_free(pn);
+    return 1;
+  }
+  vfs_node_t *n = vfs_lookup(path);
+  if (!n)
+    return 0;
+  int res = 0;
+  uint8_t *buf = NULL;
+  if ((n->flags & VFS_DIRECTORY) || !n->ops || !n->ops->read)
+    goto out;
+  buf = (uint8_t *)kmalloc(4096 + 8192 + 8192);
+  if (!buf)
+    goto out;
+  uint8_t *ph = buf, *dyn = buf + 4096, *str = buf + 4096 + 8192;
+  uint8_t eh[64];
+  if (n->ops->read(n, 0, 64, (char *)eh) < 64 || memcmp(eh, "\x7f" "ELF", 4) || eh[4] != 2)
+    goto out;
+  uint64_t phoff = *(uint64_t *)(eh + 0x20);
+  uint16_t phsz = *(uint16_t *)(eh + 0x36), phn = *(uint16_t *)(eh + 0x38);
+  if (phsz != 56 || phn == 0 || phn > 70 || phoff > (1u << 20))
+    goto out;
+  if (n->ops->read(n, phoff, (size_t)phn * 56, (char *)ph) < (int64_t)phn * 56)
+    goto out;
+  uint64_t dyn_off = 0, dyn_sz = 0;
+  for (int i = 0; i < phn; i++) {
+    uint8_t *h = ph + i * 56;
+    if (*(uint32_t *)h == 2) { // PT_DYNAMIC
+      dyn_off = *(uint64_t *)(h + 8);
+      dyn_sz = *(uint64_t *)(h + 32);
+    }
+  }
+  if (!dyn_sz)
+    goto out;
+  if (dyn_sz > 8192)
+    dyn_sz = 8192;
+  int64_t dr = n->ops->read(n, dyn_off, dyn_sz, (char *)dyn);
+  if (dr < 16)
+    goto out;
+  uint64_t strtab = 0, strsz = 0;
+  for (int64_t i = 0; i + 16 <= dr; i += 16) {
+    uint64_t tag = *(uint64_t *)(dyn + i), val = *(uint64_t *)(dyn + i + 8);
+    if (tag == 0)
+      break;
+    if (tag == 5)
+      strtab = val;
+    else if (tag == 10)
+      strsz = val;
+  }
+  if (!strtab || !strsz)
+    goto out;
+  if (strsz > 8191)
+    strsz = 8191;
+  uint64_t stroff = 0; // vaddr -> offset del fichero (PT_LOAD)
+  for (int i = 0; i < phn; i++) {
+    uint8_t *h = ph + i * 56;
+    uint64_t off = *(uint64_t *)(h + 8), va = *(uint64_t *)(h + 16), fsz = *(uint64_t *)(h + 32);
+    if (*(uint32_t *)h == 1 && strtab >= va && strtab < va + fsz) {
+      stroff = strtab - va + off;
+      break;
+    }
+  }
+  if (!stroff)
+    goto out;
+  int64_t sr = n->ops->read(n, stroff, strsz, (char *)str);
+  if (sr <= 0)
+    goto out;
+  str[sr] = 0;
+  for (int64_t i = 0; i + 16 <= dr; i += 16) {
+    uint64_t tag = *(uint64_t *)(dyn + i), val = *(uint64_t *)(dyn + i + 8);
+    if (tag == 0)
+      break;
+    if (tag == 1 && val < (uint64_t)sr && exec_needs_gui_lib((const char *)str + val)) {
+      res = 1;
+      break;
+    }
+  }
+out:
+  if (buf)
+    kfree(buf);
+  vfs_node_free(n);
+  return res;
+}
 
 static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
                         uint64_t a4, uint64_t a5) {
@@ -5965,6 +6101,58 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     memcpy(path, ip, il + 1);
     process_set_exe_path(proc, path);
     LOG_INFO("[EXECVE] #! -> %s", path);
+  }
+
+  // Apps graficas (Chrome, Chromium, VS Code, Firefox, apps GTK/Qt/SDL...): SIEMPRE
+  // pasan por aurora-run, se abran desde el Dock, un script (google-chrome), una
+  // terminal o sudo. aurora-run les pone los parametros comunes de /etc/aurora/run-
+  // defaults.conf (hoy --no-sandbox y --disable-gpu para Chromium: su sandbox no
+  // arranca aqui y muere con int3) y el entorno de escritorio. Cuando haya GPU y
+  // sandbox para todos, se vacia ese fichero. Los comandos (ls, bash...) no enlazan
+  // bibliotecas graficas y no se tocan. aurora-run pone en AURORA_RUN la carpeta del
+  // programa que lanza: lo de esa carpeta (zygote, crashpad...) no se redirige otra
+  // vez, y los hijos de Chromium (--type=) tampoco.
+  {
+    static const char runner[] = "/usr/bin/aurora-run";
+    int skip = !strcmp(path, runner);
+    for (int i = 0; !skip && i < envc; i++)
+      if (!strncmp(kenvp[i], "AURORA_RUN=", 11)) {
+        const char *d = kenvp[i] + 11;
+        const char *sl = NULL;
+        for (const char *q = path; *q; q++)
+          if (*q == '/')
+            sl = q;
+        size_t dl = sl ? (size_t)(sl - path) : 1;
+        if (strlen(d) == dl && !strncmp(d, sl ? path : ".", dl))
+          skip = 1;
+      }
+    for (int i = 0; !skip && i < argc; i++)
+      if (!strncmp(kargv[i], "--type=", 7))
+        skip = 1;
+    size_t pl = strlen(path);
+    if (!skip && pl > 1 && argc + 1 <= PROCESS_ARGV_MAX &&
+        pool_used + pl + 1 + sizeof(runner) <= PROCESS_ARGENV_POOL && exec_is_gui_app(path)) {
+      vfs_node_t *rn = vfs_lookup(runner);
+      if (rn) {
+        vfs_node_free(rn);
+        char *spath = &pool[pool_used];
+        memcpy(spath, path, pl + 1);
+        pool_used += pl + 1;
+        char *rpool = &pool[pool_used];
+        memcpy(rpool, runner, sizeof(runner));
+        pool_used += sizeof(runner);
+        if (argc == 0)
+          argc = 1;
+        for (int i = argc - 1; i >= 1; i--)
+          kargv[i + 1] = kargv[i];
+        kargv[0] = rpool;
+        kargv[1] = spath; // aurora-run PROGRAMA args...
+        argc += 1;
+        memcpy(path, runner, sizeof(runner));
+        process_set_exe_path(proc, path);
+        LOG_INFO("[EXECVE] app grafica -> %s", path);
+      }
+    }
   }
 
   uint64_t new_entry = 0, new_rsp = 0;
@@ -6986,23 +7174,27 @@ static int64_t k_getrusage(uint64_t who, uint64_t usage_ptr, uint64_t a3,
   struct k_rusage ru;
   memset(&ru, 0, sizeof(ru));
   if (who == 0 || who == 1) {
-    uint64_t ticks = proc->cpu_ticks_user;
-    ru.ru_utime.tv_sec = (int64_t)(ticks / 1000);
-    ru.ru_utime.tv_usec = (int64_t)((ticks % 1000) * 1000);
-    uint64_t st = proc->cpu_ticks_sys;
-    ru.ru_stime.tv_sec = (int64_t)(st / 1000);
-    ru.ru_stime.tv_usec = (int64_t)((st % 1000) * 1000);
+    uint64_t mine, ut, st;
+    task_t *self = sched_current();
+    sched_self_run_ns(&mine, NULL);
+    if (who == 1) // RUSAGE_THREAD
+      cputime_split(mine, self->tick_user, self->tick_sys, &ut, &st);
+    else
+      process_cpu_times(proc, &ut, &st);
+    ru.ru_utime = ns_to_tv(ut);
+    ru.ru_stime = ns_to_tv(st);
     ru.ru_minflt = (int64_t)proc->ru_minflt;
     ru.ru_majflt = (int64_t)proc->ru_majflt;
     ru.ru_nvcsw = (int64_t)proc->ru_nvcsw;
     ru.ru_nivcsw = (int64_t)proc->ru_nivcsw;
     if (who == 0 && proc->pml4_phys) { // ru_maxrss (KB): RSS actual
-      uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
-      uint64_t pages = 0;
-      for (vma_t *v = proc->vma_list; v; v = v->next)
-        pages += paging_count_present_in(pml4, v->start, v->end);
+      uint64_t pages = process_rss_pages(proc);
       ru.ru_maxrss = (int64_t)(pages * (PAGE_SIZE / 1024));
     }
+  }
+  if ((int)who == -1) { // RUSAGE_CHILDREN
+    ru.ru_utime = ns_to_tv(proc->child_utime);
+    ru.ru_stime = ns_to_tv(proc->child_stime);
   }
   if (copy_to_user((void *)usage_ptr, &ru, sizeof(ru)) < 0)
     return -EFAULT;
@@ -7029,13 +7221,17 @@ static int64_t k_times(uint64_t buf_uptr, uint64_t a2, uint64_t a3, uint64_t a4,
     if (!access_ok((void *)buf_uptr, sizeof(struct k_tms)))
       return -EFAULT;
     struct k_tms t = {0};
-    t.tms_utime = (int64_t)proc->cpu_ticks_user;
-    t.tms_stime = (int64_t)proc->cpu_ticks_sys;
+    uint64_t ut, st;
+    sched_self_run_ns(NULL, NULL);
+    process_cpu_times(proc, &ut, &st);
+    t.tms_utime = (int64_t)(ut / USER_HZ_NS);
+    t.tms_stime = (int64_t)(st / USER_HZ_NS);
+    t.tms_cutime = (int64_t)(proc->child_utime / USER_HZ_NS);
+    t.tms_cstime = (int64_t)(proc->child_stime / USER_HZ_NS);
     if (copy_to_user((void *)buf_uptr, &t, sizeof(t)) < 0)
       return -EFAULT;
   }
-  extern uint64_t sched_get_ticks(void);
-  return (int64_t)sched_get_ticks();
+  return (int64_t)(ktime_ns() / USER_HZ_NS);
 }
 
 // ---------- klogctl / syslog (103) ----------
@@ -7262,8 +7458,8 @@ static int64_t k_waitid(uint64_t idtype, uint64_t id, uint64_t infop,
   *(int32_t *)(info + 16) = (int32_t)r; // si_pid
   *(int32_t *)(info + 20) = 0;          // si_uid
   *(int32_t *)(info + 24) = si_status;
-  *(int64_t *)(info + 32) = (int64_t)ru.utime_ticks; // si_utime (ticks)
-  *(int64_t *)(info + 40) = (int64_t)ru.stime_ticks; // si_stime
+  *(int64_t *)(info + 32) = (int64_t)(ru.utime_ns / USER_HZ_NS); // si_utime
+  *(int64_t *)(info + 40) = (int64_t)(ru.stime_ns / USER_HZ_NS); // si_stime
 
   if (!access_ok((void *)infop, sizeof(info)))
     return -EFAULT;
@@ -7696,10 +7892,10 @@ static int64_t k_getsockopt(uint64_t fd, uint64_t level, uint64_t optname,
   if (level == SOL_SOCKET_) {
     switch (optname) {
     case SO_TYPE_:
-      val = 2;
-      break; // SOCK_DGRAM
+      val = (uint32_t)socket_type(inet_socket_from_fd(proc, (int)fd));
+      break;
     case SO_ERROR_:
-      val = 0;
+      val = (uint32_t)socket_take_error(inet_socket_from_fd(proc, (int)fd));
       break;
     case SO_SNDBUF_:
     case SO_RCVBUF_:
@@ -7823,17 +8019,15 @@ static int64_t do_accept(process_t *proc, int fd, uint64_t addr,
   while (!child) {
     if (nonblock)
       return -EAGAIN;
-    child = socket_accept(listener, 250);
+    child = socket_accept(listener, 5000);
     // Solo para saber si una senal corta la espera.
     if (!child && sleep_ms_interruptible(1) < 0)
       return -EINTR;
   }
 
   int64_t newfd = inet_socket_wrap(proc, child);
-  if (newfd < 0) {
-    socket_put(child);
-    return newfd;
-  }
+  if (newfd < 0)
+    return newfd; // ya ha soltado `child`
 
   if (addr) {
     struct k_sockaddr_in sa;
@@ -7874,6 +8068,13 @@ static int64_t k_accept4(uint64_t fd, uint64_t addr, uint64_t addrlen,
     return r;
   if (flags & 0x80000ULL) // SOCK_CLOEXEC
     fd_cloexec_set(proc, (int)r);
+  if (flags & LINUX_O_NONBLOCK) { // SOCK_NONBLOCK
+    socket_t *ns = inet_socket_from_fd(proc, (int)r);
+    if (ns) {
+      socket_set_nonblock(ns, 1);
+      proc->fds[r]->flags |= LINUX_O_NONBLOCK;
+    }
+  }
   return r;
 }
 
@@ -9372,10 +9573,12 @@ static int proclist_cb(process_t *p, void *arg) {
   else
     e->state = 'R';
   strncpy(e->name, p->name, sizeof(e->name) - 1);
-  e->cpu_ticks = p->cpu_ticks_user + p->cpu_ticks_sys;
+  e->cpu_ticks = __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED) / 1000000; // ms
   uint64_t vs = 0;
+  unsigned long vf = vma_readers_lock(p);
   for (vma_t *v = p->vma_list; v; v = v->next)
     vs += v->end - v->start;
+  vma_readers_unlock(p, vf);
   e->vsize_kb = vs / 1024;
   return 0;
 }
@@ -10709,7 +10912,31 @@ static void strace_msg_dump(const char *what, uint64_t msg, int64_t ret) {
 // Perfil de syscalls (/proc/aurora-prof): ciclos TSC y llamadas por numero.
 // Incluye el tiempo bloqueado (read de un pipe vacio, futex...).
 #define PROF_NSYS 512
-uint64_t g_prof_sys_cyc[PROF_NSYS], g_prof_sys_cnt[PROF_NSYS];
+// Por CPU: con contadores comunes, dos CPUs en syscalls a la vez se quitaban la
+// linea de cache la una a la otra en cada llamada.
+struct prof_sys {
+  uint64_t cyc, cnt;
+};
+static struct prof_sys *g_prof_sys[MAX_CPUS];
+
+static void prof_sys_init(int cpu) {
+  if (!g_prof_sys[cpu])
+    g_prof_sys[cpu] = kzalloc(PROF_NSYS * sizeof(struct prof_sys));
+}
+
+uint64_t prof_sys_read(int n, uint64_t *cyc) {
+  uint64_t cnt = 0, c = 0;
+  for (int i = 0; i < MAX_CPUS && n >= 0 && n < PROF_NSYS; i++) {
+    if (!g_prof_sys[i])
+      continue;
+    cnt += g_prof_sys[i][n].cnt;
+    c += g_prof_sys[i][n].cyc;
+  }
+  if (cyc)
+    *cyc = c;
+  return cnt;
+}
+
 static inline uint64_t prof_rdtsc(void) {
   uint32_t lo, hi;
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -10844,8 +11071,11 @@ uint64_t syscall_handler_c(registers_t *regs) {
   if (fl)
     flight_rec("sys-ret", num, ret, 0);
   if (num < PROF_NSYS) {
-    __atomic_fetch_add(&g_prof_sys_cyc[num], prof_rdtsc() - prof_t0, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_prof_sys_cnt[num], 1, __ATOMIC_RELAXED);
+    struct prof_sys *ps = g_prof_sys[smp_processor_id()];
+    if (ps) {
+      ps[num].cyc += prof_rdtsc() - prof_t0;
+      ps[num].cnt++;
+    }
   }
   if (cur && cur->preempt_count != pc_entry) {
     // Una syscall no puede volver con la expulsion cambiada: lo corregimos y

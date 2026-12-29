@@ -29,6 +29,9 @@ static __attribute__((noreturn)) void kthread_do_exit(int code) {
   task_t *cur = sched_current();
   struct kthread *kt = cur ? cur->kthread : NULL;
 
+  // Con las IRQ cortadas: expulsada ya DEAD no volveria a correr, y quien espera su
+  // final (kthread_stop) no se enteraria.
+  __asm__ volatile("cli" ::: "memory");
   if (kt) {
     kt->exit_code = code;
     __atomic_store_n((int *)&cur->state, TASK_DEAD, __ATOMIC_RELEASE);
@@ -211,4 +214,4 @@ struct kthread *kthread_current(void) {
   return cur ? cur->kthread : NULL;
 }
 
-__attribute__((noreturn)) void kthread_exit(int code) { kthread_do_exit(code); }
+__attribute__((noreturn)) void kthread_exit(int code) { kthread_do_exit(code); }

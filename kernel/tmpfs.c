@@ -1481,3 +1481,23 @@ void tmpfs_refresh_node(vfs_node_t *vn) {
   vn->mtime_sec = n->mtime;
   mutex_unlock(&n->fs->lock);
 }
+
+int tmpfs_get_pages(vfs_node_t *vn, uint64_t pgoff, uint32_t cnt,
+                    uint64_t *phys) {
+  if (!vn || !vn->ops || vn->ops->get_page != tmpfs_get_page_op)
+    return -ENODEV;
+  tmpfs_node_t *n = (tmpfs_node_t *)vn->priv;
+  if (!n || !n->fs || (n->mode & S_IFMT) != S_IFREG)
+    return -ENODEV;
+  mutex_lock(&n->fs->lock);
+  uint8_t **tab = (uint8_t **)n->data;
+  for (uint32_t i = 0; i < cnt; i++) {
+    uint64_t po = pgoff + i;
+    phys[i] = tab && po * TMPFS_PG < n->size && po < n->capacity / TMPFS_PG
+                  ? virt_to_phys(tab[po])
+                  : 0;
+  }
+  n->mapped = 1;
+  mutex_unlock(&n->fs->lock);
+  return 0;
+}

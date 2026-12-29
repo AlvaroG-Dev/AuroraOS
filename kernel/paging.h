@@ -85,6 +85,24 @@ uint64_t paging_get_phys_in(uint64_t *pml4, uint64_t virt);
 uint64_t paging_count_present_in(uint64_t *pml4, uint64_t start, uint64_t end);
 void paging_free_user_space(uint64_t pml4_phys);
 
+// Recorrer un rango de usuario tabla a tabla, saltando lo que no esta mapeado.
+// Primera direccion >= *va y < end cuya tabla existe: la deja en *va y devuelve
+// el puntero a su PTE (validas las siguientes hasta el limite de 2 MiB). NULL si
+// no hay mas. El coste es el de lo mapeado, no el del rango: V8 y Electron
+// reservan terabytes.
+uint64_t *paging_pt_next(uint64_t *pml4, uint64_t *va, uint64_t end);
+// PTE de `va`, creando las tablas que falten. NULL sin memoria.
+uint64_t *paging_pte_ensure(uint64_t *pml4, uint64_t va);
+// Serializa los cambios de PTE de usuario de un espacio (IRQ cortadas).
+unsigned long paging_pt_lock(uint64_t *pml4);
+void paging_pt_unlock(uint64_t *pml4, unsigned long flags);
+// Pasa la tabla de `from` a `to` (2 MiB, alineados; `to` vacio). prepare: solo crea
+// los directorios que falten. 0 u -1 sin memoria.
+int paging_pt_move(uint64_t *pml4, uint64_t from, uint64_t to, int prepare);
+// Descuelga la tabla que cubre `va` si esta vacia y devuelve su marco (0 si no).
+// Quien llama lo libera DESPUES de tlb_flush_mm(..., tables=1).
+uint64_t paging_pt_detach(uint64_t *pml4, uint64_t va);
+
 // ---------------------------------------------------------------------------
 // Traducción de direcciones físicas <-> virtuales (ventana de RAM)
 // ---------------------------------------------------------------------------

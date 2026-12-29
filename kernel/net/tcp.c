@@ -1034,14 +1034,32 @@ static int tcp_rx_queue_payload(tcp_conn_t *c, skb_t *skb, uint32_t seq,
 // ---------------------------------------------------------------------------
 // Handshake
 // ---------------------------------------------------------------------------
+// El saludo ha fracasado. connect() o el que haga poll lo recogen.
+static void tcp_connect_fail(tcp_conn_t *c, int err) {
+  unsigned long flags = spin_lock_irqsave(&c->rx_lock);
+  int mine = c->handshake_ok == 0;
+  if (mine) {
+    c->handshake_ok = err;
+    if (c->async) { // sin nadie esperando en connect()
+      c->so_error = -err;
+      c->peer_closed = 1;
+      c->state = TCP_STATE_CLOSED;
+    }
+  }
+  spin_unlock_irqrestore(&c->rx_lock, flags);
+  if (!mine)
+    return;
+  wake_up_all(&c->handshake_wq);
+  wake_up_all(&c->rx_wq);
+}
+
 static void tcp_handle_syn_sent(tcp_conn_t *c, skb_t *skb, const tcp_hdr_t *h,
                                 uint32_t src_ip) {
   (void)src_ip;
 
   if (h->flags & TCP_RST) {
     LOG_DEBUG("[TCP] connect: RST recibido");
-    c->handshake_ok = -ECONNREFUSED;
-    wake_up_all(&c->handshake_wq);
+    tcp_connect_fail(c, -ECONNREFUSED);
     skb_free(skb);
     return;
   }
@@ -1104,6 +1122,7 @@ static void tcp_handle_syn_sent(tcp_conn_t *c, skb_t *skb, const tcp_hdr_t *h,
              c->wscale_negotiated ? c->snd_wscale : 0, c->srtt_ms, c->rto_ms);
 
     wake_up_all(&c->handshake_wq);
+    wake_up_all(&c->rx_wq); // poll: ya se puede escribir
     skb_free(skb);
     return;
   }
@@ -1746,11 +1765,18 @@ static uint32_t tcp_pick_isn(void) {
   return isn;
 }
 
-int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
-                uint64_t timeout_ms) {
+int tcp_connect_start(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
+                      uint64_t timeout_ms) {
   if (!c || remote_ip == 0 || remote_port == 0)
     return -EINVAL;
 
+  tcp_conn_remove(c); // por si un intento anterior fracaso
+  c->async = 1;
+  c->so_error = 0;
+  c->peer_closed = 0;
+  c->syn_rto = TCP_RTO_INITIAL_MS;
+  c->syn_retry_at = sched_get_ticks() + c->syn_rto;
+  c->syn_deadline = sched_get_ticks() + timeout_ms;
   c->remote_ip = remote_ip;
   c->remote_port = remote_port;
   c->snd_isn = tcp_pick_isn();
@@ -1789,41 +1815,27 @@ int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
     return -ENOMEM;
   }
 
-  uint64_t deadline = sched_get_ticks() + timeout_ms;
-  uint64_t syn_rto = TCP_RTO_INITIAL_MS;
-  uint64_t retry_at = sched_get_ticks() + syn_rto;
-  while (c->handshake_ok == 0) {
-    uint64_t now = sched_get_ticks();
-    if (now >= deadline) {
-      LOG_WARN("[TCP] connect timeout");
-      tcp_conn_remove(c);
-      c->state = TCP_STATE_CLOSED;
-      return -ETIMEDOUT;
-    }
-    if (now >= retry_at) {
-      (void)tcp_send_segment(c, TCP_SYN, c->snd_isn, 0, NULL, 0);
-      syn_rto = syn_rto * 2;
-      if (syn_rto > TCP_RTO_MAX_MS)
-        syn_rto = TCP_RTO_MAX_MS;
-      retry_at = now + syn_rto;
-      continue;
-    }
-    uint64_t wait = deadline - now;
-    if (wait > 100)
-      wait = 100;
-    if (retry_at - now < wait)
-      wait = retry_at - now;
-    wait_event_interruptible_timeout(&c->handshake_wq, tcp_handshake_done, c,
-                                     wait);
-  }
-
-  if (c->handshake_ok < 0) {
-    int err = c->handshake_ok;
-    tcp_conn_remove(c);
-    c->state = TCP_STATE_CLOSED;
-    return err;
-  }
   return 0;
+}
+
+int tcp_connect_wait(tcp_conn_t *c) {
+  // Los reenvios y el plazo los lleva el temporizador. Con una senal la conexion
+  // sigue su curso, como en Linux: antes se giraba aqui sin dormir ni volver.
+  int r = wait_event_interruptible(&c->handshake_wq, tcp_handshake_done, c);
+  if (r < 0 && c->handshake_ok == 0)
+    return -EINTR;
+  c->so_error = 0;
+  return c->handshake_ok < 0 ? c->handshake_ok : 0;
+}
+
+int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
+                uint64_t timeout_ms) {
+  int rc = tcp_connect_start(c, remote_ip, remote_port, timeout_ms);
+  return rc ? rc : tcp_connect_wait(c);
+}
+
+int tcp_take_error(tcp_conn_t *c) {
+  return c ? __atomic_exchange_n(&c->so_error, 0, __ATOMIC_ACQ_REL) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1887,7 +1899,7 @@ tcp_conn_t *tcp_accept(tcp_conn_t *listener, uint64_t timeout_ms) {
     spin_unlock_irqrestore(&g_tcp_lock, flags);
     if (timeout_ms == 0)
       return NULL;
-    uint64_t wait = 100;
+    uint64_t wait = 1000; // red de seguridad
     if (deadline > 0) {
       uint64_t now = sched_get_ticks();
       if (now >= deadline)
@@ -1896,8 +1908,9 @@ tcp_conn_t *tcp_accept(tcp_conn_t *listener, uint64_t timeout_ms) {
       if (left < wait)
         wait = left;
     }
-    wait_event_interruptible_timeout(&listener->accept_wq,
-                                     tcp_accept_has_pending, listener, wait);
+    if (wait_event_interruptible_timeout(
+            &listener->accept_wq, tcp_accept_has_pending, listener, wait) < 0)
+      return NULL; // senal: sin esto se giraba aqui hasta el plazo
   }
 }
 
@@ -1933,10 +1946,22 @@ static int tcp_send_state_err(int state) {
   }
 }
 
+// POLLOUT: cabe algo en la ventana, o la conexion acabo (write da el error).
+int tcp_is_writable(tcp_conn_t *c) {
+  return c && !c->is_listener && c->state != TCP_STATE_SYN_SENT &&
+         tcp_send_can_progress(c);
+}
+
 int tcp_send(tcp_conn_t *c, const void *buf, size_t len) {
+  return tcp_send_flags(c, buf, len, 0);
+}
+
+int tcp_send_flags(tcp_conn_t *c, const void *buf, size_t len, int nonblock) {
   if (!c || !buf)
     return -EINVAL;
   // CLOSE_WAIT (el otro lado cerro su mitad): se puede seguir enviando.
+  if (c->state == TCP_STATE_SYN_SENT && nonblock)
+    return -EAGAIN;
   if (c->state != TCP_STATE_ESTABLISHED && c->state != TCP_STATE_CLOSE_WAIT)
     return tcp_send_state_err(c->state);
   if (len == 0)
@@ -1967,6 +1992,8 @@ int tcp_send(tcp_conn_t *c, const void *buf, size_t len) {
       return sent > 0 ? (int)sent : tcp_send_state_err(cur_state);
 
     if (credit == 0) {
+      if (nonblock)
+        return sent > 0 ? (int)sent : -EAGAIN;
       long r = wait_event_interruptible_timeout(&c->rx_wq,
                                                 tcp_send_can_progress, c, 1000);
       if (r < 0)
@@ -2082,7 +2109,7 @@ int tcp_recv_flags(tcp_conn_t *c, void *buf, size_t len, uint64_t timeout_ms,
     if (closed)
       return 0;
 
-    uint64_t wait = 100;
+    uint64_t wait = 1000; // red de seguridad
     if (deadline > 0) {
       uint64_t now = sched_get_ticks();
       if (now >= deadline)
@@ -2211,6 +2238,17 @@ static uint64_t tcp_since(uint64_t now, uint64_t mark) {
 }
 
 static void tcp_conn_timer(tcp_conn_t *c, uint64_t now) {
+  if (c->state == TCP_STATE_SYN_SENT && c->async) {
+    if (now >= c->syn_deadline) {
+      LOG_WARN("[TCP] connect timeout");
+      tcp_connect_fail(c, -ETIMEDOUT);
+    } else if (now >= c->syn_retry_at) {
+      c->syn_rto = c->syn_rto * 2 > TCP_RTO_MAX_MS ? TCP_RTO_MAX_MS : c->syn_rto * 2;
+      c->syn_retry_at = now + c->syn_rto;
+      (void)tcp_send_segment(c, TCP_SYN, c->snd_isn, 0, NULL, 0);
+    }
+    return;
+  }
   // [SEC] Conexion a medio abrir que nunca completa el saludo: se da por
   // muerta a los 30 s (deja de contar para el tope por escuchador).
   if (c->state == TCP_STATE_SYN_RECEIVED && c->syn_sent_tick &&

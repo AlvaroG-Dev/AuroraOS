@@ -75,6 +75,8 @@ uint32_t socket_local_ip(const socket_t *s);
 uint32_t socket_remote_ip(const socket_t *s);
 uint16_t socket_remote_port(const socket_t *s);
 int socket_is_connected(const socket_t *s);
+int socket_take_error(socket_t *s); // SO_ERROR: errno, y lo borra
+int socket_poll(socket_t *s, int events);
 
 // Para el handler UDP: encola un skb (payload ya limpio).
 void socket_rx_enqueue(socket_t *s, skb_t *skb);

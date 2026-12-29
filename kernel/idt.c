@@ -227,7 +227,7 @@ void idt_set_gate(uint8_t num, uint64_t base, uint16_t sel, uint8_t flags) {
   idt[num].offset_mid = (base >> 16) & 0xFFFF;
   idt[num].offset_high = (base >> 32);
   idt[num].selector = sel;
-  idt[num].ist = (num == 8) ? 1 : 0; // #DF usa IST1; el resto usa RSP normal.
+  idt[num].ist = num == 8 ? 1 : num == 2 ? 2 : 0; // #DF y NMI, pila propia
   idt[num].type_attr = flags;
   idt[num].zero = 0;
 }
@@ -313,6 +313,8 @@ void idt_init(void) {
 // Diagnostico (Electron/V8 abortan con int3/ud2 o SIGSEGV sin dejar mensaje):
 // registros y direcciones de retorno halladas en lo alto de la pila (las que
 // caen en el binario PIE 0x5555_5555_4000..0x5555_8000_0000).
+void sysring_dump_current(void); // syscall.c
+
 void user_diag_stack(registers_t *regs) {
   uint64_t st[256];
   size_t n = sizeof(st);
@@ -446,6 +448,8 @@ void isr_handler(registers_t *regs) {
                (void *)regs->rip, (unsigned long)regs->error_code, sig);
       if (regs->int_num == 3 || regs->int_num == 6)
         user_diag_stack(regs);
+      if (regs->int_num == 3) // int3 = CHECK/abort de Chromium: ultimas syscalls del proceso
+        sysring_dump_current();
       signal_force_fault(sig, code, (regs->int_num == 3) ? 0 : regs->rip, regs);
       return;
     }

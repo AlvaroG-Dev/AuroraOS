@@ -132,7 +132,8 @@ static block_header_t *heap_grow_locked(size_t pages) {
 // El tamano de cada bloque se guarda en un registro (slab) dentro de una tabla
 // hash por direccion.
 // ---------------------------------------------------------------------------
-#define LARGE_MIN 4096
+// Todo lo que no cabe en el SLAB: la lista del heap clasico se recorre entera.
+#define LARGE_MIN (SLAB_MAX_SIZE + 1)
 #define LARGE_BUCKETS 8192
 
 typedef struct large_rec {
@@ -156,7 +157,7 @@ static inline int is_large_ptr(const void *p) {
   return a >= PHYS_MAP_BASE && a < MMIO_MAP_BASE;
 }
 
-static void *large_alloc(size_t size) {
+static void *large_alloc(size_t size, int zero) {
   uint64_t n = ((uint64_t)size + PAGE_SIZE - 1) / PAGE_SIZE;
   uint64_t phys = (n == 1) ? pmm_alloc_page() : pmm_alloc_pages(n);
   if (!phys)
@@ -169,7 +170,8 @@ static void *large_alloc(size_t size) {
   void *va = phys_to_virt(phys);
   // A cero, como las paginas nuevas del heap clasico: hay codigo (drivers
   // LinuxKPI) que da por hecho que un bloque recien asignado esta limpio.
-  memset(va, 0, (size_t)(n * PAGE_SIZE));
+  if (zero)
+    memset(va, 0, (size_t)(n * PAGE_SIZE));
   r->addr = (uint64_t)va;
   r->npages = n;
   unsigned h = large_hash(r->addr);
@@ -397,7 +399,7 @@ void heap_init(void) {
   slab_init();
 }
 
-void *kmalloc(size_t size) {
+static void *kmalloc_any(size_t size, int zero) {
   if (size == 0)
     return NULL;
 
@@ -417,7 +419,7 @@ void *kmalloc(size_t size) {
   size = (size + 15) & ~(size_t)15;
 
   if (size >= LARGE_MIN) {
-    void *lp = large_alloc(size);
+    void *lp = large_alloc(size, zero);
     if (lp)
       return lp;
     large_fallbacks++; // sin hueco fisico contiguo: heap clasico
@@ -428,6 +430,9 @@ void *kmalloc(size_t size) {
   spin_unlock_irqrestore(&heap_lock, flags);
   return result;
 }
+
+void *kmalloc(size_t size) { return kmalloc_any(size, 1); }
+void *kmalloc_dirty(size_t size) { return kmalloc_any(size, 0); }
 
 void kfree(void *ptr) {
   if (!ptr)

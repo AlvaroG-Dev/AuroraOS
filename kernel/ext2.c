@@ -3727,17 +3727,14 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
 // Como get_page pero sin E/S ni asignacion: solo devuelve una pagina ya
 // cacheada (fault-around del fallo de pagina).
 static vfs_ops_t ext2_node_ops;
+int ext2_is_node(vfs_node_t *node) { return node && node->ops == &ext2_node_ops; }
+
 int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out) {
   ext2_node_t *en = node ? node->priv : NULL;
   if (!en || !phys_out || node->ops != &ext2_node_ops)
     return -ENOENT;
-  {
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&en->fs->lock.locked, &expected, 1, false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-      return -EAGAIN;
-    en->fs->lock.owner_id = sched_current_id();
-  }
+  if (!mutex_trylock(&en->fs->lock))
+    return -EAGAIN;
   ext2_pg_t *pg = ext2_pg_find(en->ip, pgoff);
   int rc = -ENOENT;
   if (pg && pgoff * EXT2_PG < en->ip->size) {
@@ -3764,19 +3761,15 @@ int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
   ext2_ino_t *ip = en->ip;
   if (EXT2_PG % fs->bs)
     return -ENODEV;
-  {
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&fs->lock.locked, &expected, 1, false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-      return -EAGAIN;
-    fs->lock.owner_id = sched_current_id();
-  }
+  // Todas: las que quedan tras el final del fichero no se recorren.
+  memset(phys_out, 0, n * sizeof(*phys_out));
+  if (!mutex_trylock(&fs->lock))
+    return -EAGAIN;
   int rc = 0;
   if ((ip->di.i_mode & S_IFMT) != S_IFREG)
     rc = -ENODEV;
   for (uint32_t i = 0; rc == 0 && i < n; i++) {
     uint64_t po = pgoff + i;
-    phys_out[i] = 0;
     if (po * EXT2_PG >= ip->size)
       break;
     ext2_pg_t *pg = ext2_pg_find(ip, po);

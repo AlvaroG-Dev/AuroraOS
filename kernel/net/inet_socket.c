@@ -53,13 +53,7 @@ static int sk_poll_op(vfs_node_t *node, short events) {
   socket_t *s = (socket_t *)node->priv;
   if (!s)
     return 0;
-  int rev = 0;
-  int rd = socket_is_readable(s);
-  if ((events & 1) && rd)
-    rev |= 1;
-  if (events & 4) // POLLOUT
-    rev |= 4;
-  return rev;
+  return socket_poll(s, events);
 }
 
 static wait_queue_t *sk_poll_wq_op(vfs_node_t *node) {
@@ -105,28 +99,19 @@ static int64_t wrap_socket(struct process *proc, socket_t *s, int flags) {
   }
   fd->node = node;
   fd->offset = 0;
-  fd->flags = O_RDWR;
+  fd->flags = O_RDWR | ((flags & SOCK_NONBLOCK) ? 0x800 : 0); // accept() lo mira
   fd->ref_count = 1;
   mutex_init(&fd->lock);
   wait_queue_init(&fd->read_wq);
   wait_queue_init(&fd->write_wq);
 
-  int free_fd = -1;
-  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
-    if (!proc->fds[i]) {
-      free_fd = i;
-      break;
-    }
-  }
+  // Con fd_lock: dos hilos creando sockets a la vez recibian el mismo numero.
+  int free_fd = vfs_fd_install_ref(proc, fd, (flags & SOCK_CLOEXEC) ? 1 : 0);
   if (free_fd < 0) {
     kfree(fd);
     kfree(node);
     socket_put(s);
-    return -EMFILE;
   }
-  proc->fds[free_fd] = fd;
-  if (flags & SOCK_CLOEXEC)
-    fd_cloexec_set(proc, free_fd);
   return free_fd;
 }
 

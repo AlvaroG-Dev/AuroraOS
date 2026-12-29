@@ -15,6 +15,11 @@ int64_t k_memfd_create(uint64_t name_uptr, uint64_t flags, uint64_t a3,
 int memfd_fcntl_add_seals(struct vfs_node *node, uint32_t seals);
 int memfd_fcntl_get_seals(struct vfs_node *node, uint32_t *out);
 
+// Paginas [pgoff, pgoff+n) que ya existan (0 = hueco); las de indice [from, to) se
+// crean si faltan. 0, o -ENODEV si no es un memfd.
+int memfd_get_pages(struct vfs_node *node, uint64_t pgoff, uint32_t n,
+                    uint64_t *phys, uint32_t from, uint32_t to);
+
 // ¿El nodo es un memfd? (comparación de ops->).
 int memfd_is_node(struct vfs_node *node);
 

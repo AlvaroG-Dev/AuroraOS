@@ -65,8 +65,8 @@ typedef struct {
 // maxrss_kb es el RSS en el momento de reapear (aproxima el pico).
 // ---------------------------------------------------------------------------
 typedef struct {
-  uint64_t utime_ticks; // tiempo CPU en userland (ticks de 1 ms)
-  uint64_t stime_ticks; // tiempo CPU en kernel (ticks dentro de syscalls)
+  uint64_t utime_ns; // tiempo CPU en userland
+  uint64_t stime_ns; // tiempo CPU en kernel
   uint64_t minflt;      // page faults resueltos sin I/O
   uint64_t majflt;      // page faults con I/O (swap-in)
   uint64_t nvcsw;       // context switches voluntarios
@@ -172,6 +172,11 @@ typedef struct process {
 
   struct vma *vma_list;
   struct vma *vma_cache; // ultimo VMA encontrado por vma_find (bajo mm_lock)
+  struct vma *vma_root;  // arbol por direccion (vma.c)
+  struct vma *vma_spare; // VMA libres para reutilizar (pf.c)
+  int vma_spares;
+  uint8_t prof_wc; // su entrada en g_prof_wc + 1 (vfs.c)
+  spinlock_t vma_lock;   // para quien mira el espacio de otro proceso (pf.h)
   mutex_t mm_lock;
   uint64_t stack_base;
   uint64_t stack_low;
@@ -329,6 +334,8 @@ typedef struct process {
 
   // CPU consumida por todos sus hilos, en ns (CLOCK_PROCESS_CPUTIME_ID).
   uint64_t run_ns;
+  uint64_t utime_max, stime_max;   // lo ultimo que se dijo: no puede menguar
+  uint64_t child_utime, child_stime; // de los hijos ya recogidos (y los suyos)
 } process_t;
 
 // Serializa los cambios del espacio de direcciones (VMAs, next_mmap_addr,
@@ -521,6 +528,8 @@ void process_clear_ctty_for(struct tty *t);
 // indicada. La llama sched_tick() en cada tick del LAPIC. No hace nada
 // si `t` es NULL o si la tarea no pertenece a un proceso (idle, kmain).
 void process_account_tick(task_t *t);
+// CPU en usuario y en sistema, en ns.
+void process_cpu_times(process_t *p, uint64_t *user, uint64_t *sys);
 
 // [3.3.d] argv del proceso.
 int process_set_argv(process_t *proc, int argc, const char *const *argv);
@@ -543,6 +552,9 @@ process_t *process_spawn_child_args_fds_env(process_t *parent, const char *path,
                                             const spawn_fds_t *fds);
 
 process_t *process_find_by_pml4(uint64_t pml4_phys);
+process_t *process_pin_by_pml4(uint64_t pml4_phys);
+void process_unpin(process_t *p);
+uint64_t process_rss_pages(process_t *p); // paginas presentes en sus VMA
 
 void process_set_exe_path(process_t *p, const char *path);
 

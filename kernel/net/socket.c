@@ -22,6 +22,15 @@
 #ifndef ENOTCONN
 #define ENOTCONN 107
 #endif
+#ifndef EALREADY
+#define EALREADY 114
+#endif
+#ifndef EINPROGRESS
+#define EINPROGRESS 115
+#endif
+#ifndef EISCONN
+#define EISCONN 106
+#endif
 #ifndef ECONNREFUSED
 #define ECONNREFUSED 111
 #endif
@@ -41,6 +50,7 @@ struct socket {
   uint32_t remote_ip;
   uint16_t remote_port;
   int connected;
+  int connecting; // connect() de TCP sin recoger su resultado
   int bound;
 
   wait_queue_t rx_wq;
@@ -419,6 +429,23 @@ int socket_connect(socket_t *s, uint32_t ip, uint16_t port) {
     ip = 0x7F000001u;
 
   if (s->is_tcp) {
+    tcp_conn_t *c = s->tcp;
+    if (c->is_listener)
+      return -EISCONN;
+    if (s->connecting) { // intento en curso o recien acabado
+      if (c->state == TCP_STATE_SYN_SENT) {
+        if (s->nonblock)
+          return -EALREADY;
+        int w = tcp_connect_wait(c);
+        if (w != -EINTR)
+          s->connecting = 0;
+        return w;
+      }
+      s->connecting = 0;
+      return c->handshake_ok < 0 ? (tcp_take_error(c), c->handshake_ok) : 0;
+    }
+    if (socket_is_connected(s))
+      return -EISCONN;
     if (!s->bound) {
       int rc = socket_bind(s, SOCK_ADDR_ANY, 0);
       if (rc != 0)
@@ -443,13 +470,20 @@ int socket_connect(socket_t *s, uint32_t ip, uint16_t port) {
     }
     s->tcp->local_ip = lip;
     s->tcp->local_port = s->local_port;
-    int rc = tcp_connect(s->tcp, ip, port, 10000); // 10 s
-    if (rc != 0)
-      return rc;
     s->remote_ip = ip;
     s->remote_port = port;
-    s->connected = 1;
-    return 0;
+    int rc = tcp_connect_start(s->tcp, ip, port, 60000);
+    if (rc != 0)
+      return rc;
+    s->connecting = 1;
+    // Sin bloquear (navegadores, Node): EINPROGRESS y poll avisa. Esperar aqui
+    // el saludo paraba el bucle de eventos entero, hasta 10 s por conexion.
+    if (s->nonblock && c->handshake_ok == 0)
+      return -EINPROGRESS;
+    rc = tcp_connect_wait(c);
+    if (rc != -EINTR)
+      s->connecting = 0;
+    return rc;
   }
 
   if (!s->bound) {
@@ -550,7 +584,7 @@ int socket_send(socket_t *s, const void *buf, size_t len) {
   if (s->is_tcp) {
     if (!s->tcp)
       return -ENOTCONN;
-    return tcp_send(s->tcp, buf, len);
+    return tcp_send_flags(s->tcp, buf, len, s->nonblock);
   }
   if (!s->connected)
     return -ENOTCONN;
@@ -632,7 +666,8 @@ static int socket_recvfrom_udp(socket_t *s, void *buf, size_t len,
       continue;
     }
 
-    wait_event_interruptible(&s->rx_wq, socket_has_data, s);
+    if (wait_event_interruptible(&s->rx_wq, socket_has_data, s) < 0)
+      return -EINTR; // sin esto, una senal lo dejaba girando
   }
 }
 
@@ -642,8 +677,15 @@ static int socket_recv_tcp(socket_t *s, void *buf, size_t len, uint32_t *src_ip,
     return -ENOTCONN;
   if (s->tcp->state != TCP_STATE_ESTABLISHED &&
       s->tcp->state != TCP_STATE_CLOSE_WAIT) {
-    if (s->tcp->state == TCP_STATE_CLOSED)
-      return 0;
+    if (s->tcp->state == TCP_STATE_CLOSED) {
+      int err = tcp_take_error(s->tcp);
+      return err ? -err : 0;
+    }
+    if (s->tcp->state == TCP_STATE_SYN_SENT && s->nonblock) {
+      if (would_block)
+        *would_block = 1;
+      return -EAGAIN;
+    }
     return -ENOTCONN;
   }
 
@@ -748,7 +790,42 @@ uint32_t socket_remote_ip(const socket_t *s) { return s ? s->remote_ip : 0; }
 uint16_t socket_remote_port(const socket_t *s) {
   return s ? s->remote_port : 0;
 }
-int socket_is_connected(const socket_t *s) { return s ? s->connected : 0; }
+int socket_is_connected(const socket_t *s) {
+  if (!s)
+    return 0;
+  if (!s->is_tcp || s->connected)
+    return s->connected;
+  return s->tcp && s->tcp->state != TCP_STATE_CLOSED &&
+         s->tcp->state != TCP_STATE_LISTEN &&
+         s->tcp->state != TCP_STATE_SYN_SENT;
+}
+
+int socket_take_error(socket_t *s) {
+  return s && s->is_tcp ? tcp_take_error(s->tcp) : 0;
+}
+
+// Eventos de poll, en bits de Linux.
+int socket_poll(socket_t *s, int events) {
+  int rev = 0;
+  tcp_conn_t *c = s->tcp;
+  // Un socket TCP recien creado no tiene un final que leer.
+  int fresh = s->is_tcp && c && !s->remote_port;
+  if ((events & 1) && !(fresh && !c->is_listener) && socket_is_readable(s))
+    rev |= 1;
+  if (!s->is_tcp)
+    return rev | (events & 4);
+  if (!c)
+    return rev | 16;
+  if ((events & 4) && tcp_is_writable(c))
+    rev |= 4;
+  if (c->so_error)
+    rev |= 8; // POLLERR
+  if (c->state == TCP_STATE_CLOSED)
+    rev |= 16; // POLLHUP
+  if ((events & 0x2000) && c->peer_closed)
+    rev |= 0x2000; // POLLRDHUP
+  return rev;
+}
 
 void socket_set_nonblock(socket_t *s, int nb) {
   if (s)

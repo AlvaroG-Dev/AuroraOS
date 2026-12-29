@@ -545,6 +545,8 @@ int vfs_fd_reserve(int cloexec);
 int vfs_fd_install_node(int fd, vfs_node_t *node, int flags);
 void vfs_fd_unreserve(int fd);
 int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count);
+// El fd es un flujo (tuberia, socket, tty) sin nada que leer ahora mismo.
+int vfs_fd_would_block(void *proc_ptr, int fd);
 int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
                            size_t count);
 int64_t vfs_seek_for_proc(void *proc_ptr, int fd, int64_t offset, int whence);

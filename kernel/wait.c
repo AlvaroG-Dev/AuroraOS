@@ -51,6 +51,8 @@ void wait_queue_add_locked(wait_queue_t *wq, task_t *t) {
   wq->nr_waiting++;
   t->waiting_on = wq;
   task_get(t);
+  // Pareja de queue_idle(): encolarse y DESPUES mirar la condicion.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 // Saca la entrada `e`, que ya no esta enlazada, y suelta a su tarea. El que
@@ -299,13 +301,26 @@ void wake_up_all_locked(wait_queue_t *wq) {
   wake_subscribers_locked(wq);
 }
 
+// Quien avisa cambia antes la condicion; quien espera se encola antes de mirarla.
+// Con una barrera en cada lado, o le vemos en la cola o el ve la condicion: si no
+// hay nadie, avisar no cuesta el cerrojo (cada read y write de un pipe avisa).
+static inline bool queue_idle(wait_queue_t *wq) {
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  return !__atomic_load_n(&wq->head, __ATOMIC_RELAXED) &&
+         !__atomic_load_n(&wq->subs, __ATOMIC_RELAXED);
+}
+
 void wake_up_all(wait_queue_t *wq) {
+  if (queue_idle(wq))
+    return;
   unsigned long flags = spin_lock_irqsave(&wq->lock);
   wake_up_all_locked(wq);
   spin_unlock_irqrestore(&wq->lock, flags);
 }
 
 void wake_up_one(wait_queue_t *wq) {
+  if (queue_idle(wq))
+    return;
   unsigned long flags = spin_lock_irqsave(&wq->lock);
   wake_up_one_locked(wq);
   spin_unlock_irqrestore(&wq->lock, flags);
@@ -380,6 +395,7 @@ void wait_queue_sub_attach(wait_queue_t *target, wait_queue_sub_t *s,
   s->next = target->subs;
   target->subs = s;
   spin_unlock_irqrestore(&target->lock, flags);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST); // ver queue_idle()
 }
 
 void wait_queue_sub_detach(wait_queue_t *target, wait_queue_sub_t *s) {

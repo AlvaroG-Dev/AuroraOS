@@ -8,7 +8,9 @@
 // el siguiente mutex_unlock() se lo entrega a el.
 
 #include "mutex.h"
+#include "ktime.h"
 #include "sched.h"
+#include "smp_boot.h"
 
 typedef struct {
   mutex_t *m;
@@ -25,27 +27,75 @@ static bool mutex_mine(void *arg) {
     (void)__atomic_compare_exchange_n(&w->m->handoff, &none, w->id, false,
                                       __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
   }
+  // Dormir solo tras dejarlo en CONTENDED: asi quien lo suelte mira la cola,
+  // donde ya estamos.
   int l = __atomic_load_n(&w->m->locked, __ATOMIC_SEQ_CST);
-  return l == 0 ||
-         (l == 2 && w->id &&
+  while (l == MUTEX_LOCKED &&
+         !__atomic_compare_exchange_n(&w->m->locked, &l, MUTEX_CONTENDED, false,
+                                      __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    ;
+  if (l == MUTEX_LOCKED)
+    return false; // recien marcado
+  return l == MUTEX_FREE ||
+         (l == MUTEX_RESERVED && w->id &&
           __atomic_load_n(&w->m->handoff, __ATOMIC_ACQUIRE) == w->id);
 }
 
+// Lo habitual es que se tenga unos microsegundos: mientras el dueño siga
+// corriendo en otra CPU sale mas barato esperar que dormirse y despertar (dos
+// cambios de tarea y una IPI). Como mucho MUTEX_SPIN_NS y solo si nadie lo tiene
+// pedido. Un task_t liberado sigue siendo memoria del SLAB: leer on_cpu es seguro.
+#define MUTEX_SPIN_NS 30000
+static int mutex_spin(mutex_t *m) {
+  task_t *me = sched_current();
+  if (!me || smp_online_cpus() < 2)
+    return 0;
+  uint64_t end = 0;
+  for (uint32_t n = 0;; n++) {
+    int l = __atomic_load_n(&m->locked, __ATOMIC_RELAXED);
+    if (l == MUTEX_FREE) {
+      if (mutex_trylock(m))
+        return 1;
+    } else if (l != MUTEX_LOCKED) {
+      return 0; // ya hay cola: a ella
+    }
+    task_t *o = m->owner;
+    if ((o && !__atomic_load_n(&o->on_cpu, __ATOMIC_RELAXED)) ||
+        me->need_resched || m->handoff)
+      return 0;
+    if ((n & 15) == 0) {
+      uint64_t now = ktime_ns();
+      if (!end)
+        end = now + MUTEX_SPIN_NS;
+      else if (now >= end)
+        return 0;
+    }
+    __asm__ volatile("pause");
+  }
+}
+
 void mutex_lock_slow(mutex_t *m, uint64_t ra) {
+  if (mutex_spin(m)) {
+    m->owner_ra = ra;
+    return;
+  }
   mutex_wait_t w = {m, sched_current_id(), 0};
   for (;;) {
-    int expected = 0;
-    int got = __atomic_compare_exchange_n(&m->locked, &expected, 1, false,
-                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    // Se toma como CONTENDED: puede haber mas en la cola.
+    int expected = MUTEX_FREE;
+    int got = __atomic_compare_exchange_n(&m->locked, &expected, MUTEX_CONTENDED,
+                                          false, __ATOMIC_ACQUIRE,
+                                          __ATOMIC_RELAXED);
     uint32_t h = __atomic_load_n(&m->handoff, __ATOMIC_ACQUIRE);
-    if (!got && w.id && h == w.id && expected == 2) {
-      __atomic_store_n(&m->locked, 1, __ATOMIC_RELAXED); // solo puede ser mio
+    if (!got && w.id && h == w.id && expected == MUTEX_RESERVED) {
+      // solo puede ser mio
+      __atomic_store_n(&m->locked, MUTEX_CONTENDED, __ATOMIC_RELAXED);
       got = 1;
     }
     if (got) {
       if (w.id && h == w.id)
         __atomic_store_n(&m->handoff, 0, __ATOMIC_RELEASE);
-      m->owner_id = w.id;
+      m->owner = sched_current();
       m->owner_ra = ra;
       return;
     }
@@ -54,4 +104,18 @@ void mutex_lock_slow(mutex_t *m, uint64_t ra) {
         !mutex_mine(&w))
       mutex_stall_report(m);
   }
+}
+
+void mutex_unlock_slow(mutex_t *m) {
+  unsigned long flags = spin_lock_irqsave(&m->waiters.lock);
+  uint32_t next = __atomic_load_n(&m->handoff, __ATOMIC_SEQ_CST);
+  if (next) {
+    // Reservado: nadie se cuela entre soltarlo y que `next` llegue a correr.
+    __atomic_store_n(&m->locked, MUTEX_RESERVED, __ATOMIC_SEQ_CST);
+    wake_up_task_locked(&m->waiters, next);
+  } else {
+    __atomic_store_n(&m->locked, MUTEX_FREE, __ATOMIC_SEQ_CST);
+    wake_up_one_locked(&m->waiters);
+  }
+  spin_unlock_irqrestore(&m->waiters.lock, flags);
 }

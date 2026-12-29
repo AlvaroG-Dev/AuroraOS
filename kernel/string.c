@@ -23,10 +23,27 @@ void *memset(void *dest, int c, size_t n) {
     return dest;
   }
 
+  uint64_t w = 0x0101010101010101ULL * v;
+  if (n >= 8) { // palabras de 8 bytes; la ultima se solapa con la anterior
+    for (size_t i = 0; i + 8 <= n; i += 8)
+      *(uint64_t *)(d + i) = w;
+    *(uint64_t *)(d + n - 8) = w;
+    return dest;
+  }
   while (n--) {
     *d++ = v;
   }
   return dest;
+}
+
+void clear_page(void *p) {
+  uint64_t n = 512;
+  __asm__ volatile("rep stosq" : "+D"(p), "+c"(n) : "a"(0ULL) : "memory");
+}
+
+void copy_page(void *d, const void *s) {
+  uint64_t n = 512;
+  __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
 }
 
 void *memcpy(void *dest, const void *src, size_t n) {
@@ -35,6 +52,15 @@ void *memcpy(void *dest, const void *src, size_t n) {
 
   if (n >= 64) {
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+    return dest;
+  }
+  // Hacia delante y leyendo la cola antes de escribir: vale tambien si dest y
+  // src se solapan con dest < src.
+  if (n >= 8) {
+    uint64_t tail = *(const uint64_t *)(s + n - 8);
+    for (size_t i = 0; i + 8 <= n; i += 8)
+      *(uint64_t *)(d + i) = *(const uint64_t *)(s + i);
+    *(uint64_t *)(d + n - 8) = tail;
     return dest;
   }
 
@@ -53,10 +79,7 @@ void *memmove(void *dest, const void *src, size_t n) {
   }
 
   if (d < s) {
-    // Copia hacia adelante
-    while (n--) {
-      *d++ = *s++;
-    }
+    return memcpy(dest, src, n); // hacia delante: admite este solapamiento
   } else {
     // Copia hacia atrás (solapamiento)
     d += n;
@@ -71,6 +94,11 @@ void *memmove(void *dest, const void *src, size_t n) {
 int memcmp(const void *a, const void *b, size_t n) {
   const uint8_t *pa = (const uint8_t *)a;
   const uint8_t *pb = (const uint8_t *)b;
+  while (n >= 8 && *(const uint64_t *)pa == *(const uint64_t *)pb) {
+    pa += 8;
+    pb += 8;
+    n -= 8;
+  }
   while (n--) {
     if (*pa != *pb) {
       return (int)*pa - (int)*pb;

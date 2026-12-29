@@ -109,8 +109,10 @@ static void test_pipe_poll_readiness(void) {
               "pipe vacío tras consumir datos anunció POLLIN");
 
   vfs_node_free(write_end);
-  TEST_ASSERT((vfs_node_poll(read_end, 1) & 1) != 0,
-              "pipe con writer cerrado no anunció EOF legible");
+  // Como Linux: vacía y sin escritores es POLLHUP (0x10) sin POLLIN; select()
+  // y epoll lo cuentan como legible.
+  TEST_ASSERT((vfs_node_poll(read_end, 1) & 0x11) == 0x10,
+              "pipe con writer cerrado no anunció POLLHUP");
   vfs_node_free(read_end);
 }
 REGISTER_TEST("pipe: poll readiness refleja datos y EOF",

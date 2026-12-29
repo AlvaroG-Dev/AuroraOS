@@ -1,6 +1,7 @@
 // kernel/pmm.c
 #include "pmm.h"
 #include "buddy.h"
+#include "cpu.h"
 #include "klog.h"
 #include "paging.h"
 #include "sched.h" // sched_get_ticks
@@ -248,6 +249,8 @@ void pmm_init(uint64_t memmap, uint64_t memmap_size,
       (unsigned long)((max_blocks - used_blocks) * PAGE_SIZE / (1024 * 1024)));
 }
 
+static volatile int pcp_on; // cache de paginas por CPU lista (mas abajo)
+
 void pmm_relocate_bitmap(void) {
   if (!bitmap_phys_global)
     return;
@@ -265,6 +268,7 @@ void pmm_relocate_bitmap(void) {
   if (phys) {
     memset(phys_to_virt(phys), 0, npages * PAGE_SIZE);
     page_extra = (uint16_t *)phys_to_virt(phys);
+    pcp_on = 1;
     LOG_INFO("[PMM] Refcount por frame (COW): %lu KB",
              (unsigned long)(npages * PAGE_SIZE / 1024));
   } else {
@@ -277,7 +281,7 @@ int pmm_page_share(uint64_t phys) {
   if (!page_extra || !bitmap_in_range(bit))
     return -1;
   uint16_t v = __atomic_load_n(&page_extra[bit], __ATOMIC_RELAXED);
-  while (v != 0xFFFF) {
+  while (v < 0xFFFE) { // 0xFFFF = en el monton de una CPU (PG_CACHED)
     if (__atomic_compare_exchange_n(&page_extra[bit], &v, v + 1, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
       return 0;
@@ -298,7 +302,7 @@ static int pmm_page_unshare(uint64_t phys) {
   if (!page_extra || !bitmap_in_range(bit))
     return 0;
   uint16_t v = __atomic_load_n(&page_extra[bit], __ATOMIC_RELAXED);
-  while (v != 0) {
+  while (v != 0 && v != 0xFFFF) {
     if (__atomic_compare_exchange_n(&page_extra[bit], &v, v - 1, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
       return 1;
@@ -306,35 +310,143 @@ static int pmm_page_unshare(uint64_t phys) {
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Cache de paginas por CPU. Pedir o soltar una pagina es lo que mas hace un fallo
+// de pagina, un munmap o un exit, y antes cada una cogia pmm_lock (uno para toda
+// la maquina) y recorria el bitmap bit a bit desde la ultima liberada. Ahora cada
+// CPU tiene un monton propio, sin cerrojo (solo IRQ cortadas), que se llena y se
+// vacia por lotes. Ademas la pagina recien soltada, aun en la cache del
+// procesador, es la primera que se vuelve a dar.
+//
+// Una pagina del monton esta marcada "usada" en el bitmap y PG_CACHED en
+// page_extra (asi se ve un doble free). pmm_free_pages_count() las suma.
+// ---------------------------------------------------------------------------
+#define PG_CACHED 0xFFFFu
+#define PCP_MAX 128
+#define PCP_BATCH 64
+
+typedef struct {
+  volatile uint32_t n;
+  uint32_t pad;
+  uint64_t p[PCP_MAX - 1];
+} __attribute__((aligned(64))) pcp_t;
+static pcp_t g_pcp[MAX_CPUS];
+
+static inline unsigned long pcp_irq_save(void) {
+  unsigned long f;
+  __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) : : "memory");
+  return f;
+}
+static inline void pcp_irq_restore(unsigned long f) {
+  if (f & 0x200)
+    __asm__ volatile("sti" ::: "memory");
+}
+
+// Hasta `want` paginas libres desde last_alloc_bit, mirando el bitmap de 64 en 64
+// bits. Con pmm_lock.
+static uint32_t bitmap_take(uint64_t *out, uint32_t want) {
+  uint64_t *w = (uint64_t *)bitmap;
+  uint64_t words = max_blocks / 64; // el pico final (< 64 paginas) va aparte
+  uint32_t got = 0;
+  uint64_t first = last_alloc_bit / 64;
+  if (first >= words)
+    first = 0;
+  for (uint64_t k = 0; k < words && got < want; k++) {
+    uint64_t i = first + k;
+    if (i >= words)
+      i -= words;
+    uint64_t fr = ~w[i];
+    if (!fr)
+      continue;
+    while (fr && got < want) {
+      int b = __builtin_ctzll(fr);
+      fr &= fr - 1;
+      w[i] |= 1ULL << b;
+      out[got++] = (i * 64 + (uint64_t)b) * PAGE_SIZE;
+    }
+    last_alloc_bit = i * 64; // puede quedar algun bit libre en esta palabra
+  }
+  for (uint64_t bit = words * 64; bit < max_blocks && got < want; bit++)
+    if (!bitmap_test_safe(bitmap, bit)) {
+      bitmap_set_safe(bitmap, bit);
+      out[got++] = bit * PAGE_SIZE;
+    }
+  used_blocks += got;
+  return got;
+}
+
+// Devuelve paginas sueltas al bitmap. Con pmm_lock.
+static void bitmap_give(const uint64_t *pg, uint32_t n) {
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t bit = pg[i] / PAGE_SIZE;
+    if (!bitmap_in_range(bit))
+      continue;
+    if (!bitmap_test_safe(bitmap, bit)) {
+      // [H5] Ya estaba libre: fallo del llamante. Se avisa y se sigue.
+      LOG_WARN("[PMM] doble free: phys=%p bit=%lu", (void *)pg[i],
+               (unsigned long)bit);
+      continue;
+    }
+    bitmap_clear_safe(bitmap, bit);
+    buddy_note_free(bit, 1);
+    if (used_blocks > 0)
+      used_blocks--;
+    if (bit < last_alloc_bit)
+      last_alloc_bit = bit;
+  }
+}
+
+// Vacia el monton de esta CPU (para que el buddy pueda juntar bloques grandes).
+static void pcp_drain_local(void) {
+  if (!pcp_on)
+    return;
+  unsigned long f = pcp_irq_save();
+  pcp_t *c = &g_pcp[smp_processor_id()];
+  uint32_t n = c->n;
+  c->n = 0;
+  for (uint32_t i = 0; i < n; i++)
+    __atomic_store_n(&page_extra[c->p[i] / PAGE_SIZE], 0, __ATOMIC_RELAXED);
+  unsigned long flags = spin_lock_irqsave(&pmm_lock);
+  bitmap_give(c->p, n);
+  spin_unlock_irqrestore(&pmm_lock, flags);
+  pcp_irq_restore(f);
+}
+
 uint64_t pmm_alloc_page(void) {
   if (!bitmap || max_blocks == 0)
     return 0;
 
-  unsigned long flags = spin_lock_irqsave(&pmm_lock);
-
-  uint64_t start_bit = last_alloc_bit;
-
-  for (uint64_t bit = start_bit; bit < max_blocks; bit++) {
-    if (!bitmap_test_safe(bitmap, bit)) {
-      bitmap_set_safe(bitmap, bit);
-      used_blocks++;
-      last_alloc_bit = bit + 1;
+  if (pcp_on) {
+    unsigned long f = pcp_irq_save();
+    pcp_t *c = &g_pcp[smp_processor_id()];
+    if (c->n == 0) {
+      uint64_t tmp[PCP_BATCH];
+      unsigned long flags = spin_lock_irqsave(&pmm_lock);
+      uint32_t got = bitmap_take(tmp, PCP_BATCH);
       spin_unlock_irqrestore(&pmm_lock, flags);
-      return bit * PAGE_SIZE;
+      // Al reves: se dan en orden creciente de direccion.
+      for (uint32_t i = 0; i < got; i++) {
+        c->p[i] = tmp[got - 1 - i];
+        page_extra[tmp[i] / PAGE_SIZE] = PG_CACHED;
+      }
+      c->n = got;
     }
-  }
-
-  for (uint64_t bit = 0; bit < start_bit; bit++) {
-    if (!bitmap_test_safe(bitmap, bit)) {
-      bitmap_set_safe(bitmap, bit);
-      used_blocks++;
-      last_alloc_bit = bit + 1;
-      spin_unlock_irqrestore(&pmm_lock, flags);
-      return bit * PAGE_SIZE;
+    if (c->n) {
+      uint64_t pg = c->p[c->n - 1];
+      c->n--;
+      __atomic_store_n(&page_extra[pg / PAGE_SIZE], 0, __ATOMIC_RELAXED);
+      pcp_irq_restore(f);
+      return pg;
     }
+    pcp_irq_restore(f);
+  } else {
+    uint64_t pg = 0;
+    unsigned long flags = spin_lock_irqsave(&pmm_lock);
+    uint32_t got = bitmap_take(&pg, 1);
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    if (got)
+      return pg;
   }
-
-  spin_unlock_irqrestore(&pmm_lock, flags);
 
   // [FIX] Rate-limit: loguear como mucho una vez por segundo. Sin esto,
   // un OOM masivo inunda el serial y ralentiza el sistema 100x.
@@ -348,7 +460,7 @@ uint64_t pmm_alloc_page(void) {
   return 0;
 }
 
-uint64_t pmm_alloc_pages(uint64_t count) {
+static uint64_t alloc_pages_once(uint64_t count) {
   if (count == 0 || !bitmap || max_blocks == 0)
     return 0;
 
@@ -410,6 +522,17 @@ uint64_t pmm_alloc_pages(uint64_t count) {
   return 0;
 }
 
+uint64_t pmm_alloc_pages(uint64_t count) {
+  if (count == 1)
+    return pmm_alloc_page();
+  uint64_t p = alloc_pages_once(count);
+  if (!p && pcp_on && count) {
+    pcp_drain_local();
+    p = alloc_pages_once(count);
+  }
+  return p;
+}
+
 uint64_t pmm_alloc_pages_below(uint64_t count, uint64_t limit) {
   if (count == 0 || !bitmap || max_blocks == 0)
     return 0;
@@ -443,23 +566,42 @@ void pmm_free_page(uint64_t phys_addr) {
   // [COW] Frame compartido: solo suelta una referencia.
   if (pmm_page_unshare(phys_addr))
     return;
-  unsigned long flags = spin_lock_irqsave(&pmm_lock);
   uint64_t bit = phys_addr / PAGE_SIZE;
-
-  if (bitmap_in_range(bit) && bitmap_test_safe(bitmap, bit)) {
-    bitmap_clear_safe(bitmap, bit);
-    buddy_note_free(bit, 1);
-    if (used_blocks > 0)
-      used_blocks--;
-    if (bit < last_alloc_bit)
-      last_alloc_bit = bit;
-  } else if (bitmap_in_range(bit)) {
-    // [H5] La página ya estaba libre. Suele indicar un bug del llamante
-    // (doble free, o free de una dirección nunca asignada). Avisamos,
-    // pero no abortamos: en producción el sistema sigue.
-    LOG_WARN("[PMM] doble free: phys=%p bit=%lu", (void *)phys_addr,
-             (unsigned long)bit);
+  if (pcp_on && bitmap_in_range(bit)) {
+    phys_addr = bit * PAGE_SIZE;
+    unsigned long f = pcp_irq_save();
+    uint16_t was =
+        __atomic_exchange_n(&page_extra[bit], PG_CACHED, __ATOMIC_ACQ_REL);
+    if (was == PG_CACHED || !bitmap_test_safe(bitmap, bit)) {
+      // [H5] La pagina ya estaba libre: suele ser un fallo del llamante.
+      if (was != PG_CACHED)
+        __atomic_store_n(&page_extra[bit], 0, __ATOMIC_RELAXED);
+      pcp_irq_restore(f);
+      LOG_WARN("[PMM] doble free: phys=%p bit=%lu", (void *)phys_addr,
+               (unsigned long)bit);
+      return;
+    }
+    pcp_t *c = &g_pcp[smp_processor_id()];
+    if (c->n == PCP_MAX - 1) {
+      // Lleno: se devuelven las mas antiguas (el fondo), que ya no estan en la
+      // cache del procesador.
+      for (uint32_t i = 0; i < PCP_BATCH; i++)
+        __atomic_store_n(&page_extra[c->p[i] / PAGE_SIZE], 0, __ATOMIC_RELAXED);
+      unsigned long flags = spin_lock_irqsave(&pmm_lock);
+      bitmap_give(c->p, PCP_BATCH);
+      spin_unlock_irqrestore(&pmm_lock, flags);
+      uint32_t left = c->n - PCP_BATCH;
+      for (uint32_t i = 0; i < left; i++)
+        c->p[i] = c->p[i + PCP_BATCH];
+      c->n = left;
+    }
+    c->p[c->n] = phys_addr;
+    c->n++;
+    pcp_irq_restore(f);
+    return;
   }
+  unsigned long flags = spin_lock_irqsave(&pmm_lock);
+  bitmap_give(&phys_addr, 1);
   spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
@@ -568,7 +710,12 @@ void pmm_reserve_range(uint64_t start, uint64_t end) {
 uint64_t pmm_total_pages(void) { return max_blocks; }
 
 uint64_t pmm_free_pages_count(void) {
-  return (max_blocks > used_blocks) ? (max_blocks - used_blocks) : 0;
+  uint64_t n = (max_blocks > used_blocks) ? (max_blocks - used_blocks) : 0;
+  extern int smp_aps_ready(void);
+  int ncpu = pcp_on ? smp_aps_ready() + 1 : 0;
+  for (int i = 0; i < ncpu && i < MAX_CPUS; i++)
+    n += g_pcp[i].n;
+  return n;
 }
 
 int pmm_test_validate_efi_range(uint64_t phys, uint64_t pages,
@@ -591,6 +738,7 @@ uint64_t pmm_cow_extra_total(void) {
   if (!page_extra)
     return 0;
   for (uint64_t i = 0; i < max_blocks; i++)
-    t += page_extra[i];
+    if (page_extra[i] != PG_CACHED)
+      t += page_extra[i];
   return t;
 }

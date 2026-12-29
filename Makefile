@@ -571,10 +571,14 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 755 installer/apt/aurora-diag-code sysroot/usr/bin/aurora-diag-code; \
 		install -m 755 installer/aurora-diag-pc sysroot/usr/bin/aurora-diag-pc; \
 		install -m 755 installer/aurora-diag-firefox sysroot/usr/bin/aurora-diag-firefox; \
+		install -m 755 installer/aurora-diag-chrome sysroot/usr/bin/aurora-diag-chrome; \
 		install -m 755 installer/aurora-arranque sysroot/usr/bin/aurora-arranque; \
 		install -m 755 installer/aurora-diag-lag sysroot/usr/bin/aurora-diag-lag; \
 		install -m 755 installer/aurora-diag-red sysroot/usr/bin/aurora-diag-red; \
 		install -m 755 installer/aurora-diag-ext sysroot/usr/bin/aurora-diag-ext; \
+		install -m 755 installer/aurora-diag-extview sysroot/usr/bin/aurora-diag-extview; \
+		install -m 755 installer/aurora-diag-vscode sysroot/usr/bin/aurora-diag-vscode; \
+		install -m 755 installer/aurora-diag-cpp sysroot/usr/bin/aurora-diag-cpp; \
 		install -m 755 installer/aurora-diag-audio sysroot/usr/bin/aurora-diag-audio; \
 		install -m 755 installer/aurora-store-icons sysroot/usr/bin/aurora-store-icons; \
 		mkdir -p sysroot/usr/share/debconf; install -m 644 installer/apt/stubs/confmodule sysroot/usr/share/debconf/confmodule; \
@@ -602,6 +606,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # es de Aurora, Linux o Windows. Sus reglas por programa: /etc/aurora/run.conf.
 	@mkdir -p sysroot/etc/aurora
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
+	@install -m 644 installer/aurora-run/run-defaults.conf sysroot/etc/aurora/run-defaults.conf
 
 # ---------------------------------------------------------------------------
 # Wine 11 de Arch (WoW64: programas Windows de 32 y 64 bits con un solo ntdll.so

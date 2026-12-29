@@ -1,0 +1,65 @@
+#!/bin/bash
+# aurora-diag-chrome: UN solo comando para diagnosticar "Google Chrome no abre".
+# Uso: sudo aurora-diag-chrome      (tarda ~3 min; deja todo en /data/aurora-diag-chrome.txt)
+# Luego manda ese fichero. Prueba Chrome tal cual, sin el parche de aurora-identidad
+# y con --no-sandbox/--disable-gpu, y al final deja el parche como estaba.
+OUT=/data/aurora-diag-chrome.txt
+: > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-chrome.txt
+exec > "$OUT" 2>&1
+sec() { echo; echo "=== $* ==="; }
+D=""
+for c in /opt/google/chrome /opt/google/chrome-beta /usr/lib/chromium /usr/lib/chromium-browser /opt/chromium*; do
+  [ -x "$c/chrome" ] && { D=$c; break; }
+done
+B=$D/chrome
+sec sistema; uname -a; id; date; free -m; df -h / /data /tmp 2>&1 | head -n 8
+sec "instalacion"; echo "dir=$D"; ls -l "$D" 2>&1 | head -n 40
+dpkg -l 2>/dev/null | grep -i -E "chrome|chromium" ; which google-chrome-stable google-chrome chromium 2>&1
+sec "aurora-identidad"; aurora-identidad estado 2>&1 | head -n 20; cat "$D/.aurora-identidad" 2>&1
+echo "cadena original en el binario: $(grep -c -a 'X11; Linux x86_64' "$B" 2>/dev/null)  parcheada: $(grep -c -a 'X11; AuroraOS x64' "$B" 2>/dev/null)"
+sha256sum "$B" 2>&1; ls -l "$B" "$B".* 2>&1
+sec "sandbox/seccomp/userns"; aurora-sandbox status 2>&1; aurora-sandbox probe 2>&1 | tail -n 15
+sec "ldd de chrome (not found = fallo)"
+/lib64/ld-linux-x86-64.so.2 --list "$B" 2>&1 | grep -i -E "not found|error" | head -n 20; echo "(fin ldd)"
+for f in "$D"/chrome_crashpad_handler "$D"/libvk_swiftshader.so "$D"/libGLESv2.so "$D"/libEGL.so; do
+  [ -e "$f" ] && { echo "-- $f"; /lib64/ld-linux-x86-64.so.2 --list "$f" 2>&1 | grep -i -E "not found|error" | head -n 5; }
+done
+sec "chrome --version (sin sandbox)"; timeout 30 "$B" --version --no-sandbox 2>&1; echo "rc=$?"
+sec "script lanzador"; head -n 60 "$D/google-chrome" 2>&1 | grep -v '^#' | head -n 40
+mkdir -p /tmp/chd; PROF=/tmp/chd/prof
+run() { # nombre, args...
+  n=$1; shift
+  sec "PRUEBA: $n"
+  rm -rf $PROF /tmp/chd/$n.out; mkdir -p $PROF
+  ( timeout 40 "$B" --user-data-dir=$PROF --headless=new --no-first-run --disable-dev-shm-usage \
+      --enable-logging=stderr --v=0 "$@" --dump-dom about:blank > /tmp/chd/$n.out 2>&1; echo "rc=$?" >> /tmp/chd/$n.out )
+  tail -n 40 /tmp/chd/$n.out
+}
+AURORA_RUN=1 run headless-nosandbox --no-sandbox --disable-gpu
+mkdir -p /tmp/chd/cfg /tmp/chd/cache
+export XDG_CONFIG_HOME=/tmp/chd/cfg XDG_CACHE_HOME=/tmp/chd/cache
+dmesg -c >/dev/null 2>&1
+AURORA_RUN=1 run headless-sandbox --disable-gpu --v=1 --vmodule=*sandbox*=3,*zygote*=3,*namespace*=3,*credentials*=3
+sec "kernel tras la prueba con sandbox (int3: ultimas syscalls)"
+dmesg | grep -E "LASTSYS|\\[ISR\\]|\\[SEC\\]|userns|SIGTRAP" | tail -n 120
+sec "PRUEBA: ventana (aurora-run, 45 s)"
+rm -rf $PROF; mkdir -p $PROF
+( aurora-run --con linux "${D}/google-chrome" --user-data-dir=$PROF --no-first-run file:///etc/os-release > /tmp/chd/win.out 2>&1 & )
+sleep 45
+echo "procesos:"; for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in *chrome*) echo "${p#/proc/} $(echo "$c" | cut -c1-150)";; esac; done | head -n 20
+tail -n 50 /tmp/chd/win.out
+pkill -f "$D/chrome" 2>/dev/null; sleep 2
+if [ -n "$D" ] && grep -q -a 'X11; AuroraOS x64' "$B" 2>/dev/null; then
+  sec "A/B: mismo test con el binario SIN parche de identidad"
+  aurora-identidad quitar "$D" 2>&1
+  run headless-sinparche --no-sandbox --disable-gpu
+  rm -rf $PROF; mkdir -p $PROF
+  ( aurora-run --con linux "${D}/google-chrome" --user-data-dir=$PROF --no-first-run file:///etc/os-release > /tmp/chd/win2.out 2>&1 & )
+  sleep 45; echo "ventana sin parche:"; tail -n 30 /tmp/chd/win2.out
+  pkill -f "$D/chrome" 2>/dev/null; sleep 2
+  aurora-identidad arreglar "$D" 2>&1
+fi
+sec "kernel (señales, seccomp, fallos)"; dmesg | grep -i -E "chrome|seccomp|SIGSEGV|SIGSYS|SIGILL|segfault|userns|sandbox|W\^X|wx" | tail -n 40
+sec "ultimos mensajes"; dmesg | tail -n 40
+sec "crashpad"; ls -la "$PROF/Crashpad" /tmp/chd/prof/Crash* 2>&1 | head
+echo; echo "FIN: $OUT" >&2

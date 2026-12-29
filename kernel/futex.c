@@ -96,12 +96,20 @@ static int futex_get_key(uint64_t uaddr, bool shared, futex_key_t *k) {
   vma_t *v = vma_find(proc, uaddr);
   bool obj = v && ((v->type == VMA_SHARED && !(v->pad & VMA_F_PRIVRO)) ||
                    v->type == VMA_DEV);
+  uint64_t p0 = obj ? paging_get_phys_in((uint64_t *)phys_to_virt(proc->pml4_phys),
+                                         uaddr & ~0xFFFULL)
+                    : 0;
   mm_unlock(proc);
   if (!obj)
     return 0;
   for (int i = 0; i < 8; i++) {
-    uint64_t phys = paging_get_phys_in(
-        (uint64_t *)phys_to_virt(proc->pml4_phys), uaddr & ~0xFFFULL);
+    uint64_t phys = p0;
+    if (i) {
+      mm_lock(proc); // las tablas no se sueltan mientras se miran
+      phys = paging_get_phys_in((uint64_t *)phys_to_virt(proc->pml4_phys),
+                                uaddr & ~0xFFFULL);
+      mm_unlock(proc);
+    }
     if (phys) {
       k->addr = (phys & ~0xFFFULL) | (uaddr & 0xFFF);
       k->ctx = 0;

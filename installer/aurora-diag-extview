@@ -1,0 +1,46 @@
+#!/bin/sh
+# Diagnostico de "la vista de Extensiones de VS Code se queda cargando".
+# Uso: sudo aurora-diag-extview
+#   1) lanza VS Code con registro "trace" y un perfil limpio (no toca el tuyo),
+#   2) te pide que abras Extensiones y esperes ~1 min,
+#   3) deja todo en /data/aurora-diag-extview.txt.
+D=/data; [ -w /data ] || D=/tmp
+OUT=$D/aurora-diag-extview.txt
+UD=$D/vsc-diag
+pkill -9 code 2>/dev/null; sleep 1
+rm -rf $UD; mkdir -p $UD
+echo "Lanzando VS Code con perfil limpio..."
+DOTNET_EnableDiagnostics=0 code --no-sandbox --disable-gpu --log trace --user-data-dir $UD --extensions-dir $UD/ext >$UD/code.out 2>&1 &
+sleep 25
+echo ">>> Abre la vista de Extensiones (icono de cuadrados), espera, y vuelve aqui."
+echo ">>> Esperando 90 s..."
+sleep 90
+echo tasks > /dev/kmsg 2>/dev/null
+{
+echo "=== fecha ==="; date
+echo "=== procesos de code ==="
+for d in /proc/[0-9]*; do
+  p=${d#/proc/}
+  c=$(tr '\0' ' ' < $d/cmdline 2>/dev/null | cut -c1-300)
+  case "$c" in *code*|*electron*)
+    echo "pid=$p $(echo "$c" | grep -o -- '--type=[a-z-]*\|--utility-sub-type=[a-zA-Z.]*\|--dns-result-order[^ ]*' | tr '\n' ' ') $(grep -m1 '^State' $d/status 2>/dev/null)";;
+  esac
+done
+echo "=== ficheros de log (tamano) ==="
+find $UD/logs -type f -name '*.log' -size +0 2>/dev/null | sort | while read f; do echo "$(wc -c < "$f") $f"; done
+echo "=== sharedprocess.log (red y extensiones) ==="
+grep -h -i "extension\|gallery\|marketplace\|error\|warn\|#[0-9]*:" $(find $UD/logs -name sharedprocess.log) 2>/dev/null | cut -c1-260 | tail -60
+echo "=== network-shared.log ==="; tail -n 30 $(find $UD/logs -name network-shared.log) 2>/dev/null | cut -c1-260
+echo "=== renderer.log (errores) ==="
+grep -h -i "error\|fail\|timeout\|extension" $(find $UD/logs -name renderer.log) 2>/dev/null | grep -vi copilot | cut -c1-260 | tail -40
+echo "=== main.log (errores, sin Copilot) ==="
+grep -h -i "error\|warn" $(find $UD/logs -name main.log) 2>/dev/null | grep -vi "copilot\|agenthost" | cut -c1-260 | tail -30
+echo "=== code.out ==="; tail -n 40 $UD/code.out | cut -c1-260
+echo "=== tareas del kernel de los procesos code ==="
+CP=$(for d in /proc/[0-9]*; do tr '\0' ' ' < $d/cmdline 2>/dev/null | grep -q "code" && echo ${d#/proc/}; done | tr '\n' '|' | sed 's/|$//')
+[ -r /data/aurora.log ] && grep -E "TASKS.*pid=($CP) " /data/aurora.log | tail -80 | cut -c1-230
+echo "=== aurora.log (senales, cerrojos) ==="
+[ -r /data/aurora.log ] && grep -E 'CONNECT-ERR|\[SIG\]|MUTEX-STALL|SPIN|EXECVE' /data/aurora.log | tail -40
+} > "$OUT" 2>&1
+pkill -9 code 2>/dev/null
+echo "Listo: $OUT ($(wc -l < $OUT) lineas)"

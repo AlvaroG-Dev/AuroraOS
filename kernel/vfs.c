@@ -41,6 +41,7 @@
 #include "serial.h"
 #include "spinlock.h"
 #include "string.h"
+#include "syscall.h"
 #include "sysfs.h"
 #include "tarfs.h" // solo por tarfs_get_vfs_ops()
 #include "tmpfs.h"
@@ -2274,8 +2275,7 @@ static int64_t dev_kmsg_write(vfs_node_t *node, uint64_t offset, size_t size,
     sched_dump_tasks();
     {
       extern uint64_t g_prof_ticks_user, g_prof_ticks_sys, g_prof_ticks_idle,
-          g_prof_ticks_kthread, g_prof_sys_ticks[512], g_prof_sys_cnt[512],
-          g_prof_sys_cyc[512], g_prof_wr_cyc[16], g_prof_wr_cnt[16],
+          g_prof_ticks_kthread, g_prof_sys_ticks[512], g_prof_wr_cyc[16], g_prof_wr_cnt[16],
           g_prof_wr_bytes[16];
       LOG_INFO("[PROF] ticks user=%lu sys=%lu kthread=%lu idle=%lu | en syscall: write=%lu ioctl=%lu execve=%lu openat=%lu | write n=%lu ioctl n=%lu",
                (unsigned long)g_prof_ticks_user, (unsigned long)g_prof_ticks_sys,
@@ -2285,8 +2285,8 @@ static int64_t dev_kmsg_write(vfs_node_t *node, uint64_t offset, size_t size,
                (unsigned long)g_prof_sys_ticks[16],
                (unsigned long)g_prof_sys_ticks[59],
                (unsigned long)g_prof_sys_ticks[257],
-               (unsigned long)g_prof_sys_cnt[1],
-               (unsigned long)g_prof_sys_cnt[16]);
+               (unsigned long)prof_sys_read(1, NULL),
+               (unsigned long)prof_sys_read(16, NULL));
       uint64_t f = klog_get_tsc_freq();
       if (!f)
         f = 1;
@@ -2601,10 +2601,8 @@ static inline size_t vfs_io_chunk(const vfs_node_t *n, size_t count) {
     else if (n->fs && n->fs->name && n->fs->name[0] == 'e' &&
              strcmp(n->fs->name, "ext2") == 0)
       c = 256u * 1024u;
-    if (c > count)
-      c = count;
   }
-  return c;
+  return c < count ? c : count;
 }
 
 static int64_t devfs_block_read(vfs_node_t *node, uint64_t offset, size_t size,
@@ -3454,6 +3452,13 @@ void posix_lock_release_file(uint32_t pid, void *fs, uint64_t ino);
 static file_descriptor_t *fd_get_for_proc(process_t *proc, int fd) {
   if (!proc || fd < 0 || fd >= MAX_PROCESS_FDS)
     return NULL;
+  // Proceso de un solo hilo: nadie mas cambia su tabla.
+  if (proc->team_size == 1 && proc == process_current()) {
+    file_descriptor_t *f = proc->fds[fd];
+    if (f)
+      __atomic_fetch_add(&f->ref_count, 1, __ATOMIC_ACQUIRE);
+    return f;
+  }
   mutex_lock(&proc->fd_lock);
   file_descriptor_t *f = proc->fds[fd];
   if (f)
@@ -3539,11 +3544,27 @@ int vfs_fd_install_ref(void *proc_ptr, file_descriptor_t *f, int cloexec) {
 // puede hacer esperar (tiene poll), las lecturas llevan el suyo: con uno solo,
 // un hilo dormido en read() impedia a otro escribir en el mismo socket o
 // eventfd, y quien iba a contestar no recibia nada: los dos parados para siempre.
+#define VFS_SMALL_IO 256
+static inline void vfs_buf_free(uint8_t *k, const uint8_t *small) {
+  if (k != small)
+    kfree(k);
+}
+
 static mutex_t *fd_read_lock(file_descriptor_t *f) {
   vfs_node_t *n = f->node;
   int stream = n && n->ops && n->ops->poll && n->ops != &devfs_block_ops &&
                !memfd_is_node(n);
   return stream ? &f->rd_lock : &f->lock;
+}
+
+int vfs_fd_would_block(void *proc_ptr, int fd) {
+  file_descriptor_t *f = fd_get_for_proc((process_t *)proc_ptr, fd);
+  if (!f)
+    return 0;
+  int stream = fd_read_lock(f) == &f->rd_lock;
+  int r = stream && !(f->node->ops->poll(f->node, 1 /* POLLIN */) & (1 | 8 | 16));
+  fd_put(f);
+  return r;
 }
 
 int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
@@ -3556,6 +3577,12 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   file_descriptor_t *f = fd_get_for_proc(proc, fd);
   if (!f)
     return -1;
+  // Las tuberias tienen sus propios cerrojos y no los retienen mientras duermen.
+  if (vfs_node_is_pipe(f->node) && f->node->ops->read_fd) {
+    int64_t r = f->node->ops->read_fd(f, buf, count, &f->offset);
+    fd_put(f);
+    return r;
+  }
   mutex_t *rl = fd_read_lock(f);
   // [LinuxKPI L4] read con el fd: buffer de usuario y offset por puntero.
   if (f->node && f->node->ops && f->node->ops->read_fd) {
@@ -3566,8 +3593,9 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
     return r;
   }
   if (!f->node || !f->node->ops || !f->node->ops->read) {
+    int rc = vfs_node_is_pipe(f->node) ? -EBADF : -1;
     fd_put(f);
-    return -1;
+    return rc;
   }
 
   // O_NONBLOCK (fcntl F_SETFL): la mayoria de ops->read bloquean. Si el nodo
@@ -3584,7 +3612,9 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
 
   mutex_lock(rl);
   const size_t chunk_size = vfs_io_chunk(f->node, count);
-  uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
+  uint8_t small[VFS_SMALL_IO]; // lo pequeño, sin pasar por el heap
+  uint8_t *kbuf =
+      count <= sizeof(small) ? small : (uint8_t *)kmalloc_dirty(chunk_size);
   if (!kbuf) {
     mutex_unlock(rl);
     fd_put(f);
@@ -3600,7 +3630,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
     int64_t bytes = f->node->ops->read(f->node, f->offset, chunk, kbuf);
     if (bytes < 0) {
       if (total == 0) {
-        kfree(kbuf);
+        vfs_buf_free(kbuf, small);
         mutex_unlock(rl);
         fd_put(f);
         return bytes;
@@ -3610,7 +3640,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
     if (bytes == 0)
       break;
     if ((uint64_t)bytes > chunk) {
-      kfree(kbuf);
+      vfs_buf_free(kbuf, small);
       mutex_unlock(rl);
       fd_put(f);
       return total > 0 ? (int64_t)total : -EIO;
@@ -3618,7 +3648,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
 
     if (copy_to_user((uint8_t *)buf + total, kbuf, (size_t)bytes) < 0) {
       if (total == 0) {
-        kfree(kbuf);
+        vfs_buf_free(kbuf, small);
         mutex_unlock(rl);
         fd_put(f);
         return -EFAULT;
@@ -3636,26 +3666,56 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
       break;
   }
 
-  kfree(kbuf);
+  vfs_buf_free(kbuf, small);
   mutex_unlock(rl);
   fd_put(f);
   return (int64_t)total;
 }
 
-static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
-                                       size_t count);
+static int64_t vfs_write_file(file_descriptor_t *f, const void *buf, size_t count);
 // Perfil (/proc/aurora-prof): write() por tipo de destino y tamaño.
 // 0 otro, 1 pipe, 2 dispositivo de caracteres, 3 ext2, 4 tmpfs, 5 fat32,
 // 6 con write_fd (sockets, evdev...); +8 si count >= 64 KiB.
 uint64_t g_prof_wr_cyc[16], g_prof_wr_cnt[16], g_prof_wr_bytes[16];
 struct prof_wc { char comm[16]; uint64_t cnt, cyc; } g_prof_wc[32];
+
+// Entrada de g_prof_wc para el nombre de `p` (quien escribe tanto). Se recuerda en
+// el proceso: solo se busca la primera vez y si cambia de nombre.
+static struct prof_wc *prof_wc_of(process_t *p) {
+  const char *cm = p->comm[0] ? p->comm : "?";
+  int c = p->prof_wc - 1;
+  if (c >= 0 && strncmp(g_prof_wc[c].comm, cm, 15) == 0)
+    return &g_prof_wc[c];
+  for (int i = 0; i < 32; i++) {
+    char exp = 0;
+    if (__atomic_compare_exchange_n(&g_prof_wc[i].comm[0], &exp, cm[0], 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      for (int j = 1; j < 15 && cm[j]; j++)
+        g_prof_wc[i].comm[j] = cm[j];
+    if (strncmp(g_prof_wc[i].comm, cm, 15) == 0) {
+      p->prof_wc = (uint8_t)(i + 1);
+      return &g_prof_wc[i];
+    }
+  }
+  return NULL;
+}
+
 int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
                            size_t count) {
   int k = 0;
-  file_descriptor_t *pf = fd_get_for_proc((process_t *)proc_ptr, fd);
-  if (pf) {
-    vfs_node_t *n = pf->node;
-    if (n && n->ops && n->ops->write_fd)
+  process_t *pp = (process_t *)proc_ptr;
+  if (!pp || !buf)
+    return -1;
+  if (count == 0)
+    return 0;
+  file_descriptor_t *f = fd_get_for_proc(pp, fd);
+  if (!f)
+    return -1;
+  {
+    vfs_node_t *n = f->node;
+    if (n && vfs_node_is_pipe(n))
+      k = 1;
+    else if (n && n->ops && n->ops->write_fd)
       k = 6;
     else if (n && n->fs && n->fs->name && n->fs->name[0] == 'e')
       k = 3;
@@ -3664,42 +3724,19 @@ int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
       k = 4;
     else if (n && n->fs && n->fs->name && n->fs->name[0] == 'f')
       k = 5;
-    else if (n && vfs_node_is_pipe(n))
-      k = 1;
     else if (n && (n->flags & VFS_CHARDEVICE))
       k = 2;
-    fd_put(pf);
   }
   if (count >= 65536)
     k += 8;
   uint64_t t0 = __builtin_ia32_rdtsc();
-  int64_t r = vfs_write_for_proc_impl(proc_ptr, fd, buf, count);
-  __atomic_fetch_add(&g_prof_wr_cyc[k], __builtin_ia32_rdtsc() - t0,
-                     __ATOMIC_RELAXED);
-  {
-    // Por proceso (comm): quien escribe tanto.
-    process_t *pp = (process_t *)proc_ptr;
-    const char *cm = pp ? pp->comm : "";
-    for (int i = 0; i < 32; i++) {
-      char first = __atomic_load_n(&g_prof_wc[i].comm[0], __ATOMIC_ACQUIRE);
-      if (!first) {
-        char exp = 0;
-        if (__atomic_compare_exchange_n(&g_prof_wc[i].comm[0], &exp, cm[0] ? cm[0] : '?', 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-          for (int j = 1; j < 15 && cm[j]; j++)
-            g_prof_wc[i].comm[j] = cm[j];
-          first = g_prof_wc[i].comm[0];
-        } else {
-          first = __atomic_load_n(&g_prof_wc[i].comm[0], __ATOMIC_ACQUIRE);
-        }
-      }
-      if (first == (cm[0] ? cm[0] : '?') && strncmp(g_prof_wc[i].comm + 1, cm + 1, 14) == 0) {
-        __atomic_fetch_add(&g_prof_wc[i].cnt, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_prof_wc[i].cyc, __builtin_ia32_rdtsc() - t0,
-                           __ATOMIC_RELAXED);
-        break;
-      }
-    }
+  int64_t r = vfs_write_file(f, buf, count);
+  uint64_t cyc = __builtin_ia32_rdtsc() - t0;
+  __atomic_fetch_add(&g_prof_wr_cyc[k], cyc, __ATOMIC_RELAXED);
+  struct prof_wc *wc = prof_wc_of(pp);
+  if (wc) {
+    __atomic_fetch_add(&wc->cnt, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&wc->cyc, cyc, __ATOMIC_RELAXED);
   }
   __atomic_fetch_add(&g_prof_wr_cnt[k], 1, __ATOMIC_RELAXED);
   if (r > 0)
@@ -3707,17 +3744,14 @@ int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
   return r;
 }
 
-static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
-                                       size_t count) {
-  process_t *proc = (process_t *)proc_ptr;
-  if (!proc || !buf)
-    return -1;
-  if (count == 0)
-    return 0;
-
-  file_descriptor_t *f = fd_get_for_proc(proc, fd);
-  if (!f)
-    return -1;
+// Escribe en `f` y suelta la referencia que trae.
+static int64_t vfs_write_file(file_descriptor_t *f, const void *buf,
+                              size_t count) {
+  if (vfs_node_is_pipe(f->node) && f->node->ops->write_fd) {
+    int64_t r = f->node->ops->write_fd(f, buf, count, &f->offset);
+    fd_put(f);
+    return r;
+  }
   if (f->node && f->node->ops && f->node->ops->write_fd) { // [LinuxKPI L4]
     mutex_lock(&f->lock);
     int64_t r = f->node->ops->write_fd(f, buf, count, &f->offset);
@@ -3726,13 +3760,16 @@ static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
     return r;
   }
   if (!f->node || !f->node->ops || !f->node->ops->write) {
+    int rc = vfs_node_is_pipe(f->node) ? -EBADF : -1;
     fd_put(f);
-    return -1;
+    return rc;
   }
 
   mutex_lock(&f->lock);
   const size_t chunk_size = vfs_io_chunk(f->node, count);
-  uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
+  uint8_t small[VFS_SMALL_IO]; // lo pequeño, sin pasar por el heap
+  uint8_t *kbuf =
+      count <= sizeof(small) ? small : (uint8_t *)kmalloc_dirty(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
     fd_put(f);
@@ -3747,7 +3784,7 @@ static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
 
     if (copy_from_user(kbuf, (const uint8_t *)buf + total, chunk) < 0) {
       if (total == 0) {
-        kfree(kbuf);
+        vfs_buf_free(kbuf, small);
         mutex_unlock(&f->lock);
         fd_put(f);
         return -EFAULT;
@@ -3767,24 +3804,11 @@ static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
       f->offset = f->node->size;
     // O_NONBLOCK en un pipe lleno: EAGAIN en vez de dormir. Solo pipes: otros
     // nodos (tty...) no siempre saben contestar POLLOUT en su poll.
-    if ((f->flags & 0x800 /* O_NONBLOCK */) && vfs_node_is_pipe(f->node) &&
-        f->node->ops->poll) {
-      int rev = f->node->ops->poll(f->node, 4 /* POLLOUT */);
-      if (!(rev & (4 | 0x8 | 0x10))) {
-        if (total == 0) {
-          kfree(kbuf);
-          mutex_unlock(&f->lock);
-          fd_put(f);
-          return -EAGAIN;
-        }
-        break;
-      }
-    }
     int64_t bytes = f->node->ops->write(
         f->node, append_ext2 ? (uint64_t)-1 : f->offset, chunk, kbuf);
     if (bytes < 0) {
       if (total == 0) {
-        kfree(kbuf);
+        vfs_buf_free(kbuf, small);
         mutex_unlock(&f->lock);
         fd_put(f);
         return bytes;
@@ -3792,7 +3816,7 @@ static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
       break;
     }
     if ((uint64_t)bytes > chunk) {
-      kfree(kbuf);
+      vfs_buf_free(kbuf, small);
       mutex_unlock(&f->lock);
       fd_put(f);
       return total > 0 ? (int64_t)total : -EIO;
@@ -3804,7 +3828,7 @@ static int64_t vfs_write_for_proc_impl(void *proc_ptr, int fd, const void *buf,
       break;
   }
 
-  kfree(kbuf);
+  vfs_buf_free(kbuf, small);
   if (total > 0 && (f->flags & VFS_O_SYNC) && f->node && f->node->ops &&
       f->node->ops->fsync)
     f->node->ops->fsync(f->node); // O_SYNC / mount -o sync
@@ -3842,7 +3866,7 @@ int64_t vfs_pread_for_proc(void *proc_ptr, int fd, void *buf, size_t count,
 
   mutex_lock(&f->lock);
   const size_t chunk_size = vfs_io_chunk(f->node, count);
-  uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
+  uint8_t *kbuf = (uint8_t *)kmalloc_dirty(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
     fd_put(f);
@@ -3919,7 +3943,7 @@ int64_t vfs_pwrite_for_proc(void *proc_ptr, int fd, const void *buf,
 
   mutex_lock(&f->lock);
   const size_t chunk_size = vfs_io_chunk(f->node, count);
-  uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
+  uint8_t *kbuf = (uint8_t *)kmalloc_dirty(chunk_size);
   if (!kbuf) {
     mutex_unlock(&f->lock);
     fd_put(f);

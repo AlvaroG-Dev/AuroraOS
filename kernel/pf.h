@@ -79,6 +79,12 @@ typedef struct vma {
   struct process *dev_proc; // proceso dueño (para fault/zap)
   uint32_t dev_flags;       // VMA_DEV_*
   uint32_t dev_cache;       // bits de cache de la PTE (PTE_NOCACHE/WRITETHRU)
+
+  // Indice del proceso (vma.c): lista doble y arbol por direccion. Al final: linuxkpi/aurora.h
+  // copia los campos de arriba.
+  struct vma *prev, *left, *right, *parent;
+  uint64_t max_gap; // mayor hueco libre delante de un VMA de este subarbol
+  uint32_t prio;
 } vma_t;
 
 vma_t *vma_create_file(struct process *proc, uint64_t start, uint64_t end,
@@ -108,6 +114,24 @@ int handle_page_fault(registers_t *regs);
 
 // Mata el proceso actual y salta a task_die_hlt.
 void kill_current_process(registers_t *regs, const char *reason);
+
+// Fallos resueltos y ciclos por tipo de VMA (/proc/aurora-prof).
+void pf_prof_read(int type, uint64_t *cnt, uint64_t *cyc);
+
+// Indice de VMA (vma.c). Se modifica con mm_lock. Quien mira los VMA o las tablas
+// de OTRO proceso, o no tiene mm_lock, usa vma_readers_lock (spinlock, IRQ
+// cortadas: ni dormir ni tocar memoria de usuario): mientras lo tiene no se libera
+// ningun VMA enlazado ni ninguna tabla de paginas.
+unsigned long vma_readers_lock(struct process *p);
+void vma_readers_unlock(struct process *p, unsigned long flags);
+vma_t *vma_first(struct process *p, uint64_t addr); // el mas bajo con end > addr
+void vma_link(struct process *p, vma_t *v);
+void vma_unlink(struct process *p, vma_t *v);
+void vma_set_range(struct process *p, vma_t *v, uint64_t start, uint64_t end);
+// Primera direccion libre >= lo con `len` bytes antes de hi (0 = no hay).
+uint64_t vma_find_gap(struct process *p, uint64_t lo, uint64_t hi, uint64_t len);
+// Libera las paginas de brk en [start, end) (process_sbrk).
+void mm_zap_heap(struct process *proc, uint64_t start, uint64_t end);
 
 // VMA helpers
 vma_t *vma_find(struct process *proc, uint64_t addr);
@@ -146,7 +170,7 @@ int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length,
 
 // [B] mremap. Crece/encoge/realoca un rango mmap'd existente.
 // Soporta crecimiento in-place si hay hueco contiguo, o move+copy si
-// MREMAP_MAYMOVE. No soporta MREMAP_FIXED.
+// MREMAP_MAYMOVE, a donde diga MREMAP_FIXED o a un hueco libre.
 int64_t sys_mremap(struct process *proc, uint64_t old_addr, uint64_t old_size,
                    uint64_t new_size, uint64_t flags, uint64_t new_addr);
 

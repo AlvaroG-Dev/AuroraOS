@@ -50,6 +50,9 @@ static struct gdt_ptr gdt_ptrs[MAX_CPUS];
 static tss64_t tss_table[MAX_CPUS];
 
 static uint8_t ist1_stacks[MAX_CPUS][8192] __attribute__((aligned(16)));
+// NMI: puede llegar en la entrada o la salida de una syscall, con el RSP del
+// usuario aun puesto.
+static uint8_t ist2_stacks[MAX_CPUS][8192] __attribute__((aligned(16)));
 
 static void gdt_set_gate(int num, uint64_t base, uint32_t limit, uint8_t access,
                          uint8_t gran) {
@@ -89,6 +92,8 @@ void gdt_init(void) {
     tss_table[i].iopb_offset = sizeof(tss64_t);
     tss_table[i].ist[0] =
         (uint64_t)(&ist1_stacks[i][0] + sizeof(ist1_stacks[i]));
+    tss_table[i].ist[1] =
+        (uint64_t)(&ist2_stacks[i][0] + sizeof(ist2_stacks[i]));
     gdt_set_tss(GDT_TSS_FIRST + 2 * i, (uint64_t)&tss_table[i],
                 sizeof(tss64_t) - 1);
   }

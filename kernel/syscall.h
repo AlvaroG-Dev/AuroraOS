@@ -409,4 +409,7 @@ typedef struct {
 // Registros con los que entro la syscall en curso (sexto argumento: r9).
 registers_t *syscall_current_regs(void);
 
+// /proc/aurora-prof: llamadas (y ciclos) de la syscall n en todas las CPUs.
+uint64_t prof_sys_read(int n, uint64_t *cyc);
+
 #endif

@@ -144,6 +144,18 @@ typedef struct task {
   // Parte ya gastada de su turno cuando un despertar la expulso a medias.
   uint64_t slice_ns;
   struct task *boost_next, *boost_prev; // cola de recien despertadas
+  // Fallos de pagina seguidos: donde caeria el siguiente si recorre memoria en
+  // orden, y cuantas paginas se le dieron en el ultimo (pf.c).
+  uint64_t pf_next;
+  uint32_t pf_win;
+  uint32_t pf_spur_n; // fallos por TLB viejo seguidos en pf_spur_addr
+  uint64_t pf_spur_addr;
+  struct task *all_prev;          // lista de todas (la otra punta es `next`)
+  struct task *rq_next, *rq_prev; // cola de listas; muerta: lista de entierro
+  int on_rq;
+  int last_cpu; // ultima en la que corrio (-1 = ninguna): su cache
+  uint64_t charge_ns;           // hasta cuando esta apuntado en run_ns
+  uint64_t tick_user, tick_sys; // ticks en usuario y en syscalls (reparto)
 } task_t;
 
 void sched_init(void);
@@ -186,6 +198,13 @@ task_t *sched_next_thread_get(struct process *proc, task_t *except,
 // Bytes que quedan en la pila de kernel de la tarea actual (el total si aun corre en la de arranque).
 size_t sched_stack_left(void);
 uint64_t sched_get_ticks(void);
+// CPU gastada por la tarea actual y por su proceso, en ns, al dia.
+void sched_self_run_ns(uint64_t *task_ns, uint64_t *proc_ns);
+// Tiempo de una CPU en usuario, en syscalls y ociosa, en ns.
+void sched_cpu_times(int cpu, uint64_t *user, uint64_t *sys, uint64_t *idle);
+// Reparte `ns` entre usuario y sistema segun los ticks vistos en cada uno.
+void cputime_split(uint64_t ns, uint64_t tick_user, uint64_t tick_sys,
+                   uint64_t *user, uint64_t *sys);
 
 // BLOCKED -> READY. Devuelve 0 si no estaba dormida (otro se adelanto), 1 si
 // hay una CPU ociosa avisada para ella, 2 si todas estan ocupadas.

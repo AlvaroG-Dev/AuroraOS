@@ -64,7 +64,8 @@
 // Red de seguridad: volver a mirar aunque nadie avise. Mas corta si se observa
 // un fence de la GPU (ver do_poll_common).
 #define EPOLL_NET_NS 1000000000ULL
-#define EPOLL_NET_FENCE_NS 1000000ULL
+uint64_t poll_fence_net_ns(uint64_t waited_ns);
+#define EPOLL_FULL_NS 10000000ULL // repaso completo, ver epoll_entry_quiet
 extern wait_queue_t *drm_syncobj_wq(void);
 
 #define EPOLL_MAX_NEST 5 // como Linux
@@ -79,6 +80,9 @@ typedef struct epoll_entry {
   wait_queue_sub_t sub;        // enlace en ella
   uint32_t wake_seq;           // despertares de subscribed_wq (atómico)
   uint32_t seen_seq;           // wake_seq en el último reporte ET
+  uint32_t quiet_seq;          // wake_seq cuando se vio sin eventos
+  bool quiet;                  // quiet_seq vale
+  bool own_wq;                 // la cola es la de su nodo: avisa de verdad
   bool disabled;               // EPOLLONESHOT ya disparado
   struct epoll_entry *next;
 } epoll_entry_t;
@@ -88,6 +92,7 @@ typedef struct epoll_instance {
   wait_queue_t wq;
   epoll_entry_t *entries;
   int nr_fence; // entradas que observan un fence de la GPU
+  uint64_t full_ns; // ultimo repaso de todas las entradas
   struct epoll_instance *next; // g_epolls
 } epoll_t;
 
@@ -311,6 +316,16 @@ int64_t k_epoll_create1(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4,
 static void epoll_entry_arm(epoll_entry_t *e) {
   e->seen_seq = __atomic_load_n(&e->wake_seq, __ATOMIC_ACQUIRE) - 1;
   e->disabled = false;
+  e->quiet = false;
+}
+
+// Ya se vio sin eventos y su cola no ha avisado desde entonces: no hay que volver
+// a preguntarle (Linux lleva por lo mismo una lista de listos). Un nodo que cambie
+// sin avisar lo cubre el repaso completo: antes de cada espera, al vencer un
+// plazo y cada EPOLL_FULL_NS.
+static inline bool epoll_entry_quiet(epoll_entry_t *e) {
+  return e->quiet &&
+         __atomic_load_n(&e->wake_seq, __ATOMIC_ACQUIRE) == e->quiet_seq;
 }
 
 // Evalúa una entrada y devuelve los eventos a reportar (0 = nada). Con
@@ -331,12 +346,13 @@ static uint32_t epoll_entry_eval(epoll_entry_t *e, bool consume) {
   if (e->events & EPOLLPRI)
     req |= 2;
   req |= (short)(e->events & EPOLLRDHUP);
-  uint64_t t0 = __builtin_ia32_rdtsc();
   int rev = vfs_node_poll(e->target->node, req);
-  __atomic_fetch_add(&g_prof_ep_cyc, __builtin_ia32_rdtsc() - t0, __ATOMIC_RELAXED);
-  __atomic_fetch_add(&g_prof_ep_cnt, 1, __ATOMIC_RELAXED);
-  if (rev == 0)
+  if (rev == 0) {
+    e->quiet_seq = seq;
+    e->quiet = e->own_wq;
     return 0;
+  }
+  e->quiet = false;
   uint32_t reported = 0;
   if ((rev & 1) && (e->events & EPOLLIN))
     reported |= EPOLLIN;
@@ -425,6 +441,7 @@ static int epoll_add(epoll_t *ep, int fd, file_descriptor_t *target,
   if (target->node && target->node->ops && target->node->ops->poll_wq)
     wq = target->node->ops->poll_wq(target->node);
   e->subscribed_wq = wq ? wq : &target->read_wq;
+  e->own_wq = wq != NULL;
 
   int rc = 0;
   unsigned long fl = spin_lock_irqsave(&g_ep_lock);
@@ -524,25 +541,53 @@ int64_t k_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t fd,
 }
 
 // ============ epoll_wait ============
+struct epoll_wait_ctx {
+  epoll_t *ep;
+  bool full;
+};
+
+// Para /proc/aurora-prof: una vez por repaso, no por entrada.
+static inline void epoll_prof(uint64_t t0, uint64_t n) {
+  __atomic_fetch_add(&g_prof_ep_cyc, __builtin_ia32_rdtsc() - t0,
+                     __ATOMIC_RELAXED);
+  __atomic_fetch_add(&g_prof_ep_cnt, n, __ATOMIC_RELAXED);
+}
+
 static bool epoll_any_ready(void *arg) {
-  epoll_t *ep = (epoll_t *)arg;
+  struct epoll_wait_ctx *w = (struct epoll_wait_ctx *)arg;
+  epoll_t *ep = w->ep;
+  bool full = w->full, ready = false;
+  uint64_t t0 = __builtin_ia32_rdtsc(), n = 0;
+  w->full = false;
   unsigned long flags = spin_lock_irqsave(&ep->lock);
-  bool ready = false;
   for (epoll_entry_t *e = ep->entries; e; e = e->next) {
+    if (!full && epoll_entry_quiet(e))
+      continue;
+    n++;
     if (epoll_entry_eval(e, false) != 0) {
       ready = true;
       break;
     }
   }
   spin_unlock_irqrestore(&ep->lock, flags);
+  epoll_prof(t0, n);
   return ready;
 }
 
-static int epoll_collect(epoll_t *ep, struct k_epoll_event *out, int max) {
+static int epoll_collect(epoll_t *ep, struct k_epoll_event *out, int max,
+                         bool full) {
   int n = 0;
+  uint64_t t0 = __builtin_ia32_rdtsc(), seen = 0, now = ktime_ns();
   unsigned long flags = spin_lock_irqsave(&ep->lock);
+  if (now - ep->full_ns >= EPOLL_FULL_NS)
+    full = true;
+  if (full)
+    ep->full_ns = now;
   epoll_entry_t **pp = &ep->entries;
   for (; *pp && n < max; pp = &(*pp)->next) {
+    if (!full && epoll_entry_quiet(*pp))
+      continue;
+    seen++;
     uint32_t reported = epoll_entry_eval(*pp, true);
     if (reported == 0)
       continue;
@@ -561,6 +606,7 @@ static int epoll_collect(epoll_t *ep, struct k_epoll_event *out, int max) {
     ep->entries = first;
   }
   spin_unlock_irqrestore(&ep->lock, flags);
+  epoll_prof(t0, seen);
   return n;
 }
 
@@ -592,8 +638,10 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
   }
 
   int64_t ret;
+  uint64_t start = ktime_ns();
+  bool full = false;
   for (;;) {
-    int n = epoll_collect(ep, kout, maxev);
+    int n = epoll_collect(ep, kout, maxev, full);
     if (n > 0) {
       ret = copy_to_user((void *)events_uptr, kout,
                          (size_t)n * sizeof(*kout)) < 0
@@ -601,21 +649,27 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
                 : n;
       break;
     }
-    if (deadline && ktime_ns() >= deadline) {
+    uint64_t now = ktime_ns();
+    if (deadline && now >= deadline) {
       ret = 0;
-      break;
+      if (full)
+        break;
+      full = true; // ultima mirada, a todos
+      continue;
     }
     // Duerme en ep->wq hasta que un fd observado avise (cascada desde su
     // poll_wq) o venza el plazo.
-    uint64_t until =
-        ktime_after(ep->nr_fence ? EPOLL_NET_FENCE_NS : EPOLL_NET_NS);
+    uint64_t until = now + (ep->nr_fence ? poll_fence_net_ns(now - start)
+                                         : EPOLL_NET_NS);
     if (deadline && deadline < until)
       until = deadline;
-    if (wait_event_interruptible_until(&ep->wq, epoll_any_ready, ep, until) <
-        0) {
+    struct epoll_wait_ctx w = {ep, true};
+    int r = wait_event_interruptible_until(&ep->wq, epoll_any_ready, &w, until);
+    if (r < 0) {
       ret = -EINTR;
       break;
     }
+    full = r == 0;
   }
   if (kout != small)
     kfree(kout);

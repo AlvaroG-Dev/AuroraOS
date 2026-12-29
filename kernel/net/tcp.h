@@ -138,6 +138,10 @@ struct tcp_conn {
   wait_queue_t handshake_wq;
   int handshake_ok;
   uint64_t syn_sent_tick; // para medir RTT inicial
+  // connect() sin esperar: lo termina el temporizador.
+  uint8_t async;
+  int so_error; // errno pendiente para SO_ERROR
+  uint64_t syn_rto, syn_retry_at, syn_deadline;
 
   // Cola de RX
   wait_queue_t rx_wq;
@@ -241,6 +245,14 @@ void tcp_flush(void);
 
 int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
                 uint64_t timeout_ms);
+// Con el SYN ya enviado, vuelve en el acto; el resultado se ve con poll y
+// tcp_take_error(). tcp_connect_wait() espera a que termine.
+int tcp_connect_start(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
+                      uint64_t timeout_ms);
+int tcp_connect_wait(tcp_conn_t *c);
+int tcp_take_error(tcp_conn_t *c);
+int tcp_is_writable(tcp_conn_t *c);
+int tcp_send_flags(tcp_conn_t *c, const void *buf, size_t len, int nonblock);
 int tcp_send(tcp_conn_t *c, const void *buf, size_t len);
 int tcp_recv(tcp_conn_t *c, void *buf, size_t len, uint64_t timeout_ms);
 int tcp_recv_flags(tcp_conn_t *c, void *buf, size_t len, uint64_t timeout_ms,
