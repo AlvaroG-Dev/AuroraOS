@@ -1,0 +1,271 @@
+#!/bin/sh
+# aurora-identidad — que los programas multiplataforma (Firefox, Chrome, VS Code...)
+# se presenten como AuroraOS y no como "Linux".
+#
+# AuroraOS no es una distro Linux: tiene una capa de compatibilidad con Linux. Pero los
+# programas descargados para Linux llevan el nombre fijo de fabrica:
+#   - Gecko (Firefox, Thunderbird, LibreWolf...): "X11; Linux x86_64" en el user agent,
+#     navigator.platform y navigator.oscpu. Se cambia con un fichero de preferencias
+#     por omision en <app>/defaults/pref/aurora-identidad.js.
+#   - Chromium y Electron (Chrome, Chromium, Brave, Edge, VS Code, Discord...): la
+#     cadena "X11; Linux x86_64" esta en el binario. Se cambia, con la misma longitud,
+#     por "X11; AuroraOS x64" (user agent y navigator.platform). Los navegadores ademas
+#     mandan "Linux" en las client hints (Sec-CH-UA-Platform): eso no esta en una cadena
+#     que se pueda tocar sola, asi que aurora-run los abre con --user-agent y
+#     --enable-features=UACHOverrideBlank (hints en blanco). Para eso se guarda aqui el
+#     user agent completo en <app>/.aurora-identidad.
+# Las utilidades de Linux (coreutils, bash...) no se tocan.
+#
+# Uso:
+#   aurora-identidad [todo]          busca en /opt, /usr/lib, /usr/share, /usr/local
+#   aurora-identidad arreglar DIR    solo esa carpeta (la de un programa)
+#   aurora-identidad quitar [DIR]    deshace lo hecho (vuelve a "Linux")
+#   aurora-identidad estado          lista lo que hay y como esta
+# Lo ejecutan el envoltorio de dpkg (tras cada instalacion o actualizacion: un paquete
+# nuevo trae el binario original) y aurora-run (programas en el home, tarballs).
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+PY=$(command -v python3) || { echo "aurora-identidad: falta python3" >&2; exit 1; }
+cmd=${1:-todo}
+[ $# -gt 0 ] && shift
+exec "$PY" -I - "$cmd" "$@" <<'EOF'
+import os, re, sys, stat, subprocess
+
+OLD = b"X11; Linux x86_64\0"
+NEW = b"X11; AuroraOS x64\0"
+assert len(OLD) == len(NEW)
+STAMP = ".aurora-identidad"
+PREF = "aurora-identidad.js"
+ROOTS = ["/opt", "/usr/lib", "/usr/lib64", "/usr/share", "/usr/local"]
+SKIP = set()
+
+def log(*a):
+    print("aurora-identidad:", *a)
+
+def read_ini(path):
+    d = {}
+    try:
+        for line in open(path, errors="replace"):
+            if "=" in line:
+                k, v = line.split("=", 1)
+                d.setdefault(k.strip(), v.strip())
+    except OSError:
+        pass
+    return d
+
+def is_gecko(d):
+    return os.path.isfile(os.path.join(d, "application.ini")) and \
+        os.path.isfile(os.path.join(d, "omni.ja"))
+
+def is_chromium(d):
+    return os.path.isfile(os.path.join(d, "icudtl.dat")) and (
+        os.path.isfile(os.path.join(d, "v8_context_snapshot.bin")) or
+        os.path.isfile(os.path.join(d, "snapshot_blob.bin")))
+
+def is_electron(d):
+    r = os.path.join(d, "resources")
+    return os.path.isfile(os.path.join(r, "app.asar")) or os.path.isdir(os.path.join(r, "app"))
+
+def elf_candidates(d):
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for n in names:
+        p = os.path.join(d, n)
+        if n.endswith(".so") or ".so." in n or os.path.islink(p):
+            continue
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o111) or st.st_size < 20 << 20:
+            continue
+        try:
+            with open(p, "rb") as f:
+                if f.read(4) != b"\x7fELF":
+                    continue
+        except OSError:
+            continue
+        out.append(p)
+    return out
+
+def stamp_read(d):
+    s = {}
+    try:
+        for line in open(os.path.join(d, STAMP)):
+            if "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                s[k] = v
+    except OSError:
+        pass
+    return s
+
+def stamp_write(d, s):
+    try:
+        with open(os.path.join(d, STAMP), "w") as f:
+            f.write("# aurora-identidad: no editar\n")
+            for k, v in s.items():
+                f.write("%s=%s\n" % (k, v))
+    except OSError as e:
+        log(d, "no se pudo guardar el estado:", e)
+
+def sig(p):
+    st = os.stat(p)
+    return "%d:%d" % (st.st_size, int(st.st_mtime))
+
+def patch_file(p, frm, to):
+    with open(p, "rb") as f:
+        data = f.read()
+    n = data.count(frm)
+    if n == 0:
+        return 0
+    data = data.replace(frm, to)
+    st = os.stat(p)
+    tmp = p + ".aurora-tmp"
+    # Fichero nuevo y rename: el programa puede estar abierto (ETXTBSY al escribir encima).
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    os.utime(tmp, (st.st_atime, st.st_mtime))
+    os.rename(tmp, p)
+    return n
+
+def chrome_version(binp):
+    try:
+        r = subprocess.run([binp, "--version", "--no-sandbox"], capture_output=True, text=True, timeout=30)
+        m = re.search(r"(\d+)\.\d+\.\d+", r.stdout)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+def fix_chromium(d):
+    s = stamp_read(d)
+    bins = elf_candidates(d)
+    changed = False
+    for b in bins:
+        key = "bin." + os.path.basename(b)
+        if s.get(key) == sig(b):
+            continue
+        try:
+            n = patch_file(b, OLD, NEW)
+        except OSError as e:
+            log(b, "no se pudo cambiar:", e)
+            continue
+        with open(b, "rb") as f:
+            has_new = NEW in f.read()
+        if n or has_new:
+            s[key] = sig(b)
+            changed = True
+            if n:
+                log(b, "-> AuroraOS")
+    if not is_electron(d):  # navegador: user agent completo para aurora-run
+        main = next((b for b in bins if os.path.basename(b) in
+                     ("chrome", "chromium", "brave", "msedge", "vivaldi-bin", "opera")), None)
+        if main and ("ua" not in s or changed):
+            v = chrome_version(main)
+            if v:
+                ua = "Mozilla/5.0 (X11; AuroraOS x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36" % v
+                if os.path.basename(main) == "msedge":
+                    ua += " Edg/%s.0.0.0" % v
+                s["ua"] = ua
+                changed = True
+    if changed or not os.path.isfile(os.path.join(d, STAMP)):
+        stamp_write(d, s)
+
+def fix_gecko(d):
+    ini = read_ini(os.path.join(d, "application.ini"))
+    m = re.match(r"(\d+)", ini.get("Version", ""))
+    if not m:
+        return
+    v = m.group(1)
+    prod = "Thunderbird" if ini.get("Name", "").lower() == "thunderbird" else "Firefox"
+    ua = "Mozilla/5.0 (X11; AuroraOS x86_64; rv:%s.0) Gecko/20100101 %s/%s.0" % (v, prod, v)
+    body = ("// Escrito por aurora-identidad: AuroraOS no es Linux (capa de compatibilidad).\n"
+            "// Se regenera al instalar o actualizar. Deshacer: sudo aurora-identidad quitar\n"
+            'pref("general.useragent.override", "%s");\n'
+            'pref("general.platform.override", "AuroraOS x86_64");\n'
+            'pref("general.oscpu.override", "AuroraOS x86_64");\n' % ua)
+    pd = os.path.join(d, "defaults", "pref")
+    p = os.path.join(pd, PREF)
+    try:
+        if open(p).read() == body:
+            return
+    except OSError:
+        pass
+    try:
+        os.makedirs(pd, exist_ok=True)
+        with open(p, "w") as f:
+            f.write(body)
+        log(d, "->", ua)
+    except OSError as e:
+        log(d, "no se pudo escribir", p, e)
+
+def undo(d):
+    p = os.path.join(d, "defaults", "pref", PREF)
+    if os.path.isfile(p):
+        os.unlink(p)
+        log(d, "Gecko: de vuelta al de serie")
+    for b in elf_candidates(d):
+        try:
+            if patch_file(b, NEW, OLD):
+                log(b, "de vuelta a Linux")
+        except OSError as e:
+            log(b, "no se pudo deshacer:", e)
+    try:
+        os.unlink(os.path.join(d, STAMP))
+    except OSError:
+        pass
+
+def scan():
+    seen = []
+    for r in ROOTS:
+        base_depth = r.rstrip("/").count("/")
+        for dp, dns, fns in os.walk(r):
+            if dp.count("/") - base_depth >= 3:
+                dns[:] = []
+            if dp in SKIP or dp.startswith("/usr/lib/aurora-apt") or dp.startswith("/usr/share/doc"):
+                dns[:] = []
+                continue
+            if "application.ini" in fns or "icudtl.dat" in fns:
+                if is_gecko(dp) or is_chromium(dp):
+                    seen.append(dp)
+                    dns[:] = []
+    return seen
+
+def fix(d):
+    d = os.path.realpath(d)
+    if os.path.isfile(d):
+        d = os.path.dirname(d)
+    if d in SKIP:
+        return
+    if is_gecko(d):
+        fix_gecko(d)
+    elif is_chromium(d):
+        fix_chromium(d)
+
+cmd = sys.argv[1]
+args = sys.argv[2:]
+if cmd == "todo":
+    for d in scan():
+        fix(d)
+elif cmd == "arreglar":
+    for d in args:
+        fix(d)
+elif cmd == "quitar":
+    for d in (args or scan()):
+        undo(os.path.realpath(d))
+elif cmd == "estado":
+    for d in scan():
+        kind = "gecko" if is_gecko(d) else ("electron" if is_electron(d) else "chromium")
+        ok = os.path.isfile(os.path.join(d, "defaults", "pref", PREF)) if kind == "gecko" else \
+            any(NEW in open(b, "rb").read() for b in elf_candidates(d))
+        print("%-9s %-8s %s" % (kind, "AuroraOS" if ok else "Linux", d))
+else:
+    print("uso: aurora-identidad [todo|arreglar DIR...|quitar [DIR...]|estado]", file=sys.stderr)
+    sys.exit(2)
+EOF

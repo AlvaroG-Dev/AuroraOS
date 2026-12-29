@@ -112,6 +112,11 @@ if [ "$n" = dpkg ]; then
   if [ "$inst" = 1 ] && [ $rc -eq 0 ]; then
     $B/bin/dpkg "--admindir=$S/dpkg" --configure --pending; rc=$?
   fi
+  # Programas multiplataforma recien instalados o actualizados (Firefox, Chrome, VS Code...)
+  # traen "Linux" de fabrica: aurora-identidad los deja como AuroraOS (ver ese script).
+  case " $* " in *" --unpack "*|*" --configure "*)
+    [ $rc -eq 0 ] && [ -x /usr/bin/aurora-identidad ] && /usr/bin/aurora-identidad todo >&2 ;;
+  esac
   exit $rc
 fi
 exec $B/bin/"$n" "$@"

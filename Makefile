@@ -118,6 +118,7 @@ sysroot:
 		echo "[Makefile] Sincronizando etc/ -> sysroot/etc/..."; \
 		cp -auf etc/. sysroot/etc/; \
 	fi
+	@mkdir -p sysroot/usr/lib && cp -f etc/os-release sysroot/usr/lib/os-release
 
 # Comprueba que lo imprescindible esta en sysroot/ antes de empaquetar el
 # initrd: avisa (o falla con STRICT=1) si algo no llego a la ISO.
@@ -601,6 +602,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # es de Aurora, Linux o Windows. Sus reglas por programa: /etc/aurora/run.conf.
 	@mkdir -p sysroot/etc/aurora
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
+	@install -m 755 installer/aurora-identidad sysroot/usr/bin/aurora-identidad
 
 # ---------------------------------------------------------------------------
 # Wine 11 de Arch (WoW64: programas Windows de 32 y 64 bits con un solo ntdll.so
@@ -640,6 +642,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		mkdir -p sysroot/usr/lib/firefox/defaults/pref; \
 		install -m 644 installer/firefox/aurora-autoconfig.js sysroot/usr/lib/firefox/defaults/pref/aurora-autoconfig.js; \
 		install -m 644 installer/firefox/aurora.cfg sysroot/usr/lib/firefox/aurora.cfg; \
+		sh installer/aurora-identidad arreglar sysroot/usr/lib/firefox; \
 		mkdir -p sysroot/usr/share/applications; \
 		install -m 644 installer/firefox/firefox.desktop sysroot/usr/share/applications/firefox.desktop; \
 		install -m 755 installer/firefox/firefox-gpu sysroot/usr/bin/firefox-gpu; \

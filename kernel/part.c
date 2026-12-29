@@ -289,13 +289,13 @@ static const char *mbr_type_name(uint8_t type) {
   case 0x0F:
     return "Extended LBA";
   case 0x82:
-    return "Linux swap";
+    return "swap";
   case 0x83:
-    return "Linux";
+    return "ext2/ext4";
   case 0x85:
-    return "Linux extended";
+    return "Extendida";
   case 0x8E:
-    return "Linux LVM";
+    return "LVM";
   case 0xA5:
     return "FreeBSD";
   case 0xAF:
@@ -332,14 +332,14 @@ static const char *gpt_type_name(const uint8_t *guid) {
                                        0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69,
                                        0xD8, 0x47, 0x7D, 0xE4};
   if (memcmp(guid, LINUX_FS, 16) == 0)
-    return "Linux filesystem";
+    return "Datos ext4";
 
   // Linux swap: 0657FD6D-A4AB-43C4-84E5-0933C84B4F4F
   static const uint8_t LINUX_SWAP[16] = {0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4,
                                          0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33,
                                          0xC8, 0x4B, 0x4F, 0x4F};
   if (memcmp(guid, LINUX_SWAP, 16) == 0)
-    return "Linux swap";
+    return "swap";
 
   // Microsoft basic data: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
   static const uint8_t MS_BASIC[16] = {0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9,
