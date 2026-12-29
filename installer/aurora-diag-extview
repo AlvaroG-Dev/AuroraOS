@@ -1,43 +1,46 @@
 #!/bin/sh
 # Diagnostico de "la vista de Extensiones de VS Code se queda cargando".
-# Uso: abre VS Code, pulsa Extensiones, espera ~1 min y ejecuta (sin cerrar VS Code):
-#   sudo aurora-diag-extview      -> /data/aurora-diag-extview.txt
+# Uso: sudo aurora-diag-extview
+#   1) lanza VS Code con registro "trace" y un perfil limpio (no toca el tuyo),
+#   2) te pide que abras Extensiones y esperes ~1 min,
+#   3) deja todo en /data/aurora-diag-extview.txt.
 D=/data; [ -w /data ] || D=/tmp
 OUT=$D/aurora-diag-extview.txt
+UD=$D/vsc-diag
+pkill -9 code 2>/dev/null; sleep 1
+rm -rf $UD; mkdir -p $UD
+echo "Lanzando VS Code con perfil limpio..."
+DOTNET_EnableDiagnostics=0 code --no-sandbox --disable-gpu --log trace --user-data-dir $UD --extensions-dir $UD/ext >$UD/code.out 2>&1 &
+sleep 25
+echo ">>> Abre la vista de Extensiones (icono de cuadrados), espera, y vuelve aqui."
+echo ">>> Esperando 90 s..."
+sleep 90
+echo tasks > /dev/kmsg 2>/dev/null
 {
 echo "=== fecha ==="; date
-echo "=== procesos de code ==="; ps 2>&1 | grep -i "code\|electron" | grep -v grep | cut -c1-160 | head -30
-echo "=== procesos de code: tipo, estado y a que esperan ==="
-echo tasks > /dev/kmsg 2>/dev/null
+echo "=== procesos de code ==="
 for d in /proc/[0-9]*; do
   p=${d#/proc/}
-  c=$(tr '\0' ' ' < $d/cmdline 2>/dev/null | cut -c1-400)
+  c=$(tr '\0' ' ' < $d/cmdline 2>/dev/null | cut -c1-300)
   case "$c" in *code*|*electron*)
-    t=$(echo "$c" | grep -o -- '--type=[a-z-]*\|--vscode-window-kind=[a-z-]*\|--utility-sub-type=[a-zA-Z.-]*' | tr '\n' ' ')
-    st=$(grep -m1 '^State' $d/status 2>/dev/null)
-    echo "pid=$p $t | $st | threads=$(ls $d/task 2>/dev/null | wc -l)"
-    echo "     $(echo "$c" | cut -c1-160)"
+    echo "pid=$p $(echo "$c" | grep -o -- '--type=[a-z-]*\|--utility-sub-type=[a-zA-Z.]*\|--dns-result-order[^ ]*' | tr '\n' ' ') $(grep -m1 '^State' $d/status 2>/dev/null)";;
   esac
 done
-echo "=== ficheros de la carpeta de logs mas reciente (con tamano) ==="
-ls -laR $(ls -dt /tmp/.config/Code/logs/* /data/vsc/logs/* /root/.config/Code/logs/* 2>/dev/null | head -1) 2>&1 | head -60
-echo "=== proceso compartido (sharedprocess.log) ==="
-cat $(ls -dt /tmp/.config/Code/logs/*/ 2>/dev/null | head -1)sharedprocess.log 2>&1 | tail -30
-echo "=== carpetas de logs de VS Code (la mas reciente) ==="
-L=$(ls -dt /data/vsc/logs/* /tmp/.config/Code/logs/* /root/.config/Code/logs/* /home/*/.config/Code/logs/* 2>/dev/null | head -3)
-echo "$L"
-for d in $(echo "$L" | head -1); do
-  echo "##### $d"
-  for f in $(find "$d" -type f -name '*.log' 2>/dev/null | sort); do
-    [ -s "$f" ] || continue
-    echo "--- $f"; tail -n 25 "$f" | cut -c1-300
-  done
-done
-echo "=== consulta de galeria desde la terminal ==="
-timeout 20 curl -sS -m 15 --compressed -X POST -H 'Content-Type: application/json' -H 'Accept: application/json;api-version=3.0-preview.1' \
-  -d '{"filters":[{"criteria":[{"filterType":8,"value":"Microsoft.VisualStudio.Code"},{"filterType":12,"value":"4096"}],"pageSize":5,"sortBy":4}],"flags":914}' \
-  -o /dev/null -w 'http=%{http_code} t=%{time_total}s bytes=%{size_download}\n' https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery 2>&1
-echo "=== aurora.log ==="
-[ -r /data/aurora.log ] && grep -E 'CONNECT-ERR|\[SIG\]|MUTEX-STALL|SPIN|TASKS|name=.code.|EXECVE|SYSCALL-GAP' /data/aurora.log | tail -150
+echo "=== ficheros de log (tamano) ==="
+find $UD/logs -type f -name '*.log' -size +0 2>/dev/null | sort | while read f; do echo "$(wc -c < "$f") $f"; done
+echo "=== sharedprocess.log (red y extensiones) ==="
+grep -h -i "extension\|gallery\|marketplace\|error\|warn\|#[0-9]*:" $(find $UD/logs -name sharedprocess.log) 2>/dev/null | cut -c1-260 | tail -60
+echo "=== network-shared.log ==="; tail -n 30 $(find $UD/logs -name network-shared.log) 2>/dev/null | cut -c1-260
+echo "=== renderer.log (errores) ==="
+grep -h -i "error\|fail\|timeout\|extension" $(find $UD/logs -name renderer.log) 2>/dev/null | grep -vi copilot | cut -c1-260 | tail -40
+echo "=== main.log (errores, sin Copilot) ==="
+grep -h -i "error\|warn" $(find $UD/logs -name main.log) 2>/dev/null | grep -vi "copilot\|agenthost" | cut -c1-260 | tail -30
+echo "=== code.out ==="; tail -n 40 $UD/code.out | cut -c1-260
+echo "=== tareas del kernel de los procesos code ==="
+CP=$(for d in /proc/[0-9]*; do tr '\0' ' ' < $d/cmdline 2>/dev/null | grep -q "code" && echo ${d#/proc/}; done | tr '\n' '|' | sed 's/|$//')
+[ -r /data/aurora.log ] && grep -E "TASKS.*pid=($CP) " /data/aurora.log | tail -80 | cut -c1-230
+echo "=== aurora.log (senales, cerrojos) ==="
+[ -r /data/aurora.log ] && grep -E 'CONNECT-ERR|\[SIG\]|MUTEX-STALL|SPIN|EXECVE' /data/aurora.log | tail -40
 } > "$OUT" 2>&1
+pkill -9 code 2>/dev/null
 echo "Listo: $OUT ($(wc -l < $OUT) lineas)"
