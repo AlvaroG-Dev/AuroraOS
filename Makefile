@@ -118,6 +118,7 @@ sysroot:
 		echo "[Makefile] Sincronizando etc/ -> sysroot/etc/..."; \
 		cp -auf etc/. sysroot/etc/; \
 	fi
+	@mkdir -p sysroot/usr/lib && cp -f etc/os-release sysroot/usr/lib/os-release
 
 # Comprueba que lo imprescindible esta en sysroot/ antes de empaquetar el
 # initrd: avisa (o falla con STRICT=1) si algo no llego a la ISO.

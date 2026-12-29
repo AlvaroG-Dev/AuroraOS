@@ -3109,7 +3109,7 @@ static int64_t k_uname(uint64_t buf, uint64_t a2, uint64_t a3, uint64_t a4,
     hnl = sizeof(u.nodename) - 1;
   memcpy(u.nodename, hn, hnl); // sethostname se refleja en uname
   strcpy(u.release, "0.1.0");
-  strcpy(u.version, "Aurora OS v0.1.0");
+  strcpy(u.version, "AuroraOS 0.1.0");
   strcpy(u.machine, "x86_64");
   size_t dnl = strlen(g_domainname);
   if (dnl >= sizeof(u.domainname))

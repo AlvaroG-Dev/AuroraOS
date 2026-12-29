@@ -22,6 +22,22 @@ fi
 # libpulse arranca el servidor de sonido solo, salvo si el usuario es root.
 [ "$(id -u)" = 0 ] && [ -x /usr/bin/aurora-pulseaudio ] && /usr/bin/aurora-pulseaudio --start 2>/dev/null
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DBUS_REMOTE=0
+# Identidad ante las webs: el Firefox oficial se presenta como "X11; Linux x86_64"
+# (fijo al compilarlo) y por eso Google y otras webs decian "Linux". AuroraOS no es
+# Linux: aurora.cfg cambia user agent, navigator.platform y navigator.oscpu por
+# "AuroraOS". Se calcula con la version real para no desentonar con el motor.
+# Si alguna web se negara a funcionar: touch ~/.config/aurora/firefox-ua-linux
+# (o AURORA_FIREFOX_UA=linux) vuelve al de serie.
+if [ "${AURORA_FIREFOX_UA:-}" != linux ] && [ ! -e "${HOME:-/root}/.config/aurora/firefox-ua-linux" ]; then
+  ffv=$(sed -n 's/^Version=\([0-9]*\).*/\1/p' /usr/lib/firefox/application.ini 2>/dev/null | head -1)
+  if [ -n "$ffv" ]; then
+    export AURORA_FIREFOX_UA="Mozilla/5.0 (X11; AuroraOS x86_64; rv:$ffv.0) Gecko/20100101 Firefox/$ffv.0"
+  else
+    unset AURORA_FIREFOX_UA
+  fi
+else
+  unset AURORA_FIREFOX_UA
+fi
 # El Dock lanza con XDG_CONFIG_HOME=/tmp/.config: Firefox (perfiles XDG) creaba alli
 # un perfil nuevo en cada arranque, distinto del de la terminal. Mismo perfil siempre.
 case "${XDG_CONFIG_HOME:-}" in /tmp/*) [ -n "$HOME" ] && [ -d "$HOME" ] && export XDG_CONFIG_HOME="$HOME/.config" ;; esac

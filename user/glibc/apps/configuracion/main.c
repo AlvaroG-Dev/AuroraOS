@@ -164,7 +164,7 @@ static void load_static_info(void) {
       *nl = 0;
     char *par = strstr(g_version, " (");
     if (par)
-      *par = 0; // "Aurora OS version 0.1.0"
+      *par = 0; // "AuroraOS version 0.1.0"
   }
 }
 
@@ -2011,7 +2011,7 @@ static void draw_acerca(void) {
   fill_round(CX + 12, 30, 20, 20, 10, 0xFF0F3D2A);
   fill_round(CX + 17, 35, 10, 10, 5, 0xFF3EE89B);
   text(CX + 58, 22, "Aurora OS", P->text);
-  text(CX + 58, 22 + fh + 4, g_version[0] ? g_version : "Aurora OS", P->dim);
+  text(CX + 58, 22 + fh + 4, g_version[0] ? g_version : "AuroraOS", P->dim);
 
   int y = HOST_Y;
   card(CX, y, w, 36);
