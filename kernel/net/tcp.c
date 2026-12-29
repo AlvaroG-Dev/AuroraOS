@@ -579,34 +579,28 @@ size_t tcp_proc_format(char *buf, size_t cap) {
 }
 
 void tcp_flush(void) {
+  // El hilo tcp-timer puede estar usando alguna: se suelta la referencia de la
+  // tabla, no se libera a mano.
   unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+  tcp_conn_t *all = NULL;
   for (int i = 0; i < TCP_HASH_BUCKETS; i++) {
-    tcp_conn_t *p = g_tcp_buckets[i];
-    while (p) {
-      tcp_conn_t *n = p->next;
-      skb_t *s = p->rx_head;
-      while (s) {
-        skb_t *sn = s->next;
-        skb_free(s);
-        s = sn;
-      }
-      s = p->ooo_head;
-      while (s) {
-        skb_t *sn = s->next;
-        skb_free(s);
-        s = sn;
-      }
-      s = p->rtx_head;
-      while (s) {
-        skb_t *sn = s->next;
-        skb_free(s);
-        s = sn;
-      }
-      kfree(p);
-      p = n;
+    while (g_tcp_buckets[i]) {
+      tcp_conn_t *p = g_tcp_buckets[i];
+      g_tcp_buckets[i] = p->next;
+      p->orphan = p->embryo = 0;
+      p->state = TCP_STATE_CLOSED;
+      p->next = all;
+      all = p;
     }
-    g_tcp_buckets[i] = NULL;
   }
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  while (all) {
+    tcp_conn_t *n = all->next;
+    all->next = NULL;
+    tcp_conn_put(all);
+    all = n;
+  }
+  flags = spin_lock_irqsave(&g_tcp_lock);
   g_conn_count = 0;
   spin_unlock_irqrestore(&g_tcp_lock, flags);
 }

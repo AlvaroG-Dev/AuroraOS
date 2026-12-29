@@ -350,6 +350,9 @@ typedef struct file_descriptor {
   int ep_refs;
   wait_queue_t read_wq;
   wait_queue_t write_wq;
+  // Lecturas de lo que no es un fichero (sockets, eventfd, tty...): ver
+  // fd_read_lock() en vfs.c. A cero ya vale como iniciado.
+  mutex_t rd_lock;
 } file_descriptor_t;
 
 typedef struct {

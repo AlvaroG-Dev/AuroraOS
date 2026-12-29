@@ -73,6 +73,8 @@ void wake_up_interruptible_all(wait_queue_t *wq);
 
 // [NUEVO] Versión de wake_up_one que asume wq->lock ya cogido.
 void wake_up_one_locked(wait_queue_t *wq);
+// Solo a la tarea `id`, si esta en la cola (si no, volvera a mirar ella sola).
+void wake_up_task_locked(wait_queue_t *wq, uint32_t id);
 
 // Despiertan a una tarea concreta este en la cola que este, sin tocar la cola
 // (puede ser una variable de la pila de la tarea): ella misma se quita.

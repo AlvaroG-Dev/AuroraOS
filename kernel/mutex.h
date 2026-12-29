@@ -6,7 +6,8 @@
 
 typedef struct mutex {
   wait_queue_t waiters;
-  volatile int locked;
+  volatile int locked;       // 0 libre, 1 tomado, 2 reservado para `handoff`
+  volatile uint32_t handoff; // tarea que ya perdio un turno: la siguiente
   // Diagnostico de cerrojos colgados: quien lo tiene y desde donde.
   volatile uint32_t owner_id;
   volatile uint64_t owner_ra;
@@ -22,30 +23,36 @@ static inline bool mutex_available(void *arg) {
 
 static inline void mutex_init(mutex_t *m) {
   wait_queue_init(&m->waiters);
+  m->handoff = 0;
   __atomic_store_n(&m->locked, 0, __ATOMIC_RELEASE);
 }
 
+void mutex_lock_slow(mutex_t *m, uint64_t ra); // mutex.c
+
 static inline void mutex_lock(mutex_t *m) {
-  for (;;) {
-    int expected = 0;
-    if (__atomic_compare_exchange_n(&m->locked, &expected, 1, false,
-                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      m->owner_id = sched_current_id();
-      m->owner_ra = (uint64_t)__builtin_return_address(0);
-      return;
-    }
-    // Espera con plazo: si pasa de 10 s se informa de quien lo tiene.
-    if (wait_event_timeout(&m->waiters, mutex_available, m, 10000) == 0 &&
-        !mutex_available(m))
-      mutex_stall_report(m);
+  int expected = 0;
+  uint64_t ra = (uint64_t)__builtin_return_address(0);
+  if (!__atomic_compare_exchange_n(&m->locked, &expected, 1, false,
+                                   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    mutex_lock_slow(m, ra);
+    return;
   }
+  m->owner_id = sched_current_id();
+  m->owner_ra = ra;
 }
 
 static inline void mutex_unlock(mutex_t *m) {
   unsigned long flags = spin_lock_irqsave(&m->waiters.lock);
+  uint32_t next = __atomic_load_n(&m->handoff, __ATOMIC_ACQUIRE);
   m->owner_id = 0;
-  __atomic_store_n(&m->locked, 0, __ATOMIC_RELEASE);
-  wake_up_one_locked(&m->waiters);
+  if (next) {
+    // Reservado: nadie se cuela entre soltarlo y que `next` llegue a correr.
+    __atomic_store_n(&m->locked, 2, __ATOMIC_RELEASE);
+    wake_up_task_locked(&m->waiters, next);
+  } else {
+    __atomic_store_n(&m->locked, 0, __ATOMIC_RELEASE);
+    wake_up_one_locked(&m->waiters);
+  }
   spin_unlock_irqrestore(&m->waiters.lock, flags);
 }
 

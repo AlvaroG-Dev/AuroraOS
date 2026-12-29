@@ -337,6 +337,20 @@ void wake_up_one_direct_locked(wait_queue_t *wq) {
   }
 }
 
+void wake_up_task_locked(wait_queue_t *wq, uint32_t id) {
+  for (wait_queue_entry_t **pp = &wq->head; *pp; pp = &(*pp)->next) {
+    wait_queue_entry_t *e = *pp;
+    if (!e->task || e->task->id != id)
+      continue;
+    *pp = e->next;
+    wq->nr_waiting--;
+    task_t *t = entry_release(e);
+    sched_make_ready(t);
+    task_put(t);
+    return;
+  }
+}
+
 void wake_up_one_locked(wait_queue_t *wq) {
   wake_up_one_direct_locked(wq);
   // [epoll] Cascada a suscriptores, incluso si no había waiter directo.

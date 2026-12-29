@@ -11,6 +11,7 @@
 
 #include "random.h"
 #include "vfs.h"
+#include "memfd.h"
 #include "sched.h"
 #include "pipe.h"
 #include "usb/usb_hid.h"
@@ -3281,6 +3282,7 @@ void vfs_init(void) {
 // ===========================================================================
 static void fd_init_wqs(file_descriptor_t *fd) {
   mutex_init(&fd->lock);
+  mutex_init(&fd->rd_lock);
   wait_queue_init(&fd->read_wq);
   wait_queue_init(&fd->write_wq);
   fd->flock_mode = 0; // [flock]
@@ -3533,6 +3535,17 @@ int vfs_fd_install_ref(void *proc_ptr, file_descriptor_t *f, int cloexec) {
   return -EMFILE;
 }
 
+// El cerrojo del fd protege la posicion, que solo importa en ficheros. En lo que
+// puede hacer esperar (tiene poll), las lecturas llevan el suyo: con uno solo,
+// un hilo dormido en read() impedia a otro escribir en el mismo socket o
+// eventfd, y quien iba a contestar no recibia nada: los dos parados para siempre.
+static mutex_t *fd_read_lock(file_descriptor_t *f) {
+  vfs_node_t *n = f->node;
+  int stream = n && n->ops && n->ops->poll && n->ops != &devfs_block_ops &&
+               !memfd_is_node(n);
+  return stream ? &f->rd_lock : &f->lock;
+}
+
 int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   process_t *proc = (process_t *)proc_ptr;
   if (!proc || !buf)
@@ -3543,11 +3556,12 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   file_descriptor_t *f = fd_get_for_proc(proc, fd);
   if (!f)
     return -1;
+  mutex_t *rl = fd_read_lock(f);
   // [LinuxKPI L4] read con el fd: buffer de usuario y offset por puntero.
   if (f->node && f->node->ops && f->node->ops->read_fd) {
-    mutex_lock(&f->lock);
+    mutex_lock(rl);
     int64_t r = f->node->ops->read_fd(f, buf, count, &f->offset);
-    mutex_unlock(&f->lock);
+    mutex_unlock(rl);
     fd_put(f);
     return r;
   }
@@ -3568,11 +3582,11 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
     }
   }
 
-  mutex_lock(&f->lock);
+  mutex_lock(rl);
   const size_t chunk_size = vfs_io_chunk(f->node, count);
   uint8_t *kbuf = (uint8_t *)kmalloc(chunk_size);
   if (!kbuf) {
-    mutex_unlock(&f->lock);
+    mutex_unlock(rl);
     fd_put(f);
     return -ENOMEM;
   }
@@ -3587,7 +3601,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
     if (bytes < 0) {
       if (total == 0) {
         kfree(kbuf);
-        mutex_unlock(&f->lock);
+        mutex_unlock(rl);
         fd_put(f);
         return bytes;
       }
@@ -3597,7 +3611,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
       break;
     if ((uint64_t)bytes > chunk) {
       kfree(kbuf);
-      mutex_unlock(&f->lock);
+      mutex_unlock(rl);
       fd_put(f);
       return total > 0 ? (int64_t)total : -EIO;
     }
@@ -3605,7 +3619,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
     if (copy_to_user((uint8_t *)buf + total, kbuf, (size_t)bytes) < 0) {
       if (total == 0) {
         kfree(kbuf);
-        mutex_unlock(&f->lock);
+        mutex_unlock(rl);
         fd_put(f);
         return -EFAULT;
       }
@@ -3623,7 +3637,7 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   }
 
   kfree(kbuf);
-  mutex_unlock(&f->lock);
+  mutex_unlock(rl);
   fd_put(f);
   return (int64_t)total;
 }
