@@ -2,6 +2,7 @@
 #include "bus.h"
 #include "klog.h"
 #include "uaccess.h"
+#include "sysfs_dyn.h"
 #include "string.h"
 
 #define MAX_BUSES 8
@@ -45,6 +46,23 @@ void bus_unregister(struct bus_type *bus) {
 // NOTA: no se coge bus->lock durante el probe (puede dormir / bloquear).
 // Esto es seguro en contexto de init / task (single-writer). Si en el
 // futuro se necesita concurrencia, usar un flag atómico en dev.
+// Enlace /sys/bus/pci/devices/<BDF>/driver para los drivers nativos (ahci,
+// xhci, nvme...): Configuracion > Dispositivos lo lee para saber que driver
+// tiene cada dispositivo. Los de LinuxKPI crean el suyo (base/bus.c).
+static void bus_sysfs_driver_link(struct device *dev, int add) {
+  if (!dev->bus || !dev->bus->name || strcmp(dev->bus->name, "pci") != 0)
+    return;
+  char path[SYSFS_DYN_PATH_MAX], tgt[96];
+  snprintf(path, sizeof(path), "bus/pci/devices/%s/driver", dev->name);
+  if (add && dev->driver && dev->driver->name) {
+    snprintf(tgt, sizeof(tgt), "/sys/bus/pci/drivers/%s", dev->driver->name);
+    sysfs_dyn_remove(path);
+    sysfs_dyn_add_symlink(path, tgt);
+  } else if (!add) {
+    sysfs_dyn_remove(path);
+  }
+}
+
 static void bus_try_probe(struct device *dev) {
   struct bus_type *bus = dev->bus;
   if (dev->driver)
@@ -62,6 +80,7 @@ static void bus_try_probe(struct device *dev) {
     if (rc == 0) {
       LOG_INFO("[BUS] %s: '%s' claimed by '%s'", bus->name, dev->name,
                d->name);
+      bus_sysfs_driver_link(dev, 1);
       return;
     }
 
@@ -104,6 +123,7 @@ void device_unregister(struct device *dev) {
   // los buses que definen .remove (PCI) lo usan; el resto sigue como antes.
   if (dev->driver && bus->remove) {
     bus->remove(dev);
+    bus_sysfs_driver_link(dev, 0);
     dev->driver = NULL;
   }
 
