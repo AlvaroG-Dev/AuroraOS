@@ -129,4 +129,25 @@ struct hda_device_id {
 	unsigned long driver_data;
 };
 
+/* SDIO (bus sdio del nucleo MMC) */
+#define SDIO_ANY_ID (~0)
+struct sdio_device_id {
+	__u8	class;
+	__u16	vendor;
+	__u16	device;
+	kernel_ulong_t driver_data;
+};
+
+/* Intel MEI (bus mei_cl_bus) */
+#include <linux/mei_uuid.h>
+#define MEI_CL_MODULE_PREFIX "mei:"
+#define MEI_CL_NAME_SIZE 32
+#define MEI_CL_VERSION_ANY 0xff
+struct mei_cl_device_id {
+	char name[MEI_CL_NAME_SIZE];
+	uuid_le uuid;
+	__u8    version;
+	kernel_ulong_t driver_info;
+};
+
 #endif

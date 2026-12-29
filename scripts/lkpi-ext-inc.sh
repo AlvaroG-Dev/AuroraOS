@@ -14,7 +14,7 @@ SRC=${LKPI_LINUX:-build/linuxkpi_src/linux}
 OUT=build/linuxkpi/ext-inc
 [ -d "$SRC/include/uapi" ] || exit 0
 STAMP="$OUT/.stamp"
-WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26+snd4"
+WANT="$(cat "$SRC/.aurora-version" 2>/dev/null || echo none)+net26+snd6"
 [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$WANT" ] && exit 0
 rm -rf "$OUT"
 mkdir -p "$OUT/linux" "$OUT/uapi/linux" "$OUT/drm"
@@ -107,6 +107,20 @@ mkdir -p "$OUT/net"
 [ -e "include/linuxkpi/net/eee.h" ] || ln -sf "$ABS/include/net/eee.h" "$OUT/net/eee.h"
 # Bluetooth: cabeceras del arbol tal cual (hci_core.h, hci.h, bluetooth.h ...)
 ln -sfn "$ABS/include/net/bluetooth" "$OUT/net/bluetooth"
+# MEI y lector de tarjetas Realtek (rtsx) + MMC/SD: cabeceras del arbol tal cual.
+for h in mei.h mei_uuid.h; do
+	ln -sf "$ABS/include/uapi/linux/$h" "$OUT/uapi/linux/$h"
+	[ -e "include/linuxkpi/linux/$h" ] || ln -sf "$ABS/include/uapi/linux/$h" "$OUT/linux/$h"
+done
+for h in mei_cl_bus.h mei_aux.h; do
+	[ -e "include/linuxkpi/linux/$h" ] || ln -sf "$ABS/include/linux/$h" "$OUT/linux/$h"
+done
+[ -d "$ABS/include/linux/mmc" ] && [ ! -e "include/linuxkpi/linux/mmc" ] && ln -sfn "$ABS/include/linux/mmc" "$OUT/linux/mmc"
+mkdir -p "$OUT/linux/mfd"
+for h in core.h; do [ -e "include/linuxkpi/linux/mfd/$h" ] || ln -sf "$ABS/include/linux/mfd/$h" "$OUT/linux/mfd/$h"; done
+for h in rtsx_pci.h rtsx_common.h rtsx_usb.h; do
+	[ -e "include/linuxkpi/linux/$h" ] || ln -sf "$ABS/include/linux/$h" "$OUT/linux/$h"
+done
 echo "$WANT" > "$STAMP"
 
 # Framework de componentes (HDA <-> i915): la cabecera real; la implementacion es kernel/linuxkpi/base/component.c.

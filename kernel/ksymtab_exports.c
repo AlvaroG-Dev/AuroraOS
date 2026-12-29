@@ -331,3 +331,9 @@ KEXPORT_SYMBOL(lkpi_usb_ep_forget);
 KEXPORT_SYMBOL(lkpi_usb_xfer);
 extern int lkpi_usb_iso_submit(void *, uint8_t, uint16_t, uint8_t, void *, int, int, void (*)(void *, int), void *);
 KEXPORT_SYMBOL(lkpi_usb_iso_submit);
+
+// [LinuxKPI MMC] Puente de bloques (kernel/blk_lkpi.c): tarjetas MMC/SD de lkpi_mmc como disco de Aurora.
+extern void *lkpi_blk_register(const char *, uint64_t, uint32_t, int, int, int (*)(void *, int, uint64_t, uint32_t, void *), void *);
+extern void lkpi_blk_unregister(void *);
+KEXPORT_SYMBOL(lkpi_blk_register);
+KEXPORT_SYMBOL(lkpi_blk_unregister);

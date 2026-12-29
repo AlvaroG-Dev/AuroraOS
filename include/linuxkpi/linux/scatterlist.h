@@ -200,4 +200,63 @@ static inline dma_addr_t sg_page_iter_dma_address(struct sg_dma_page_iter *dma_i
 #define for_each_sgtable_dma_page(sgt, dma_iter, pgoffset) \
 	for_each_sg_dma_page((sgt)->sgl, dma_iter, (sgt)->nents, pgoffset)
 
+/* sg_miter (recorrer una lista scatter-gather por trozos contiguos; sin kmap: toda la memoria es directa) */
+#define SG_MITER_ATOMIC		(1 << 0)
+#define SG_MITER_TO_SG		(1 << 1)
+#define SG_MITER_FROM_SG	(1 << 2)
+#define SG_MITER_LOCAL		(1 << 3)
+struct sg_mapping_iter {
+	struct page *page;
+	void *addr;
+	size_t length;
+	size_t consumed;
+	struct scatterlist *__sg;
+	unsigned int __nents;
+	unsigned int __offset;
+	unsigned int __flags;
+};
+static inline void sg_miter_start(struct sg_mapping_iter *miter, struct scatterlist *sgl,
+				  unsigned int nents, unsigned int flags)
+{
+	memset(miter, 0, sizeof(*miter));
+	miter->__sg = sgl;
+	miter->__nents = nents;
+	miter->__flags = flags;
+}
+static inline bool sg_miter_next(struct sg_mapping_iter *miter)
+{
+	if (miter->consumed >= miter->length && miter->addr) {
+		/* trozo anterior agotado (o parcial: se sigue por donde se dejo) */
+		miter->__offset += miter->consumed;
+		if (miter->__offset >= miter->__sg->length) {
+			miter->__offset = 0;
+			miter->__sg = sg_next(miter->__sg);
+			miter->__nents--;
+		}
+	} else if (miter->addr) {
+		miter->__offset += miter->consumed;
+		if (miter->__offset >= miter->__sg->length) {
+			miter->__offset = 0;
+			miter->__sg = sg_next(miter->__sg);
+			miter->__nents--;
+		}
+	}
+	miter->addr = NULL;
+	miter->length = 0;
+	miter->consumed = 0;
+	if (!miter->__sg || !miter->__nents)
+		return false;
+	miter->page = sg_page(miter->__sg);
+	miter->addr = sg_virt(miter->__sg) + miter->__offset;
+	miter->length = miter->__sg->length - miter->__offset;
+	miter->consumed = miter->length;
+	return true;
+}
+static inline void sg_miter_stop(struct sg_mapping_iter *miter)
+{
+	miter->addr = NULL;
+	miter->length = 0;
+	miter->consumed = 0;
+}
+
 #endif
