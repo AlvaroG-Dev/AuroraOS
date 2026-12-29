@@ -285,6 +285,8 @@ static int64_t futex_wait_multi(futex_wait_t *w, int n, uint64_t deadline_ns) {
         break;
     }
     bool sleep = !err && !wait_check_signals(self, true);
+    if (!sleep) // antes de permitir la expulsion: ver wait_common
+      sched_cancel_block();
     preempt_enable();
     if (sleep)
       sched_block();

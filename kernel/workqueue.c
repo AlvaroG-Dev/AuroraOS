@@ -139,14 +139,16 @@ static int worker_main(void *arg) {
 
       flags = spin_lock_irqsave(&wq->lock);
       wq->nr_running--;
-      __atomic_store_n(&w->state, WORK_IDLE, __ATOMIC_RELEASE);
+      // IDLE y aviso con done_wq.lock: quien hizo flush_work()/cancel puede
+      // liberar `w` en cuanto lo vea, y no lo vera hasta que soltemos.
+      unsigned long f2 = spin_lock_irqsave(&w->done_wq.lock);
       w->wq = NULL;
+      __atomic_store_n(&w->state, WORK_IDLE, __ATOMIC_RELEASE);
+      wake_up_all_locked(&w->done_wq);
+      spin_unlock_irqrestore(&w->done_wq.lock, f2);
       int empty = wq_immediate_empty_locked(wq);
       spin_unlock_irqrestore(&wq->lock, flags);
 
-      // Wake fuera del lock, para no incurrir en AB-BA con wait_common
-      // (que evalúa la condición bajo el lock de wq).
-      wake_up_all(&w->done_wq);
       if (empty)
         wake_up_all(&wq->drained_wq);
       continue;

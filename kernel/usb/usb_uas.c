@@ -208,9 +208,13 @@ static void uas_urb_complete(usb_bulk_urb_t *urb) {
   uas_urb_wait_t *w = (uas_urb_wait_t *)urb->context;
   if (!w)
     return;
+  // Todo con el cerrojo: `w` esta en la pila de quien espera, que no vuelve
+  // hasta que lo soltemos (wait_common).
+  unsigned long flags = spin_lock_irqsave(&w->wq.lock);
   w->error = urb->status;
   w->done = 1;
-  wake_up_all(&w->wq);
+  wake_up_all_locked(&w->wq);
+  spin_unlock_irqrestore(&w->wq.lock, flags);
 }
 
 // ===========================================================================

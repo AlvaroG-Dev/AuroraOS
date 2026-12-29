@@ -413,6 +413,10 @@ int socket_bind(socket_t *s, uint32_t ip, uint16_t port) {
 int socket_connect(socket_t *s, uint32_t ip, uint16_t port) {
   if (!s)
     return -EINVAL;
+  // Como Linux: conectar a 0.0.0.0 es conectar a este equipo.
+  // `python3 -m http.server` anuncia justo esa direccion.
+  if (ip == SOCK_ADDR_ANY)
+    ip = 0x7F000001u;
 
   if (s->is_tcp) {
     if (!s->bound) {

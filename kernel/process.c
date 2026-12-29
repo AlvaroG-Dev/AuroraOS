@@ -3284,6 +3284,8 @@ void process_stop_current(int sig) {
     preempt_disable();
     __atomic_store_n((int *)&cur->state, TASK_STOPPED, __ATOMIC_SEQ_CST);
     int go = !__atomic_load_n(&proc->stopped, __ATOMIC_SEQ_CST);
+    if (go) // antes de permitir la expulsion: ver wait_common
+      sched_cancel_block();
     preempt_enable();
     if (!go)
       sched_block();
