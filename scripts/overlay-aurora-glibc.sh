@@ -25,4 +25,17 @@ for d in lib/x86_64-linux-gnu lib64; do
         done
     done
 done
-echo "[own-libc] $n ficheros de glibc propia copiados a $SYS"
+# Bibliotecas de compatibilidad de glibc que libs/glibc (Ubuntu) no trae y los binarios de
+# otras distros SI piden (DT_NEEDED): sin libutil.so.1 no cargan node-pty (terminal de VS
+# Code) ni el runtime de Copilot ("dlopen failed"). Solo se anaden si faltan.
+x=0
+for b in libutil.so.1 libanl.so.1 libnsl.so.1 libBrokenLocale.so.1 libthread_db.so.1; do
+    src="$NEW/lib/x86_64-linux-gnu/$b"; [ -f "$src" ] || src="$NEW/lib64/$b"; [ -f "$src" ] || continue
+    for dst in "$SYS/lib/x86_64-linux-gnu" "$SYS/usr/lib/x86_64-linux-gnu"; do
+        [ -d "$dst" ] || continue
+        [ -e "$dst/$b" ] && continue
+        cp -f "$src" "$dst/$b" && x=$((x+1))
+        "${STRIP:-strip}" --strip-unneeded "$dst/$b" 2>/dev/null || true
+    done
+done
+echo "[own-libc] $n ficheros de glibc propia copiados a $SYS (+$x de compatibilidad: libutil...)"
