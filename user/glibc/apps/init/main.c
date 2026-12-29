@@ -62,6 +62,9 @@ static char *default_envp[] = {
     "SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0",
     "MOZ_ENABLE_WAYLAND=1",
     "ELECTRON_OZONE_PLATFORM_HINT=wayland",
+    // vsce-sign (.NET, verifica firmas de extensiones de VS Code) muere con su
+    // servidor de diagnostico (socket + FIFOs en /tmp): sin esto no se instalan extensiones.
+    "DOTNET_EnableDiagnostics=0",
     // OpenGL/EGL: por software (Mesa llvmpipe sobre wl_shm) salvo que haya
     // una GPU con driver de Linux (ver gpu_env_setup(): quita la linea).
     "EGL_PLATFORM=wayland",
