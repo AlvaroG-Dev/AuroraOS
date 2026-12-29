@@ -1250,7 +1250,7 @@ static void cc_slider(uint32_t *d, int st, rect_t c, rect_t r, const char *title
   if (active) { /* relleno hasta el valor: la cápsula incluye el icono */
     float xk = tx0 + (tx1 - tx0) * (float)pct / 100.0f;
     gfx_draw_capsule(d, st, c, tx0, ty, xk, ty, rad,
-                     muted ? with_alpha(ic_color(), 0x50) : AURORA_ACCENT);
+                     muted ? with_alpha(ic_color(), 0x50) : uip_level_color());
   }
   uint32_t ig = muted ? ic_color() : active ? AURORA_ACCENT_TEXT : with_alpha(ic_color(), 0x70);
   if (icon == 0) { /* sol */

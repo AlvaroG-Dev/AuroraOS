@@ -233,5 +233,5 @@ void osd_render(uint32_t *d, int st, rect_t clip) {
   gfx_draw_capsule(d, st, c, x0, y, x1, y, 4.0f, g_theme->light ? 0x24000000 : 0x2EFFFFFF);
   if (!off && O.fill > 0)
     gfx_draw_capsule(d, st, c, x0, y, x0 + (x1 - x0) * (float)O.fill / 25600.0f, y, 4.0f,
-                     dim ? ((ink & 0x00FFFFFF) | 0x70000000) : AURORA_ACCENT);
+                     dim ? ((ink & 0x00FFFFFF) | 0x70000000) : uip_level_color());
 }

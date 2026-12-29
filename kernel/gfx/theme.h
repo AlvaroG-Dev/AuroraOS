@@ -137,6 +137,7 @@ int aurora_locked(void); /* hay una pantalla de bloqueo (WIN_FLAGS_LOCK) */
 int uip_corner_radius(void); /* 16 px o lo que diga el pre-ajuste */
 int uip_glass_blur(int base);
 uint32_t uip_accent(void);
+uint32_t uip_level_color(void); /* barras de volumen y brillo */
 void theme_restyle(void); /* recalcula tintes tras cambiar el pre-ajuste */
 #define AURORA_CORNER_RADIUS (uip_corner_radius())
 #define AURORA_CORNER_RADIUS_SM 8

@@ -2388,8 +2388,9 @@ static int text_b(int x, int y, const char *s, uint32_t col) {
 // ---- Sonido y brillo (/sys/kernel/aurora/{volume,mute,brightness,audio_device}) ----
 static struct {
   int vol, mute, bri; // -1 = no hay control
+  uint32_t col;       // color de las barras, el mismo que en la barra superior
   char dev[96];
-} g_lv = {-1, 0, -1, ""};
+} g_lv = {-1, 0, -1, 0xFF57B88D, ""};
 static int g_sl_drag; // H_SL_* que se está arrastrando
 static int g_snd_pid;
 
@@ -2406,6 +2407,8 @@ static int load_levels(void) {
   n.vol = lv_int("volume");
   n.mute = lv_int("mute") > 0;
   n.bri = lv_int("brightness");
+  char cb[16];
+  n.col = read_small(UIP_SYS "level_color", cb, sizeof(cb)) > 0 ? (uint32_t)strtoul(cb, NULL, 16) : 0xFF57B88D;
   if (read_small(UIP_SYS "audio_device", n.dev, sizeof(n.dev)) > 0)
     n.dev[strcspn(n.dev, "\n")] = 0;
   if (g_sl_drag == H_SL_VOL)
@@ -2538,12 +2541,12 @@ static void draw_brillo_card(int y, int w) {
   int cy = y + 62;
   draw_sun(CX + 16, cy - 7, 14, P->dim);
   draw_sun(CX + w - 16 - 20, cy - 10, 20, P->dim);
-  draw_slider(CX + 44, cy, w - 44 - 52, g_lv.bri, 1, k_sec_col[S_PANTALLA], H_SL_BRI);
+  draw_slider(CX + 44, cy, w - 44 - 52, g_lv.bri, 1, g_lv.col, H_SL_BRI);
 }
 
 static void draw_sonido(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
-  uint32_t C = k_sec_col[S_SONIDO];
+  uint32_t C = g_lv.col;
   page_title("Sonido", NULL);
   if (g_lv.vol < 0) {
     card(CX, BODY_Y, w, 64);
@@ -2580,7 +2583,7 @@ static void draw_sonido(void) {
   text_fit(CX + w - 16 - (dw < mw ? dw : mw), y + 2 * rh + (rh - fh) / 2, dn, mw, P->dim);
   y += rh * 3 + 14;
   btn(CX, y, 170, 34, g_snd_pid > 0 ? "Sonando..." : "Probar sonido", g_snd_pid > 0 ? P->line : C,
-      g_snd_pid > 0 ? P->text : 0xFFFFFFFF);
+      g_snd_pid > 0 ? P->text : 0xFF04261A);
   hit(CX, y, 170, 34, H_SND_TEST, 0);
   y += 34 + 18;
   text_fit(CX, y, "Con las teclas de volumen subes o bajas de 5 en 5; con Mayús, de 1 en 1.", w, P->dim);

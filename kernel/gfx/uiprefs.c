@@ -45,6 +45,13 @@ uint32_t uip_accent(void) {
   return a ? a : AURORA_ACCENT_BASE;
 }
 
+// Barras de volumen y brillo: el verde de siempre apagado, que en una barra
+// larga satura; los acentos de los pre-ajustes ya son suaves.
+uint32_t uip_level_color(void) {
+  uint32_t a = uiprefs_preset()->accent;
+  return a ? a : g_theme->light ? 0xFF4FA883 : 0xFF57B88D;
+}
+
 int dock_icon_base(void) { return 60 * uiprefs_preset()->dock_scale_pct / 100; }
 
 int uip_epoch_to_dt(int64_t t, rtc_datetime_t *o) {
@@ -114,7 +121,7 @@ static long parse_long(const char *b, size_t n, long *out) {
   return 0;
 }
 
-enum { K_TZ, K_BAR, K_PRESET, K_POWER, K_VOLUME, K_MUTE, K_BRIGHT, K_AUDIO };
+enum { K_TZ, K_BAR, K_PRESET, K_POWER, K_VOLUME, K_MUTE, K_BRIGHT, K_AUDIO, K_LEVEL_COLOR };
 
 static long uip_show(void *ctx, char *buf, size_t size) {
   switch ((int)(intptr_t)ctx) {
@@ -125,6 +132,7 @@ static long uip_show(void *ctx, char *buf, size_t size) {
   case K_VOLUME: return snprintf(buf, size, "%d\n", ksnd_get_volume());
   case K_MUTE: return snprintf(buf, size, "%d\n", ksnd_get_mute());
   case K_BRIGHT: return snprintf(buf, size, "%d\n", kbl_get_percent());
+  case K_LEVEL_COLOR: return snprintf(buf, size, "0x%x\n", (unsigned)uip_level_color());
   case K_AUDIO: return snprintf(buf, size, "%s\n", ksnd_name());
   }
   return -22;
@@ -191,5 +199,6 @@ void uiprefs_init(void) {
   sysfs_dyn_add_attr("kernel/aurora/volume", &uip_ops, (void *)(intptr_t)K_VOLUME, 0666);
   sysfs_dyn_add_attr("kernel/aurora/mute", &uip_ops, (void *)(intptr_t)K_MUTE, 0666);
   sysfs_dyn_add_attr("kernel/aurora/brightness", &uip_ops, (void *)(intptr_t)K_BRIGHT, 0666);
+  sysfs_dyn_add_attr("kernel/aurora/level_color", &uip_ops, (void *)(intptr_t)K_LEVEL_COLOR, 0444);
   sysfs_dyn_add_attr("kernel/aurora/audio_device", &uip_ops, (void *)(intptr_t)K_AUDIO, 0444);
 }
