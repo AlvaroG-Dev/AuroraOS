@@ -1,8 +1,8 @@
 #!/bin/bash
 # aurora-diag-lag: UN solo comando para medir por que Firefox va pesado/lagueado.
-# Uso: aurora-diag-lag [gpu]     (con "gpu" prueba el modo iGPU; tarda ~60 s; deja todo en /data/aurora-diag-lag.txt)
+# Uso: aurora-diag-lag [sw]     (por omision con la iGPU, como Firefox; "sw" = sin GPU; tarda ~60 s; deja todo en /data/aurora-diag-lag.txt)
 # Luego manda ese fichero. No hace falta tocar nada mas (no uses el raton durante la prueba).
-MODE=${1:-sw}; FFARG=; [ "$MODE" = gpu ] && FFARG=--aurora-gpu
+MODE=${1:-gpu}; FFARG=--aurora-gpu; [ "$MODE" = sw ] && FFARG=--aurora-sw
 OUT=/data/aurora-diag-lag-$MODE.txt
 : > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-lag-$MODE.txt
 exec > "$OUT" 2>&1
@@ -100,10 +100,10 @@ rm -f /tmp/ffl/gpufreq.txt
 echo "lanzando Firefox (~40 s, no toques el raton)..." >&2
 ( aurora-run --con linux /usr/bin/firefox $FFARG --no-remote file:///tmp/ffl/t.html > /tmp/ffl/ff.out 2>&1 & )
 sleep 4
-snap() { for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in *firefox*|*aurora-wayland*|*aurora-desktop*) role=$(echo "$c" | sed 's/.*firefox-bin *//' | cut -c1-30); for t in $p/task/*; do
+snap() { for p in /proc/[0-9]*; do c=$({ tr '\0' ' ' < $p/cmdline; } 2>/dev/null); case "$c" in *firefox*|*aurora-wayland*|*aurora-desktop*) role=$(echo "$c" | sed 's/.*firefox-bin *//' | cut -c1-30); for t in $p/task/*; do
   echo "${p#/proc/} ${t##*/} $(sed 's/^.*) //' $t/stat 2>/dev/null | cut -d' ' -f12,13) $(tr ' ' _ < $t/comm 2>/dev/null) $role"; done;; esac; done; }
 snap > /tmp/ffl/s1.txt; cp /proc/aurora-prof /tmp/ffl/p1.txt 2>/dev/null; grep -E "^cpu " /proc/stat > /tmp/ffl/c1.txt; grep -E "ctxt|intr" /proc/stat | cut -c1-40 > /tmp/ffl/x1.txt
-PP=$(for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in */usr/lib/firefox/firefox\ --no-remote*) echo ${p#/proc/}; break;; esac; done)
+PP=$(for p in /proc/[0-9]*; do c=$({ tr '\0' ' ' < $p/cmdline; } 2>/dev/null); case "$c" in */usr/lib/firefox/firefox\ --no-remote*) echo ${p#/proc/}; break;; esac; done)
 sleep 1
 ( for i in $(seq 1 80); do echo "$(cut -d' ' -f1 /proc/$PP/task/$PP/syscall 2>/dev/null) $(sed 's/^.*) //' /proc/$PP/task/$PP/stat | cut -c1) $(cat /proc/$PP/task/$PP/wchan 2>/dev/null)"; sleep 0.05; done > /tmp/ffl/samp.txt ) &
 sleep 5

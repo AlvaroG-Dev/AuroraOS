@@ -232,7 +232,7 @@ window_t *window_create(int x, int y, int w, int h, const char *title,
 
   win->dirty = 1;
   win->content_dirty = 0;
-  win_clear(win, AURORA_SURFACE_CARD);
+  win_clear(win, (flags & WIN_FLAGS_ALPHA) ? 0 : AURORA_SURFACE_CARD);
 
   int i = 0;
   while (title && title[i] && i < 63) {
@@ -374,6 +374,30 @@ static void draw_window(window_t *win, rect_t s_clip) {
   if (sc.w <= 0 || sc.h <= 0)
     return;
 
+  /* Contenido opaco de una app ajena (Firefox, Wine...): el interior acaba siendo
+   * el contenido tal cual, asi que se copia sin limpiar, sombrear ni rellenar el
+   * fondo debajo. Lo demas (barra, bordes, esquinas) sigue el camino normal. */
+  if (win->content_opaque &&
+      !(win->flags & (WIN_FLAGS_NODECORATION | WIN_FLAGS_OVERLAY))) {
+    const int tb0 = AURORA_TITLEBAR_HEIGHT;
+    rect_t in = rect_clip(sc, (rect_t){SH + 2, SH + tb0, win->content_w - 4,
+                                       win->content_h - R});
+    if (in.w > 0 && in.h > 0) {
+      for (int y = in.y; y < in.y + in.h; y++)
+        simd_copy_normal(&win->surface[y * win->surface_w + in.x],
+                         &win->content_buffer[(y - SH - tb0) * win->content_w +
+                                              (in.x - SH)],
+                         (size_t)in.w);
+      int sx1 = sc.x + sc.w, sy1 = sc.y + sc.h;
+      int ix1 = in.x + in.w, iy1 = in.y + in.h;
+      draw_window(win, (rect_t){sc.x, sc.y, sc.w, in.y - sc.y});
+      draw_window(win, (rect_t){sc.x, iy1, sc.w, sy1 - iy1});
+      draw_window(win, (rect_t){sc.x, in.y, in.x - sc.x, in.h});
+      draw_window(win, (rect_t){ix1, in.y, sx1 - ix1, in.h});
+      return;
+    }
+  }
+
   for (int y = sc.y; y < sc.y + sc.h; y++)
     simd_fill_row(&win->surface[y * win->surface_w + sc.x], 0x00000000,
                   (size_t)sc.w);
@@ -382,12 +406,13 @@ static void draw_window(window_t *win, rect_t s_clip) {
   int focused = (win->flags & WIN_FLAGS_FOCUSED) ? 1 : 0;
 
   /* 1. Sombra (más tenue en ventanas inactivas) */
-  if (!(win->flags & WIN_FLAGS_OVERLAY)) /* el panel no lleva sombra: taparía el cristal */
+  if (!(win->flags & (WIN_FLAGS_OVERLAY | WIN_FLAGS_NOSHADOW))) /* el panel no lleva sombra: taparía el cristal */
     gfx_draw_shadow_aurora_ex(win->surface, win->surface_w, sc, win_local, R,
                               focused ? 256 : AURORA_SHADOW_INACTIVE);
 
-  if ((win->flags & WIN_FLAGS_NODECORATION) && (win->flags & WIN_FLAGS_OVERLAY)) {
-    /* Panel translúcido: el contenido se COPIA (alfa incluido) a la superficie;
+  if ((win->flags & WIN_FLAGS_NODECORATION) &&
+      (win->flags & (WIN_FLAGS_OVERLAY | WIN_FLAGS_ALPHA))) {
+    /* Panel translúcido o popup con alfa: el contenido se COPIA (alfa incluido) a la superficie;
      * mezclarlo sobre la superficie vacía lo dejaría opaco y oscuro (el blend
      * SIMD fija alfa 255). El compositor lo mezcla luego con lo de debajo. */
     int x0 = imax(sc.x, SH), x1 = imin(sc.x + sc.w, SH + win->content_w);
@@ -1042,7 +1067,7 @@ void window_start_open_animation(window_t *win) {
   // en la CPU iba a saltos. Hasta ~0,35 MP animacion completa; hasta ~1 MP solo
   // aparece con fundido (sin reescalar); mas grande, sin animacion.
   long area = (long)win->width * win->height;
-  if (area > 1000000L) {
+  if (area > 1000000L || (win->flags & WIN_FLAGS_NOANIM)) {
     win->anim_state = WIN_ANIM_NONE;
     win->anim_t = 256;
     win->anim_alpha = 255;

@@ -1,12 +1,14 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Navegador web (iGPU, prueba)
+Name=Navegador web (iGPU)
 GenericName=Navegador web
-Comment=Firefox dibujando con la iGPU de Intel (en pruebas)
+Comment=Firefox dibujando con la iGPU de Intel
 Exec=firefox-gpu %u
 Icon=firefox
 Terminal=false
+# `firefox` ya usa la iGPU: no hace falta otra entrada.
+NoDisplay=true
 Categories=Network;WebBrowser;
 StartupWMClass=firefox
 X-Aurora-Color=FF7139
