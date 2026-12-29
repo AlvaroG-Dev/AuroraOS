@@ -79,6 +79,7 @@ struct dev_pm_info {
 	unsigned long last_busy;		/* jiffies */
 	unsigned int rpm_suspends, rpm_resumes;
 	void *rpm;				/* struct lkpi_rpm (perezoso) */
+	void (*set_latency_tolerance)(struct device *dev, s32 val);
 };
 #define RPM_ACTIVE 0
 #define RPM_RESUMING 1

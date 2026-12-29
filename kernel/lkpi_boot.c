@@ -194,6 +194,69 @@ static int lkpi_autodetect_nics(char *list, size_t cap) {
   return found;
 }
 
+// Intel MEI (HECI) y lectores de tarjetas Realtek PCIe (rtsx). Se desactivan con mei.auto=off /
+// mmc.auto=off (o lkpi.auto=off) si alguno diera problemas en un equipo concreto.
+static int lkpi_cmd_off(const char *key) {
+  char v[16];
+  return (cmdline_get(key, v, sizeof(v)) && !strcmp(v, "off")) ||
+         (cmdline_get("lkpi.auto", v, sizeof(v)) && !strcmp(v, "off"));
+}
+
+static void lkpi_need_base(char *list, size_t cap) {
+  if (list_has_module(list, "linuxkpi"))
+    return;
+  char tmp[512];
+  snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list); // la capa va siempre la primera
+  snprintf(list, cap, "%s", tmp);
+}
+
+static int lkpi_misc_dev(char *list, size_t cap, const pci_device_t *dev, int want_mei, int want_mmc) {
+  static const uint16_t rtsx_ids[] = {0x5209, 0x5229, 0x5289, 0x5227, 0x522a, 0x5249, 0x5287,
+                                      0x5286, 0x524a, 0x525a, 0x5260, 0x5261, 0x5228, 0x5264};
+  if (want_mmc && dev->vendor_id == 0x10ec) {
+    for (unsigned i = 0; i < sizeof(rtsx_ids) / sizeof(rtsx_ids[0]); i++)
+      if (rtsx_ids[i] == dev->device_id) {
+        LOG_INFO("[LKPI] lector de tarjetas Realtek %02x:%02x.%x %04x:%04x: driver de Linux",
+                 dev->bus, dev->slot, dev->func, dev->vendor_id, dev->device_id);
+        lkpi_need_base(list, cap);
+        list_add_module(list, cap, "lkpi_mmc,lkpi_rtsx_pci,lkpi_rtsx_sdmmc");
+        return 1;
+      }
+  }
+  if (want_mmc && dev->class_id == 0x08 && dev->subclass_id == 0x05) { // SD Host (SDHCI)
+    LOG_INFO("[LKPI] controlador SD %02x:%02x.%x %04x:%04x: driver de Linux (sdhci)", dev->bus,
+             dev->slot, dev->func, dev->vendor_id, dev->device_id);
+    lkpi_need_base(list, cap);
+    list_add_module(list, cap, "lkpi_mmc,lkpi_sdhci");
+    return 1;
+  }
+  if (want_mei && dev->vendor_id == 0x8086 && dev->class_id == 0x07 && dev->subclass_id == 0x80) {
+    LOG_INFO("[LKPI] Intel MEI %02x:%02x.%x %04x:%04x: driver de Linux", dev->bus, dev->slot,
+             dev->func, dev->vendor_id, dev->device_id);
+    lkpi_need_base(list, cap);
+    list_add_module(list, cap, "lkpi_mei");
+    return 1;
+  }
+  return 0;
+}
+
+static int lkpi_autodetect_misc(char *list, size_t cap) {
+  int want_mei = !lkpi_cmd_off("mei.auto"), want_mmc = !lkpi_cmd_off("mmc.auto");
+  if (!want_mei && !want_mmc)
+    return 0;
+  // pci_find_next_device exige la clase: se barre cada una (otros dispositivos 0xFF: rtsx;
+  // 0x08/0x05: SDHCI; 0x07/0x80: MEI). Empieza en 00:00.-1 para no saltarse la funcion 0.
+  static const uint8_t classes[][2] = {{0xFF, 0xFF}, {0x08, 0x05}, {0x07, 0x80}};
+  int found = 0;
+  for (unsigned c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+    uint8_t bus = 0, slot = 0, func = 0;
+    pci_device_t dev;
+    while (pci_find_next_device(classes[c][0], classes[c][1], &bus, &slot, &func, &dev) == 0)
+      found += lkpi_misc_dev(list, cap, &dev, want_mei, want_mmc);
+  }
+  return found;
+}
+
 // NIC USB conocidas: CDC Ethernet (clase 2/6), RNDIS (2/2/0xff, 0xe0/1/3, 0xef/4/1). Los
 // modulos de chips concretos (ax88179, r8152...) se anaden aqui por vendor:product.
 static int lkpi_autodetect_usb(char *list, size_t cap) {
@@ -480,6 +543,7 @@ int lkpi_boot_load(void) {
   lkpi_autodetect_nics(list, sizeof(list));
   lkpi_autodetect_usb(list, sizeof(list));
   lkpi_autodetect_audio(list, sizeof(list));
+  lkpi_autodetect_misc(list, sizeof(list));
   // Las tarjetas Wi-Fi de Intel llevan el Bluetooth en un puerto USB interno
   // que a veces aparece despues de este escaneo (Portege R30-A, AC 3160): se
   // carga btusb igualmente y se engancha al dispositivo cuando aparezca.
