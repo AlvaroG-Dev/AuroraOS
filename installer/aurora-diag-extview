@@ -7,16 +7,30 @@ OUT=$D/aurora-diag-extview.txt
 {
 echo "=== fecha ==="; date
 echo "=== procesos de code ==="; ps 2>&1 | grep -i "code\|electron" | grep -v grep | cut -c1-160 | head -30
-echo "=== entorno de code ==="
-P=$(pgrep -o code 2>/dev/null); [ -n "$P" ] && tr '\0' '\n' < /proc/$P/environ 2>/dev/null | grep -E "DOTNET|XDG_CONFIG|HOME|WAYLAND|NO_PROXY|http" 
+echo "=== procesos de code: tipo, estado y a que esperan ==="
+echo tasks > /dev/kmsg 2>/dev/null
+for d in /proc/[0-9]*; do
+  p=${d#/proc/}
+  c=$(tr '\0' ' ' < $d/cmdline 2>/dev/null | cut -c1-400)
+  case "$c" in *code*|*electron*)
+    t=$(echo "$c" | grep -o -- '--type=[a-z-]*\|--vscode-window-kind=[a-z-]*\|--utility-sub-type=[a-zA-Z.-]*' | tr '\n' ' ')
+    st=$(grep -m1 '^State' $d/status 2>/dev/null)
+    echo "pid=$p $t | $st | threads=$(ls $d/task 2>/dev/null | wc -l)"
+    echo "     $(echo "$c" | cut -c1-160)"
+  esac
+done
+echo "=== ficheros de la carpeta de logs mas reciente (con tamano) ==="
+ls -laR $(ls -dt /tmp/.config/Code/logs/* /data/vsc/logs/* /root/.config/Code/logs/* 2>/dev/null | head -1) 2>&1 | head -60
+echo "=== proceso compartido (sharedprocess.log) ==="
+cat $(ls -dt /tmp/.config/Code/logs/*/ 2>/dev/null | head -1)sharedprocess.log 2>&1 | tail -30
 echo "=== carpetas de logs de VS Code (la mas reciente) ==="
 L=$(ls -dt /data/vsc/logs/* /tmp/.config/Code/logs/* /root/.config/Code/logs/* /home/*/.config/Code/logs/* 2>/dev/null | head -3)
 echo "$L"
-for d in $L; do
+for d in $(echo "$L" | head -1); do
   echo "##### $d"
   for f in $(find "$d" -type f -name '*.log' 2>/dev/null | sort); do
     [ -s "$f" ] || continue
-    echo "--- $f"; tail -n 40 "$f" | cut -c1-400
+    echo "--- $f"; tail -n 25 "$f" | cut -c1-300
   done
 done
 echo "=== consulta de galeria desde la terminal ==="
@@ -24,6 +38,6 @@ timeout 20 curl -sS -m 15 --compressed -X POST -H 'Content-Type: application/jso
   -d '{"filters":[{"criteria":[{"filterType":8,"value":"Microsoft.VisualStudio.Code"},{"filterType":12,"value":"4096"}],"pageSize":5,"sortBy":4}],"flags":914}' \
   -o /dev/null -w 'http=%{http_code} t=%{time_total}s bytes=%{size_download}\n' https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery 2>&1
 echo "=== aurora.log ==="
-[ -r /data/aurora.log ] && grep -E 'CONNECT-ERR|\[SIG\]|PF\]|MUTEX-STALL|SPIN|name=.code.' /data/aurora.log | grep -v PF-SLOW | tail -60
+[ -r /data/aurora.log ] && grep -E 'CONNECT-ERR|\[SIG\]|MUTEX-STALL|SPIN|TASKS|name=.code.|EXECVE|SYSCALL-GAP' /data/aurora.log | tail -150
 } > "$OUT" 2>&1
 echo "Listo: $OUT ($(wc -l < $OUT) lineas)"
