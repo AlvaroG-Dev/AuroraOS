@@ -1,5 +1,7 @@
 // kernel/gfx/uiprefs.c — ver uiprefs.h.
 #include "uiprefs.h"
+#include "../audio_ctl.h"
+#include "../backlight.h"
 #include "../klog.h"
 #include "../string.h"
 #include "../sysfs_dyn.h"
@@ -112,7 +114,7 @@ static long parse_long(const char *b, size_t n, long *out) {
   return 0;
 }
 
-enum { K_TZ, K_BAR, K_PRESET, K_POWER };
+enum { K_TZ, K_BAR, K_PRESET, K_POWER, K_VOLUME, K_MUTE, K_BRIGHT, K_AUDIO };
 
 static long uip_show(void *ctx, char *buf, size_t size) {
   switch ((int)(intptr_t)ctx) {
@@ -120,6 +122,10 @@ static long uip_show(void *ctx, char *buf, size_t size) {
   case K_BAR: return snprintf(buf, size, "0x%x\n", (unsigned)g_uip_bar);
   case K_PRESET: return snprintf(buf, size, "%d\n", g_uip_preset);
   case K_POWER: return snprintf(buf, size, "%d\n", g_uip_power_save);
+  case K_VOLUME: return snprintf(buf, size, "%d\n", ksnd_get_volume());
+  case K_MUTE: return snprintf(buf, size, "%d\n", ksnd_get_mute());
+  case K_BRIGHT: return snprintf(buf, size, "%d\n", kbl_get_percent());
+  case K_AUDIO: return snprintf(buf, size, "%s\n", ksnd_name());
   }
   return -22;
 }
@@ -152,6 +158,22 @@ static long uip_store(void *ctx, const char *buf, size_t len) {
   case K_POWER:
     g_uip_power_save = v ? 1 : 0;
     break;
+  case K_VOLUME:
+    if (v < 0 || v > 100)
+      return -22;
+    if (ksnd_set_volume((int)v))
+      return -19;
+    break;
+  case K_MUTE:
+    if (ksnd_set_mute(v != 0))
+      return -19;
+    break;
+  case K_BRIGHT:
+    if (v < 0 || v > 100)
+      return -22;
+    if (kbl_set_percent((int)v))
+      return -19;
+    break;
   default:
     return -22;
   }
@@ -165,4 +187,9 @@ void uiprefs_init(void) {
   sysfs_dyn_add_attr("kernel/aurora/menubar", &uip_ops, (void *)(intptr_t)K_BAR, 0644);
   sysfs_dyn_add_attr("kernel/aurora/preset", &uip_ops, (void *)(intptr_t)K_PRESET, 0644);
   sysfs_dyn_add_attr("kernel/aurora/power_save", &uip_ops, (void *)(intptr_t)K_POWER, 0644);
+  /* Volumen y brillo son de quien usa el equipo, no solo de root. */
+  sysfs_dyn_add_attr("kernel/aurora/volume", &uip_ops, (void *)(intptr_t)K_VOLUME, 0666);
+  sysfs_dyn_add_attr("kernel/aurora/mute", &uip_ops, (void *)(intptr_t)K_MUTE, 0666);
+  sysfs_dyn_add_attr("kernel/aurora/brightness", &uip_ops, (void *)(intptr_t)K_BRIGHT, 0666);
+  sysfs_dyn_add_attr("kernel/aurora/audio_device", &uip_ops, (void *)(intptr_t)K_AUDIO, 0444);
 }

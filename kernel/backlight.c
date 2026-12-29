@@ -33,6 +33,7 @@ static int g_inited;
 static int g_started;
 static wait_queue_t g_wq;
 static volatile int g_pending = -1; // porcentaje pedido, -1 = nada
+static volatile int g_want = -1;    // porcentaje elegido por el usuario
 static volatile int g_refresh;      // hay proveedores nuevos sin leer
 static mutex_t g_set_mutex;
 
@@ -50,6 +51,8 @@ static void kbl_changed(void) {
   g_gen++;
   compositor_notify_clock_tick();
 }
+
+static int active(void);
 
 static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
@@ -94,6 +97,8 @@ static long sysfs_store(void *ctx, const char *buf, size_t len) {
   if (!b->ops.set || b->ops.set(b->ctx, (int)v))
     return -5;
   b->cached = (int)v;
+  if (id == active())
+    g_want = kbl_get_percent();
   kbl_changed();
   return (long)len;
 }
@@ -171,6 +176,8 @@ void kbl_note(int id, int val) {
   if (id < 0 || id >= KBL_MAX || !g_bl[id].used || g_bl[id].cached == val)
     return;
   g_bl[id].cached = val;
+  if (id == active())
+    g_want = kbl_get_percent();
   kbl_changed();
 }
 
@@ -206,11 +213,18 @@ int kbl_set_percent(int pct) {
   int id = active();
   if (id < 0)
     return -19;
-  g_pending = clamp(pct, 5, 100);
+  g_pending = g_want = clamp(pct, 5, 100);
   g_bl[id].cached = (g_pending * g_bl[id].max + 50) / 100; // la barra se mueve al instante
   g_gen++;
   wake_up_all(&g_wq);
   return 0;
+}
+
+int kbl_wanted(void) { return g_want; }
+
+void kbl_restore(int pct) {
+  if (pct >= 0 && g_want < 0 && kbl_set_percent(pct))
+    g_want = clamp(pct, 5, 100); // sin proveedor aun: se aplica al registrarlo
 }
 
 int kbl_step(int dir) {
@@ -245,6 +259,11 @@ static int worker(void *arg) {
             g_bl[i].cached = v;
         }
       mutex_unlock(&g_set_mutex);
+      int id = active();
+      if (id >= 0 && g_want >= 0 && g_pending < 0) {
+        g_pending = g_want;
+        g_bl[id].cached = (g_want * g_bl[id].max + 50) / 100;
+      }
       kbl_changed();
     }
     int pct = g_pending;

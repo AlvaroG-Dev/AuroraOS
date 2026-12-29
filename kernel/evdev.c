@@ -6,6 +6,7 @@
 #include "evdev.h"
 #include "audio_ctl.h"
 #include "backlight.h"
+#include "gfx/osd.h"
 #include "devtmpfs.h"
 #include "heap.h"
 #include "klog.h"
@@ -167,19 +168,26 @@ static void media_key(uint16_t key, int repeat) {
   case LKEY_MUTE:
     if (!repeat)
       ksnd_set_mute(ksnd_get_mute() != 1);
+    osd_show(OSD_VOLUME);
     break;
   case LKEY_VOLUMEDOWN:
   case LKEY_VOLUMEUP:
+    osd_show(OSD_VOLUME);
     v = ksnd_get_volume();
     if (v < 0)
       break;
     if (key == LKEY_VOLUMEUP && ksnd_get_mute() == 1)
       ksnd_set_mute(0);
-    ksnd_set_volume(key == LKEY_VOLUMEUP ? v + 5 : v - 5);
+    // De 5 en 5, en multiplos de 5; con Mayus, de 1 en 1.
+    if (evdev_key_down(42) || evdev_key_down(54))
+      ksnd_set_volume(key == LKEY_VOLUMEUP ? v + 1 : v - 1);
+    else
+      ksnd_set_volume(key == LKEY_VOLUMEUP ? (v + 5) / 5 * 5 : (v - 1) / 5 * 5);
     break;
   case LKEY_BRIGHTNESSDOWN:
   case LKEY_BRIGHTNESSUP:
     kbl_step(key == LKEY_BRIGHTNESSUP ? 1 : -1);
+    osd_show(OSD_BRIGHTNESS);
     break;
   }
 }

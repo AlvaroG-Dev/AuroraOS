@@ -25,6 +25,7 @@ static mutex_t g_apply;
 static volatile uint32_t g_gen;
 static int g_inited;
 static volatile int g_pending_vol = -1, g_pending_mute = -1;
+static volatile int g_want_vol = -1, g_want_mute = -1; // lo que ha elegido el usuario
 
 static void init_once(void) {
   if (g_inited)
@@ -106,8 +107,14 @@ int ksnd_register(const char *name, const ksnd_mixer_ops_t *ops, void *ctx) {
     x->vol = ops->get_volume(ctx);
   if (ops->get_mute)
     x->mute = ops->get_mute(ctx);
+  if (g_want_vol >= 0 && x->vol >= 0)
+    g_pending_vol = x->vol = g_want_vol;
+  if (g_want_mute >= 0 && x->mute >= 0)
+    g_pending_mute = x->mute = g_want_mute;
   if (start)
     kthread_run(worker, NULL, "ksnd");
+  else
+    wake_up_all(&g_wq);
   g_gen++;
   LOG_INFO("[audio] mezclador %s (vol %d, mute %d)", name, x->vol, x->mute);
   return id;
@@ -144,7 +151,7 @@ int ksnd_set_volume(int pct) {
     pct = 0;
   if (pct > 100)
     pct = 100;
-  g_mx[i].vol = pct; // la barra se mueve al instante
+  g_mx[i].vol = g_want_vol = pct; // la barra se mueve al instante
   g_pending_vol = pct;
   g_gen++;
   wake_up_all(&g_wq);
@@ -156,8 +163,25 @@ int ksnd_set_mute(int mute) {
   if (i < 0)
     return -19;
   g_mx[i].mute = mute ? 1 : 0;
-  g_pending_mute = g_mx[i].mute;
+  g_pending_mute = g_want_mute = g_mx[i].mute;
   g_gen++;
   wake_up_all(&g_wq);
   return 0;
+}
+
+const char *ksnd_name(void) {
+  int i = active();
+  return i < 0 ? "" : g_mx[i].name;
+}
+
+void ksnd_wanted(int *vol, int *mute) {
+  *vol = g_want_vol;
+  *mute = g_want_mute;
+}
+
+void ksnd_restore(int vol, int mute) {
+  if (vol >= 0 && g_want_vol < 0 && ksnd_set_volume(vol))
+    g_want_vol = vol; // sin tarjeta aun: se aplica al registrarla
+  if (mute >= 0 && g_want_mute < 0 && ksnd_set_mute(mute))
+    g_want_mute = mute ? 1 : 0;
 }

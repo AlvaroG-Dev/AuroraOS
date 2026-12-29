@@ -79,13 +79,13 @@ static int g_dirty = 1;
 static uint32_t g_theme_seen;
 static char g_msg[128];
 
-enum { S_APARIENCIA, S_FONDO, S_BARRA, S_PANTALLA, S_RED, S_WIFI, S_BT, S_FW, S_DISP, S_BATERIA, S_HORA,
+enum { S_APARIENCIA, S_FONDO, S_BARRA, S_PANTALLA, S_SONIDO, S_RED, S_WIFI, S_BT, S_FW, S_DISP, S_BATERIA, S_HORA,
        S_ALMAC, S_ACTUAL, S_ACERCA, S_COUNT };
-static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Barra superior", "Pantalla", "Red", "Wi-Fi",
+static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Barra superior", "Pantalla", "Sonido", "Red", "Wi-Fi",
                                           "Bluetooth", "Cortafuegos", "Dispositivos", "Batería", "Fecha y hora",
                                           "Almacenamiento", "Actualizaciones", "Acerca de"};
 // Cada sección con su color (el verde aurora es solo de la identidad).
-static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF0891B2, 0xFF6366F1, 0xFF0EA5E9, 0xFF3B82F6,
+static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF0891B2, 0xFF6366F1, 0xFFEC4899, 0xFF0EA5E9, 0xFF3B82F6,
                                             0xFF2563EB, 0xFFEF4444, 0xFFF59E0B, 0xFF22C55E, 0xFFE11D48,
                                             0xFF64748B, 0xFF14B8A6, 0xFF475569};
 #define G_ETH S_COUNT
@@ -768,6 +768,7 @@ static void upd_request(const char *cmd) {
 
 static void load_bat(void);
 static void load_sync_info(void);
+static int load_levels(void);
 static void refresh_live(void) {
   memset(&g_si, 0, sizeof(g_si));
   sys_sysinfo(&g_si);
@@ -782,6 +783,8 @@ static void refresh_live(void) {
     if (!g_wf_dev)
       load_pci();
   }
+  if (g_sec == S_SONIDO || g_sec == S_PANTALLA)
+    load_levels();
   if (g_sec == S_DISP)
     load_pci();
   if (g_sec == S_BT)
@@ -1095,6 +1098,9 @@ static int row_kv(int x, int y, int w, const char *k, const char *v) {
 }
 
 static void card(int x, int y, int w, int h) { fill_round(x, y, w, h, 10, P->card); }
+static void draw_brillo_card(int y, int w);
+static void draw_speaker(int x, int y, int s, int waves, uint32_t c);
+#define BRI_CARD_H 92
 static void card_sep(int x, int y, int w) { fill(x + 16, y, w - 32, 1, P->line); }
 
 // Miniatura de escritorio para el selector de modo.
@@ -1226,8 +1232,10 @@ static void draw_pantalla(void) {
   if (!strcmp(ratio, "8:5"))
     snprintf(ratio, sizeof(ratio), "16:10");
   text(CX, HEAD_Y, "Pantalla", P->text);
-  card(CX, BODY_Y, w, 36 * 3);
-  int y = row_kv(CX, BODY_Y, w, "Resolución", res);
+  draw_brillo_card(BODY_Y, w);
+  int y0 = BODY_Y + BRI_CARD_H + 14;
+  card(CX, y0, w, 36 * 3);
+  int y = row_kv(CX, y0, w, "Resolución", res);
   card_sep(CX, y, w);
   y = row_kv(CX, y, w, "Proporción", ratio);
   card_sep(CX, y, w);
@@ -1236,7 +1244,7 @@ static void draw_pantalla(void) {
   int pw = 220, ph = sw > 0 ? pw * sh / sw : 120;
   if (ph > 150)
     ph = 150;
-  int px = CX + (w - pw) / 2, py = BODY_Y + 36 * 3 + 30;
+  int px = CX + (w - pw) / 2, py = y0 + 36 * 3 + 30;
   fill_round(px - 6, py - 6, pw + 12, ph + 12, 8, P->line);
   fill_round(px, py, pw, ph, 4, P->sel);
   fill(px + pw / 2 - 18, py + ph + 6, 36, 10, P->line);
@@ -1250,7 +1258,7 @@ static void draw_pantalla(void) {
 enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE,
        H_GOTO, H_DISP_FILT, H_DISP_PAGE, H_UPD_CHECK, H_UPD_APPLY, H_UPD_ROLLBACK, H_FW_TOGGLE, H_FW_PROFILE, H_FW_SAVE, H_FW_DEL, H_FW_PORT,
        H_PRESET, H_BAR_OPT, H_BAR_BIT, H_POWER_SAVE, H_AUTO_TIME, H_SYNC_NOW, H_TZ, H_SET_INC, H_SET_DEC,
-       H_SET_APPLY };
+       H_SET_APPLY, H_SL_VOL, H_SL_BRI, H_SND_MUTE, H_SND_TEST };
 typedef struct {
   int x, y, w, h, id, arg;
 } hit_t;
@@ -1375,13 +1383,13 @@ static void glyph(int kind, int x, int y, int s, uint32_t bg) {
 // Icono de la sección o del dispositivo: PNG simbólico del initrd, monocromo.
 static void tile(int kind, int x, int y, int s, uint32_t col) {
   static const char *const n[S_COUNT + 2] = {
-      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "", "sim-video-display",
+      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "", "sim-video-display", "",
       "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
       "sim-emblem-system", "sim-computer", "", "", "sim-drive-harddisk", "sim-view-refresh", "sim-help-about",
       "sim-network-wired", "sim-network-workgroup"};
   (void)col;
   int is = s * 5 / 8;
-  if (kind == S_BARRA || kind == S_BATERIA || kind == S_HORA) { // dibujados a mano
+  if (kind == S_BARRA || kind == S_BATERIA || kind == S_HORA || kind == S_SONIDO) { // dibujados a mano
     uint32_t c = kind == g_sec && s <= 26 ? P->sel_text : P->dim;
     uint32_t bg = kind == g_sec && s <= 26 ? P->sel : P->side;
     int ix = x + (s - is) / 2, iy = y + (s - is) / 2;
@@ -1392,6 +1400,8 @@ static void tile(int kind, int x, int y, int s, uint32_t col) {
       stroke_round(ix, iy + is / 4, is - 3, is / 2, 2, 2, c, bg);
       fill(ix + is - 3, iy + is / 2 - 2, 2, 4, c);
       fill(ix + 3, iy + is / 4 + 3, (is - 9) * 2 / 3, is / 2 - 6, c);
+    } else if (kind == S_SONIDO) {
+      draw_speaker(ix, iy, is, 3, c);
     } else { // reloj
       stroke_round(ix, iy, is, is, is / 2, 2, c, bg);
       fill(ix + is / 2 - 1, iy + 3, 2, is / 2 - 2, c);
@@ -2375,6 +2385,227 @@ static int text_b(int x, int y, const char *s, uint32_t col) {
   return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(b), s, col & 0xFFFFFF, b);
 }
 
+// ---- Sonido y brillo (/sys/kernel/aurora/{volume,mute,brightness,audio_device}) ----
+static struct {
+  int vol, mute, bri; // -1 = no hay control
+  char dev[96];
+} g_lv = {-1, 0, -1, ""};
+static int g_sl_drag; // H_SL_* que se está arrastrando
+static int g_snd_pid;
+
+static int lv_int(const char *name) {
+  char p[64], b[16];
+  snprintf(p, sizeof(p), UIP_SYS "%s", name);
+  return read_small(p, b, sizeof(b)) > 0 ? atoi(b) : -1;
+}
+
+// 1 si algo ha cambiado (teclas, Centro de control) y hay que repintar.
+static int load_levels(void) {
+  __typeof__(g_lv) n;
+  memset(&n, 0, sizeof(n));
+  n.vol = lv_int("volume");
+  n.mute = lv_int("mute") > 0;
+  n.bri = lv_int("brightness");
+  if (read_small(UIP_SYS "audio_device", n.dev, sizeof(n.dev)) > 0)
+    n.dev[strcspn(n.dev, "\n")] = 0;
+  if (g_sl_drag == H_SL_VOL)
+    n.vol = g_lv.vol;
+  if (g_sl_drag == H_SL_BRI)
+    n.bri = g_lv.bri;
+  int ch = memcmp(&n, &g_lv, sizeof(n)) != 0, st;
+  g_lv = n;
+  if (g_snd_pid > 0 && waitpid(g_snd_pid, &st, 1) == g_snd_pid) {
+    g_snd_pid = 0;
+    if (st)
+      snprintf(g_msg, sizeof(g_msg), "No se pudo reproducir la prueba de sonido.");
+    ch = 1;
+  }
+  return ch;
+}
+
+// Mezcla c sobre el píxel con cobertura cov (0..255).
+static void px_cov(int x, int y, uint32_t c, int cov) {
+  if (x < 0 || y < 0 || x >= WIN_W || y >= WIN_H || cov <= 0)
+    return;
+  uint32_t *d = &g_px[y * WIN_W + x];
+  *d = cov >= 255 ? c : mix(*d, c, cov);
+}
+
+// Altavoz con 0..3 ondas en un cuadro de s px; -1 = tachado. Suavizado 4x4.
+static void draw_speaker(int x, int y, int s, int waves, uint32_t c) {
+  for (int j = 0; j < s; j++)
+    for (int i = 0; i < s; i++) {
+      int n = 0;
+      for (int k = 0; k < 16; k++) {
+        // coordenadas en 1/64 del lado, centro vertical en 0
+        float u = ((float)i + ((float)(k & 3) + .5f) / 4) * 64 / (float)s;
+        float v = ((float)j + ((float)(k >> 2) + .5f) / 4) * 64 / (float)s - 32;
+        float av = v < 0 ? -v : v;
+        int in = (u >= 4 && u < 14 && av < 9) || (u >= 14 && u < 29 && av < 9 + (u - 14) * .9f);
+        float dx = u - 27, d2 = dx * dx + v * v;
+        for (int w = 0; w < waves && !in; w++) {
+          float r1 = 10 + (float)w * 10, r2 = r1 + 5;
+          in = dx > 0 && av < dx * 1.15f && d2 >= r1 * r1 && d2 < r2 * r2;
+        }
+        if (waves < 0 && !in && u >= 38 && u <= 60 && av < 11) { // aspa
+          float a = u - 49 - v, b = u - 49 + v;
+          in = (a > -3.6f && a < 3.6f) || (b > -3.6f && b < 3.6f);
+        }
+        n += in;
+      }
+      px_cov(x + i, y + j, c, n * 255 / 16);
+    }
+}
+
+static void draw_disc(int cx, int cy, int r, uint32_t c) { // centro en la esquina del píxel (cx,cy)
+  for (int j = -r - 1; j <= r; j++)
+    for (int i = -r - 1; i <= r; i++) {
+      int n = 0;
+      for (int k = 0; k < 16; k++) {
+        int u = i * 8 + (k & 3) * 2 + 1, v = j * 8 + (k >> 2) * 2 + 1;
+        n += u * u + v * v <= r * r * 64;
+      }
+      px_cov(cx + i, cy + j, c, n * 255 / 16);
+    }
+}
+
+static void draw_sun(int x, int y, int s, uint32_t c) {
+  static const int8_t dir[8][2] = {{8, 0}, {6, 6}, {0, 8}, {-6, 6}, {-8, 0}, {-6, -6}, {0, -8}, {6, -6}};
+  int cx = x + s / 2, cy = y + s / 2;
+  draw_disc(cx, cy, s / 4, c);
+  for (int i = 0; i < 8; i++)
+    draw_disc(cx + dir[i][0] * s / 18, cy + dir[i][1] * s / 18, 1, c);
+}
+
+#define SL_R 9
+// Deslizador de una fila: barra de alto 6 con tirador; val 0..100.
+static void draw_slider(int x, int cy, int w, int val, int on, uint32_t col, int id) {
+  int cx = x + SL_R + (w - 2 * SL_R) * val / 100;
+  fill_round(x, cy - 3, w, 6, 3, P->line);
+  if (cx - x > 6)
+    fill_round(x, cy - 3, cx - x, 6, 3, on ? col : P->dim);
+  draw_disc(cx, cy, SL_R, on ? col : P->dim);
+  draw_disc(cx, cy, SL_R - 3, 0xFFFFFFFF);
+  hit(x, cy - 16, w, 32, id, 0);
+}
+
+static void slider_to(int id, int x) {
+  for (int i = 0; i < g_nhit; i++) {
+    const hit_t *h = &g_hit[i];
+    if (h->id != id)
+      continue;
+    int v = ((x - h->x - SL_R) * 100 + (h->w - 2 * SL_R) / 2) / (h->w - 2 * SL_R);
+    v = v < 0 ? 0 : v > 100 ? 100 : v;
+    char b[8];
+    if (id == H_SL_BRI) {
+      v = v < 1 ? 1 : v;
+      if (v == g_lv.bri)
+        return;
+      g_lv.bri = v;
+    } else {
+      if (v == g_lv.vol && !g_lv.mute)
+        return;
+      g_lv.vol = v;
+      if (g_lv.mute) { // mover la barra devuelve el sonido
+        g_lv.mute = 0;
+        uip_sys_write("mute", "0");
+      }
+    }
+    snprintf(b, sizeof(b), "%d", v);
+    if (uip_sys_write(id == H_SL_BRI ? "brightness" : "volume", b) != 0)
+      snprintf(g_msg, sizeof(g_msg), "No se pudo cambiar %s.", id == H_SL_BRI ? "el brillo" : "el volumen");
+    g_dirty = 1;
+    return;
+  }
+}
+
+static void pct_right(int xr, int y, int v) {
+  char b[12];
+  snprintf(b, sizeof(b), "%d %%", v);
+  text(xr - ui_text_width(g_font, b), y, b, P->dim);
+}
+
+static void draw_brillo_card(int y, int w) {
+  int fh = g_font->height;
+  card(CX, y, w, BRI_CARD_H);
+  text(CX + 16, y + 14, "Brillo", P->text);
+  if (g_lv.bri < 0) {
+    text_fit(CX + 16, y + 22 + fh, "Esta pantalla no deja cambiar el brillo desde el sistema.", w - 32, P->dim);
+    text_fit(CX + 16, y + 26 + 2 * fh, "En un monitor de sobremesa se ajusta con sus propios botones.", w - 32, P->dim);
+    return;
+  }
+  pct_right(CX + w - 16, y + 14, g_lv.bri);
+  int cy = y + 62;
+  draw_sun(CX + 16, cy - 7, 14, P->dim);
+  draw_sun(CX + w - 16 - 20, cy - 10, 20, P->dim);
+  draw_slider(CX + 44, cy, w - 44 - 52, g_lv.bri, 1, k_sec_col[S_PANTALLA], H_SL_BRI);
+}
+
+static void draw_sonido(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  uint32_t C = k_sec_col[S_SONIDO];
+  page_title("Sonido", NULL);
+  if (g_lv.vol < 0) {
+    card(CX, BODY_Y, w, 64);
+    text(CX + 16, BODY_Y + 14, "No hay ningún dispositivo de sonido.", P->text);
+    text_fit(CX + 16, BODY_Y + 18 + fh, "Si conectas unos auriculares o un altavoz USB aparecerán aquí solos.", w - 32, P->dim);
+    return;
+  }
+  // Volumen
+  card(CX, BODY_Y, w, 92);
+  text(CX + 16, BODY_Y + 14, "Volumen", P->text);
+  if (g_lv.mute)
+    text(CX + w - 16 - ui_text_width(g_font, "Silencio"), BODY_Y + 14, "Silencio", P->dim);
+  else
+    pct_right(CX + w - 16, BODY_Y + 14, g_lv.vol);
+  int cy = BODY_Y + 62;
+  draw_speaker(CX + 14, cy - 10, 20, g_lv.mute ? -1 : 0, P->dim);
+  hit(CX + 8, cy - 16, 32, 32, H_SND_MUTE, 0);
+  draw_speaker(CX + w - 16 - 20, cy - 10, 20, 3, P->dim);
+  draw_slider(CX + 44, cy, w - 44 - 52, g_lv.vol, !g_lv.mute, C, H_SL_VOL);
+  // Opciones
+  int y = BODY_Y + 92 + 14, rh = 40;
+  card(CX, y, w, rh * 3);
+  text(CX + 16, y + (rh - fh) / 2, "Silenciar", P->text);
+  draw_switch(CX + w - 16 - 38, y + (rh - 22) / 2, g_lv.mute, C);
+  hit(CX, y, w, rh, H_SND_MUTE, 0);
+  card_sep(CX, y + rh, w);
+  text(CX + 16, y + rh + (rh - fh) / 2, "Mostrar el volumen en la barra superior", P->text);
+  draw_switch(CX + w - 16 - 38, y + rh + (rh - 22) / 2, (g_uip.menubar & UIP_BAR_VOL) != 0, C);
+  hit(CX, y + rh, w, rh, H_BAR_BIT, UIP_BAR_VOL);
+  card_sep(CX, y + 2 * rh, w);
+  text(CX + 16, y + 2 * rh + (rh - fh) / 2, "Salida", P->text);
+  const char *dn = g_lv.dev[0] ? g_lv.dev : "Predeterminada";
+  int dw = ui_text_width(g_font, dn), mw = w - 32 - 120;
+  text_fit(CX + w - 16 - (dw < mw ? dw : mw), y + 2 * rh + (rh - fh) / 2, dn, mw, P->dim);
+  y += rh * 3 + 14;
+  btn(CX, y, 170, 34, g_snd_pid > 0 ? "Sonando..." : "Probar sonido", g_snd_pid > 0 ? P->line : C,
+      g_snd_pid > 0 ? P->text : 0xFFFFFFFF);
+  hit(CX, y, 170, 34, H_SND_TEST, 0);
+  y += 34 + 18;
+  text_fit(CX, y, "Con las teclas de volumen subes o bajas de 5 en 5; con Mayús, de 1 en 1.", w, P->dim);
+  text_fit(CX, y + fh + 6, "También puedes girar la rueda sobre el altavoz de la barra superior.", w, P->dim);
+}
+
+static int sound_hit(int id) {
+  if (id == H_SND_MUTE) {
+    g_lv.mute = !g_lv.mute;
+    uip_sys_write("mute", g_lv.mute ? "1" : "0");
+    return 1;
+  }
+  if (id == H_SND_TEST && g_snd_pid <= 0) {
+    // Por PulseAudio si está (comparte la tarjeta con las demás apps); si no, directo.
+    static const char cmd[] =
+        "f=$(mktemp /tmp/aurora-prueba.XXXXXX) || exit 1; snd_test tono \"$f\" 660 >/dev/null 2>&1;"
+        "timeout 8 paplay \"$f\" 2>/dev/null || timeout 8 aplay -q \"$f\" 2>/dev/null; r=$?; rm -f \"$f\"; exit $r";
+    char *argv[4] = {"bash", "-c", (char *)cmd, NULL};
+    g_msg[0] = 0;
+    g_snd_pid = spawn_args("/bin/bash", argv, 3);
+    return 1;
+  }
+  return 0;
+}
+
 // ---- Pre-ajustes de apariencia (kernel/gfx/uiprefs.c) ----
 #define PRESET_N 5
 static const char *const k_preset_name[PRESET_N] = {"Aurora", "Cristal", "Sólido", "Compacto", "Grafito"};
@@ -2887,6 +3118,7 @@ static void redraw(void) {
   case S_APARIENCIA: draw_apariencia(); break;
   case S_FONDO: draw_fondo(); break;
   case S_PANTALLA: draw_pantalla(); break;
+  case S_SONIDO: draw_sonido(); break;
   case S_RED: draw_red(); break;
   case S_WIFI: draw_wifi(); break;
   case S_DISP: draw_disp(); break;
@@ -2933,6 +3165,8 @@ static void wifi_connect_to(const char *ssid, const char *pass, int known) {
 }
 
 static int on_hit(int id, int arg) {
+  if (id == H_SND_MUTE || id == H_SND_TEST)
+    return sound_hit(id);
   switch (id) {
   case H_GOTO:
     set_section(arg);
@@ -3046,6 +3280,11 @@ static void on_click(int x, int y) {
   for (int i = g_nhit - 1; i >= 0; i--) {
     const hit_t *h = &g_hit[i];
     if (x >= h->x && x < h->x + h->w && y >= h->y && y < h->y + h->h) {
+      if (h->id == H_SL_VOL || h->id == H_SL_BRI) {
+        g_sl_drag = h->id;
+        slider_to(g_sl_drag, x);
+        return;
+      }
       if (on_hit(h->id, h->arg))
         g_dirty = 1;
       return;
@@ -3204,7 +3443,7 @@ int main(int argc, char **argv) {
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
 
-  uint64_t last_refresh = now_ms();
+  uint64_t last_refresh = now_ms(), last_levels = 0;
   int blink = 0;
   for (;;) {
     winsrv_event_t ev;
@@ -3220,6 +3459,10 @@ int main(int argc, char **argv) {
         int motion = (int)((ev.data >> 9) & 1);
         if (btn == 0 && !released && !motion)
           on_click(ev.x, ev.y);
+        else if (g_sl_drag && motion)
+          slider_to(g_sl_drag, ev.x);
+        else if (g_sl_drag && released)
+          g_sl_drag = 0;
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_dirty = 1;
       }
@@ -3233,6 +3476,11 @@ int main(int argc, char **argv) {
     uint64_t t = now_ms();
     if (uir_check())
       g_dirty = 1;
+    if ((g_sec == S_SONIDO || g_sec == S_PANTALLA) && t - last_levels >= 150) {
+      last_levels = t; // al día con las teclas y el Centro de control
+      if (load_levels())
+        g_dirty = 1;
+    }
     int period = g_sec == S_HORA ? 1000 : (g_sec == S_WIFI && wf_busy() ? 700 : 2000);
     if (t - last_refresh >= (uint64_t)period && (g_sec >= S_RED || g_sec == S_FONDO || g_sec == S_BARRA)) {
       last_refresh = t;
