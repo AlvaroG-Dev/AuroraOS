@@ -1,0 +1,46 @@
+#!/bin/sh
+# Diagnostico de "instalar extension de VS Code vuelve a mostrar Instalar".
+# Uso: aurora-diag-ext [id-extension]   (por omision una pequena: vscode-icons)
+# Deja todo en /data/aurora-diag-ext.txt (o /tmp si /data no es escribible).
+D=/data; [ -w /data ] || D=/tmp
+OUT=$D/aurora-diag-ext.txt
+EXT="${1:-vscode-icons-team.vscode-icons}"
+UD=$D/vsc
+say() { echo "[diag-ext] $*"; }
+{
+echo "=== fecha/mem/disco ==="; date; free -m; df -h / /data /tmp /root 2>&1
+echo "=== red: DNS y TLS contra los mercados ==="
+for h in marketplace.visualstudio.com gallery.vsassets.io open-vsx.org update.code.visualstudio.com; do
+  echo "--- $h"; timeout 20 curl -sS -m 15 -o /dev/null -w "http=%{http_code} ip=%{remote_ip} t=%{time_total}s\n" "https://$h/" 2>&1
+done
+echo "--- consulta de galeria (como hace VS Code)"
+timeout 30 curl -sS -m 25 -X POST -H 'Content-Type: application/json' -H 'Accept: application/json;api-version=3.0-preview.1' \
+  -d '{"filters":[{"criteria":[{"filterType":7,"value":"'"$EXT"'"}],"pageSize":1}],"flags":914}' \
+  -w '\nhttp=%{http_code} t=%{time_total}s\n' https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery 2>&1 | tail -c 600
+echo "=== descarga directa del VSIX y descompresion ==="
+P=${EXT%%.*}; N=${EXT#*.}
+timeout 120 curl -sSL -m 100 -o /tmp/diag-ext.vsix -w "http=%{http_code} bytes=%{size_download} t=%{time_total}s\n" \
+  "https://marketplace.visualstudio.com/_apis/public/gallery/publishers/$P/vsextensions/$N/latest/vspackage" 2>&1
+ls -la /tmp/diag-ext.vsix 2>&1
+file /tmp/diag-ext.vsix 2>&1 | head -2
+if command -v unzip >/dev/null; then rm -rf /tmp/diag-ext-x; mkdir -p /tmp/diag-ext-x; timeout 60 unzip -q /tmp/diag-ext.vsix -d /tmp/diag-ext-x 2>&1 | tail -3; echo "unzip rc=$? ficheros=$(find /tmp/diag-ext-x -type f | wc -l)"; fi
+echo "=== instalacion con la CLI de code ==="
+} > "$OUT" 2>&1
+pkill -9 code 2>/dev/null
+say "instalando $EXT con code (puede tardar 2-3 min)..."
+dmesg_mark() { echo "$1" > /dev/kmsg 2>/dev/null; }
+dmesg_mark "diag-ext: inicio install"
+ELECTRON_ENABLE_LOGGING=1 timeout 240 code --no-sandbox --disable-gpu --user-data-dir $UD --extensions-dir $UD/ext \
+  --verbose --install-extension "$EXT" >> "$OUT" 2>&1
+echo "code --install-extension rc=$?" >> "$OUT"
+dmesg_mark "diag-ext: fin install"
+{
+echo "=== extensiones instaladas ==="; ls -la $UD/ext 2>&1; cat $UD/ext/extensions.json 2>&1 | head -c 800; echo
+echo "=== registros de VS Code ==="
+for f in $(find $UD/logs -type f -name '*.log' 2>/dev/null | sort | tail -12); do
+  echo "--- $f"; tail -n 60 "$f"
+done
+echo "=== aurora.log ==="
+[ -r /data/aurora.log ] && grep -E 'CONNECT-ERR|SYSCALL-ERR|\[SIG\]|PF\]|ENOSYS|unimpl|MUTEX-STALL|diag-ext' /data/aurora.log | grep -v PF-SLOW | tail -80
+} >> "$OUT" 2>&1
+say "Listo: $OUT ($(wc -l < $OUT) lineas)"
