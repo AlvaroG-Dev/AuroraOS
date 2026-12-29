@@ -5967,6 +5967,60 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     LOG_INFO("[EXECVE] #! -> %s", path);
   }
 
+  // Navegadores y apps Electron/Chromium (Chrome, Chromium, Brave, VS Code...): SIEMPRE
+  // pasan por aurora-run, se abran desde el Dock, un script de Google (google-chrome),
+  // una terminal o sudo. aurora-run les pone --no-sandbox/--disable-gpu y el entorno de
+  // escritorio; sin eso Chrome muere con int3 (su sandbox no arranca aqui). Se reconocen
+  // por el icudtl.dat junto al binario. aurora-run marca AURORA_RUN=1 en el entorno que
+  // hereda toda la familia (zygote, GPU, crashpad), asi que solo se redirige el primero;
+  // los hijos de Chromium (--type=) tampoco se tocan.
+  {
+    static const char runner[] = "/usr/bin/aurora-run";
+    int skip = !strcmp(path, runner);
+    for (int i = 0; !skip && i < envc; i++)
+      if (!strncmp(kenvp[i], "AURORA_RUN=", 11))
+        skip = 1;
+    for (int i = 0; !skip && i < argc; i++)
+      if (!strncmp(kargv[i], "--type=", 7))
+        skip = 1;
+    size_t pl = strlen(path);
+    if (!skip && pl > 1 && pl + 16 < VFS_PATH_MAX && argc + 1 <= PROCESS_ARGV_MAX &&
+        pool_used + pl + 1 + sizeof(runner) <= PROCESS_ARGENV_POOL) {
+      char probe[VFS_PATH_MAX];
+      memcpy(probe, path, pl + 1);
+      char *sl = NULL;
+      for (char *q = probe; *q; q++)
+        if (*q == '/')
+          sl = q;
+      if (sl) {
+        strcpy(sl + 1, "icudtl.dat");
+        vfs_node_t *pn = vfs_lookup(probe);
+        vfs_node_t *rn = pn ? vfs_lookup(runner) : NULL;
+        if (pn)
+          vfs_node_free(pn);
+        if (rn) {
+          vfs_node_free(rn);
+          char *spath = &pool[pool_used];
+          memcpy(spath, path, pl + 1);
+          pool_used += pl + 1;
+          char *rpool = &pool[pool_used];
+          memcpy(rpool, runner, sizeof(runner));
+          pool_used += sizeof(runner);
+          if (argc == 0)
+            argc = 1;
+          for (int i = argc - 1; i >= 1; i--)
+            kargv[i + 1] = kargv[i];
+          kargv[0] = rpool;
+          kargv[1] = spath; // aurora-run PROGRAMA args...
+          argc += 1;
+          memcpy(path, runner, sizeof(runner));
+          process_set_exe_path(proc, path);
+          LOG_INFO("[EXECVE] Chromium/Electron -> %s", path);
+        }
+      }
+    }
+  }
+
   uint64_t new_entry = 0, new_rsp = 0;
   rc = process_execve_prepare(path, argc, kargv, envc, kenvp, &new_entry,
                               &new_rsp);

@@ -526,6 +526,9 @@ int main(int argc, char **argv) {
   }
   if (getenv("AURORA_RUN_VERBOSE"))
     g_verbose = 1;
+  // Marca para el kernel: todo lo que se lanza desde aqui (y sus hijos) ya paso por
+  // aurora-run, asi que execve no vuelve a redirigir Chromium/Electron a este programa.
+  setenv("AURORA_RUN", "1", 1);
 
   // Un .desktop: se lanza su Exec= (y sus argumentos van detras).
   char dexec[1024];
