@@ -446,6 +446,8 @@ void isr_handler(registers_t *regs) {
                (void *)regs->rip, (unsigned long)regs->error_code, sig);
       if (regs->int_num == 3 || regs->int_num == 6)
         user_diag_stack(regs);
+      if (regs->int_num == 3) // int3 = CHECK/abort de Chromium: ultimas syscalls del proceso
+        sysring_dump_current();
       signal_force_fault(sig, code, (regs->int_num == 3) ? 0 : regs->rip, regs);
       return;
     }
@@ -658,6 +660,7 @@ void msi_handler(registers_t *regs) {
   lapic_eoi();
 }
 #include "test.h"
+void sysring_dump_current(void);
 
 // El asignador nunca entrega vectores fijos ni del pool de usuario, no repite
 // vectores y se agota limpiamente.

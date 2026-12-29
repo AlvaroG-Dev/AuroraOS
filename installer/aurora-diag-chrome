@@ -35,8 +35,13 @@ run() { # nombre, args...
       --enable-logging=stderr --v=0 "$@" --dump-dom about:blank > /tmp/chd/$n.out 2>&1; echo "rc=$?" >> /tmp/chd/$n.out )
   tail -n 40 /tmp/chd/$n.out
 }
-run headless-nosandbox --no-sandbox --disable-gpu
-run headless-sandbox --disable-gpu
+AURORA_RUN=1 run headless-nosandbox --no-sandbox --disable-gpu
+mkdir -p /tmp/chd/cfg /tmp/chd/cache
+export XDG_CONFIG_HOME=/tmp/chd/cfg XDG_CACHE_HOME=/tmp/chd/cache
+dmesg -c >/dev/null 2>&1
+AURORA_RUN=1 run headless-sandbox --disable-gpu --v=1 --vmodule=*sandbox*=3,*zygote*=3,*namespace*=3,*credentials*=3
+sec "kernel tras la prueba con sandbox (int3: ultimas syscalls)"
+dmesg | grep -E "LASTSYS|\\[ISR\\]|\\[SEC\\]|userns|SIGTRAP" | tail -n 120
 sec "PRUEBA: ventana (aurora-run, 45 s)"
 rm -rf $PROF; mkdir -p $PROF
 ( aurora-run --con linux "${D}/google-chrome" --user-data-dir=$PROF --no-first-run file:///etc/os-release > /tmp/chd/win.out 2>&1 & )
