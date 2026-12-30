@@ -19,7 +19,7 @@ MULTI=usr/lib/x86_64-linux-gnu
 
 PKGS=(
     mesa-libgallium libgl1-mesa-dri libegl-mesa0 libgbm1 libglapi-mesa
-    libegl1 libgles2 libglvnd0 libgl1 libglx-mesa0 libglx0
+    libegl1 libgles2 libglvnd0 libgl1 libglx-mesa0 libglx0 libopengl0
     libllvm20 libdrm-amdgpu1 libdrm-intel1 libdrm-radeon1 libdrm-nouveau2
     libpciaccess0 libsensors5 libelf1t64 libx11-xcb1 libxcb-dri3-0
     libxcb-present0 libxcb-randr0 libxcb-sync1 libxcb-xfixes0 libxcb-shm0

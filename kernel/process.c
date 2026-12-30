@@ -2669,11 +2669,19 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
 void process_set_exe_path(process_t *p, const char *path) {
   if (!p || !path)
     return;
+  // /proc/<pid>/exe apunta al fichero real, como en Linux: ld.so saca de ahi
+  // $ORIGIN, y con un enlace (AppRun.wrapped -> usr/bin/kdenlive) un AppImage
+  // no encontraba sus propias bibliotecas.
+  vfs_node_t *node = vfs_lookup(path);
+  if (node && node->name[0] == '/')
+    path = node->name;
   size_t n = strlen(path);
   if (n >= sizeof(p->exe_path))
     n = sizeof(p->exe_path) - 1;
   memcpy(p->exe_path, path, n);
   p->exe_path[n] = '\0';
+  if (node)
+    vfs_node_free(node);
 }
 
 // ---------------------------------------------------------------------------

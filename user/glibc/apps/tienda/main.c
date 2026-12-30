@@ -1162,12 +1162,10 @@ static int is_appimage(const char *file) {
 // ¿Tiene ya algún hijo? El arranque de un AppImage se descomprime y luego lanza
 // el programa como hijo: hasta entonces no hay nada que ver en pantalla.
 static int has_child(int pid) {
-  dirent_t e;
-  for (uint64_t i = 0; readdir("/proc", i, &e) > 0; i++) {
-    if (e.name[0] < '1' || e.name[0] > '9')
-      continue;
-    char p[64], buf[256];
-    snprintf(p, sizeof(p), "/proc/%s/stat", e.name);
+  // Los hijos tienen un pid mayor: basta con mirar los siguientes.
+  for (int c = pid + 1; c < pid + 200; c++) {
+    char p[32], buf[256];
+    snprintf(p, sizeof(p), "/proc/%d/stat", c);
     FILE *f = fopen(p, "r");
     if (!f)
       continue;
