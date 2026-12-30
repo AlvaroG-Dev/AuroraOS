@@ -49,6 +49,8 @@ static inline void aui_field_key(aui_field_t *f, int c) {
   }
 }
 
+static int aui_field_secret; // 1 = contraseña: se dibujan asteriscos
+
 static inline void aui_field_draw(aui_canvas_t *c, const aui_pal_t *P, int x, int y,
                                   int w, int h, aui_field_t *f, const font_aa_t *fr,
                                   int caret) {
@@ -56,6 +58,15 @@ static inline void aui_field_draw(aui_canvas_t *c, const aui_pal_t *P, int x, in
   aui_fill_round(c, x + 1, y + 1, w - 2, h - 2, 7, P->panel);
   // Se muestra el final del texto si no cabe.
   const char *s = f->buf;
+  char mask[128];
+  if (aui_field_secret) {
+    int n = 0;
+    for (const char *q = f->buf; *q && n < (int)sizeof(mask) - 1; q++)
+      if (((unsigned char)*q & 0xC0) != 0x80)
+        mask[n++] = '*';
+    mask[n] = 0;
+    s = mask;
+  }
   while (*s && ui_text_width(fr, s) > w - 20)
     s++;
   int ty = y + (h - fr->height) / 2;
