@@ -1573,7 +1573,10 @@ static void draw_glyph(uint32_t *pixels, int stride, int px, int py, int cell_w,
   (void)font_h;
   int box = cp >= 0x2500 && cp < 0x25A0; // marcos y bloques: llenan la celda
   int gx = px + g->bearing_x;
-  int gy = py + (cell_h - font->height) / 2 + font->height - g->bearing_y;
+  // Línea base tal que lo más alto y lo más bajo de la letra (la barra vertical
+  // va de arriba a abajo) queden centrados en la celda: g, p e y no se cortan.
+  const glyph_aa_t *bar = &font->glyphs['|'];
+  int gy = py + (cell_h - bar->height + 1) / 2 + bar->bearing_y - g->bearing_y;
 
   uint32_t sr = (fgc >> 16) & 0xFF;
   uint32_t sg = (fgc >> 8) & 0xFF;

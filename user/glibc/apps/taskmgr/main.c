@@ -567,7 +567,7 @@ static void sample_res(void) {
                  &v[3], &v[4], &v[5], &v[6], &v[7]) < 5)
         continue;
       if (!strncmp(dev, "loop", 4) || !strncmp(dev, "ram", 3) || !strncmp(dev, "zram", 4) ||
-          !strncmp(dev, "cow", 3) || !strncmp(dev, "dm-", 3) || is_partition(dev, parts))
+          strstr(dev, "cow") || !strncmp(dev, "dm-", 3) || is_partition(dev, parts))
         continue;
       char key[40];
       snprintf(key, sizeof(key), " %s ", dev);
@@ -1406,7 +1406,7 @@ static void draw_perf(void) {
         bp = &g_p[i];
       }
     if (bp && best >= 0.05f)
-      add_kv("El que más usa", nice_name(bp));
+      add_kv("Más activo", nice_name(bp));
   } else if (r->kind == R_MEM) {
     fmt_kb(right, sizeof(right), g_mt);
     fmt_kb(b, sizeof(b), g_mt - g_mavail);
@@ -1437,7 +1437,7 @@ static void draw_perf(void) {
         bp = &g_p[i];
       }
     if (bp)
-      add_kv("El que más usa", nice_name(bp));
+      add_kv("Más activo", nice_name(bp));
   } else if (r->kind == R_DISK) {
     fmt_kb(right, sizeof(right), r->size_kb);
     snprintf(top_l, sizeof(top_l), "Tiempo activo (%%)");
