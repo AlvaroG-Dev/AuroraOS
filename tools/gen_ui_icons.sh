@@ -46,8 +46,15 @@ for n in preferences-desktop-appearance preferences-desktop-wallpaper video-disp
          zoom-in zoom-out zoom-fit-best go-previous go-next avatar-default system-users \
          object-rotate-right object-rotate-left format-text-bold format-justify-left \
          edit-undo edit-redo edit-copy edit-cut edit-paste media-eject edit-clear open-menu view-more \
-         media-playback-start media-playback-pause view-fullscreen; do
+         media-playback-start media-playback-pause view-fullscreen applications-games \
+         applications-graphics applications-multimedia applications-engineering \
+         applications-utilities x-office-document emoji-objects dialog-password \
+         audio-volume-high display-brightness battery-full preferences-system-time \
+         input-keyboard system-lock-screen system-shutdown system-reboot weather-clear-night \
+         weather-clear audio-input-microphone utilities-terminal web-browser software-update-available \
+         tab-new user-info security-high focus-top-bar edit-select-all focus-windows drive-multidisk; do
   f=$(ls $S/*/$n-symbolic.svg 2>/dev/null | head -1)
   [ -n "$f" ] && conv 64 "$f" "sim-$n"
 done
+cp assets/brand/aurora-emblem-128.png "$OUT/aurora.png"
 ls "$OUT" | wc -l

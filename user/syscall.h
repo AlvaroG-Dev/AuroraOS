@@ -496,6 +496,10 @@ static inline int sys_win_set_state(int win_id, int state) {
   return (int)syscall(ASYS_WIN_SET_STATE, (uint64_t)win_id, (uint64_t)state, 0,
                       0, 0);
 }
+// Tamaño mínimo del contenido: por debajo no se deja encoger la ventana.
+static inline int sys_win_set_min_size(int win_id, int w, int h) {
+  return sys_win_set_state(win_id, (1 << 28) | (w << 14) | h);
+}
 static inline int sys_get_service_id(const char *name) {
   return (int)syscall(ASYS_GET_SERVICE_ID, (uint64_t)name, 0, 0, 0, 0);
 }

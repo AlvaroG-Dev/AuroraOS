@@ -51,6 +51,7 @@
 
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_icons.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -1226,23 +1227,9 @@ static int text(int x, int y, const char *s, uint32_t col) {
 
 // Texto centrado en [x, x+w), recortado con "..." si no cabe.
 static void text_center(int x, int y, int w, const char *s, uint32_t col) {
-  char buf[128];
-  snprintf(buf, sizeof(buf), "%s", s);
-  if (ui_text_width(g_font, buf) > w) {
-    int n = (int)strlen(s);
-    if (n > 120)
-      n = 120;
-    while (n > 0) {
-      n--;
-      while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
-        n--;
-      snprintf(buf, sizeof(buf), "%.*s...", n, s);
-      if (ui_text_width(g_font, buf) <= w)
-        break;
-    }
-  }
-  int tw = ui_text_width(g_font, buf);
-  text(x + (w - tw) / 2, y, buf, col);
+  aui_canvas_t cv = {g_px, g_cw, g_ch};
+  int tw = ui_text_width(g_font, s);
+  aui_text_fit(&cv, tw < w ? x + (w - tw) / 2 : x, y, w, s, col & 0xFFFFFF, g_font);
 }
 
 static void blit_icon(const uint32_t *ic, int x, int y, int top, int bottom) {
@@ -1306,14 +1293,10 @@ static void tile_initials(const app_t *a, int x, int y, int top, int bottom) {
   uint32_t c = a->color;
   for (int i = 0; i < ICON * ICON; i++)
     tile[i] = 0;
-  // Baldosa redondeada (radio 14) en el color de la app.
+  // Baldosa redondeada (radio 14) en el color de la app, con borde suave.
   for (int j = 0; j < ICON; j++)
-    for (int i = 0; i < ICON; i++) {
-      int R = 14, cx = i < R ? R - i : (i >= ICON - R ? i - (ICON - R - 1) : 0);
-      int cy = j < R ? R - j : (j >= ICON - R ? j - (ICON - R - 1) : 0);
-      if (cx * cx + cy * cy <= R * R)
-        tile[j * ICON + i] = c | 0xFF000000u;
-    }
+    for (int i = 0; i < ICON; i++)
+      tile[j * ICON + i] = (c & 0xFFFFFF) | (uint32_t)tile_cov(i, j) << 24;
   // Iniciales: primera letra de las dos primeras palabras.
   char ini[8] = {0};
   const char *s = a->name;
@@ -1322,30 +1305,14 @@ static void tile_initials(const app_t *a, int x, int y, int top, int bottom) {
   const char *sp = strchr(s, ' ');
   if (sp && sp[1])
     ini[k++] = sp[1];
-  for (int i = 0; i < k; i++)
+  for (int i = 0; i < k; i++) {
     if (ini[i] >= 'a' && ini[i] <= 'z')
       ini[i] -= 32;
-  // Dibujar a tamaño normal en un búfer pequeño y ampliarlo x2.
-  static uint32_t small[32 * 24];
-  for (int i = 0; i < 32 * 24; i++)
-    small[i] = 0xFF000000u;
-  ui_draw_text(small, 32, 32, 24, 0, 2, ini, 0xFFFFFF, g_font);
-  int tw = ui_text_width(g_font, ini);
-  int ox = (ICON - tw * 2) / 2, oy = (ICON - 48) / 2;
-  for (int j = 0; j < 48; j++)
-    for (int i = 0; i < tw * 2 && i < 64; i++) {
-      uint32_t v = small[(j / 2) * 32 + i / 2] & 0xFF; // blanco sobre negro: alfa
-      if (!v)
-        continue;
-      int X = ox + i, Y = oy + j;
-      if (X < 0 || Y < 0 || X >= ICON || Y >= ICON || !(tile[Y * ICON + X] >> 24))
-        continue;
-      uint32_t d = tile[Y * ICON + X];
-      uint32_t r = (255 * v + ((d >> 16) & 0xFF) * (255 - v)) / 255;
-      uint32_t g = (255 * v + ((d >> 8) & 0xFF) * (255 - v)) / 255;
-      uint32_t b = (255 * v + (d & 0xFF) * (255 - v)) / 255;
-      tile[Y * ICON + X] = 0xFF000000u | (r << 16) | (g << 8) | b;
-    }
+    if ((unsigned char)ini[i] >= 0x80) // empieza por letra acentuada: sin iniciales raras
+      ini[i] = 0;
+  }
+  aui_canvas_t tc = {tile, ICON, ICON};
+  aui_text_centered(&tc, 0, 0, ICON, ICON, ini, 0xFFFFFF, font_system_ui_title());
   blit_icon(tile, x, y, top, bottom);
 }
 
@@ -1464,15 +1431,8 @@ static void redraw(void) {
   int sw = g_cw / 2 < 280 ? 280 : g_cw / 2 > 420 ? 420 : g_cw / 2;
   int sx = (g_cw - sw) / 2, sy = (TOP_H - 40) / 2 + 4;
   fill_round(sx, sy, sw, 40, 14, P->field);
-  // Lupa: anillo y mango.
-  for (int j = -7; j <= 7; j++)
-    for (int i = -7; i <= 7; i++) {
-      int d2 = i * i + j * j;
-      if (d2 <= 36 && d2 >= 20)
-        fill(sx + 22 + i, sy + 19 + j, 1, 1, P->dim);
-    }
-  for (int i = 0; i < 5; i++)
-    fill(sx + 26 + i, sy + 23 + i, 2, 2, P->dim);
+  aui_canvas_t cv = {g_px, g_cw, g_ch};
+  aic_draw(&cv, "sim-edit-find", sx + 14, sy + 11, 18, P->dim | 0xFF000000u);
   int tx = sx + 42, ty = sy + (40 - fh) / 2;
   if (g_search[0]) {
     int ex = text(tx, ty, g_search, P->text);

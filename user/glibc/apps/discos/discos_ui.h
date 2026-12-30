@@ -12,17 +12,20 @@ extern int openat(int dirfd, const char *path, int flags, ...);
 extern int dup2(int a, int b);
 extern void _exit(int status) __attribute__((noreturn));
 
-#define dm_SIDE_W 200
+#define dm_SIDE_W 230
 #define dm_MAX_DISKS 8
 #define dm_MAX_PARTS 40
 #define dm_MAX_SEGS 48
-#define dm_ROW_H 30
+#define dm_ROW_H 56
 #define dm_SECT_MIB 2048LL
-#define dm_ACC 0xFF3EE89B
+// En el instalador, el verde de Aurora; suelto, azul como Archivos.
+#define dm_ACC (dm_g_embedded ? 0xFF3EE89Bu : 0xFF2E7CF6u)
+#define dm_ACC_FG (dm_g_embedded ? 0xFF04261Au : 0xFFFFFFFFu)
 
 static const font_aa_t *dm_g_f, *dm_g_fb;
 static int dm_g_dirty = 1;
 static aui_canvas_t dm_g_cv;
+static int dm_g_mx = -1, dm_g_my = -1, dm_g_scroll; // puntero y primera fila visible
 static int dm_g_embedded, dm_g_close; // dentro del instalador: boton "Volver" y cierre
 static const aui_pal_t *dm_P;
 
@@ -107,8 +110,8 @@ static void dm_lltoa_(long long v, char *o) {
   o[k] = 0;
 }
 static void dm_sadd(char *d, const char *s, int cap) { int n = dm_slen_(d); dm_scpy(d + n, s, cap - n); }
-static void dm_fmt_kb(long long kb, char *o, int cap) {   // 1536 -> "1,5 MiB"
-  const char *u[] = {"KiB", "MiB", "GiB", "TiB"};
+static void dm_fmt_kb(long long kb, char *o, int cap) {   // 1536 -> "1,5 MB"
+  const char *u[] = {"KB", "MB", "GB", "TB"};
   long long v = kb * 10; int i = 0;
   while (v >= 10240 && i < 3) { v /= 1024; i++; }
   char t[24], d[4];
@@ -259,7 +262,7 @@ static void dm_poll_op(void) {
   if (dm_g_pid > 0 && dm_reap(&dm_g_pid, &st)) {
     if (st != 0 || dm_g_failed) {
       dm_g_failed = 1;
-      if (!dm_g_msg[0]) dm_scpy(dm_g_msg, "La operacion ha fallado", sizeof(dm_g_msg));
+      if (!dm_g_msg[0]) dm_scpy(dm_g_msg, "La operación ha fallado", sizeof(dm_g_msg));
       dm_g_running = 0; dm_g_done_msg = 1; dm_load_disks();
     } else if (dm_g_qi + 1 < dm_g_qn) { dm_g_qi++; dm_q_start_current(); }
     else { dm_g_running = 0; dm_g_done_msg = 1; dm_g_pct = 100; dm_load_disks(); }
@@ -348,7 +351,7 @@ static void dm_ed_note(void) {
 static void dm_do_new(void) {
   const dm_free_t *f = dm_sel_free();
   if (!f) return;
-  if (dm_seq(dm_g_disks[dm_g_sd].table, "none")) { dm_msg_box("Sin tabla de particiones", "Este disco no tiene tabla. Usa «Tabla nueva» primero."); return; }
+  if (dm_seq(dm_g_disks[dm_g_sd].table, "none")) { dm_msg_box("Sin tabla de particiones", "Este disco no tiene tabla. Usa «Vaciar disco» primero."); return; }
   dm_ed_t *e = &dm_g_ed; memset(e, 0, sizeof(*e));
   e->open = 1; e->kind = dm_E_NEW; e->can_size = e->can_move = 1;
   e->lo = f->start; e->hi = f->start + f->sectors; e->s = e->lo; e->z = e->hi - e->lo;
@@ -442,7 +445,7 @@ static void dm_do_format(void) {
   if (!q) return;
   if (q->mount[0]) { dm_msg_box("Partición montada", "Desmóntala antes de formatearla."); return; }
   dm_form_open(dm_F_FORMAT, "Formatear partición", "Formatear");
-  dm_form_field("Etiqueta", q->label);
+  dm_form_field("Nombre", q->label);
   dm_form_choices("Sistema de archivos", dm_k_fs, 4, 0);
   dm_scpy(dm_g_form.hint[0], "Se perderán todos los datos de la partición.", sizeof(dm_g_form.hint[0]));
 }
@@ -455,8 +458,8 @@ static void dm_do_check(void) {
 static void dm_do_label(void) {
   const dm_part_t *q = dm_sel_part();
   if (!q) return;
-  dm_form_open(dm_F_LABEL, "Etiqueta de la partición", "Cambiar");
-  dm_form_field("Nueva etiqueta (solo ext2/3/4)", q->label);
+  dm_form_open(dm_F_LABEL, "Nombre de la partición", "Cambiar");
+  dm_form_field("Nombre nuevo (solo en ext2, ext3 y ext4)", q->label);
   dm_g_form.focus = 0;
 }
 static void dm_do_mount(void) {
@@ -468,9 +471,9 @@ static void dm_do_mount(void) {
   dm_q_run();
 }
 static void dm_do_table(void) {
-  dm_form_open(dm_F_TABLE, "Tabla de particiones nueva", "Crear tabla");
+  dm_form_open(dm_F_TABLE, "Vaciar disco", "Vaciar");
   dm_form_choices("Tipo de tabla", dm_k_tab, 2, 0);
-  dm_scpy(dm_g_form.hint[0], "BORRA todas las particiones del disco.", sizeof(dm_g_form.hint[0]));
+  dm_scpy(dm_g_form.hint[0], "Borra todas las particiones del disco y lo deja listo para usar.", sizeof(dm_g_form.hint[0]));
 }
 static void dm_form_accept(void) {
   dm_form_t *f = &dm_g_form;
@@ -491,7 +494,7 @@ static void dm_form_accept(void) {
     f->open = 0;
     dm_q_clear(); dm_cmd_t *c = dm_q_add("Creando la tabla de particiones");
     dm_c_arg(c, "mktable"); dm_c_arg(c, dm_g_disks[dm_g_sd].name); dm_c_arg(c, dm_k_tab_cmd[f->choice]);
-    dm_confirm_run("¿Crear una tabla nueva?", b, "No se puede deshacer.", "Borrar disco");
+    dm_confirm_run("¿Vaciar el disco entero?", b, "No se puede deshacer.", "Borrar disco");
   }
 }
 
@@ -505,24 +508,30 @@ static const char *dm_type_name(const char *t) {
   for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (dm_seq(t, k[i].id)) return k[i].name;
   return t[0] ? "sin formato" : "-";
 }
-static void dm_txt(int x, int y, const char *s, uint32_t c, int bold) { aui_text(&dm_g_cv, x, y, s, c, bold ? dm_g_fb : dm_g_f); }
+static void dm_txt(int x, int y, const char *s, uint32_t c, int bold) { aui_text(&dm_g_cv, x, y - aui_cap_shift(dm_g_f), s, c, bold ? dm_g_fb : dm_g_f); }
+static void dm_box(int x, int y, int w, int h, const char *s, uint32_t c, int bold, int right) { aui_text_box(&dm_g_cv, x, y, w, h, s, c, bold ? dm_g_fb : dm_g_f, right); }
 static int dm_tw(const char *s, int bold) { return ui_text_width(bold ? dm_g_fb : dm_g_f, s); }
 static void dm_ctxt(int x, int y, int w, int h, const char *s, uint32_t c, int bold) { aui_text_centered(&dm_g_cv, x, y, w, h, s, c, bold ? dm_g_fb : dm_g_f); }
 static void dm_clip_txt(int x, int y, int w, const char *s, uint32_t c, int bold) {
-  char t[96]; dm_scpy(t, s, sizeof(t));
-  while (t[0] && dm_tw(t, bold) > w) t[dm_slen_(t) - 1] = 0;
-  dm_txt(x, y, t, c, bold);
+  aui_text_fit(&dm_g_cv, x, y - aui_cap_shift(dm_g_f), w, s, c, bold ? dm_g_fb : dm_g_f);
 }
 static int dm_hit(dm_rc_t r, int x, int y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
-static dm_rc_t dm_g_tb[9]; static int dm_g_tb_on[9]; static const char *dm_k_tb[] = {"Nueva", "Borrar", "Formatear", "Redim./Mover", "Comprobar", "Etiqueta", "Montar", "Tabla nueva", "Actualizar"};
+static dm_rc_t dm_g_tb[9]; static int dm_g_tb_on[9];
+static const char *const dm_k_tb[] = {"Crear partición", "Borrar", "Formatear", "Tamaño", "Comprobar", "Nombre", "Montar", "Vaciar disco", "Actualizar"};
+static const char *const dm_k_ic[] = {"sim-list-add", "sim-user-trash", "sim-edit-clear", "sim-view-fullscreen", "sim-object-select", "sim-document-edit", "sim-media-playback-start", "sim-user-trash", "sim-view-refresh"};
+static dm_rc_t dm_g_hot[48]; static int dm_g_nhot, dm_g_hov = -1; // zonas que se iluminan al pasar por encima
+static int dm_hot(dm_rc_t r) { if (dm_g_nhot < 48) dm_g_hot[dm_g_nhot++] = r; return dm_hit(r, dm_g_mx, dm_g_my); }
+static int dm_hot_at(int x, int y) { for (int i = 0; i < dm_g_nhot; i++) if (dm_hit(dm_g_hot[i], x, y)) return i; return -1; }
 static dm_rc_t dm_g_side[dm_MAX_DISKS], dm_g_bar_seg[dm_MAX_SEGS], dm_g_row[dm_MAX_SEGS];
 static dm_rc_t dm_g_f_ok, dm_g_f_cancel, dm_g_f_field[dm_MAXF], dm_g_f_choice[6], dm_g_op_ok, dm_g_m_btn[3], dm_g_back;
 
 static void dm_button(dm_rc_t r, const char *s, int enabled, int primary) {
-  uint32_t bg = primary ? dm_ACC : dm_P->field, fg = primary ? 0xFF04261A : (enabled ? dm_P->text : dm_P->dim);
-  if (!enabled) { bg = dm_P->bg; fg = aui_mix(dm_P->bg, dm_P->dim, 150); } // apagado: sin baldosa
+  int ho = enabled && dm_hot(r);
+  uint32_t bg = primary ? dm_ACC : ho ? dm_P->hover : dm_P->field, fg = primary ? dm_ACC_FG : dm_P->text;
+  if (primary && ho) bg = aui_mix(bg, 0xFFFFFFFF, 28);
+  if (!enabled) { bg = dm_P->field; fg = aui_mix(dm_P->field, dm_P->dim, 140); }
   aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 9, bg);
-  dm_ctxt(r.x, r.y, r.w, r.h, s, fg, 1);
+  dm_ctxt(r.x, r.y, r.w, r.h, s, fg, 0);
 }
 // Oscurece lo que hay debajo de una hoja (el contenido sigue visible).
 static void dm_dim(void) {
@@ -533,6 +542,7 @@ static void dm_dim(void) {
   }
 }
 static void dm_sheet(int *x, int *y, int fw, int fh) {
+  dm_g_nhot = 0;
   *x = (dm_g_cv.w - fw) / 2; *y = (dm_g_cv.h - fh) / 2; if (*y < 6) *y = 6;
   aui_fill_round(&dm_g_cv, *x - 1, *y - 1, fw + 2, fh + 2, 17, dm_P->line);
   aui_fill_round(&dm_g_cv, *x, *y, fw, fh, 16, dm_P->panel);
@@ -540,7 +550,7 @@ static void dm_sheet(int *x, int *y, int fw, int fh) {
 static void dm_field(dm_rc_t r, const char *txt, int focused) {
   aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 8, focused ? dm_ACC : dm_P->line);
   aui_fill_round(&dm_g_cv, r.x + 1, r.y + 1, r.w - 2, r.h - 2, 7, dm_P->field);
-  dm_txt(r.x + 12, r.y + 8, txt, dm_P->text, 0);
+  dm_box(r.x + 12, r.y, r.w - 24, r.h, txt, dm_P->text, 0, 0);
   if (focused && ((dm_now_ms() / 500) & 1)) aui_fill(&dm_g_cv, r.x + 12 + dm_tw(txt, 0), r.y + 7, 2, 20, dm_P->text);
 }
 static void dm_chips(int x, int y, const char **list, int n, int sel, dm_rc_t *out) {
@@ -548,8 +558,8 @@ static void dm_chips(int x, int y, const char **list, int n, int sel, dm_rc_t *o
   for (int i = 0; i < n; i++) {
     int w = dm_tw(list[i], 1) + 28;
     out[i] = (dm_rc_t){bx, y, w, 34};
-    aui_fill_round(&dm_g_cv, bx, y, w, 34, 9, i == sel ? dm_ACC : dm_P->field);
-    dm_ctxt(bx, y, w, 34, list[i], i == sel ? 0xFF04261A : dm_P->text, 1);
+    aui_fill_round(&dm_g_cv, bx, y, w, 34, 9, i == sel ? dm_ACC : dm_hot(out[i]) ? dm_P->hover : dm_P->field);
+    dm_ctxt(bx, y, w, 34, list[i], i == sel ? dm_ACC_FG : dm_P->text, 1);
     bx += w + 8;
   }
 }
@@ -588,10 +598,10 @@ static void dm_draw_editor(void) {
   int fw = dm_g_cv.w - 60; if (fw > 780) fw = 780;
   int fh = e->kind == dm_E_NEW ? 566 : 430, x, y;
   dm_sheet(&x, &y, fw, fh);
-  dm_txt(x + 28, y + 22, e->kind == dm_E_NEW ? "Nueva partición" : "Redimensionar o mover", dm_P->text, 1);
+  dm_txt(x + 28, y + 22, e->kind == dm_E_NEW ? "Nueva partición" : "Cambiar tamaño o mover", dm_P->text, 1);
   char t[64], u[32];
   if (e->kind == dm_E_NEW) { t[0] = 0; dm_sadd(t, "Disco ", sizeof(t)); dm_sadd(t, e->dev, sizeof(t)); }
-  else { dm_scpy(t, e->dev, sizeof(t)); if (e->fs[0]) { dm_sadd(t, "  -  ", sizeof(t)); dm_sadd(t, e->fs, sizeof(t)); } }
+  else { dm_scpy(t, e->dev, sizeof(t)); if (e->fs[0]) { dm_sadd(t, "   ·   ", sizeof(t)); dm_sadd(t, e->fs, sizeof(t)); } }
   dm_txt(x + 28, y + 50, t, dm_P->dim, 0);
 
   // Pista: todo el hueco movible; el bloque es la particion y se arrastra.
@@ -644,8 +654,8 @@ static void dm_draw_editor(void) {
     int w = dm_tw(lbN[a], 1) + 26; if (w < 56) w = 56;
     dm_rc_t r = {bxx, by, w, 32};
     dm_g_ed_btn[dm_g_ed_nbtn] = r; dm_g_ed_act[dm_g_ed_nbtn++] = a;
-    aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 9, dm_P->field);
-    dm_ctxt(r.x, r.y, r.w, r.h, lbN[a], dm_P->text, 1);
+    aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 9, dm_hot(r) ? dm_P->hover : dm_P->field);
+    dm_ctxt(r.x, r.y, r.w, r.h, lbN[a], dm_P->text, 0);
     bxx += w + 6;
   }
   int ny = by + 44;
@@ -653,7 +663,7 @@ static void dm_draw_editor(void) {
     dm_txt(x + 28, ny, "Sistema de archivos", dm_P->dim, 0);
     dm_chips(x + 28, ny + 22, dm_k_fs, 5, e->choice, dm_g_ed_chip);
     ny += 62;
-    dm_txt(x + 28, ny, "Etiqueta", dm_P->dim, 0);
+    dm_txt(x + 28, ny, "Nombre", dm_P->dim, 0);
     dm_g_ed_lbl = (dm_rc_t){x + 28, ny + 22, fw - 56, 34};
     dm_field(dm_g_ed_lbl, e->label, 1);
     ny += 64;
@@ -669,7 +679,7 @@ static void dm_draw_running(void) {
   dm_sheet(&x, &y, fw, fh);
   if (dm_g_running) {
     dm_txt(x + 32, y + 28, dm_g_q[dm_g_qi].desc, dm_P->text, 1);
-    dm_txt(x + 32, y + 62, dm_g_msg, dm_P->dim, 0);
+    dm_clip_txt(x + 32, y + 62, fw - 64, dm_g_msg, dm_P->dim, 0);
     aui_fill_round(&dm_g_cv, x + 32, y + 110, fw - 64, 10, 5, dm_P->line);
     int w = (fw - 64) * dm_g_pct / 100; if (w > 10) aui_fill_round(&dm_g_cv, x + 32, y + 110, w, 10, 5, dm_ACC);
     char pc[16]; dm_lltoa_(dm_g_pct, pc); dm_sadd(pc, " %", sizeof(pc));
@@ -692,11 +702,12 @@ static void dm_draw_running(void) {
 }
 static void dm_draw_modal(void) {
   dm_modal_t *m = &dm_g_modal;
-  int fw = 560, fh = 190, x, y;
+  char all[256]; dm_scpy(all, m->line[0], sizeof(all));
+  if (m->line[1][0]) { dm_sadd(all, " ", sizeof(all)); dm_sadd(all, m->line[1], sizeof(all)); }
+  const char *ls[6]; int ll[6], fw = 520, n = aui_wrap(dm_g_f, all, fw - 56, ls, ll, 6), fh = 156 + n * 22, x, y;
   dm_sheet(&x, &y, fw, fh);
-  dm_txt(x + 28, y + 24, m->title, dm_P->text, 1);
-  dm_txt(x + 28, y + 64, m->line[0], dm_P->text, 0);
-  if (m->line[1][0]) dm_txt(x + 28, y + 88, m->line[1], dm_P->dim, 0);
+  dm_txt(x + 28, y + 26, m->title, dm_P->text, 1);
+  for (int i = 0; i < n; i++) { char t[200]; snprintf(t, sizeof(t), "%.*s", ll[i], ls[i]); dm_txt(x + 28, y + 60 + i * 22, t, dm_P->dim, 0); }
   int bx = x + fw - 28;
   for (int i = m->nbtn - 1; i >= 0; i--) {
     int w = dm_tw(m->btn[i], 1) + 36; if (w < 110) w = 110;
@@ -705,139 +716,173 @@ static void dm_draw_modal(void) {
     bx -= 10;
   }
 }
+// Nombre para personas de una partición.
+static void dm_part_name(const dm_part_t *p, char *o, int cap) {
+  const char *t = dm_type_name(p->type), *m = p->mount;
+  if (p->label[0]) dm_scpy(o, p->label, cap);
+  else if (dm_seq(m, "/")) dm_scpy(o, "Sistema AuroraOS", cap);
+  else if (dm_seq(t, "BIOS boot") || dm_seq(t, "EFI (ESP)")) dm_scpy(o, "Arranque", cap);
+  else if (dm_seq(p->fs, "linux-swap") || dm_seq(p->fs, "swap") || dm_seq(t, "swap")) dm_scpy(o, "Memoria de intercambio", cap);
+  else if (dm_seq(t, "Reservada MS")) dm_scpy(o, "Reservada de Windows", cap);
+  else if (dm_seq(p->fs, "ntfs")) dm_scpy(o, "Windows", cap);
+  else dm_scpy(o, p->fs[0] ? "Datos" : "Sin formato", cap);
+}
+static const char *dm_disk_icon(const char *n) { return n[0] == 'm' ? "sim-drive-removable-media" : "sim-drive-harddisk"; }
+static int dm_list_top(void) { return 254; }
+static int dm_list_vis(void) { int v = (dm_g_cv.h - dm_list_top() - 44) / dm_ROW_H; return v < 1 ? 1 : v; }
+static void dm_wheel(int d) {
+  int m = dm_g_ns - dm_list_vis(); if (m < 0) m = 0;
+  dm_g_scroll += d; if (dm_g_scroll > m) dm_g_scroll = m; if (dm_g_scroll < 0) dm_g_scroll = 0;
+  dm_g_dirty = 1; dm_g_bgvalid = 0;
+}
 // Vista principal (sin hojas).
 static void dm_draw_main(void) {
   int W = dm_g_cv.w, H = dm_g_cv.h;
+  const font_aa_t *fs = font_system_ui_small();
+  dm_g_nhot = 0;
+  for (int i = 0; i < 9; i++) { dm_g_tb_on[i] = 0; dm_g_tb[i] = (dm_rc_t){0, 0, 0, 0}; }
+  for (int i = 0; i < dm_MAX_SEGS; i++) dm_g_row[i] = dm_g_bar_seg[i] = (dm_rc_t){0, 0, 0, 0};
   aui_fill(&dm_g_cv, 0, 0, W, H, dm_P->bg);
   aui_fill(&dm_g_cv, 0, 0, dm_SIDE_W, H, dm_P->panel);
   aui_fill(&dm_g_cv, dm_SIDE_W - 1, 0, 1, H, dm_P->line);
-  dm_txt(18, 18, "Discos", dm_P->dim, 1);
+  dm_box(20, 12, 160, 30, "Discos", dm_P->dim, 1, 0);
   for (int i = 0; i < dm_g_nd; i++) {
-    dm_rc_t r = {8, 50 + i * 66, dm_SIDE_W - 16, 58}; dm_g_side[i] = r;
-    if (i == dm_g_sd) aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 12, dm_P->field);
-    char sz[32]; dm_fmt_kb(dm_g_disks[i].bytes / 1024, sz, sizeof(sz));
-    dm_txt(r.x + 12, r.y + 8, dm_g_disks[i].name, dm_P->text, 1);
-    char l2[64]; dm_scpy(l2, sz, sizeof(l2)); dm_sadd(l2, "  -  ", sizeof(l2));
-    dm_sadd(l2, dm_seq(dm_g_disks[i].table, "none") ? "sin tabla" : dm_g_disks[i].table, sizeof(l2));
-    dm_txt(r.x + 12, r.y + 31, l2, dm_P->dim, 0);
+    dm_rc_t r = {10, 48 + i * 60, dm_SIDE_W - 20, 56}; dm_g_side[i] = r;
+    int on = i == dm_g_sd, ho = dm_hot(r);
+    if (on || ho) aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 11, on ? aui_mix(dm_P->panel, dm_ACC, 60) : dm_P->hover);
+    aic_draw(&dm_g_cv, dm_disk_icon(dm_g_disks[i].name), r.x + 12, r.y + 16, 24, on ? dm_ACC : dm_P->dim);
+    char sz[48] = "Disco de ", t[24]; dm_fmt_kb(dm_g_disks[i].bytes / 1024, t, sizeof(t)); dm_sadd(sz, t, sizeof(sz));
+    dm_box(r.x + 48, r.y + 7, r.w - 58, 22, sz, dm_P->text, on, 0);
+    aui_text_box(&dm_g_cv, r.x + 48, r.y + 29, r.w - 58, 18, dm_g_disks[i].name, dm_P->dim, fs, 0);
   }
-  if (!dm_g_nd) dm_txt(18, 56, dm_g_loading ? "Buscando..." : "Sin discos", dm_P->dim, 0);
+  if (!dm_g_nd) dm_box(20, 48, dm_SIDE_W - 30, 30, dm_g_loading ? "Buscando..." : "Ninguno", dm_P->dim, 0, 0);
   if (dm_g_embedded) {
     dm_g_back = (dm_rc_t){10, H - 54, dm_SIDE_W - 20, 42};
     dm_button(dm_g_back, "Volver al instalador", !dm_g_running, 0);
   }
-  int cx = dm_SIDE_W + 20, cw = W - dm_SIDE_W - 40;
-  const dm_part_t *q = dm_sel_part(); const dm_free_t *fr = dm_sel_free();
-  int bx = cx, by = 14;
-  for (int i = 0; i < 9; i++) {
-    const char *lb = dm_k_tb[i];
-    if (i == 6) lb = (q && q->mount[0]) ? "Desmontar" : "Montar";
-    int on = 0;
-    switch (i) {
-    case 0: on = fr != NULL; break;
-    case 1: case 2: case 3: case 4: case 5: case 6: on = q != NULL; break;
-    default: on = dm_g_nd > 0; break;
-    }
-    if (i == 8) on = !dm_g_loading;
-    dm_g_tb_on[i] = on;
-    int w = dm_tw(lb, 1) + 18;
-    if (bx + w > cx + cw) { bx = cx; by += 40; }
-    dm_g_tb[i] = (dm_rc_t){bx, by, w, 34};
-    dm_button(dm_g_tb[i], lb, on, 0);
-    bx += w + 4;
-  }
-  int top = by + 48;
-  if (dm_g_loading && !dm_g_nd) {
-    const char *dots[] = {"Leyendo discos", "Leyendo discos.", "Leyendo discos..", "Leyendo discos..."};
-    dm_txt(cx + 10, top + 20, dots[(dm_now_ms() / 350) & 3], dm_P->dim, 1);
-    return;
-  }
+  int cx = dm_SIDE_W + 24, cw = W - dm_SIDE_W - 48;
   if (!dm_g_nd) {
-    int ey = aui_empty(&dm_g_cv, dm_SIDE_W, top, W - dm_SIDE_W, H - top - 60, "sim-drive-harddisk",
+    if (dm_g_loading) { dm_ctxt(dm_SIDE_W, 0, W - dm_SIDE_W, H, "Leyendo los discos...", dm_P->dim, 0); return; }
+    int ey = aui_empty(&dm_g_cv, dm_SIDE_W, 0, W - dm_SIDE_W, H - 60, "sim-drive-harddisk",
                        "No se ha encontrado ningún disco",
-                       "Conecta un disco o un pendrive USB y pulsa «Actualizar». Los discos aparecen en la columna de la izquierda.");
+                       "Conecta un disco o un pendrive USB y pulsa Buscar otra vez.");
     (void)ey;
+    dm_g_tb_on[8] = 1; dm_g_tb[8] = (dm_rc_t){dm_SIDE_W + (W - dm_SIDE_W - 170) / 2, H / 2 + 90 > H - 50 ? H - 50 : H / 2 + 90, 170, 38};
+    dm_button(dm_g_tb[8], "Buscar otra vez", 1, 1);
     return;
   }
+  // Cabecera del disco, con lo que afecta al disco entero.
   dm_disk_t *d = &dm_g_disks[dm_g_sd];
+  int notab = dm_seq(d->table, "none"), np = 0;
+  for (int i = 0; i < dm_g_ns; i++) np += dm_g_seg[i].kind == 0;
+  char t[96], u[32]; dm_fmt_kb(d->bytes / 1024, u, sizeof(u));
+  int hx = cx + cw;
+  for (int k = notab ? 8 : 7; k <= 8; k++) {
+    int w = aui_cmd_w(dm_k_ic[k], dm_k_tb[k]); hx -= w;
+    dm_g_tb[k] = (dm_rc_t){hx, 20, w, 36}; dm_g_tb_on[k] = k == 7 || !dm_g_loading;
+    int ho = dm_hot(dm_g_tb[k]);
+    aui_cmd(&dm_g_cv, hx, 20, w, 36, dm_k_ic[k], k == 8 && dm_g_loading ? "Leyendo..." : dm_k_tb[k], k == 7 ? AUI_BTN_DANGER : dm_g_tb_on[k] ? AUI_BTN_NORMAL : AUI_BTN_OFF, ho, dm_ACC);
+    hx -= 8;
+  }
+  snprintf(t, sizeof(t), "Disco de %s", u);
+  aui_text_box(&dm_g_cv, cx, 14, hx - cx, 28, t, dm_P->text, font_system_ui_title(), 0);
+  if (notab) snprintf(t, sizeof(t), "%s, sin preparar", d->name);
+  else snprintf(t, sizeof(t), "%s, tabla %s, %d partici%s", d->name, dm_seq(d->table, "gpt") ? "GPT" : "MBR", np, np == 1 ? "ón" : "ones");
+  dm_box(cx, 42, hx - cx, 22, t, dm_P->dim, 0, 0);
+  if (notab) {
+    dm_g_tb_on[7] = 0;
+    aui_empty(&dm_g_cv, dm_SIDE_W, 70, W - dm_SIDE_W, H - 150, "sim-drive-harddisk", "Disco sin preparar", "Al prepararlo se borra lo que tenga y queda listo para crear particiones.");
+    dm_g_tb_on[7] = 1; dm_g_tb[7] = (dm_rc_t){dm_SIDE_W + (W - dm_SIDE_W - 160) / 2, H - 110, 160, 38};
+    dm_button(dm_g_tb[7], "Preparar disco", 1, 1);
+    return;
+  }
   // Barra del disco: proporcional, con lo usado marcado dentro de cada particion.
-  dm_rc_t br = {cx, top, cw, 96};
+  dm_rc_t br = {cx, 80, cw, 84};
   aui_fill_round(&dm_g_cv, br.x, br.y, br.w, br.h, 14, dm_P->panel);
   long long total = d->bytes / 512; if (total < 1) total = 1;
-  int inner = cw - 12, gap = 2;
-  int xs[dm_MAX_SEGS + 1];
-  for (int i = 0; i < dm_g_ns; i++) {
-    int x0 = br.x + 6 + (int)((long long)inner * dm_g_seg[i].start / total);
-    int x1 = br.x + 6 + (int)((long long)inner * (dm_g_seg[i].start + dm_g_seg[i].sectors) / total);
-    if (x1 - x0 < 8) x1 = x0 + 8;
-    if (i && x0 < xs[i - 1]) x0 = xs[i - 1];
-    if (x1 > br.x + br.w - 6) x1 = br.x + br.w - 6;
-    if (x0 > x1 - 8) x0 = x1 - 8;
-    xs[i] = x1;
-    dm_rc_t r = {x0 + gap / 2, br.y + 8, x1 - x0 - gap, br.h - 16}; if (r.w < 4) r.w = 4;
+  int inner = cw - 16, left = dm_g_ns, x0 = br.x + 8;
+  long long rest = 0; for (int i = 0; i < dm_g_ns; i++) rest += dm_g_seg[i].sectors;
+  for (int i = 0; i < dm_g_ns; i++, left--) { // reparto proporcional con un ancho mínimo para poder pulsarlas
+    int avail = br.x + 8 + inner - x0 - (left - 1) * 18;
+    int w = left == 1 ? br.x + 8 + inner - x0 : (int)((long long)(avail > 18 ? avail : 18) * dm_g_seg[i].sectors / (rest > 0 ? rest : 1));
+    if (w < 18) w = 18;
+    if (left > 1 && w > avail) w = avail > 18 ? avail : 18;
+    rest -= dm_g_seg[i].sectors;
+    dm_rc_t r = {x0, br.y + 8, w - (left > 1 ? 4 : 0), br.h - 16}; x0 += w;
     dm_g_bar_seg[i] = r;
     int isp = dm_g_seg[i].kind == 0;
     const dm_part_t *p = isp ? &dm_g_parts[dm_g_seg[i].ref] : NULL;
     uint32_t col = isp ? dm_fs_color(p->fs) : dm_P->line;
     if (i == dm_g_sel) aui_fill_round(&dm_g_cv, r.x - 3, r.y - 3, r.w + 6, r.h + 6, 11, dm_P->text);
-    if (isp) {
-      aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 8, aui_mix(dm_P->panel, col, 175));
-      if (p->used_kb >= 0 && p->sectors > 0) {   // parte usada, a la izquierda
-        long long fw2 = (long long)r.w * (p->used_kb * 2) / p->sectors; if (fw2 > r.w) fw2 = r.w;
-        if (fw2 >= 6) aui_fill_round(&dm_g_cv, r.x, r.y, (int)fw2, r.h, 8, col);
-      } else aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 8, aui_mix(dm_P->panel, col, 200));
-    } else {
-      aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 8, dm_P->bg);
-      aui_fill_round(&dm_g_cv, r.x + 1, r.y + 1, r.w - 2, r.h - 2, 7, aui_mix(dm_P->bg, dm_P->line, 120));
+    aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 8, isp ? aui_mix(dm_P->panel, col, 90) : dm_P->bg);
+    uint32_t tc = isp ? dm_P->text : dm_P->dim;
+    if (isp && p->used_kb >= 0 && p->sectors > 0) {
+      int uw = (int)((long long)r.w * (p->used_kb * 2) / p->sectors); if (uw > r.w) uw = r.w;
+      if (uw >= 8) aui_fill_round(&dm_g_cv, r.x, r.y, uw, r.h, 8, aui_mix(dm_P->panel, col, 170));
     }
-    if (r.w > 44) {
+    if (r.w > 70) {
       char l1[48], sz[32]; dm_fmt_sect(dm_g_seg[i].sectors, sz, sizeof(sz));
-      uint32_t tc = isp ? 0xFF10131A : dm_P->dim;
-      if (isp) dm_scpy(l1, p->dev + 5, sizeof(l1)); else dm_scpy(l1, "Libre", sizeof(l1));
-      dm_clip_txt(r.x + 10, r.y + 10, r.w - 16, l1, tc, 1);
-      if (isp && r.w > 70) dm_clip_txt(r.x + 10, r.y + 34, r.w - 16, p->fs[0] ? p->fs : dm_type_name(p->type), tc, 0);
-      dm_clip_txt(r.x + 10, r.y + r.h - 28, r.w - 16, sz, tc, 0);
+      if (isp) dm_part_name(p, l1, sizeof(l1)); else dm_scpy(l1, "Libre", sizeof(l1));
+      dm_box(r.x + 10, r.y + 10, r.w - 18, 24, l1, tc, 1, 0);
+      dm_box(r.x + 10, r.y + 34, r.w - 18, 22, sz, tc, 0, 0);
     }
   }
-  { char t[40]; dm_fmt_kb(d->bytes / 1024, t, sizeof(t)); dm_txt(cx + 4, br.y + br.h + 6, "0", dm_P->dim, 0);
-    dm_txt(cx + cw - dm_tw(t, 0) - 4, br.y + br.h + 6, t, dm_P->dim, 0); }
-  // Tabla
-  int ty = top + 96 + 32;
-  const char *hd[] = {"Partición", "Sistema", "Etiqueta", "Tamaño", "Usado", "Libre", "Montaje"};
-  int hx[7]; { static const int f[7] = {0, 150, 270, 400, 500, 600, 700}; for (int i = 0; i < 7; i++) hx[i] = cw * f[i] / 800; }
-  aui_fill(&dm_g_cv, cx, ty + dm_ROW_H, cw, 1, dm_P->line);
-  for (int i = 0; i < 7; i++) dm_txt(cx + hx[i] + 8, ty + 6, hd[i], dm_P->dim, 1);
-  int ry = ty + dm_ROW_H + 2;
-  for (int i = 0; i < dm_g_ns && ry + dm_ROW_H < H - 52; i++, ry += dm_ROW_H) {
-    dm_rc_t r = {cx, ry, cw, dm_ROW_H}; dm_g_row[i] = r;
-    if (i == dm_g_sel) aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 8, dm_P->field);
-    char t[48];
-    if (dm_g_seg[i].kind == 0) {
-      const dm_part_t *p = &dm_g_parts[dm_g_seg[i].ref];
-      aui_fill_round(&dm_g_cv, cx + 8, ry + 9, 12, 12, 3, dm_fs_color(p->fs));
-      dm_txt(cx + 28, ry + 5, p->dev + 5, dm_P->text, 0);
-      dm_clip_txt(cx + hx[1] + 8, ry + 5, hx[2] - hx[1] - 10, p->fs[0] ? p->fs : dm_type_name(p->type), dm_P->text, 0);
-      dm_clip_txt(cx + hx[2] + 8, ry + 5, hx[3] - hx[2] - 10, p->label[0] ? p->label : "-", dm_P->dim, 0);
-      dm_fmt_sect(p->sectors, t, sizeof(t)); dm_txt(cx + hx[3] + 8, ry + 5, t, dm_P->text, 0);
-      if (p->used_kb >= 0) {
-        dm_fmt_kb(p->used_kb, t, sizeof(t)); dm_txt(cx + hx[4] + 8, ry + 5, t, dm_P->text, 0);
-        dm_fmt_kb(p->sectors / 2 - p->used_kb, t, sizeof(t)); dm_txt(cx + hx[5] + 8, ry + 5, t, dm_P->text, 0);
-      } else { dm_txt(cx + hx[4] + 8, ry + 5, "-", dm_P->dim, 0); dm_txt(cx + hx[5] + 8, ry + 5, "-", dm_P->dim, 0); }
-      dm_clip_txt(cx + hx[6] + 8, ry + 5, cw - hx[6] - 12, p->mount[0] ? p->mount : "-", dm_P->dim, 0);
-    } else {
-      const dm_free_t *f2 = &dm_g_free[dm_g_seg[i].ref];
-      aui_fill_round(&dm_g_cv, cx + 8, ry + 9, 12, 12, 3, dm_P->line);
-      dm_txt(cx + 28, ry + 5, "Espacio libre", dm_P->dim, 0);
-      dm_fmt_sect(f2->sectors, t, sizeof(t)); dm_txt(cx + hx[3] + 8, ry + 5, t, dm_P->dim, 0);
+  // Acciones de lo que está elegido.
+  const dm_part_t *q = dm_sel_part(); const dm_free_t *fr = dm_sel_free();
+  int ay = 182, ax = cx;
+  if (q || fr) {
+    static const int ordp[] = {6, 3, 2, 4, 5, 1}, ordf[] = {0};
+    const int *ord = q ? ordp : ordf; int no = q ? 6 : 1, full = 0;
+    for (int k = 0; k < no; k++) full += aui_cmd_w(dm_k_ic[ord[k]], ord[k] == 6 && q->mount[0] ? "Desmontar" : dm_k_tb[ord[k]]) + 8;
+    for (int k = 0; k < no; k++) {
+      int a = ord[k], busy = q && q->mount[0] && a != 6 && a != 5, last = a == 1;
+      const char *lb = a == 6 && q->mount[0] ? "Desmontar" : dm_k_tb[a], *ic = a == 6 && q->mount[0] ? "sim-media-eject" : dm_k_ic[a];
+      int w = aui_cmd_w(ic, full <= cw || last ? lb : "");
+      if (full > cw && !last) lb = "";
+      dm_g_tb[a] = (dm_rc_t){ax, ay, w, 36}; dm_g_tb_on[a] = 1; // las montadas explican por qué no al pulsar
+      int ho = dm_hot(dm_g_tb[a]);
+      aui_cmd(&dm_g_cv, ax, ay, w, 36, ic, lb, busy ? AUI_BTN_OFF : a == 0 ? AUI_BTN_PRIMARY : a == 1 ? AUI_BTN_DANGER : AUI_BTN_NORMAL, ho && !busy, dm_ACC);
+      ax += w + 8;
     }
+  } else
+    dm_box(cx, ay, cw, 36, "Elige una partición o un espacio libre para ver lo que puedes hacer.", dm_P->dim, 0, 0);
+  // Lista
+  int ry = dm_list_top(), vis = dm_list_vis();
+  int m = dm_g_ns - vis; if (dm_g_scroll > m) dm_g_scroll = m; if (dm_g_scroll < 0) dm_g_scroll = 0;
+  aui_text_box(&dm_g_cv, cx + 14, ry - 24, 200, 20, "Partición", dm_P->dim, fs, 0);
+  aui_text_box(&dm_g_cv, cx + cw - 114, ry - 24, 96, 20, "Tamaño", dm_P->dim, fs, 1);
+  int um = cw > 560;
+  if (um) aui_text_box(&dm_g_cv, cx + cw - 330, ry - 24, 200, 20, "Ocupado", dm_P->dim, fs, 0);
+  for (int i = dm_g_scroll; i < dm_g_ns && i < dm_g_scroll + vis; i++, ry += dm_ROW_H) {
+    dm_rc_t r = {cx, ry, cw - (m > 0 ? 12 : 0), dm_ROW_H - 4}; dm_g_row[i] = r;
+    int ho = dm_hot(r);
+    aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 11, i == dm_g_sel ? aui_mix(dm_P->panel, dm_ACC, 60) : ho ? dm_P->hover : dm_P->panel);
+    int isp = dm_g_seg[i].kind == 0, nw = r.w - 64 - (um ? 340 : 120);
+    const dm_part_t *p = isp ? &dm_g_parts[dm_g_seg[i].ref] : NULL;
+    aui_fill_round(&dm_g_cv, r.x + 12, r.y + 10, 32, 32, 9, isp ? dm_fs_color(p->fs) : dm_P->field);
+    aic_draw(&dm_g_cv, isp ? "sim-drive-harddisk" : "sim-list-add", r.x + 20, r.y + 18, 16, isp ? 0xFFFFFFFF : dm_P->dim);
+    if (isp) {
+      dm_part_name(p, t, sizeof(t));
+      dm_box(r.x + 56, r.y + 6, nw, 22, t, dm_P->text, 1, 0);
+      const char *fn = p->fs[0] ? p->fs : dm_type_name(p->type);
+      if (p->mount[0]) snprintf(t, sizeof(t), "%s, %s, en uso en %s", p->dev + 5, fn, p->mount);
+      else snprintf(t, sizeof(t), "%s, %s", p->dev + 5, fn);
+      aui_text_box(&dm_g_cv, r.x + 56, r.y + 27, nw, 18, t, dm_P->dim, fs, 0);
+      if (um && p->used_kb >= 0 && p->sectors > 1) {
+        int pct = (int)(p->used_kb * 200 / p->sectors), ux = cx + cw - 330; char a[24], b[24];
+        dm_fmt_kb(p->used_kb, a, sizeof(a)); dm_fmt_kb(p->sectors / 2 - p->used_kb, b, sizeof(b));
+        aui_meter(&dm_g_cv, ux, r.y + 14, 190, 6, pct, dm_P->line, pct > 92 ? 0xFFE5533A : dm_fs_color(p->fs));
+        snprintf(t, sizeof(t), "%s ocupados, %s libres", a, b);
+        aui_text_box(&dm_g_cv, ux, r.y + 27, 206, 18, t, dm_P->dim, fs, 0);
+      } else if (um) dm_box(cx + cw - 330, r.y, 200, r.h, "Sin datos", dm_P->dim, 0, 0);
+    } else
+      dm_box(r.x + 56, r.y, nw, r.h, "Espacio libre", dm_P->dim, 0, 0);
+    dm_fmt_sect(dm_g_seg[i].sectors, u, sizeof(u));
+    dm_box(cx + cw - 124, r.y, 100, r.h, u, dm_P->text, 0, 1);
   }
-  if (!dm_g_ns) dm_txt(cx + 10, ry + 8, dm_seq(d->table, "none") ? "Disco sin tabla de particiones. Usa «Tabla nueva»." : "El disco está vacío.", dm_P->dim, 0);
-  char info[160] = "";
-  if (dm_g_loading) dm_scpy(info, "Actualizando...", sizeof(info));
-  else if (q) { dm_scpy(info, q->dev, sizeof(info)); dm_sadd(info, q->mount[0] ? "  -  montada en " : "  -  sin montar", sizeof(info)); dm_sadd(info, q->mount, sizeof(info)); dm_sadd(info, "   (doble clic: redimensionar o mover)", sizeof(info)); }
-  else if (fr) dm_scpy(info, "Espacio libre: «Nueva» o doble clic para crear una partición.", sizeof(info));
-  else dm_scpy(info, "Elige una partición o un hueco libre. Las montadas no se pueden modificar.", sizeof(info));
-  dm_clip_txt(cx, H - 36, cw, info, dm_P->dim, 0);
+  aui_scrollbar(&dm_g_cv, cx + cw - 5, dm_list_top(), vis * dm_ROW_H, dm_g_ns, vis, dm_g_scroll, aui_mix(dm_P->line, dm_P->dim, 90));
+  if (!dm_g_ns && !notab) dm_box(cx + 14, ry, cw - 20, 40, "El disco está vacío.", dm_P->dim, 0, 0);
+  dm_box(cx, H - 38, cw, 26, q && q->mount[0] ? "Está en uso: desmóntala antes de cambiarla." : q ? "Doble clic en una partición para cambiar su tamaño." : fr ? "Doble clic en un espacio libre para crear una partición." : "", dm_P->dim, 0, 0);
 }
 static void dm_draw(void) {
   int sheet = dm_g_form.open || dm_g_modal.open || dm_g_ed.open || dm_g_running || dm_g_done_msg;
@@ -924,6 +969,8 @@ static void dm_ed_mouse(int x, int y, int phase) {
 }
 // Raton: phase 0 pulsar, 1 mover con boton pulsado, 2 soltar. Las coordenadas son del lienzo.
 static void dm_on_mouse(int x, int y, int phase) {
+  dm_g_mx = x; dm_g_my = y;
+  { int h = dm_hot_at(x, y); if (h != dm_g_hov) { dm_g_hov = h; dm_g_dirty = 1; } }
   if (dm_g_ed.open) { dm_ed_mouse(x, y, phase); return; }
   if (phase != 0) return;
   if (dm_g_running) return;
@@ -939,7 +986,7 @@ static void dm_on_mouse(int x, int y, int phase) {
   }
   if (dm_g_embedded && dm_hit(dm_g_back, x, y)) { dm_g_close = 1; return; }
   for (int i = 0; i < 9; i++) if (dm_g_tb_on[i] && dm_hit(dm_g_tb[i], x, y)) { dm_toolbar_run(i); return; }
-  for (int i = 0; i < dm_g_nd; i++) if (dm_hit(dm_g_side[i], x, y)) { dm_g_sd = i; dm_g_sel = -1; dm_build_segs(); dm_g_dirty = 1; return; }
+  for (int i = 0; i < dm_g_nd; i++) if (dm_hit(dm_g_side[i], x, y)) { dm_g_sd = i; dm_g_sel = -1; dm_g_scroll = 0; dm_build_segs(); dm_g_dirty = 1; return; }
   for (int i = 0; i < dm_g_ns; i++) if (dm_hit(dm_g_bar_seg[i], x, y) || dm_hit(dm_g_row[i], x, y)) {
     uint64_t t = dm_now_ms();
     int dbl = (dm_g_last_click_seg == i && t - dm_g_last_click_ms < 450);
@@ -989,6 +1036,10 @@ static void dm_tick(void) {
   if (dm_g_ed.open && dm_g_ed.kind == dm_E_NEW && !dm_g_ed.drag) dm_g_dirty = 1;
 }
 static int dm_busy(void) { return dm_g_running || dm_g_done_msg; }
+static void dm_resize(aui_canvas_t cv) {
+  if (dm_g_bgc) free(dm_g_bgc);
+  dm_g_bgc = NULL; dm_g_bgvalid = 0; dm_g_cv = cv; dm_g_dirty = 1;
+}
 static void dm_open(aui_canvas_t cv, int embedded) {
   dm_g_f = font_system_ui(); dm_g_fb = font_system_ui_bold();
   if (cv.w != dm_g_cv.w || cv.h != dm_g_cv.h) { if (dm_g_bgc) free(dm_g_bgc); dm_g_bgc = NULL; }
