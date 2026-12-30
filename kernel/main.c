@@ -1063,12 +1063,20 @@ static int klog_file_task(void *arg) {
   // El log del arranque anterior se guarda como <fichero>.anterior.
   char prev[160];
   snprintf(prev, sizeof(prev), "%s.anterior", g_klog_file_path);
+  // Arranque de prueba de aurora-update (aur.trial=1): si el kernel nuevo se
+  // reinicia a los pocos segundos tiene que quedar rastro. Se escribe desde el
+  // principio, con fsync en cada pasada, en un fichero aparte que los arranques
+  // normales no pisan.
+  int trial = cmdline_get("aur.trial", prev, sizeof(prev)) && prev[0] == '1';
+  if (trial)
+    strcpy(g_klog_file_path, "/data/aurora-trial.log");
+  snprintf(prev, sizeof(prev), "%s.anterior", g_klog_file_path);
   int data_ok = 0;
   for (int i = 1; !g_data_mounted; i++) {
-    klog_file_sleep(1000);
+    klog_file_sleep(trial ? 200 : 1000);
     // Se empieza a los 30 s: el arranque no compite con el fichero (el spool
     // de 4 MiB guarda todo hasta entonces).
-    if (i >= 30) {
+    if (i >= 30 || trial) {
       vfs_node_t *dn = vfs_lookup("/data");
       if (dn) {
         vfs_node_free(dn);
@@ -1123,6 +1131,12 @@ static int klog_file_task(void *arg) {
     mutex_lock(&g_klog_io);
     while (!g_klog_paused && (n = plog_spool_read(&pos, chunk, sizeof(chunk))) > 0) {
       vfs_node_t *node = vfs_lookup(g_klog_file_path);
+      if (!node && trial) {
+        // pivot_root: /data ya es otro. Fichero nuevo y el log desde el principio.
+        if (vfs_create(g_klog_file_path, 0644) == 0)
+          pos = off = 0;
+        break;
+      }
       if (!node)
         break;
       if (node->ops && node->ops->write)
@@ -1132,13 +1146,13 @@ static int klog_file_task(void *arg) {
       // fsync como mucho cada 10 s: antes iba en cada escritura (cada 100 ms) y
       // el disco no paraba (arranque ~10 s mas lento en el Portege).
       if (n < sizeof(chunk) && node->ops && node->ops->fsync &&
-          loops % 5 == 0)
+          (trial || loops % 5 == 0))
         node->ops->fsync(node);
       vfs_node_free(node);
     }
     mutex_unlock(&g_klog_io);
     (void)wrote;
-    klog_file_sleep(2000);
+    klog_file_sleep(trial ? 200 : 2000);
   }
   return 0;
 }
