@@ -24,20 +24,19 @@ command -v dbus-uuidgen >/dev/null 2>&1 && dbus-uuidgen --ensure=/etc/machine-id
 # Raiz de solo lectura: /var/run no es un enlace a /run.
 [ -L /var/run ] || { mkdir -p /var/run/dbus; ln -sf /run/dbus/system_bus_socket /var/run/dbus/system_bus_socket; }
 
-if [ -x /usr/lib/polkit-1/polkitd ]; then
-  user polkitd /nonexistent
-  # flatpak-system-helper pregunta a polkit; sin systemd-logind la politica por
-  # defecto pediria una contrasena que nadie puede pedir.
-  mkdir -p /etc/polkit-1/rules.d
-  cat > /etc/polkit-1/rules.d/49-aurora-flatpak.rules <<'RULES'
+[ -x /usr/lib/polkit-1/polkitd ] && user polkitd /nonexistent
+# flatpak-system-helper pregunta a polkit; sin systemd-logind la politica por
+# defecto pediria una contrasena que nadie puede pedir. Se escribe aunque polkit
+# aun no este: asi vale en cuanto se instale, sin reiniciar.
+mkdir -p /etc/polkit-1/rules.d
+cat > /etc/polkit-1/rules.d/49-aurora-flatpak.rules <<'RULES'
 polkit.addRule(function(action, subject) {
   if (action.id.indexOf("org.freedesktop.Flatpak.") == 0 && subject.isInGroup("wheel"))
     return polkit.Result.YES;
 });
 RULES
-  chmod 755 /etc/polkit-1/rules.d
-  chmod 644 /etc/polkit-1/rules.d/49-aurora-flatpak.rules
-fi
+chmod 755 /etc/polkit-1/rules.d
+chmod 644 /etc/polkit-1/rules.d/49-aurora-flatpak.rules
 
 rm -f /run/dbus/pid
 exec /usr/bin/dbus-daemon --system --nofork --nopidfile

@@ -119,4 +119,12 @@ if [ "$n" = dpkg ]; then
   esac
   exit $rc
 fi
+# polkit es solo "Recommends" de flatpak y aqui no se instalan: sin el, flatpak da
+# "PolicyKit1 was not provided by any .service files". Se anade con cualquier
+# "apt install flatpak", no solo con aurora-pkg.
+case "$n" in apt|apt-get)
+  case " $* " in *" install "*|*" reinstall "*)
+    case " $* " in *" flatpak "*) set -- "$@" polkitd ;; esac ;;
+  esac ;;
+esac
 exec $B/bin/"$n" "$@"
