@@ -13,6 +13,7 @@ struct vfs_fs_ops;
 void *tmpfs_new(size_t max_bytes);
 // [U1.2] Cambia el modo del directorio raíz de una instancia (p. ej. 01777).
 void tmpfs_set_root_mode(void *fs, uint32_t mode);
+void tmpfs_set_root_owner(void *fs, uint32_t uid, uint32_t gid);
 // [U2.3] /etc persistente (passwd/group/shadow en /data/etc).
 void etc_persist_on_data_mount(void);
 void etc_persist_flush(void);

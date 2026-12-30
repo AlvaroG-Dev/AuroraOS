@@ -1578,6 +1578,8 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
   seccomp_release(z);
   userns_put(z->userns);
   z->userns = NULL;
+  vfs_mntns_put(z->mntns);
+  z->mntns = NULL;
   if (z->root)
     kfree(z->root);
   if (z->uts_host)
@@ -2503,6 +2505,7 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
   child->no_new_privs = parent->no_new_privs;
   seccomp_inherit(child, parent);
   child->userns = userns_get(parent->userns);
+  child->mntns = vfs_mntns_get(parent->mntns);
   child->root = parent->root ? kstrdup(parent->root) : NULL;
   child->uts_host = parent->uts_host ? kstrdup(parent->uts_host) : NULL;
   child->ipcns = parent->ipcns;
@@ -2736,7 +2739,8 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   // [U2] nosuid: los volúmenes FAT32 (/data, USB) nunca conceden setuid/setgid.
   int nosuid = (exe_node->fs && exe_node->fs->name &&
                 strcmp(exe_node->fs->name, "fat32") == 0) ||
-               (vfs_mount_flags(path) & VFS_MS_NOSUID); // mount -o nosuid
+               (vfs_mount_flags(path) & VFS_MS_NOSUID) || // mount -o nosuid
+               proc->userns; // en un userns (con montajes propios) nunca
   if (!proc->no_new_privs && !nosuid) {
     if (new_mode & S_ISUID)
       x_euid = new_uid;
