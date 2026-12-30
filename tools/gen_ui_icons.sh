@@ -15,7 +15,12 @@ conv() { # tamaño origen salida
 }
 S=$I/Adwaita/symbolic
 conv 128 $I/Aurora/scalable/places/folder.svg folder
-conv 128 $I/Aurora/scalable/mimetypes/text-x-generic.svg file
+# La hoja casi blanca no se veía sobre fondo claro: papel azulado con filete.
+sed 's/fill="#F2F2F7"/fill="#EDF2F7" stroke="#9DB0C3" stroke-width="1.6"/;s/#C7C7CC/#B3C2D1/;s/#8E8E93/#7F93A8/' \
+  $I/Aurora/scalable/mimetypes/text-x-generic.svg > /tmp/aurora-file.svg
+conv 128 /tmp/aurora-file.svg file
+conv 128 $I/Adwaita/scalable/mimetypes/package-x-generic.svg package
+conv 128 $I/Adwaita/scalable/mimetypes/video-x-generic.svg video
 conv 128 $I/Adwaita/scalable/mimetypes/image-x-generic.svg image
 conv 128 $I/Adwaita/scalable/mimetypes/audio-x-generic.svg audio
 conv 128 $I/Aurora/scalable/apps/application-x-executable.svg exec
@@ -40,7 +45,7 @@ for n in preferences-desktop-appearance preferences-desktop-wallpaper video-disp
          bluetooth-active network-workgroup image-x-generic list-add list-remove \
          zoom-in zoom-out zoom-fit-best go-previous go-next avatar-default system-users \
          object-rotate-right object-rotate-left format-text-bold format-justify-left \
-         edit-undo edit-redo edit-copy edit-clear open-menu view-more \
+         edit-undo edit-redo edit-copy edit-cut edit-paste media-eject edit-clear open-menu view-more \
          media-playback-start media-playback-pause view-fullscreen; do
   f=$(ls $S/*/$n-symbolic.svg 2>/dev/null | head -1)
   [ -n "$f" ] && conv 64 "$f" "sim-$n"
