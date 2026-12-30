@@ -96,6 +96,10 @@ int winsrv_set_title(task_t *owner, int win_id, const char *title);
 #define WINSRV_STATE_RESTORE 3
 // Tamaño mínimo del contenido al redimensionar: bit 28 | ancho << 14 | alto.
 #define WINSRV_STATE_MIN_SIZE (1 << 28)
+// Zona del contenido que nunca se vuelve cristal (una foto): bit 29 | y0 << 14 | y1
+// y bit 30 | x0 << 14 | x1. Vacía (x0 >= x1 o y0 >= y1) = ninguna.
+#define WINSRV_STATE_SOLID_Y (1 << 29)
+#define WINSRV_STATE_SOLID_X (1 << 30)
 int winsrv_set_state(task_t *owner, int win_id, int state);
 // app_id de la ventana (ASYS_WIN_SET_APP_ID): la agrupa en el Dock.
 int winsrv_set_app_id(task_t *owner, int win_id, const char *app_id);

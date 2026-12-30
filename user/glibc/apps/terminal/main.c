@@ -546,12 +546,9 @@ int main(int argc, char **argv) {
       if (th != theme_seen) {
         theme_seen = th;
         terminal_set_theme(&g_term, (int)(th & 1));
-        const uint32_t bgp = 0xFF000000u | term_default_bg();
-        for (int i = 0; i < g_cw * g_ch; i++)
-          g_pixels[i] = bgp;
-        flush_to_window();
-        // Blit completo: el margen (padding) también cambia de color.
-        sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_pixels);
+        // Siempre todo: el número también cambia con el estilo del escritorio
+        // aunque siga el mismo modo, y antes se borraba el texto sin repintarlo.
+        repaint_all();
       }
     }
     // 1. Eventos de la ventana.

@@ -60,7 +60,7 @@ char *strstr(const char *haystack, const char *needle);
 #define WIN_FLAGS_OVERLAY (1u << 9) // kernel/gfx/window.h
 #define TOP_H 112   // zona del campo de búsqueda
 #define FOOT_H 128  // descripción + hueco del Dock (se dibuja encima del panel)
-#define CELL_W 148
+#define CELL_W 172
 #define CELL_H 128
 #define MAX_COLS 8
 #define ICON 64

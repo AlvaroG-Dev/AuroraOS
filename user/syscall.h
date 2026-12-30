@@ -500,6 +500,12 @@ static inline int sys_win_set_state(int win_id, int state) {
 static inline int sys_win_set_min_size(int win_id, int w, int h) {
   return sys_win_set_state(win_id, (1 << 28) | (w << 14) | h);
 }
+// Zona del contenido que nunca se vuelve cristal translúcido (una foto). Vale para
+// lo que se pinte después; con w o h 0, ninguna.
+static inline void sys_win_set_solid(int win_id, int x, int y, int w, int h) {
+  sys_win_set_state(win_id, (1 << 29) | (y << 14) | (y + h));
+  sys_win_set_state(win_id, (1 << 30) | (x << 14) | (x + w));
+}
 static inline int sys_get_service_id(const char *name) {
   return (int)syscall(ASYS_GET_SERVICE_ID, (uint64_t)name, 0, 0, 0, 0);
 }
