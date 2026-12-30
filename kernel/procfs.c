@@ -2686,7 +2686,7 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
     "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
-    "fdinfo", "uid_map", "gid_map", "setgroups",
+    "fdinfo", "uid_map", "gid_map", "setgroups", "ns",
 };
 #define PROCFS_N_PID_ENTRIES                                                   \
   (sizeof(procfs_pid_entries) / sizeof(procfs_pid_entries[0]))
@@ -2921,7 +2921,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         memcpy(out->name, n, l);
         out->name[l] = '\0';
         out->type = (strcmp(n, "fd") == 0 || strcmp(n, "task") == 0 ||
-                     strcmp(n, "fdinfo") == 0)
+                     strcmp(n, "fdinfo") == 0 || strcmp(n, "ns") == 0)
                         ? VFS_DIRECTORY
                         : VFS_FILE;
         out->size = 0;
@@ -3630,6 +3630,31 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
       if (!process_find_by_pid(pid))
         return NULL;
       return make_dir_node("fdinfo");
+    }
+    // /proc/<pid>/ns: Chromium comprueba que existe /proc/self/ns/user para saber si el
+    // sistema tiene espacios de usuario; sin el, su sandbox aborta con int3 (CHECK sin
+    // mensaje). El kernel si los tiene (clone NEWUSER|NEWPID|NEWNET); aqui solo se
+    // anuncian los ficheros, con el identificador del espacio como contenido.
+    if (strcmp(rest, "ns") == 0) {
+      if (!process_find_by_pid(pid))
+        return NULL;
+      return make_dir_node("ns");
+    }
+    if (strncmp(rest, "ns/", 3) == 0) {
+      static const char *const nsn[] = {"user", "pid", "pid_for_children", "net", "mnt",
+                                        "uts",  "ipc", "cgroup",           "time", NULL};
+      for (int i = 0; nsn[i]; i++) {
+        if (strcmp(rest + 3, nsn[i]))
+          continue;
+        if (!process_find_by_pid(pid))
+          return NULL;
+        char *nb = (char *)kmalloc(48);
+        if (!nb)
+          return NULL;
+        int n = snprintf(nb, 48, "%s:[4026531837]", nsn[i]);
+        return make_file_node(nsn[i], nb, (size_t)n);
+      }
+      return NULL;
     }
     if (strcmp(rest, "uid_map") == 0)
       return make_idmap_node("uid_map", pid, 0);
