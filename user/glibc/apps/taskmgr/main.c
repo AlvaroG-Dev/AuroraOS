@@ -1277,7 +1277,11 @@ static void draw_facts(int x, int y, int w) {
     kw = rw * 65 / 100;
   for (int i = 0; i < g_nkv; i++) {
     box(rx, ry + i * KV_H, kw - 8, KV_H, g_kv[i].k, P->dim, g_font);
-    box(rx + kw, ry + i * KV_H, rw - kw, KV_H, g_kv[i].v, P->text, g_font);
+    // Un valor largo empieza justo tras su etiqueta en vez de cortarse.
+    int vx = kw, vw = ui_text_width(g_font, g_kv[i].v), own = ui_text_width(g_font, g_kv[i].k) + 10;
+    if (vw > rw - kw)
+      vx = rw - vw - 2 > own ? rw - vw - 2 : own;
+    box(rx + vx, ry + i * KV_H, rw - vx, KV_H, g_kv[i].v, P->text, g_font);
   }
 }
 
