@@ -136,6 +136,9 @@ typedef struct process {
   // este codigo (process_exit_group_current).
   int group_exiting;
   int group_exit_code;
+  // Hilo que esta haciendo execve y ha mandado salir a los demas
+  // (exec_de_thread): sus SIGKILL solo terminan el hilo, no el proceso.
+  struct task *exec_task;
   // Tarea que ejecuto process_exit() (el ultimo hilo en salir, no siempre
   // el principal). free_reaped_zombie() espera a que termine antes de
   // liberar el espacio de direcciones. Con referencia.

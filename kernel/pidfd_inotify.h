@@ -7,6 +7,9 @@
 // pidfd_open (434)
 int64_t k_pidfd_open(uint64_t pid, uint64_t flags, uint64_t a3, uint64_t a4,
                      uint64_t a5);
+// El proceso al que apunta un pidfd (0 si `node` no lo es).
+struct vfs_node;
+uint32_t pidfd_target(const struct vfs_node *node);
 // Lo llama process_exit (sin process_lock cogido) para despertar pidfds.
 void pidfd_notify_exit(void);
 

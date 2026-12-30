@@ -53,6 +53,7 @@ static int has(const char *path, const char *txt) {
 }
 
 static int sandbox(uid_t uid, gid_t gid) {
+  int hostproc = open("/proc", O_PATH); // como bubblewrap: antes del unshare
   if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) {
     OK(0, "unshare user+mnt");
     return 1;
@@ -74,6 +75,7 @@ static int sandbox(uid_t uid, gid_t gid) {
   OK(syscall(SYS_pivot_root, "/tmp", "oldroot") == 0, "pivot_root base");
   OK(chdir("/") == 0, "chdir /");
   OK(openat(procfd, "self/status", O_RDONLY) >= 0, "dirfd abierto antes del pivot");
+  OK(openat(hostproc, "self/mountinfo", O_RDONLY) >= 0, "dirfd abierto antes del unshare");
 
   mkdir("/newroot/usr", 0755);
   OK(mount("/oldroot/usr", "/newroot/usr", NULL, MS_BIND | MS_REC, NULL) == 0, "bind /usr");
@@ -107,6 +109,7 @@ static int sandbox(uid_t uid, gid_t gid) {
   OK(umount2(".", MNT_DETACH) == 0, "umount . .");
   OK(chdir("/") == 0, "chdir / final");
 
+  OK(openat(hostproc, "self/status", O_RDONLY) >= 0, "dirfd de /proc tras soltar la raiz vieja");
   OK(has("/app/hola", "desde fuera"), "fichero del bind");
   OK(has("/info", "[Application]"), "fichero del tmpfs base");
   OK(access("/usr/bin/env", X_OK) == 0, "/usr visible");
@@ -124,6 +127,13 @@ static int sandbox(uid_t uid, gid_t gid) {
   if (write(s, "!", 1) != 1)
     fails++;
   put("/app/desde-dentro", "si");
+  // Segundo userns dentro del primero (bubblewrap): gid_map sin repetir
+  // "setgroups deny", que se hereda.
+  OK(unshare(CLONE_NEWUSER) == 0, "userns anidado");
+  snprintf(m, sizeof(m), "%u %u 1", uid, uid);
+  OK(put("/proc/self/uid_map", m) == 0, "uid_map anidado");
+  snprintf(m, sizeof(m), "%u %u 1", gid, gid);
+  OK(put("/proc/self/gid_map", m) == 0, "gid_map anidado");
   return fails;
 }
 

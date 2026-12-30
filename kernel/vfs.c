@@ -579,7 +579,17 @@ static void pivot_path(const struct pivot_ctx *c, char *p) {
   } else {
     size_t pl = strlen(c->po_rel), ml = strlen(p);
     if (!pl) {
-      memcpy(out, "/", 2);
+      // El arbol viejo desaparece. Un /proc abierto en el sigue valiendo en
+      // Linux (bubblewrap escribe uid_map por ese fd despues del pivot):
+      // procfs es uno solo, asi que pasa al /proc de la raiz nueva.
+      const char *proc = NULL;
+      for (const char *q = p; *q && !proc; q++)
+        if (strncmp(q, "/proc", 5) == 0 && (q[5] == '\0' || q[5] == '/'))
+          proc = q;
+      if (proc)
+        memcpy(out, proc, strlen(proc) + 1);
+      else
+        memcpy(out, "/", 2);
     } else {
       if (ml == 1)
         ml = 0;
@@ -616,6 +626,36 @@ static int pivot_proc_cb(process_t *p, void *arg) {
     pivot_path(c, n->name);
   }
   return 0;
+}
+
+// Los directorios abiertos antes de clone(CLONE_NEWNS) siguen siendo del
+// espacio del padre y pivot_proc_cb no los toca. El que hace pivot_root se
+// queda con una copia propia en este espacio para que tambien se reescriban:
+// bubblewrap abre /proc antes del clone y lo usa despues del pivot.
+static void pivot_own_dirfds(void) {
+  process_t *p = process_current();
+  if (!p)
+    return;
+  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
+    file_descriptor_t *f = p->fds[i];
+    vfs_node_t *n = f ? f->node : NULL;
+    if (!n || !(n->flags & VFS_DIRECTORY) || n->name[0] != '/' || !n->mntns ||
+        n->mntns == cur_ns())
+      continue;
+    vfs_node_t *mine = vfs_lookup(n->name);
+    if (!mine)
+      continue;
+    file_descriptor_t *nf = vfs_kernel_fd_new(mine, f->flags);
+    vfs_node_free(mine);
+    if (!nf)
+      continue;
+    mutex_lock(&p->fd_lock);
+    int same = p->fds[i] == f;
+    if (same)
+      p->fds[i] = nf;
+    mutex_unlock(&p->fd_lock);
+    vfs_fd_put_ref(same ? f : nf);
+  }
 }
 
 int vfs_pivot_root(const char *new_root, const char *put_old) {
@@ -673,6 +713,7 @@ int vfs_pivot_root(const char *new_root, const char *put_old) {
   c->nrlen = nrlen;
   c->po_rel = po + nrlen;
   c->ns = cur_ns();
+  pivot_own_dirfds();
 
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
   struct vfs_mount **pp = &NS_MOUNTS;
@@ -2078,7 +2119,8 @@ int vfs_link(const char *oldpath, const char *newpath) {
     return -EEXIST;
 
   int lerr;
-  vfs_node_t *target = vfs_lookup_err(old_norm, 0, &lerr);
+  // Como Linux: link() enlaza el propio symlink, no su destino.
+  vfs_node_t *target = vfs_lookup_err(old_norm, 1, &lerr);
   if (!target)
     return lerr;
   if (target->flags & VFS_DIRECTORY) {
@@ -2526,6 +2568,21 @@ static int64_t dev_zero_write(vfs_node_t *node, uint64_t offset, size_t size,
 static vfs_ops_t dev_zero_ops = {
     .read = dev_zero_read,
     .write = dev_zero_write,
+};
+
+// /dev/full: lee ceros y toda escritura da ENOSPC. bubblewrap lo monta en cada
+// sandbox y no arranca si falta.
+static int64_t dev_full_write(vfs_node_t *node, uint64_t offset, size_t size,
+                              const void *buf) {
+  (void)node;
+  (void)offset;
+  (void)buf;
+  return size ? -ENOSPC : 0;
+}
+
+static vfs_ops_t dev_full_ops = {
+    .read = dev_zero_read,
+    .write = dev_full_write,
 };
 
 // ---------------------------------------------------------------------------
@@ -3025,6 +3082,7 @@ static const devfs_entry_t devfs_entries[] = {
     {"hidinject", &dev_hidinject_ops, VFS_CHARDEVICE, (10u << 8) | 206},
     {"null", &dev_null_ops, VFS_CHARDEVICE, (1u << 8) | 3},
     {"zero", &dev_zero_ops, VFS_CHARDEVICE, (1u << 8) | 5},
+    {"full", &dev_full_ops, VFS_CHARDEVICE, (1u << 8) | 7},
     {"kmsg", &dev_kmsg_ops, VFS_CHARDEVICE, (1u << 8) | 11},
     {"tty", &dev_tty_ops, VFS_CHARDEVICE, (5u << 8) | 0},
     {"rtc", &dev_rtc_ops, VFS_CHARDEVICE, (10u << 8) | 135},

@@ -592,33 +592,12 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
   // flag válido que `ls .` y `ls /` pasan en cada invocación, y un
   // check con disyunción (`flags & 0x410000`) los rechazaría por error.
   //
-  // Devolvemos -EISDIR (NO -EOPNOTSUPP). glibc, en sysdeps/posix/
-  // tempname.c (el que usan mkstemp/tmpfile), solo cae a su fallback
-  // (open con nombre random + O_CREAT|O_EXCL) si el errno es EISDIR o
-  // ENOENT. Con EOPNOTSUPP aborta y no prueba el fallback, así que
-  // ed/nano/less morían con "?" o no guardaban.
-  //
-  // El path que llega aquí es un directorio (el usuario pidió "un
-  // fichero anónimo dentro de este directorio"), así que devolver
-  // EISDIR es además semánticamente correcto: coincide con lo que
-  // Linux devuelve cuando el FS no implementa O_TMPFILE.
+  // Devolvemos -EISDIR (NO -EOPNOTSUPP ni -ENOENT): es lo que aceptan a la vez
+  // glibc (tempname.c) y libglnx (ostree/Flatpak) como "este FS no tiene
+  // O_TMPFILE, crea un fichero con nombre aleatorio". Con ENOENT, Flatpak no
+  // podia crear repositorios y con EOPNOTSUPP fallaban ed/nano/less.
   if ((linux_flags & 0x410000) == 0x410000) {
-    // Devolvemos -ENOENT (NO -EISDIR ni -EOPNOTSUPP).
-    //
-    // glibc, en sysdeps/posix/tempname.c, acepta tanto EISDIR como
-    // ENOENT como señal de "O_TMPFILE no soportado por este FS, cae
-    // al fallback de generar nombre random + open(O_CREAT|O_EXCL)".
-    // ENOENT es la constante universal — la aceptan todas las
-    // versiones de glibc desde hace 20 años. EISDIR depende de la
-    // versión y algunos builds la rechazan.
-    //
-    // Devolver ENOENT para un path que existe es raro, pero glibc no
-    // valida la semántica: solo lo usa como señal interna para
-    // decidir el fallback. Es un uso de ENOENT como "feature not
-    // available", no como "file not found".
-    LOG_TRACE("[OPEN-TMPFILE] path='%s' flags=0x%x -> ENOENT", kpath,
-              linux_flags);
-    return -ENOENT;
+    return -EISDIR;
   }
 
   if (linux_flags & 0x200000) // O_PATH: solo cuentan CLOEXEC, DIRECTORY y NOFOLLOW
@@ -3552,14 +3531,30 @@ static int64_t k_link(uint64_t oldp, uint64_t newp, uint64_t a3, uint64_t a4,
   return vfs_link(op, np);
 }
 
-// linkat(olddirfd, oldpath, newdirfd, newpath, flags).
-// Ignoramos flags (AT_SYMLINK_FOLLOW, AT_EMPTY_PATH no soportados).
+// linkat(olddirfd, oldpath, newdirfd, newpath, flags). ostree (Flatpak) enlaza
+// siempre relativo a descriptores de directorio.
 static int64_t k_linkat(uint64_t olddfd, uint64_t oldp, uint64_t newdfd,
                         uint64_t newp, uint64_t flags) {
-  (void)flags;
-  if ((int)olddfd != AT_FDCWD || (int)newdfd != AT_FDCWD)
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  if (flags & ~(uint64_t)0x400) // AT_SYMLINK_FOLLOW; AT_EMPTY_PATH no
     return -EINVAL;
-  return k_link(oldp, newp, 0, 0, 0);
+  char op[VFS_PATH_MAX], np[VFS_PATH_MAX];
+  int rc = resolve_at_path(proc, (int)olddfd, (const char *)oldp, op, sizeof(op));
+  if (rc != 0)
+    return rc;
+  rc = resolve_at_path(proc, (int)newdfd, (const char *)newp, np, sizeof(np));
+  if (rc != 0)
+    return rc;
+  if (flags & 0x400) {
+    vfs_node_t *n = vfs_lookup(op); // su name es la ruta ya sin symlinks
+    if (!n)
+      return -ENOENT;
+    memcpy(op, n->name, strlen(n->name) + 1);
+    vfs_node_free(n);
+  }
+  return vfs_link(op, np);
 }
 
 // ---------------------------------------------------------------------------
