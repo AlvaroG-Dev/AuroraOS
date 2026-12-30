@@ -464,7 +464,7 @@ static int bt_run(const char *a1, const char *a2, const char *a3) {
 
 
 // ---- Wi-Fi (/dev/aurora-wifi; redes guardadas, CLI y servicio: aurora-wifi) ----
-#define WF_MAX 24
+#define WF_MAX 64
 typedef struct {
   char ssid[40], sec[12];
   int freq, sig, known;
@@ -472,10 +472,12 @@ typedef struct {
 static wf_row_t g_wf[WF_MAX];
 static int g_nwf;
 static int g_wf_dev; // existe /dev/aurora-wifi
-static char g_wf_state[16], g_wf_iface[16], g_wf_ssid[40], g_wf_err[48];
+static char g_wf_state[16], g_wf_iface[16], g_wf_ssid[40], g_wf_err[96];
 static char g_known[16][40];
 static int g_nknown;
 static int g_wf_pid; // hijo aurora-wifi en curso
+static int g_wf_connecting; // ese hijo está conectando a g_wf_target
+static char g_wf_target[40], g_wf_fail[96]; // último intento y por qué falló
 static char g_wf_sel[40]; // red elegida (pide clave)
 static int g_pw_edit;
 static char g_pw[64];
@@ -507,7 +509,7 @@ static void load_known(void) {
 }
 
 static void load_wifi(void) {
-  static char buf[6144];
+  static char buf[8192];
   g_nwf = 0;
   g_wf_state[0] = g_wf_iface[0] = g_wf_ssid[0] = g_wf_err[0] = 0;
   g_wf_dev = read_small("/dev/aurora-wifi", buf, sizeof(buf)) >= 0;
@@ -549,7 +551,14 @@ static void load_wifi(void) {
               at = i;
           if (at < 0 && g_nwf < WF_MAX)
             at = g_nwf++;
-          else if (at >= 0 && g_wf[at].sig >= sig)
+          else if (at < 0) { // lista llena: fuera la más débil si esta es mejor
+            int weak = 0;
+            for (int i = 1; i < g_nwf; i++)
+              if (g_wf[i].sig < g_wf[weak].sig)
+                weak = i;
+            if (sig > g_wf[weak].sig)
+              at = weak;
+          } else if (at >= 0 && g_wf[at].sig >= sig)
             at = -1;
           if (at >= 0) {
             wf_row_t *r = &g_wf[at];
@@ -573,9 +582,33 @@ static void load_wifi(void) {
       g_wf[j + 1] = t;
     }
   }
-  int st;
-  if (g_wf_pid > 0 && waitpid(g_wf_pid, &st, 1) == g_wf_pid)
+  int st = 0, r = g_wf_pid > 0 ? (int)waitpid(g_wf_pid, &st, 1) : 0;
+  if (r != 0 && g_wf_pid > 0) { // terminó (o ya no existe)
     g_wf_pid = 0;
+    if (g_wf_connecting) {
+      g_wf_connecting = 0;
+      if (g_msg[0] && !strncmp(g_msg, "Conectando", 10))
+        g_msg[0] = 0;
+      if (r > 0 && st != 0 && strcmp(g_wf_state, "connected"))
+        snprintf(g_wf_fail, sizeof(g_wf_fail), "%s",
+                 !strcmp(g_wf_state, "failed") && g_wf_err[0]
+                     ? g_wf_err
+                     : "No se pudo iniciar. Pulsa Buscar y comprueba la clave.");
+    }
+  }
+  if (g_wf_connecting) { // el driver aún no ha cambiado de estado
+    if (strcmp(g_wf_state, "handshake") && strcmp(g_wf_state, "connected")) {
+      snprintf(g_wf_state, sizeof(g_wf_state), "connecting");
+      snprintf(g_wf_ssid, sizeof(g_wf_ssid), "%s", g_wf_target);
+    }
+  } else if (g_wf_fail[0]) {
+    if (!strcmp(g_wf_state, "connected")) {
+      g_wf_fail[0] = 0;
+    } else {
+      snprintf(g_wf_state, sizeof(g_wf_state), "failed");
+      snprintf(g_wf_err, sizeof(g_wf_err), "%s", g_wf_fail);
+    }
+  }
 }
 
 static int wf_busy(void) {
@@ -1065,16 +1098,7 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   fill(x + r, y, w - 2 * r, h, c);
   fill(x, y + r, r, h - 2 * r, c);
   fill(x + w - r, y + r, r, h - 2 * r, c);
-  for (int j = 0; j < r; j++)
-    for (int i = 0; i < r; i++) {
-      int dx = r - i, dy = r - j;
-      if (dx * dx + dy * dy <= r * r) {
-        fill(x + i, y + j, 1, 1, c);
-        fill(x + w - 1 - i, y + j, 1, 1, c);
-        fill(x + i, y + h - 1 - j, 1, 1, c);
-        fill(x + w - 1 - i, y + h - 1 - j, 1, 1, c);
-      }
-    }
+  aui_corners(g_px, WIN_W, WIN_H, x, y, w, h, r, c);
 }
 
 static void stroke_round(int x, int y, int w, int h, int r, int t, uint32_t c, uint32_t inner) {
@@ -1276,7 +1300,7 @@ static void draw_pantalla(void) {
 
 
 // ---- Zonas pulsables (se rellenan al dibujar cada página) ----
-enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE,
+enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE, H_WF_CANCEL,
        H_GOTO, H_DISP_FILT, H_DISP_PAGE, H_UPD_CHECK, H_UPD_APPLY, H_UPD_ROLLBACK, H_FW_TOGGLE, H_FW_PROFILE, H_FW_SAVE, H_FW_DEL, H_FW_PORT,
        H_PRESET, H_BAR_OPT, H_BAR_BIT, H_POWER_SAVE, H_AUTO_TIME, H_SYNC_NOW, H_TZ, H_SET_INC, H_SET_DEC,
        H_SET_APPLY, H_SL_VOL, H_SL_BRI, H_SND_MUTE, H_SND_TEST };
@@ -1723,8 +1747,10 @@ static void draw_wifi(void) {
     int ok = sec_supported(r->sec);
     int bx2 = CX + w - 16 - 92;
     if (!cur && ok) {
-      btn(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, "Conectar", C, 0xFFFFFFFF);
-      hit(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, H_WF_CONN, k);
+      int asking = g_wf_sel[0] && !strcmp(r->ssid, g_wf_sel);
+      btn(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, asking ? "Cancelar" : "Conectar", asking ? P->line : C,
+          asking ? P->text : 0xFFFFFFFF);
+      hit(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, asking ? H_WF_CANCEL : H_WF_CONN, k);
       if (r->known) {
         btn(bx2 - 82, y + (WF_ROW_H - 28) / 2, 74, 28, "Olvidar", P->line, P->text);
         hit(bx2 - 82, y + (WF_ROW_H - 28) / 2, 74, 28, H_WF_FORGET, k);
@@ -3177,10 +3203,22 @@ static void set_section(int s) {
   g_dirty = 1;
 }
 
-static void wifi_connect_to(const char *ssid, const char *pass, int known) {
-  if (g_wf_pid > 0)
+static void wifi_connect_to(const char *name, const char *pass, int known) {
+  char ssid[40]; // copia: name puede ser g_wf_sel, que se vacía más abajo
+  snprintf(ssid, sizeof(ssid), "%s", name);
+  if (g_wf_pid > 0) {
+    snprintf(g_msg, sizeof(g_msg), "Espera: todavía hay otra operación Wi-Fi en curso.");
     return;
+  }
   g_wf_pid = known ? wf_run("reconnect", ssid, NULL) : wf_run("connect", ssid, pass);
+  g_wf_fail[0] = 0;
+  if (g_wf_pid <= 0) {
+    g_wf_pid = 0;
+    snprintf(g_msg, sizeof(g_msg), "No se pudo ejecutar aurora-wifi.");
+    return;
+  }
+  g_wf_connecting = 1;
+  snprintf(g_wf_target, sizeof(g_wf_target), "%s", ssid);
   g_wf_sel[0] = 0;
   g_pw_edit = 0;
   g_pw[0] = 0;
@@ -3210,12 +3248,14 @@ static int on_hit(int id, int arg) {
     return 1;
   case H_WF_SCAN:
     if (!wf_busy()) {
+      g_wf_fail[0] = 0;
       g_wf_pid = wf_run("scan", NULL, NULL);
       g_msg[0] = 0;
       snprintf(g_wf_state, sizeof(g_wf_state), "scanning");
     }
     return 1;
   case H_WF_DISC:
+    g_wf_fail[0] = 0;
     wf_run("disconnect", NULL, NULL);
     g_msg[0] = 0;
     return 1;
@@ -3239,6 +3279,11 @@ static int on_hit(int id, int arg) {
     load_wifi();
     return 1;
   }
+  case H_WF_CANCEL:
+    g_wf_sel[0] = 0;
+    g_pw[0] = 0;
+    g_pw_edit = 0;
+    return 1;
   case H_WF_PW:
     g_pw_edit = 1;
     return 1;

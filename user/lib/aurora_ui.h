@@ -116,6 +116,36 @@ static inline void aui_fill(aui_canvas_t *c, int x, int y, int w, int h,
 static inline float aui_sqrt(float v) { return __builtin_sqrtf(v); }
 static inline float aui_clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
+// Cobertura (0..255) del píxel (i, j) de una esquina de radio r, contando
+// desde la esquina exterior hacia dentro.
+static inline uint32_t aui_corner_cov(int r, int i, int j) {
+  float dx = (float)(r - i) - 0.5f, dy = (float)(r - j) - 0.5f;
+  return (uint32_t)(aui_clamp01((float)r + 0.5f - aui_sqrt(dx * dx + dy * dy)) * 255.0f);
+}
+// *d pasa hacia c según cov, los cuatro canales (ventanas con alfa incluidas).
+static inline void aui_mix_px(uint32_t *d, uint32_t c, uint32_t cov) {
+  uint32_t o = 0;
+  for (int s = 0; s < 32; s += 8)
+    o |= ((((c >> s) & 0xFF) * cov + ((*d >> s) & 0xFF) * (255 - cov)) / 255) << s;
+  *d = o;
+}
+// Las cuatro esquinas suavizadas de un rectángulo, sobre un búfer ARGB suelto.
+static inline void aui_corners(uint32_t *px, int pw, int ph, int x, int y, int w,
+                               int h, int r, uint32_t c) {
+  for (int j = 0; j < r; j++)
+    for (int i = 0; i < r; i++) {
+      uint32_t cov = aui_corner_cov(r, i, j);
+      if (!cov)
+        continue;
+      int xs[2] = {x + i, x + w - 1 - i}, ys[2] = {y + j, y + h - 1 - j};
+      for (int k = 0; k < 4; k++) {
+        int px_ = xs[k & 1], py_ = ys[k >> 1];
+        if (px_ >= 0 && py_ >= 0 && px_ < pw && py_ < ph)
+          aui_mix_px(&px[py_ * pw + px_], c, cov);
+      }
+    }
+}
+
 // Rectángulo con esquinas redondeadas antialiasadas (radio r).
 static inline void aui_fill_round(aui_canvas_t *c, int x, int y, int w, int h,
                                   int r, uint32_t rgb) {

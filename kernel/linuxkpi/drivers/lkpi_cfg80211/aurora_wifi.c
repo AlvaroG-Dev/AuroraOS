@@ -55,7 +55,7 @@ static struct {
 	bool have_ptk;
 	u8 last_replay[8];
 	bool have_replay;
-	char err[48];
+	char err[96];
 	/* cola de EAPOL */
 	struct sk_buff_head eapol_q;
 	struct work_struct eapol_work;
@@ -86,6 +86,16 @@ static void aw_fail(const char *why)
 	snprintf(aw.err, sizeof(aw.err), "%s", why);
 	aw.state = AW_FAILED;
 	pr_info("aurora-wifi: fallo: %s\n", why);
+}
+
+/* Un connect que no llega a cfg80211 tambien tiene que verse en la interfaz
+ * (antes devolvia un errno que nadie mostraba: "no pasa nada"). */
+static void aw_connect_fail(const char *why)
+{
+	mutex_lock(&aw.lock);
+	if (aw.state != AW_CONNECTED)
+		aw_fail(why);
+	mutex_unlock(&aw.lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -305,25 +315,31 @@ static int aw_connect(const char *ssid, size_t ssid_len, const char *pass)
 	bool want_secure = pass && pass[0];
 	u8 tmp[IEEE80211_MAX_SSID_LEN];
 	size_t tl;
-	int err;
+	int err, seen = 0;
 
 	if (ssid_len == 0 || ssid_len > IEEE80211_MAX_SSID_LEN)
 		return -EINVAL;
-	if (want_secure && (strlen(pass) < 8 || strlen(pass) > 63))
+	if (want_secure && (strlen(pass) < 8 || strlen(pass) > 63)) {
+		aw_connect_fail("la clave debe tener entre 8 y 63 caracteres");
 		return -EINVAL;
+	}
 
 	pr_info("aurora-wifi: connect '%.*s'\n", (int)ssid_len, ssid);
-	if (aw_rtnl_lock())
+	if (aw_rtnl_lock()) {
+		aw_connect_fail("el driver Wi-Fi esta ocupado, prueba otra vez");
 		return -EBUSY;
+	}
 	rdev = aw_find_iface(&dev);
 	if (!rdev) {
 		rtnl_unlock();
+		aw_connect_fail("no hay interfaz Wi-Fi");
 		return -ENODEV;
 	}
 	err = lkpi_netif_wifi_attach(dev);
 	pr_info("aurora-wifi: connect: attach=%d\n", err);
 	if (err) {
 		rtnl_unlock();
+		aw_connect_fail("no se pudo levantar la interfaz Wi-Fi");
 		return err;
 	}
 	spin_lock_bh(&rdev->bss_lock);
@@ -334,15 +350,17 @@ static int aw_connect(const char *ssid, size_t ssid_len, const char *pass)
 		aw_bss_ssid(b, tmp, &tl);
 		if (tl != ssid_len || memcmp(tmp, ssid, ssid_len))
 			continue;
+		group = 0;
 		sec = aw_classify(b, &group);
+		seen = 1;
+		best_sec = sec;
+		best_group = group;
 		if (want_secure ? sec != SEC_WPA2 : sec != SEC_OPEN)
 			continue;
 		if (want_secure && group != WLAN_CIPHER_SUITE_CCMP)
 			continue;	/* grupo TKIP: no soportado */
 		if (!best || b->signal > best->pub.signal) {
 			best = ib;
-			best_sec = sec;
-			best_group = group;
 		}
 	}
 	spin_unlock_bh(&rdev->bss_lock);
@@ -350,10 +368,20 @@ static int aw_connect(const char *ssid, size_t ssid_len, const char *pass)
 	if (best)
 		cfg80211_ref_bss(&rdev->wiphy, &best->pub);
 	if (!best) {
+		char why[96];
+
 		rtnl_unlock();
+		if (!seen)
+			snprintf(why, sizeof(why), "no se ve la red, pulsa Buscar y repite");
+		else if (want_secure && best_sec == SEC_WPA2 && best_group != WLAN_CIPHER_SUITE_CCMP)
+			snprintf(why, sizeof(why), "el router usa TKIP (WPA/WPA2 mixto): ponlo en WPA2-AES");
+		else if (!want_secure && best_sec != SEC_OPEN)
+			snprintf(why, sizeof(why), "la red pide clave");
+		else
+			snprintf(why, sizeof(why), "seguridad no compatible (%s)", aw_sec_name[best_sec]);
+		aw_connect_fail(why);
 		return -ENOENT;
 	}
-	(void)best_sec;
 
 	memset(&cp, 0, sizeof(cp));
 	cp.channel = best->pub.channel;
@@ -387,7 +415,11 @@ static int aw_connect(const char *ssid, size_t ssid_len, const char *pass)
 		cp.crypto.control_port_ethertype = htons(ETH_P_PAE_);
 		cp.crypto.control_port_no_encrypt = true;
 	}
-	(void)best_group;
+	/* Cambiar de red estando conectado daba -EALREADY: soltar la anterior
+	 * antes (sin aw.lock: el evento de desconexion lo toma). */
+	wiphy_lock(&rdev->wiphy);
+	cfg80211_disconnect(rdev, dev, WLAN_REASON_DEAUTH_LEAVING, true);
+	wiphy_unlock(&rdev->wiphy);
 
 	mutex_lock(&aw.lock);
 	memcpy(aw.ssid, ssid, ssid_len);
@@ -616,13 +648,24 @@ static void aw_eapol_rx(struct net_device *dev, struct sk_buff *skb)
 /* Eventos de cfg80211 (llamados desde nl80211_stub.c)                 */
 /* ------------------------------------------------------------------ */
 
-void aurora_wifi_connect_result(struct net_device *dev, int status)
+void aurora_wifi_connect_result(struct net_device *dev, int status, int reason)
 {
 	mutex_lock(&aw.lock);
 	if (dev == aw.dev && (aw.state == AW_CONNECTING || aw.state == AW_HANDSHAKE)) {
 		if (status != WLAN_STATUS_SUCCESS) {
-			snprintf(aw.err, sizeof(aw.err), "asociacion rechazada (%d)", status);
-			aw.state = AW_FAILED;
+			char why[96];
+
+			/* status < 0: no lo rechazo el router, fallo antes */
+			if (status > 0)
+				snprintf(why, sizeof(why), "el router rechazo la conexion (codigo %d)", status);
+			else if (reason == NL80211_TIMEOUT_AUTH)
+				snprintf(why, sizeof(why), "el router no contesta (autenticacion)");
+			else if (reason == NL80211_TIMEOUT_ASSOC)
+				snprintf(why, sizeof(why), "el router no contesta (asociacion)");
+			else
+				snprintf(why, sizeof(why), "no se encontro la red al conectar (%d/%d)",
+					 status, reason);
+			aw_fail(why);
 		} else if (aw.secure) {
 			aw.state = AW_HANDSHAKE;	/* el AP inicia el 4-way */
 		} else {
@@ -678,7 +721,7 @@ static void aw_snapshot(void)
 	mutex_lock(&aw.lock);
 	rdev = aw_find_iface(&dev);
 	st = aw.state;
-	if (rdev && rdev->scan_req && st == AW_IDLE)
+	if (rdev && rdev->scan_req && (st == AW_IDLE || st == AW_FAILED))
 		st = AW_SCANNING;
 	n += scnprintf(b + n, SNAP_MAX - n, "state %s\n", aw_state_name[st]);
 	if (st == AW_FAILED)

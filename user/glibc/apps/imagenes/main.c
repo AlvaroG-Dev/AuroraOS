@@ -383,16 +383,7 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   fill(x + r, y, w - 2 * r, h, c);
   fill(x, y + r, r, h - 2 * r, c);
   fill(x + w - r, y + r, r, h - 2 * r, c);
-  for (int j = 0; j < r; j++)
-    for (int i = 0; i < r; i++) {
-      int dx = r - i, dy = r - j;
-      if (dx * dx + dy * dy <= r * r) {
-        fill(x + i, y + j, 1, 1, c);
-        fill(x + w - 1 - i, y + j, 1, 1, c);
-        fill(x + i, y + h - 1 - j, 1, 1, c);
-        fill(x + w - 1 - i, y + h - 1 - j, 1, 1, c);
-      }
-    }
+  aui_corners(g_px, g_cw, g_ch, x, y, w, h, r, c);
 }
 
 static int text(int x, int y, const char *s, uint32_t col) {
