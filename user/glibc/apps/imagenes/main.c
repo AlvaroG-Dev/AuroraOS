@@ -6,6 +6,7 @@
 //     FICHERO` la pone de fondo sin abrir ventana.
 //   - Se ajusta a la ventana; rueda o + / - para acercar y alejar (hacia el
 //     puntero), 1 = tamaño real, 0 = ajustar; arrastrar para moverse.
+//   - Girar (r y l), abrir otra imagen (o), clic derecho para el menú.
 //   - Flechas izquierda/derecha: imagen anterior/siguiente de la carpeta.
 //   - "Usar como fondo": la escala a la pantalla, la guarda como BMP en /data
 //     (o en $HOME) y la pone de fondo de escritorio (ASYS_WALLPAPER_SET).
@@ -37,29 +38,23 @@
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_icons.h"
+#include "../../../lib/aurora_dialogs.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
 
 #define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
-#define BAR_H 46
+#define BAR_H 60
 #define MAX_FILES 1024
 #define PATH_MAX_I 512
 
-typedef struct {
-  uint32_t bg, bar, line, text, dim, btn, btn_text, accent, accent_text, check_a, check_b;
-} palette_t;
+#define ACCENT 0xFFE5484Du // coral de su icono
+static const aui_pal_t *P;
 
-static const palette_t PAL_DARK = {0xFF141414, 0xFF262628, 0xFF38383B, 0xFFFFFFFF,
-                                   0xFFA3A3A8, 0xFF343437, 0xFFFFFFFF, 0xFFF25A5A,
-                                   0xFFFFFFFF, 0xFF2A2A2D, 0xFF343437};
-static const palette_t PAL_LIGHT = {0xFFE9EEEC, 0xFFFFFFFF, 0xFFDCE2DF, 0xFF14211B,
-                                    0xFF5F6E66, 0xFFFFFFFF, 0xFF14211B, 0xFFE24848,
-                                    0xFFFFFFFF, 0xFFE3E8E5, 0xFFE3E8E5};
-static const palette_t *P = &PAL_DARK;
-
-static uint32_t *g_px;
-static int g_cw = 900, g_ch = 620; // área de cliente
+static aui_canvas_t cv = {0, 960, 660}; // área de cliente
+#define g_px cv.px
+#define g_cw cv.w
+#define g_ch cv.h
 static const font_aa_t *g_font;
 static int g_win = -1;
 static int g_dirty = 1;
@@ -210,7 +205,7 @@ static void fit_view(void) {
   g_cy = g_ih / 2.0;
   if (!g_img)
     return;
-  double zx = (double)(g_cw - 24) / g_iw, zy = (double)(view_h() - 24) / g_ih;
+  double zx = (double)g_cw / g_iw, zy = (double)view_h() / g_ih;
   g_zoom = zx < zy ? zx : zy;
   if (g_zoom > 1)
     g_zoom = 1; // no ampliar las pequeñas al ajustar
@@ -364,53 +359,39 @@ static void set_as_wallpaper(void) {
     flash("Puesta como fondo de escritorio");
 }
 
+static void rotate(int dir) {
+  if (!g_img)
+    return;
+  uint32_t *o = malloc((size_t)g_iw * (size_t)g_ih * 4);
+  if (!o)
+    return;
+  for (int y = 0; y < g_ih; y++)
+    for (int x = 0; x < g_iw; x++) {
+      int nx = dir > 0 ? g_ih - 1 - y : y, ny = dir > 0 ? x : g_iw - 1 - x;
+      o[(size_t)ny * (size_t)g_ih + (size_t)nx] = g_img[(size_t)y * (size_t)g_iw + (size_t)x];
+    }
+  free(g_img);
+  g_img = o;
+  int t = g_iw;
+  g_iw = g_ih;
+  g_ih = t;
+  fit_view();
+  g_dirty = 1;
+}
+
+static void open_dialog(void) {
+  char out[PATH_MAX_I];
+  const char *home = getenv("HOME");
+  aui_dlg_accent = ACCENT;
+  if (aui_file_dialog(0, "Abrir una imagen", g_dir[0] && g_path[0] ? g_dir : home ? home : "/", "", out, sizeof(out))) {
+    load_image(out);
+    scan_dir(out);
+  }
+  g_dirty = 1;
+}
+
 // ---- Dibujo ----
-static void fill(int x, int y, int w, int h, uint32_t c) {
-  if (x < 0) { w += x; x = 0; }
-  if (y < 0) { h += y; y = 0; }
-  if (x + w > g_cw) w = g_cw - x;
-  if (y + h > g_ch) h = g_ch - y;
-  for (int j = 0; j < h; j++) {
-    uint32_t *r = &g_px[(y + j) * g_cw + x];
-    for (int i = 0; i < w; i++)
-      r[i] = c;
-  }
-}
-
-static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
-  if (r * 2 > h)
-    r = h / 2;
-  fill(x + r, y, w - 2 * r, h, c);
-  fill(x, y + r, r, h - 2 * r, c);
-  fill(x + w - r, y + r, r, h - 2 * r, c);
-  aui_corners(g_px, g_cw, g_ch, x, y, w, h, r, c);
-}
-
-static int text(int x, int y, const char *s, uint32_t col) {
-  return ui_draw_text(g_px, g_cw, g_cw, g_ch, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
-}
-
-static void text_fit(int x, int y, const char *s, int maxw, uint32_t col) {
-  if (maxw <= 0)
-    return;
-  if (ui_text_width(g_font, s) <= maxw) {
-    text(x, y, s, col);
-    return;
-  }
-  char buf[256];
-  int n = (int)strlen(s);
-  if (n > 250)
-    n = 250;
-  while (n > 0) {
-    n--;
-    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
-      n--;
-    snprintf(buf, sizeof(buf), "%.*s...", n, s);
-    if (ui_text_width(g_font, buf) <= maxw)
-      break;
-  }
-  text(x, y, buf, col);
-}
+static void fill(int x, int y, int w, int h, uint32_t c) { aui_fill(&cv, x, y, w, h, c); }
 
 static inline uint32_t over(uint32_t c, uint32_t bg) {
   uint32_t a = c >> 24;
@@ -424,117 +405,164 @@ static inline uint32_t over(uint32_t c, uint32_t bg) {
   return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
+// Reduce con promedio de todos los píxeles que caen en cada punto y amplía con
+// interpolación, así no se ven escalones. A partir de 8x se enseñan los píxeles
+// a propósito: a ese aumento es lo que se quiere mirar.
 static void draw_image(void) {
   int vh = view_h();
   double z = g_zoom;
-  // Rectángulo de la imagen en pantalla.
   double left = g_cw / 2.0 - g_cx * z, top = vh / 2.0 - g_cy * z;
   int x0 = (int)(left > 0 ? left : 0), y0 = (int)(top > 0 ? top : 0);
-  int x1 = (int)(left + g_iw * z), y1 = (int)(top + g_ih * z);
+  int x1 = (int)(left + g_iw * z + 0.5), y1 = (int)(top + g_ih * z + 0.5);
   if (x1 > g_cw) x1 = g_cw;
   if (y1 > vh) y1 = vh;
-  int ss = z < 0.75 ? 2 : 1; // submuestreo al reducir
+  // La foto no lleva cristal: sus colores se ven tal cual.
+  int sy0 = y0 > 2 ? y0 : 2;
+  sys_win_set_solid(g_win, x0, sy0, x1 > x0 ? x1 - x0 : 0, y1 > sy0 ? y1 - sy0 : 0);
+  uint32_t ck[2] = {P->panel, P->field};
+  float inv = (float)(1.0 / z);
   for (int y = y0; y < y1; y++) {
     uint32_t *row = &g_px[y * g_cw];
+    float fy = (float)((y - top) / z);
     for (int x = x0; x < x1; x++) {
-      uint32_t chk = (((x >> 3) ^ (y >> 3)) & 1) ? P->check_a : P->check_b;
-      if (ss == 1) {
-        int sx = (int)((x + 0.5 - left) / z), sy = (int)((y + 0.5 - top) / z);
-        if (sx < 0 || sy < 0 || sx >= g_iw || sy >= g_ih)
-          continue;
-        row[x] = over(g_img[(size_t)sy * g_iw + sx], chk);
-      } else {
-        uint32_t r = 0, g = 0, b = 0;
-        for (int k = 0; k < 4; k++) {
-          int sx = (int)((x + 0.25 + 0.5 * (k & 1) - left) / z);
-          int sy = (int)((y + 0.25 + 0.5 * (k >> 1) - top) / z);
-          if (sx < 0) sx = 0;
-          if (sy < 0) sy = 0;
-          if (sx >= g_iw) sx = g_iw - 1;
-          if (sy >= g_ih) sy = g_ih - 1;
-          uint32_t c = over(g_img[(size_t)sy * g_iw + sx], chk);
-          r += (c >> 16) & 0xFF;
-          g += (c >> 8) & 0xFF;
-          b += c & 0xFF;
-        }
-        row[x] = 0xFF000000u | ((r / 4) << 16) | ((g / 4) << 8) | (b / 4);
+      uint32_t chk = ck[((x >> 3) ^ (y >> 3)) & 1];
+      float fx = (float)((x - left) / z);
+      if (z >= 8 || z == 1) {
+        int sx = (int)(fx + inv / 2), sy = (int)(fy + inv / 2);
+        if (sx >= 0 && sy >= 0 && sx < g_iw && sy < g_ih)
+          row[x] = over(g_img[(size_t)sy * (size_t)g_iw + (size_t)sx], chk);
+        continue;
       }
+      uint32_t c;
+      if (z > 1) { // bilineal
+        float ux = fx + inv / 2 - 0.5f, uy = fy + inv / 2 - 0.5f;
+        ux = ux < 0 ? 0 : ux;
+        uy = uy < 0 ? 0 : uy;
+        int sx = (int)ux, sy = (int)uy;
+        sx = sx > g_iw - 1 ? g_iw - 1 : sx;
+        sy = sy > g_ih - 1 ? g_ih - 1 : sy;
+        uint32_t wx = (uint32_t)((ux - (float)sx) * 256), wy = (uint32_t)((uy - (float)sy) * 256);
+        wx = wx > 256 ? 256 : wx;
+        wy = wy > 256 ? 256 : wy;
+        int bx = sx + 1 < g_iw ? sx + 1 : sx, by = sy + 1 < g_ih ? sy + 1 : sy;
+        uint32_t p[4] = {over(g_img[(size_t)sy * (size_t)g_iw + (size_t)sx], chk),
+                         over(g_img[(size_t)sy * (size_t)g_iw + (size_t)bx], chk),
+                         over(g_img[(size_t)by * (size_t)g_iw + (size_t)sx], chk),
+                         over(g_img[(size_t)by * (size_t)g_iw + (size_t)bx], chk)};
+        c = 0;
+        for (int s = 0; s < 24; s += 8) {
+          uint32_t a = ((p[0] >> s) & 255) * (256 - wx) + ((p[1] >> s) & 255) * wx;
+          uint32_t b = ((p[2] >> s) & 255) * (256 - wx) + ((p[3] >> s) & 255) * wx;
+          c |= ((a * (256 - wy) + b * wy) >> 16) << s;
+        }
+      } else { // promedio de área (con tope de 6x6 muestras)
+        int sx0 = (int)fx, sy0 = (int)fy, sx1 = (int)(fx + inv), sy1 = (int)(fy + inv);
+        sx0 = sx0 < 0 ? 0 : sx0;
+        sy0 = sy0 < 0 ? 0 : sy0;
+        sx1 = sx1 >= g_iw ? g_iw - 1 : sx1;
+        sy1 = sy1 >= g_ih ? g_ih - 1 : sy1;
+        int st = (int)(inv / 6) + 1;
+        uint32_t r = 0, g = 0, b = 0, w = 0;
+        for (int j = sy0; j <= sy1; j += st) {
+          float ya = fy > (float)j ? fy : (float)j, yb = fy + inv < (float)(j + 1) ? fy + inv : (float)(j + 1);
+          uint32_t wy = st > 1 ? 16 : (uint32_t)((yb - ya) * 16 + 0.5f);
+          for (int i = sx0; i <= sx1; i += st) {
+            float xa = fx > (float)i ? fx : (float)i, xb = fx + inv < (float)(i + 1) ? fx + inv : (float)(i + 1);
+            uint32_t k = wy * (st > 1 ? 16 : (uint32_t)((xb - xa) * 16 + 0.5f));
+            uint32_t p = over(g_img[(size_t)j * (size_t)g_iw + (size_t)i], chk);
+            r += ((p >> 16) & 255) * k;
+            g += ((p >> 8) & 255) * k;
+            b += (p & 255) * k;
+            w += k;
+          }
+        }
+        c = w ? ((r / w) << 16) | ((g / w) << 8) | (b / w) : chk;
+      }
+      row[x] = 0xFF000000u | (c & 0xFFFFFF);
     }
   }
 }
 
-// Botones de la barra inferior (de derecha a izquierda).
-enum { B_WALL, B_FIT, B_ZIN, B_ZOUT, B_NEXT, B_PREV, B_COUNT };
-static const char *k_btn_label[B_COUNT] = {"Usar como fondo", "Ajustar", "+", "-", ">", "<"};
-static int g_btn_x[B_COUNT], g_btn_w[B_COUNT];
-static int g_btn_down = -1;
+// Barra inferior: pasar imagen, zoom, girar, abrir y fondo.
+enum { B_PREV, B_NEXT, B_ZOUT, B_PCT, B_ZIN, B_FIT, B_ROTL, B_ROTR, B_OPEN, B_WALL, B_COUNT };
+static int g_btn_x[B_COUNT], g_btn_w[B_COUNT], g_txt_x, g_txt_w;
+static int g_btn_down = -1, g_btn_hover = -1;
+static aui_menu_t g_menu;
 
 static void layout_buttons(void) {
-  int x = g_cw - 12;
-  for (int i = 0; i < B_COUNT; i++) {
-    int w = ui_text_width(g_font, k_btn_label[i]) + 22;
-    if (w < 32)
-      w = 32;
-    x -= w;
+  int wide = g_cw >= 860;
+  static const int w0[B_COUNT] = {36, 36, 36, 62, 36, 36, 36, 36, 0, 0};
+  int x = 12;
+  for (int i = 0; i < B_OPEN; i++) {
+    if (i == B_ZOUT || i == B_ROTL)
+      x += 14;
+    int hide = (g_cw < 440 && (i == B_ROTL || i == B_ROTR || i == B_FIT));
     g_btn_x[i] = x;
-    g_btn_w[i] = w;
-    x -= i == B_WALL || i == B_FIT || i == B_NEXT ? 14 : 6;
+    g_btn_w[i] = hide ? 0 : w0[i];
+    x += hide ? 0 : w0[i] + 2;
   }
+  g_btn_w[B_WALL] = wide ? aui_cmd_w("sim-preferences-desktop-wallpaper", "Usar como fondo") : 36;
+  g_btn_w[B_OPEN] = wide ? aui_cmd_w("sim-document-open", "Abrir") : 36;
+  g_btn_x[B_WALL] = g_cw - 12 - g_btn_w[B_WALL];
+  g_btn_x[B_OPEN] = g_btn_x[B_WALL] - 8 - g_btn_w[B_OPEN];
+  g_txt_x = x + 14;
+  g_txt_w = g_btn_x[B_OPEN] - 16 - g_txt_x;
 }
 
 static void redraw(void) {
-  int fh = g_font->height, vh = view_h();
+  int vh = view_h();
   fill(0, 0, g_cw, vh, P->bg);
-  if (g_img)
+  if (g_img) {
     draw_image();
-  else {
-    const char *m = g_err[0] ? g_err : "Abre una imagen desde Archivos";
-    int tw = ui_text_width(g_font, m);
-    text((g_cw - tw) / 2, vh / 2 - fh / 2, m, P->dim);
+    // La barra de título toma su color de aquí: con el de la foto no se leía.
+    fill(0, 0, g_cw, 2, P->bg);
+  } else {
+    sys_win_set_solid(g_win, 0, 0, 0, 0);
+    aui_empty(&cv, 0, 0, g_cw, vh, "sim-image-x-generic", g_err[0] ? "No se puede mostrar" : "Ninguna imagen abierta",
+              g_err[0] ? g_err : "Pulsa Abrir y elige una foto o un dibujo.");
   }
-  // Barra inferior.
-  int by = vh;
-  fill(0, by, g_cw, BAR_H, P->bar);
+  int by = vh, bty = by + (BAR_H - 36) / 2;
+  fill(0, by, g_cw, BAR_H, P->panel);
   fill(0, by, g_cw, 1, P->line);
   layout_buttons();
-  int bty = by + (BAR_H - 28) / 2;
-  for (int i = 0; i < B_COUNT; i++) {
-    int on = i == g_btn_down;
-    uint32_t bg = i == B_WALL ? P->accent : P->bar; // botones planos
-    uint32_t fg = i == B_WALL ? P->accent_text : P->btn_text;
-    if (on)
-      bg = P->line;
-    fill_round(g_btn_x[i], bty, g_btn_w[i], 28, 7, bg);
-    const char *sym = i == B_ZIN ? "sim-list-add" : i == B_ZOUT ? "sim-list-remove"
-                    : i == B_NEXT ? "sim-go-next" : i == B_PREV ? "sim-go-previous" : NULL;
-    if (sym) {
-      aui_canvas_t cv = {g_px, g_cw, g_ch};
-      aic_draw(&cv, sym, g_btn_x[i] + (g_btn_w[i] - 16) / 2, bty + 6, 16, fg);
+  static const char *const ic[B_OPEN] = {"sim-go-previous", "sim-go-next", "sim-list-remove", NULL, "sim-list-add",
+                                         "sim-zoom-fit-best", "sim-object-rotate-left", "sim-object-rotate-right"};
+  for (int i = 0; i < B_OPEN; i++) {
+    if (!g_btn_w[i])
+      continue;
+    int off = !g_img || ((i == B_PREV || i == B_NEXT) && g_nfiles < 2);
+    if (!off && (i == g_btn_hover || i == g_btn_down))
+      aui_fill_round(&cv, g_btn_x[i], bty, g_btn_w[i], 36, 9, i == g_btn_down ? P->press : P->hover);
+    uint32_t fg = off ? aui_mix(P->panel, P->dim, 110) : i == B_FIT && g_fit ? ACCENT : P->text;
+    if (ic[i]) {
+      aic_draw(&cv, ic[i], g_btn_x[i] + 10, bty + 10, 16, fg);
     } else {
-      int tw = ui_text_width(g_font, k_btn_label[i]);
-      text(g_btn_x[i] + (g_btn_w[i] - tw) / 2, bty + (28 - fh) / 2, k_btn_label[i], fg);
+      char t[16];
+      snprintf(t, sizeof(t), "%d %%", (int)(g_zoom * 100 + 0.5));
+      aui_text_centered(&cv, g_btn_x[i], bty, g_btn_w[i], 36, g_img ? t : "", fg, g_font);
     }
   }
+  int wide = g_cw >= 860;
+  aui_cmd(&cv, g_btn_x[B_OPEN], bty, g_btn_w[B_OPEN], 36, "sim-document-open", wide ? "Abrir" : "", AUI_BTN_NORMAL,
+          g_btn_hover == B_OPEN, ACCENT);
+  aui_cmd(&cv, g_btn_x[B_WALL], bty, g_btn_w[B_WALL], 36, "sim-preferences-desktop-wallpaper",
+          wide ? "Usar como fondo" : "", g_img ? AUI_BTN_PRIMARY : AUI_BTN_OFF, g_btn_hover == B_WALL, ACCENT);
   char info[200];
-  int left_max = g_btn_x[B_COUNT - 1] - 28;
+  const font_aa_t *fs = font_system_ui_small();
   if (g_msg[0] && now_ms() < g_msg_until) {
-    snprintf(info, sizeof(info), "%s", g_msg);
-    text_fit(14, by + (BAR_H - fh) / 2, info, left_max, P->accent);
-  } else {
+    aui_text_box(&cv, g_txt_x, by, g_txt_w, BAR_H, g_msg, ACCENT, g_font, 0);
+  } else if (g_img && g_txt_w > 60) {
     g_msg[0] = 0;
     const char *b = strrchr(g_path, '/');
-    b = b ? b + 1 : g_path;
-    if (g_img) {
-      char pos[24] = "";
-      if (g_nfiles > 1 && g_idx >= 0)
-        snprintf(pos, sizeof(pos), "  ·  %d de %d", g_idx + 1, g_nfiles);
-      snprintf(info, sizeof(info), "%s  ·  %d x %d  ·  %d %%%s", b, g_iw, g_ih,
-               (int)(g_zoom * 100 + 0.5), pos);
-    } else {
-      snprintf(info, sizeof(info), "%s", b);
-    }
-    text_fit(14, by + (BAR_H - fh) / 2, info, left_max, P->text);
+    aui_text_box(&cv, g_txt_x, by + 10, g_txt_w, 20, b ? b + 1 : g_path, P->text, g_font, 0);
+    int n = snprintf(info, sizeof(info), "%d × %d", g_iw, g_ih);
+    if (g_nfiles > 1 && g_idx >= 0)
+      snprintf(info + n, sizeof(info) - (size_t)n, "   ·   %d de %d", g_idx + 1, g_nfiles);
+    aui_text_box(&cv, g_txt_x, by + 31, g_txt_w, 18, info, P->dim, fs, 0);
+  } else {
+    g_msg[0] = 0;
   }
+  aui_menu_draw(&cv, &g_menu);
   sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_px);
   g_dirty = 0;
 }
@@ -597,12 +625,30 @@ static void zoom_step(int dir, int vx, int vy) {
 static void press_button(int b) {
   switch (b) {
   case B_WALL: set_as_wallpaper(); break;
-  case B_FIT: fit_view(); g_dirty = 1; break;
+  case B_FIT: fit_view(); break;
+  case B_PCT: zoom_at(1, g_cw / 2, view_h() / 2); break;
   case B_ZIN: zoom_step(1, g_cw / 2, view_h() / 2); break;
   case B_ZOUT: zoom_step(-1, g_cw / 2, view_h() / 2); break;
+  case B_ROTL: rotate(-1); break;
+  case B_ROTR: rotate(1); break;
+  case B_OPEN: open_dialog(); break;
   case B_NEXT: step_image(1); break;
   case B_PREV: step_image(-1); break;
   }
+  g_dirty = 1;
+}
+
+static void context_menu(int x, int y) {
+  g_menu.n = 0;
+  aui_menu_add(&g_menu, "sim-document-open", "Abrir otra imagen", B_OPEN, 0);
+  aui_menu_add(&g_menu, "sim-preferences-desktop-wallpaper", "Usar como fondo", B_WALL, !g_img);
+  aui_menu_add(&g_menu, NULL, "", 0, 0);
+  aui_menu_add(&g_menu, "sim-zoom-fit-best", "Ajustar a la ventana", B_FIT, !g_img);
+  aui_menu_add(&g_menu, "sim-view-fullscreen", "Tamaño real", B_PCT, !g_img);
+  aui_menu_add(&g_menu, "sim-object-rotate-left", "Girar a la izquierda", B_ROTL, !g_img);
+  aui_menu_add(&g_menu, "sim-object-rotate-right", "Girar a la derecha", B_ROTR, !g_img);
+  aui_menu_open(&g_menu, &cv, x, y);
+  g_dirty = 1;
 }
 
 static int button_at(int x, int y) {
@@ -650,6 +696,9 @@ static void on_byte(unsigned char c) {
   case '-': case '_': zoom_step(-1, g_cw / 2, view_h() / 2); break;
   case '1': zoom_at(1, g_cw / 2, view_h() / 2); break;
   case '0': case 'f': case 'F': fit_view(); g_dirty = 1; break;
+  case 'r': case 'R': rotate(1); break;
+  case 'l': case 'L': rotate(-1); break;
+  case 'o': case 'O': case 0x0F: open_dialog(); break;
   case ' ': step_image(1); break;
   case 0x7F: case 0x08: step_image(-1); break;
   default: break;
@@ -657,15 +706,8 @@ static void on_byte(unsigned char c) {
 }
 
 static int resize_buffer(int w, int h) {
-  if (w < 200 || h < BAR_H + 60)
+  if (w < 200 || h < BAR_H + 60 || !aui_canvas_resize(&cv, w, h))
     return -1;
-  uint32_t *n = (uint32_t *)malloc((size_t)w * h * 4);
-  if (!n)
-    return -1;
-  free(g_px);
-  g_px = n;
-  g_cw = w;
-  g_ch = h;
   if (g_fit)
     fit_view();
   else
@@ -705,16 +747,13 @@ int main(int argc, char **argv) {
     sw = 1280;
     sh = 800;
   }
-  int w = g_img ? g_iw + 24 : 900, h = g_img ? g_ih + 24 + BAR_H : 620;
+  int w = g_img ? g_iw : 960, h = g_img ? g_ih + BAR_H : 660;
   if (w > sw * 8 / 10) w = sw * 8 / 10;
   if (h > sh * 8 / 10 - TITLEBAR_H) h = sh * 8 / 10 - TITLEBAR_H;
-  if (w < 620) w = 620;
-  if (h < 420) h = 420;
-  g_px = (uint32_t *)malloc((size_t)w * h * 4);
-  if (!g_px)
+  if (w < 900) w = 900;
+  if (h < 560) h = 560;
+  if (!aui_canvas_resize(&cv, w, h))
     return 1;
-  g_cw = w;
-  g_ch = h;
   fit_view();
 
   g_win = sys_win_create((sw - w) / 2, (sh - h - TITLEBAR_H) / 2, w, h + TITLEBAR_H, "Imágenes");
@@ -730,7 +769,7 @@ int main(int argc, char **argv) {
   }
   set_title();
   g_theme_seen = sys_theme_get();
-  P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
+  P = (g_theme_seen & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
 
   int dragging = 0, drag_x = 0, drag_y = 0;
   for (;;) {
@@ -753,6 +792,29 @@ int main(int argc, char **argv) {
         int btn = (int)(ev.data & 0xFF);
         int released = (ev.data >> 8) & 1;
         int motion = (int)((ev.data >> 9) & 1);
+        if (g_menu.open) {
+          int k = aui_menu_hit(&g_menu, ev.x, ev.y);
+          if (motion) {
+            g_dirty |= k != g_menu.hover;
+            g_menu.hover = k;
+          } else if (!released) {
+            g_menu.open = 0;
+            g_dirty = 1;
+            if (k >= 0)
+              press_button(g_menu.item[k].id);
+          }
+          continue;
+        }
+        if (motion && !dragging) {
+          int b = button_at(ev.x, ev.y);
+          g_dirty |= b != g_btn_hover;
+          g_btn_hover = b;
+          continue;
+        }
+        if (btn == 2 && !released) {
+          context_menu(ev.x, ev.y);
+          continue;
+        }
         if (btn == 64 || btn == 65) {
           if (ev.y < view_h())
             zoom_step(btn == 64 ? 1 : -1, ev.x, ev.y);
@@ -793,7 +855,7 @@ int main(int argc, char **argv) {
     uint32_t th = sys_theme_get();
     if (th != g_theme_seen) {
       g_theme_seen = th;
-      P = (th & 1) ? &PAL_LIGHT : &PAL_DARK;
+      P = (th & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
       g_dirty = 1;
     }
     if (g_msg[0] && now_ms() >= g_msg_until)

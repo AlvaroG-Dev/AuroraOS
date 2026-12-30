@@ -159,6 +159,26 @@ void gfx_draw_string_aa(uint32_t *dst, int stride, rect_t clip, int x, int y,
   uint32_t rgb = color & 0x00FFFFFF;
 
   const char *p = str;
+  if (font->ext) { // fuente ampliada: posición subpíxel y acentos propios
+    int x64 = x * 64;
+    while (*p) {
+      int gi = font_aa_index(font, utf8_next(&p));
+      if (gi < 0)
+        gi = '?';
+      int q = font->phases > 1 ? (x64 + 8) >> 4 : ((x64 + 32) >> 6) * 4;
+      const glyph_aa_t *g =
+          &font->ext[(font->phases > 1 ? (q & 3) : 0) * font->count + gi];
+      int gx = (q >> 2) + g->bearing_x, gy = y + font->height - g->bearing_y;
+      for (int j = 0; j < g->height; j++)
+        for (int i = 0; i < g->width; i++) {
+          uint32_t fa = g->bitmap[j * g->width + i];
+          if (fa)
+            put_px(dst, stride, clip, gx + i, gy + j, rgb, base_alpha * fa / 255);
+        }
+      x64 += font->adv64[gi];
+    }
+    return;
+  }
   while (*p) {
     int acc;
     uint32_t cp = utf8_next(&p);
@@ -205,6 +225,13 @@ int font_aa_text_width(const font_aa_t *font, const char *str) {
     return 0;
   int w = 0;
   const char *p = str;
+  if (font->ext) {
+    while (*p) {
+      int gi = font_aa_index(font, utf8_next(&p));
+      w += font->adv64[gi >= 0 ? gi : '?'];
+    }
+    return (w + 32) >> 6;
+  }
   while (*p) {
     int acc;
     uint32_t cp = utf8_next(&p);

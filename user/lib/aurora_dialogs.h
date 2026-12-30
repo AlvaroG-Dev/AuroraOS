@@ -5,6 +5,7 @@
 #pragma once
 #include "aurora_icons.h"
 
+static int aui_prompt_secret; // 1 = aui_prompt oculta lo que se escribe
 static uint32_t aui_dlg_accent = 0xFF3B8FEA; // la app pone aquí su color propio
 
 // ---- Iconos de fichero (los usan también Archivos y Notas) ----
@@ -55,10 +56,21 @@ static inline void aui_field_draw(aui_canvas_t *c, const aui_pal_t *P, int x, in
   aui_fill_round(c, x, y, w, h, 8, aui_dlg_accent);
   aui_fill_round(c, x + 1, y + 1, w - 2, h - 2, 7, P->panel);
   // Se muestra el final del texto si no cabe.
+  char dots[384];
   const char *s = f->buf;
-  while (*s && ui_text_width(fr, s) > w - 20)
+  if (aui_prompt_secret) { // contraseñas: un punto por letra
+    int n = 0;
+    for (const char *q = f->buf; *q && n < 380; q++)
+      if (((unsigned char)*q & 0xC0) != 0x80) {
+        memcpy(dots + n, "\xE2\x80\xA2", 3);
+        n += 3;
+      }
+    dots[n] = 0;
+    s = dots;
+  }
+  while (*s && (ui_text_width(fr, s) > w - 20 || ((unsigned char)*s & 0xC0) == 0x80))
     s++;
-  int ty = y + (h - fr->height) / 2;
+  int ty = y + (h - fr->height) / 2 - aui_cap_shift(fr);
   int tw = ui_text_width(fr, s);
   if (f->sel_all && f->len)
     aui_fill_round(c, x + 9, y + 5, tw + 3, h - 10, 4, aui_mix(P->panel, aui_dlg_accent, 110));
@@ -80,6 +92,8 @@ static inline void aui_button(aui_canvas_t *c, const aui_pal_t *P, int x, int y,
   uint32_t bg = primary ? aui_dlg_accent : (pressed ? P->press : hover ? P->hover : P->field);
   if (primary && pressed)
     bg = (aui_dlg_accent & 0xFF000000) | ((aui_dlg_accent >> 1) & 0x7F7F7F);
+  if (primary && hover && !pressed)
+    bg = aui_mix(aui_dlg_accent, 0xFFFFFFFF, 28);
   aui_fill_round(c, x, y, w, h, 9, bg);
   aui_text_centered(c, x, y, w, h, label, primary ? 0xFFFFFFFF : P->text, fr);
 }
@@ -92,7 +106,7 @@ static inline int aui_prompt(const char *heading, const char *label, const char 
   const font_aa_t *fr = font_system_ui(), *fb = font_system_ui_bold();
   if (!fr || !fb || cap < 2)
     return 0;
-  const int W = 440, ch = 178, H = ch + AUI_TITLEBAR_H;
+  const int W = 440, ch = 196, H = ch + AUI_TITLEBAR_H;
   uint32_t *px = (uint32_t *)malloc((size_t)W * ch * 4);
   if (!px)
     return 0;
@@ -300,10 +314,11 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
   const font_aa_t *fr = font_system_ui();
   if (!fr || cap < 8)
     return 0;
-  const int W = 600, ch = 440, H = ch + AUI_TITLEBAR_H;
-  const int ROW = 30, LIST_Y = 62, LIST_X = 16, LIST_W = W - 32;
-  const int LIST_H = ch - LIST_Y - 118;
-  const int vis = LIST_H / ROW;
+  const int W = 740, ch = 500, H = ch + AUI_TITLEBAR_H;
+  const int SIDE = 176; // sitios habituales
+  const int ROW = 32, LIST_Y = 64, LIST_X = SIDE + 16, LIST_W = W - LIST_X - 16;
+  const int LIST_H = ROW * 9 + 8;
+  const int vis = 9;
   uint32_t *px = (uint32_t *)malloc((size_t)W * ch * 4);
   if (!px)
     return 0;
@@ -313,6 +328,32 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
     return 0;
   }
   aui_canvas_t cv = {px, W, ch};
+  static char plp[8][256];
+  static const char *pll[8], *pli[8];
+  int npl = 0;
+  {
+    const char *home = getenv("HOME");
+    if (!home || !home[0])
+      home = "/";
+    static const char *const cand[][3] = {
+        {"", "Inicio", "sim-user-home"},           {"/Escritorio", "Escritorio", "sim-video-display"},
+        {"/Documentos", "Documentos", "sim-folder"}, {"/Descargas", "Descargas", "sim-folder-download"},
+        {"/Imágenes", "Imágenes", "sim-image-x-generic"}, {"/Imagenes", "Imágenes", "sim-image-x-generic"}};
+    for (unsigned i = 0; i < sizeof(cand) / sizeof(cand[0]); i++) {
+      stat_t st;
+      snprintf(plp[npl], sizeof(plp[0]), "%s%s", !strcmp(home, "/") && cand[i][0][0] ? "" : home, cand[i][0]);
+      if (syscall(SYS_FSTATAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)plp[npl], (uint64_t)&st, 0, 0) != 0)
+        continue;
+      pll[npl] = cand[i][1];
+      pli[npl++] = cand[i][2];
+    }
+    snprintf(plp[npl], sizeof(plp[0]), "/media");
+    pll[npl] = "Unidades USB";
+    pli[npl++] = "sim-drive-removable-media";
+    snprintf(plp[npl], sizeof(plp[0]), "/");
+    pll[npl] = "Equipo";
+    pli[npl++] = "sim-computer";
+  }
   char dir[512];
   snprintf(dir, sizeof(dir), "%s", start_dir && start_dir[0] ? start_dir : "/");
   if (aui__fd_load(dir) != 0) {
@@ -331,22 +372,34 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
   const int bw = 112, bh = 36, by = ch - 18 - bh;
   const int bx[2] = {W - 16 - 2 * bw - 10, W - 16 - bw};
   const char *labs[2] = {"Cancelar", save ? "Guardar" : "Abrir"};
-  const int up_x = 16, up_y = 14, up_s = 34;
+  const int up_x = LIST_X, up_y = 14, up_s = 34;
   static char new_dir[512];
 
   for (;;) {
     if (dirty) {
       const aui_pal_t *P = (theme_seen & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
       aui_fill(&cv, 0, 0, W, ch, P->bg);
+      aui_fill(&cv, 0, 0, SIDE, ch, P->panel);
+      for (int i = 0; i < npl; i++) {
+        int on = !strcmp(plp[i], dir), y = 14 + i * 36;
+        if (on || hover == 300 + i)
+          aui_fill_round(&cv, 10, y, SIDE - 20, 34, 9, on ? aui_mix(P->panel, aui_dlg_accent, 70) : P->hover);
+        aic_draw(&cv, pli[i], 20, y + 9, 16, on ? aui_dlg_accent : P->dim);
+        aui_text_box(&cv, 46, y, SIDE - 62, 34, pll[i], P->text, fr, 0);
+      }
       // Barra superior: subir + ruta.
       aui_fill_round(&cv, up_x, up_y, up_s, up_s, 9, hover == 100 ? P->hover : P->field);
       aic_draw(&cv, "sim-go-up", up_x + (up_s - 18) / 2, up_y + (up_s - 18) / 2, 18, P->text);
-      aui_fill_round(&cv, up_x + up_s + 8, up_y, W - 32 - up_s - 8, up_s, 9, P->field);
+      aui_fill_round(&cv, up_x + up_s + 8, up_y, LIST_W - up_s - 8, up_s, 9, P->field);
       {
         const char *s = dir;
-        while (*s && ui_text_width(fr, s) > W - 32 - up_s - 8 - 24)
-          s++;
-        aui_text(&cv, up_x + up_s + 20, up_y + (up_s - fr->height) / 2 - aui_cap_shift(fr), s, P->text, fr);
+        while (*s && ui_text_width(fr, s) > LIST_W - up_s - 8 - 24) { // se quita por carpetas enteras
+          const char *n = strchr(s + 1, '/');
+          if (!n)
+            break;
+          s = n;
+        }
+        aui_text_box(&cv, up_x + up_s + 20, up_y, LIST_W - up_s - 32, up_s, s, P->text, fr, 0);
       }
       // Lista.
       aui_fill_round(&cv, LIST_X, LIST_Y, LIST_W, LIST_H, 10, P->panel);
@@ -355,35 +408,31 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
         if (idx >= aui_fd_n)
           break;
         aui_fd_ent_t *e = &aui_fd_ents[idx];
-        int ry = LIST_Y + i * ROW;
+        int ry = LIST_Y + 4 + i * ROW;
         int on = idx == sel;
         if (on)
-          aui_fill_round(&cv, LIST_X + 6, ry + 2, LIST_W - 12, ROW - 4, 7,
+          aui_fill_round(&cv, LIST_X + 6, ry + 1, LIST_W - 22, ROW - 2, 8,
                          aui_mix(P->panel, aui_dlg_accent, 90));
-        else if (hover == idx)
-          aui_fill_round(&cv, LIST_X + 6, ry + 2, LIST_W - 12, ROW - 4, 7, P->hover);
+        else if (hover == 1000 + idx)
+          aui_fill_round(&cv, LIST_X + 6, ry + 1, LIST_W - 22, ROW - 2, 8, P->hover);
         if (e->is_dir)
           aic_draw(&cv, "folder", LIST_X + 14, ry + (ROW - 20) / 2, 20, 0);
         else
           aic_draw(&cv, "file", LIST_X + 14, ry + (ROW - 20) / 2, 20, 0);
-        char nmx[96];
-        snprintf(nmx, sizeof(nmx), "%s", e->name);
-        while (ui_text_width(fr, nmx) > LIST_W - 160 && strlen(nmx) > 4)
-          nmx[strlen(nmx) - 1] = 0;
-        aui_text(&cv, LIST_X + 46, ry + (ROW - fr->height) / 2 - aui_cap_shift(fr), nmx, P->text, fr);
+        aui_text_box(&cv, LIST_X + 46, ry, LIST_W - 160, ROW, e->name, P->text, fr, 0);
         if (!e->is_dir) {
           char sz[24];
           aui__fmt_size(e->size, sz, sizeof(sz));
-          aui_text(&cv, LIST_X + LIST_W - 20 - ui_text_width(fr, sz), ry + (ROW - fr->height) / 2 - aui_cap_shift(fr),
-                   sz, P->dim, fr);
+          aui_text_box(&cv, LIST_X + LIST_W - 110, ry, 86, ROW, sz, P->dim, fr, 1);
         }
       }
+      aui_scrollbar(&cv, LIST_X + LIST_W - 10, LIST_Y + 6, LIST_H - 12, aui_fd_n, vis, scroll, aui_mix(P->line, P->dim, 90));
       if (aui_fd_n == 0)
-        aui_text(&cv, LIST_X + 20, LIST_Y + 14, "Carpeta vacía", P->dim, fr);
+        aui_text_centered(&cv, LIST_X, LIST_Y, LIST_W, LIST_H, "Carpeta vacía", P->dim, fr);
       // Nombre.
       int ny = LIST_Y + LIST_H + 14;
-      aui_text(&cv, 16, ny + 9, "Nombre", P->dim, fr);
-      aui_field_draw(&cv, P, 90, ny, W - 90 - 16, 38, &f, fr, caret);
+      aui_text_box(&cv, LIST_X, ny, 70, 38, "Nombre", P->dim, fr, 0);
+      aui_field_draw(&cv, P, LIST_X + 74, ny, LIST_W - 74, 38, &f, fr, caret);
       for (int i = 0; i < 2; i++)
         aui_button(&cv, P, bx[i], by, bw, bh, labs[i], i == 1, hover == 200 + i,
                    pressed == 200 + i, fr);
@@ -422,16 +471,20 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
       int hit = -1;
       if (ev.x >= up_x && ev.x < up_x + up_s && ev.y >= up_y && ev.y < up_y + up_s)
         hit = 100;
+      if (ev.x < SIDE && ev.y >= 14 && (ev.y - 14) / 36 < npl)
+        hit = 300 + (ev.y - 14) / 36;
+      if (ev.x >= LIST_X && ev.y >= LIST_Y && ev.y < LIST_Y + LIST_H)
+        hit = -1;
       for (int i = 0; i < 2; i++)
         if (ev.x >= bx[i] && ev.x < bx[i] + bw && ev.y >= by && ev.y < by + bh)
           hit = 200 + i;
       int row = -1;
       if (ev.x >= LIST_X && ev.x < LIST_X + LIST_W && ev.y >= LIST_Y && ev.y < LIST_Y + LIST_H) {
-        row = scroll + (ev.y - LIST_Y) / ROW;
-        if (row >= aui_fd_n)
+        row = scroll + (ev.y - LIST_Y - 4) / ROW;
+        if (row >= aui_fd_n || row >= scroll + vis)
           row = -1;
         else
-          hit = row;
+          hit = 1000 + row;
       }
       if (btn == 64 || btn == 65) { // rueda
         scroll += btn == 64 ? -3 : 3;
@@ -471,7 +524,14 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
       } else {
         if (hit == 100 && pressed == 100)
           go_up = 1;
-        else if (hit == 200 && pressed == 200)
+        else if (hit >= 300 && hit == pressed) {
+          if (aui__fd_load(plp[hit - 300]) == 0) {
+            snprintf(dir, sizeof(dir), "%s", plp[hit - 300]);
+            sel = -1;
+            scroll = 0;
+          } else
+            aui__fd_load(dir);
+        } else if (hit == 200 && pressed == 200)
           break;
         else if (hit == 201 && pressed == 201)
           accept = 1;

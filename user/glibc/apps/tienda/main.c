@@ -108,7 +108,7 @@ typedef struct {
   char pkg[72], name[72], desc[160], cat[24];
   int inst;
   int icon_tried;
-  uint32_t *icon; // 44x44 con alfa, o NULL (se dibuja el monograma)
+  uint32_t *icon; // con alfa, o NULL (se dibuja el de su categoría)
 } item_t;
 #define MAX_ITEMS 80
 static item_t g_item[MAX_ITEMS];
@@ -373,7 +373,7 @@ static void do_search(const char *q) {
     snprintf(it->pkg, sizeof(it->pkg), "%s", l);
     snprintf(it->name, sizeof(it->name), "%s", l);
     snprintf(it->desc, sizeof(it->desc), "%s", sep + 3);
-    snprintf(it->cat, sizeof(it->cat), "Paquete");
+    it->cat[0] = 0;
   }
   refresh_installed();
 }
@@ -406,22 +406,8 @@ static const font_aa_t *g_fr, *g_fb;
 static aui_canvas_t g_cv;
 static const aui_pal_t *g_P;
 
-// Texto recortado con "…" para que quepa en w píxeles.
 static void text_fit(int x, int y, const char *s, int w, uint32_t col, int bold) {
-  char t[256];
-  snprintf(t, sizeof(t), "%s", s);
-  const font_aa_t *f = bold ? g_fb : g_fr;
-  if (ui_text_width(f, t) > w) {
-    int n = (int)strlen(t);
-    while (n > 1 && ui_text_width(f, t) + ui_text_width(f, "...") > w) {
-      n--;
-      while (n > 1 && ((unsigned char)t[n] & 0xC0) == 0x80)
-        n--;
-      t[n] = 0;
-    }
-    strncat(t, "...", sizeof(t) - strlen(t) - 1);
-  }
-  aui_text(&g_cv, x, y, t, col, f);
+  aui_text_fit(&g_cv, x, y, w, s, col, bold ? g_fb : g_fr);
 }
 
 static void draw_progress(int x, int y, int w, int pct, int indeterminate, uint64_t now) {
@@ -439,15 +425,8 @@ static void draw_progress(int x, int y, int w, int pct, int indeterminate, uint6
   }
 }
 
-// Icono de la tienda / paquete: cuadrado redondeado azul con una flecha.
-static void draw_pkg_icon(int x, int y, int s) {
-  aui_fill_round(&g_cv, x, y, s, s, s / 4, ACCENT);
-  int cx = x + s / 2, top = y + s / 5, bot = y + s * 3 / 5;
-  aui_fill(&g_cv, cx - s / 16, top, s / 8, bot - top, 0xFFFFFFFF);
-  for (int i = 0; i < s / 4; i++)
-    aui_fill(&g_cv, cx - (s / 4 - i), bot - s / 8 + i, 2 * (s / 4 - i) + 1, 1, 0xFFFFFFFF);
-  aui_fill_round(&g_cv, x + s / 5, y + s * 7 / 10, s * 3 / 5, s / 14 + 1, 2, 0xFFFFFFFF);
-}
+// Icono de paquete.
+static void draw_pkg_icon(int x, int y, int s) { aic_draw(&g_cv, "package", x, y, s, 0); }
 
 static inline int inside(int px, int py, int x, int y, int w, int h) {
   return px >= x && px < x + w && py >= y && py < y + h;
@@ -458,7 +437,7 @@ static inline int inside(int px, int py, int x, int y, int w, int h) {
 // ---------------------------------------------------------------------------
 
 // ---- Icono real del paquete (si esta instalado y trae uno en el tema) ----
-#define TICON 44
+#define TICON 52
 static int file_exists(const char *p) {
   FILE *f = fopen(p, "rb");
   if (!f)
@@ -668,14 +647,15 @@ static void tienda_draw_icon(int x, int y, const uint32_t *ic) {
     }
 }
 
-#define SW 800
-#define SH 580
-#define ROW_H 68
-#define LIST_Y 128
-#define LIST_H (SH - LIST_Y - 12)
+#define SW g_cv.w
+#define SH g_cv.h
+#define SIDE (SW >= 700 ? 200 : 0)
+#define HEAD 72
+#define CARD_H 136
+#define GAP 14
 
 static int g_win;
-static int g_scroll, g_hover = -1, g_focus_search = 1;
+static int g_scroll, g_hover = -1, g_focus_search = 1; // desplazamiento en píxeles
 static char g_q[96];
 static aui_field_t g_qf = {g_q, sizeof(g_q), 0, 0};
 static char g_msg[160];
@@ -683,104 +663,197 @@ static int g_dirty = 1;
 static uint32_t g_theme_seen;
 static char g_cur_pkg[72]; // paquete de la operación en curso (para refrescar)
 
-static int visible_rows(void) { return LIST_H / ROW_H; }
-static int max_scroll(void) {
-  int m = g_nitem - visible_rows();
-  return m < 0 ? 0 : m;
+static const struct {
+  const char *name, *icon;
+  uint32_t col;
+} CATS[] = {{"Todas", "sim-view-grid", ACCENT},
+            {"Instaladas", "sim-object-select", 0xFF2DA66B},
+            {"Multimedia", "sim-applications-multimedia", 0xFFE5533A},
+            {"Gráficos", "sim-applications-graphics", 0xFFEC4899},
+            {"Oficina", "sim-x-office-document", 0xFFE59A12},
+            {"Internet", "sim-web-browser", 0xFF2E7CF6},
+            {"Desarrollo", "sim-applications-engineering", 0xFF8B5CF6},
+            {"Sistema", "sim-applications-utilities", 0xFF64748B},
+            {"Juegos", "sim-applications-games", 0xFF17A3A8}};
+#define NCATS ((int)(sizeof(CATS) / sizeof(CATS[0])))
+static int g_cat;
+static int g_view[MAX_ITEMS], g_nview; // lo que se enseña (índices de g_item)
+
+static int cat_of(const item_t *it) {
+  for (int i = 2; i < NCATS; i++)
+    if (!strcmp(CATS[i].name, it->cat))
+      return i;
+  return 7;
 }
 
-static void btn_rect(int row, int *x, int *y, int *w, int *h) {
-  *w = 112;
-  *h = 32;
-  *x = SW - 24 - *w;
-  *y = LIST_Y + row * ROW_H + (ROW_H - *h) / 2;
+// ¿`hay` contiene `q`? Sin distinguir mayúsculas.
+static int has_text(const char *hay, const char *q) {
+  for (; *hay; hay++) {
+    int k = 0;
+    while (q[k] && ((unsigned char)hay[k] | 0x20) == ((unsigned char)q[k] | 0x20))
+      k++;
+    if (!q[k])
+      return 1;
+  }
+  return !*q;
+}
+
+static void refilter(void) {
+  g_nview = 0;
+  for (int i = 0; i < g_nitem; i++) {
+    item_t *it = &g_item[i];
+    if (!g_searching && ((g_cat == 1 && !it->inst) || (g_cat > 1 && strcmp(it->cat, CATS[g_cat].name))))
+      continue;
+    if (!g_searching && g_q[0] && !has_text(it->name, g_q) && !has_text(it->desc, g_q) && !has_text(it->pkg, g_q))
+      continue;
+    g_view[g_nview++] = i;
+  }
+}
+
+static int cols(void) {
+  int c = (SW - SIDE - 40 + GAP) / (290 + GAP);
+  return c < 1 ? 1 : c;
+}
+static int foot_h(void) { return g_op.active ? 64 : g_msg[0] ? 48 : 0; }
+static int list_top(void) { return HEAD + 48; }
+static int max_scroll(void) {
+  int rows = (g_nview + cols() - 1) / cols();
+  int m = rows * (CARD_H + GAP) + 8 - (SH - foot_h() - list_top());
+  return m < 0 ? 0 : m;
+}
+static void clamp_scroll(void) {
+  int m = max_scroll();
+  g_scroll = g_scroll > m ? m : g_scroll < 0 ? 0 : g_scroll;
+}
+static void card_rect(int v, int *x, int *y, int *w) {
+  int c = cols();
+  *w = (SW - SIDE - 40 - GAP * (c - 1)) / c;
+  *x = SIDE + 20 + v % c * (*w + GAP);
+  *y = list_top() + v / c * (CARD_H + GAP) - g_scroll;
+}
+// Botón 0 = principal (Instalar / Abrir), 1 = Quitar.
+static void btn_rect(int v, int which, int *x, int *y, int *w) {
+  int cx, cy, cw;
+  card_rect(v, &cx, &cy, &cw);
+  *w = 88;
+  *x = cx + cw - 14 - 88 - (which ? 96 : 0);
+  *y = cy + CARD_H - 14 - 32;
 }
 
 static void draw_store(void) {
   g_P = (g_theme_seen & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
   const aui_pal_t *P = g_P;
+  const font_aa_t *fs = font_system_ui_small();
+  refilter();
+  clamp_scroll();
   aui_fill(&g_cv, 0, 0, SW, SH, P->bg);
-  draw_pkg_icon(24, 18, 48);
-  aui_text_bold(&g_cv, 84, 20, "Tienda de Aurora", P->text, g_fb);
-  aui_text(&g_cv, 84, 20 + g_fb->height + 2, "Instala aplicaciones con un clic", P->dim, g_fr);
-
-  // Búsqueda
-  const int fx = 24, fy = 78, fw = SW - 48 - 130, fh = 38;
-  aui_dlg_accent = ACCENT;
-  aui_field_draw(&g_cv, P, fx, fy, fw, fh, &g_qf, g_fr,
-                 g_focus_search && ((aui__now_ms() / 500) & 1));
-  if (!g_q[0])
-    aui_text(&g_cv, fx + 10, fy + (fh - g_fr->height) / 2, "Buscar en todo el repositorio de Ubuntu", P->dim, g_fr);
-  int bx = fx + fw + 10, bw = SW - 24 - bx;
-  aui_button(&g_cv, P, bx, fy, bw, fh, g_searching ? "Catálogo" : "Buscar", 1,
-             g_hover == 1000, 0, g_fr);
-
-  // Lista
-  aui_fill_round(&g_cv, 12, LIST_Y - 4, SW - 24, LIST_H + 8, 12, P->panel);
-  if (g_nitem == 0) {
-    aui_text_centered(&g_cv, 0, LIST_Y, SW, LIST_H, "No se encontró ningún paquete con ese nombre.", P->dim, g_fr);
-  }
-  int rows = visible_rows();
-  for (int r = 0; r < rows && g_scroll + r < g_nitem; r++) {
-    item_t *it = &g_item[g_scroll + r];
-    int y = LIST_Y + r * ROW_H;
-    if (r > 0)
-      aui_fill(&g_cv, 24, y, SW - 48, 1, P->line);
-    // Monograma de color
-    uint32_t h = 0;
-    for (const char *c = it->pkg; *c; c++)
-      h = h * 31 + (unsigned char)*c;
-    static const uint32_t cols[] = {0xFF2E7CF6, 0xFFE5533A, 0xFF17A3A8, 0xFFE59A12,
-                                    0xFF8B5CF6, 0xFF2DA66B, 0xFFEC4899, 0xFF64748B};
+  // Tarjetas (debajo de la cabecera, que se pinta después).
+  for (int v = 0; v < g_nview; v++) {
+    item_t *it = &g_item[g_view[v]];
+    int x, y, w;
+    card_rect(v, &x, &y, &w);
+    if (y + CARD_H < list_top() || y >= SH)
+      continue;
+    aui_fill_round(&g_cv, x, y, w, CARD_H, 14, P->panel);
     if (!it->icon_tried)
       tienda_find_icon(it);
+    int c = cat_of(it);
     if (it->icon) {
-      tienda_draw_icon(28, y + 12, it->icon);
+      tienda_draw_icon(x + 14, y + 14, it->icon);
     } else {
-      aui_fill_round(&g_cv, 28, y + 12, 44, 44, 11, cols[h % 8]);
-      char mono[8] = {0};
-      mono[0] = it->name[0] >= 'a' && it->name[0] <= 'z' ? (char)(it->name[0] - 32) : it->name[0];
-      aui_text_centered(&g_cv, 28, y + 12, 44, 44, mono, 0xFFFFFFFF, g_fb);
+      aui_fill_round(&g_cv, x + 14, y + 14, TICON, TICON, 13, CATS[c].col);
+      aic_draw(&g_cv, g_searching ? "sim-application-x-executable" : CATS[c].icon, x + 14 + (TICON - 26) / 2,
+               y + 14 + (TICON - 26) / 2, 26, 0xFFFFFFFF);
     }
-    int tx = 88, tw = SW - 24 - 112 - 16 - tx;
-    text_fit(tx, y + 12, it->name, tw, P->text, 1);
-    text_fit(tx, y + 12 + g_fb->height + 2, it->desc, tw, P->dim, 0);
-    // Botón
-    int bx2, by2, bw2, bh2;
-    btn_rect(r, &bx2, &by2, &bw2, &bh2);
-    int busy = g_op.active && !strcmp(g_cur_pkg, it->pkg);
+    int tx = x + 14 + TICON + 14, tw = x + w - 14 - tx;
+    aui_text_box(&g_cv, tx, y + 12, tw, 22, it->name, P->text, g_fb, 0);
+    const char *ls[3];
+    int ll[3], n = aui_wrap(g_fr, it->desc, tw, ls, ll, 3);
+    for (int k = 0; k < n && k < 2; k++) {
+      char t[170];
+      snprintf(t, sizeof(t), "%.*s", k == 1 ? (int)strlen(ls[k]) : ll[k], ls[k]);
+      aui_text_box(&g_cv, tx, y + 34 + k * 19, tw, 20, t, P->dim, g_fr, 0);
+    }
+    int bx, by, bw, busy = g_op.active && !strcmp(g_cur_pkg, it->pkg);
+    btn_rect(v, 0, &bx, &by, &bw);
     if (busy) {
-      char pct[24];
-      snprintf(pct, sizeof(pct), "%d %%", op_percent());
-      aui_button(&g_cv, P, bx2, by2, bw2, bh2, pct, 0, 0, 0, g_fr);
-    } else if (it->inst) {
-      // Abrir (principal) a la izquierda y Quitar (texto) a la derecha
-      aui_button(&g_cv, P, bx2 - 84, by2, 80, bh2, "Quitar", 0, g_hover == r * 2 + 1, 0, g_fr);
-      aui_button(&g_cv, P, bx2, by2, bw2, bh2, "Abrir", 1, g_hover == r * 2, 0, g_fr);
-    } else {
-      aui_button(&g_cv, P, bx2, by2, bw2, bh2, "Obtener", 1, g_hover == r * 2, 0, g_fr);
+      char pct[40];
+      snprintf(pct, sizeof(pct), "%s, %d %%", op_stage(), op_percent());
+      aui_text_box(&g_cv, x + 14, by - 4, w - 28, 18, pct, P->dim, fs, 0);
+      aui_meter(&g_cv, x + 14, by + 20, w - 28, 6, op_percent(), P->field, ACCENT);
+      continue;
+    }
+    aui_text_box(&g_cv, x + 14, by, w - 28 - (it->inst ? 190 : 96), 32,
+                 it->inst ? "Instalada" : it->cat, it->inst ? CATS[1].col : P->dim, fs, 0);
+    aui_cmd(&g_cv, bx, by, bw, 32, NULL, it->inst ? "Abrir" : "Instalar",
+            g_op.active && !it->inst ? AUI_BTN_OFF : it->inst ? AUI_BTN_NORMAL : AUI_BTN_PRIMARY, g_hover == v * 2,
+            ACCENT);
+    if (it->inst) {
+      btn_rect(v, 1, &bx, &by, &bw);
+      aui_cmd(&g_cv, bx, by, bw, 32, NULL, "Quitar", g_op.active ? AUI_BTN_OFF : AUI_BTN_NORMAL, g_hover == v * 2 + 1,
+              ACCENT);
     }
   }
-  // Barra de desplazamiento
-  if (g_nitem > rows) {
-    int track = LIST_H - 8, th = track * rows / g_nitem;
-    if (th < 24)
-      th = 24;
-    int ty = LIST_Y + 4 + (track - th) * g_scroll / max_scroll();
-    aui_fill_round(&g_cv, SW - 18, ty, 5, th, 2, P->press);
+  if (!g_nview) {
+    int inst = !g_searching && g_cat == 1 && !g_q[0];
+    aui_empty(&g_cv, SIDE, list_top(), SW - SIDE, SH - list_top() - foot_h(),
+              inst ? "sim-folder-download" : "sim-edit-find",
+              inst ? "Aún no has instalado nada" : "No está en el catálogo",
+              inst          ? "Lo que instales desde aquí aparecerá en esta lista."
+              : g_searching ? "Ubuntu tampoco tiene ningún paquete con ese nombre."
+                            : "Pulsa Intro para buscarla entre todos los programas de Ubuntu.");
   }
-
-  // Barra de estado / operación en curso
-  if (g_op.active || (g_op.done && g_msg[0] == 0)) {
-    aui_fill_round(&g_cv, 12, SH - 56, SW - 24, 48, 12, aui_mix(P->panel, ACCENT, 40));
-    char t[200];
-    snprintf(t, sizeof(t), "%s %s: %s", g_op.verb, g_op.what, op_stage());
-    text_fit(28, SH - 52, t, SW - 56, P->text, 1);
-    if (g_op.active)
-      draw_progress(28, SH - 28, SW - 56, op_percent(), g_op.total <= 0, aui__now_ms());
-  } else if (g_msg[0]) {
-    aui_fill_round(&g_cv, 12, SH - 44, SW - 24, 32, 10, aui_mix(P->panel, ACCENT, 40));
-    text_fit(28, SH - 44 + (32 - g_fr->height) / 2, g_msg, SW - 56, P->text, 0);
+  // Cabecera: buscador y título de la sección.
+  aui_fill(&g_cv, SIDE, 0, SW - SIDE, list_top() - 6, P->bg);
+  int fx = SIDE + 20, fw = SW - SIDE - 40;
+  if (g_focus_search)
+    aui_fill_round(&g_cv, fx - 1, 17, fw + 2, 40, 12, ACCENT);
+  aui_fill_round(&g_cv, fx, 18, fw, 38, 11, P->field);
+  aic_draw(&g_cv, "sim-edit-find", fx + 13, 29, 16, P->dim);
+  aui_text_box(&g_cv, fx + 40, 18, fw - 80, 38, g_q[0] ? g_q : "Busca una app: vídeo, dibujo, juegos...",
+               g_q[0] ? P->text : P->dim, g_fr, 0);
+  if (g_q[0])
+    aic_draw(&g_cv, "sim-window-close", fx + fw - 28, 30, 14, g_hover == 1001 ? P->text : P->dim);
+  if (g_focus_search && ((aui__now_ms() / 500) & 1)) {
+    int tw = g_q[0] ? ui_text_width(g_fr, g_q) : 0;
+    aui_fill(&g_cv, fx + 41 + (tw > fw - 80 ? fw - 80 : tw), 28, 1, 18, P->text);
+  }
+  char h[160], n[32];
+  snprintf(h, sizeof(h), "%s", g_searching ? "En todo Ubuntu" : g_q[0] ? "Resultados" : g_cat ? CATS[g_cat].name : "Todas las apps");
+  snprintf(n, sizeof(n), "%d app%s", g_nview, g_nview == 1 ? "" : "s");
+  aui_text_box(&g_cv, fx, HEAD, fw - 90, 36, h, P->text, font_system_ui_title(), 0);
+  aui_text_box(&g_cv, fx + fw - 90, HEAD, 90, 36, n, P->dim, fs, 1);
+  // Categorías.
+  if (SIDE) {
+    aui_fill(&g_cv, 0, 0, SIDE, SH, P->panel);
+    aui_fill(&g_cv, SIDE - 1, 0, 1, SH, P->line);
+    for (int i = 0; i < NCATS; i++) {
+      int y = 18 + i * 40 + (i > 1 ? 14 : 0), on = i == g_cat && !g_searching;
+      if (on || g_hover == 1100 + i)
+        aui_fill_round(&g_cv, 10, y, SIDE - 20, 36, 9, on ? aui_mix(P->panel, ACCENT, 60) : P->hover);
+      aic_draw(&g_cv, CATS[i].icon, 22, y + 10, 16, on ? ACCENT : P->dim);
+      aui_text_box(&g_cv, 50, y, SIDE - 70, 36, CATS[i].name, P->text, on ? g_fb : g_fr, 0);
+    }
+    aui_fill(&g_cv, 20, 18 + 2 * 40 + 5, SIDE - 40, 1, P->line);
+  }
+  int fh = foot_h();
+  aui_scrollbar(&g_cv, SW - 10, list_top(), SH - list_top() - fh - 6, max_scroll() + SH - list_top() - fh,
+                SH - list_top() - fh, g_scroll, aui_mix(P->line, P->dim, 90));
+  // Operación en curso o aviso.
+  if (fh) {
+    int y = SH - fh;
+    aui_fill(&g_cv, SIDE, y, SW - SIDE, fh, P->panel);
+    aui_fill(&g_cv, SIDE, y, SW - SIDE, 1, P->line);
+    if (g_op.active) {
+      char t[200];
+      snprintf(t, sizeof(t), "%s %s", g_op.verb, g_op.what);
+      aui_text_box(&g_cv, fx, y + 10, fw - 160, 24, t, P->text, g_fb, 0);
+      aui_text_box(&g_cv, fx + fw - 160, y + 10, 160, 24, op_stage(), P->dim, g_fr, 1);
+      draw_progress(fx, y + 40, fw, op_percent(), g_op.total <= 0, aui__now_ms());
+    } else {
+      aic_draw(&g_cv, "sim-object-select", fx, y + 16, 16, CATS[1].col);
+      aui_text_box(&g_cv, fx + 28, y, fw - 28, fh, g_msg, P->text, g_fr, 0);
+    }
   }
   sys_win_blit(g_win, 0, 0, SW, SH, 0, 0, SW, g_cv.px);
 }
@@ -809,24 +882,31 @@ static void fail_reason(char *out, size_t n, const char *what) {
   if (strstr(e, "resolve") || strstr(e, "Temporary failure") || strstr(e, "Unable to connect") ||
       strstr(e, "Connection") || strstr(e, "Could not connect") || strstr(e, "Network is unreachable") ||
       strstr(e, "Failed to fetch") || strstr(e, "Timeout"))
-    snprintf(out, n, "%s: sin conexión con el servidor de paquetes (%s)", what, e);
+    snprintf(out, n, "%sno hay conexión con el servidor de programas. Comprueba la red y vuelve a intentarlo.", what);
   else if (strstr(e, "Permission denied") || strstr(e, "sudo:") || strstr(e, "Read-only") ||
            strstr(e, "necesita root"))
-    snprintf(out, n, "%s: sin permisos para instalar (%s)", what, e);
+    snprintf(out, n, "%stu usuario no tiene permiso para instalar programas.", what);
   else if (e[0])
-    snprintf(out, n, "%s: no se pudo completar (%s)", what, e);
+    snprintf(out, n, "%s%s", what, e);
   else
-    snprintf(out, n, "%s: no se pudo completar (código %d). Detalles en /data/aurora-tienda.log", what,
+    snprintf(out, n, "%serror %d. Los detalles están en /data/aurora-tienda.log", what,
              g_op.status);
 }
 
 static void finish_op_msg(void) {
   refresh_installed();
-  if (g_op.status == 0)
-    snprintf(g_msg, sizeof(g_msg), "%s: listo.", g_op.what);
-  else
-    fail_reason(g_msg, sizeof(g_msg), g_op.what);
+  int ok = g_op.status == 0, rem = g_op.verb[0] == 'Q';
+  char why[300] = "", head[160];
+  if (ok)
+    snprintf(g_msg, sizeof(g_msg), rem ? "%s se ha quitado" : "%s ya está instalada", g_op.what);
+  else {
+    snprintf(head, sizeof(head), rem ? "No se pudo quitar %s" : "No se pudo instalar %s", g_op.what);
+    fail_reason(why, sizeof(why), "Motivo: ");
+  }
   memset(&g_op, 0, sizeof(g_op)); // libera la barra
+  draw_store();
+  if (!ok)
+    aui_error(head, why);
 }
 
 static void do_search_or_catalog(void) {
@@ -840,69 +920,76 @@ static void do_search_or_catalog(void) {
   g_dirty = 1;
 }
 
-static void store_click(int mx, int my) {
-  g_focus_search = inside(mx, my, 24, 78, SW - 48 - 130, 38);
-  int fx = 24, fw = SW - 48 - 130, bx = fx + fw + 10, bw = SW - 24 - bx;
-  if (inside(mx, my, bx, 78, bw, 38)) {
-    if (g_searching) {
-      g_q[0] = 0;
-      g_qf.len = 0;
-    }
-    do_search_or_catalog();
-    return;
-  }
-  int rows = visible_rows();
-  for (int r = 0; r < rows && g_scroll + r < g_nitem; r++) {
-    item_t *it = &g_item[g_scroll + r];
-    int bx2, by2, bw2, bh2;
-    btn_rect(r, &bx2, &by2, &bw2, &bh2);
-    if (g_op.active && !strcmp(g_cur_pkg, it->pkg))
-      continue;
-    if (it->inst && inside(mx, my, bx2 - 84, by2, 80, bh2)) {
-      start_remove(it);
-      return;
-    }
-    if (inside(mx, my, bx2, by2, bw2, bh2)) {
-      if (it->inst) {
-        char d[300];
-        if (find_desktop(it->pkg, d, sizeof(d)))
-          open_desktop(d);
-        else
-          snprintf(g_msg, sizeof(g_msg), "%s no tiene ventana: úsalo desde la terminal.", it->name);
-      } else {
-        start_install(it);
-      }
-      return;
-    }
-  }
-}
-
 static int hit_store(int mx, int my) {
-  int fx = 24, fw = SW - 48 - 130, bx = fx + fw + 10, bw = SW - 24 - bx;
-  if (inside(mx, my, bx, 78, bw, 38))
-    return 1000;
-  int rows = visible_rows();
-  for (int r = 0; r < rows && g_scroll + r < g_nitem; r++) {
-    int bx2, by2, bw2, bh2;
-    btn_rect(r, &bx2, &by2, &bw2, &bh2);
-    if (inside(mx, my, bx2, by2, bw2, bh2))
-      return r * 2;
-    if (g_item[g_scroll + r].inst && inside(mx, my, bx2 - 84, by2, 80, bh2))
-      return r * 2 + 1;
+  if (SIDE && mx < SIDE) {
+    for (int i = 0; i < NCATS; i++)
+      if (inside(mx, my, 10, 18 + i * 40 + (i > 1 ? 14 : 0), SIDE - 20, 36))
+        return 1100 + i;
+    return -1;
+  }
+  if (my < list_top())
+    return inside(mx, my, SW - 60, 18, 40, 38) && g_q[0] ? 1001 : inside(mx, my, SIDE + 20, 18, SW - SIDE - 40, 38) ? 1000 : -1;
+  if (my >= SH - foot_h())
+    return -1;
+  for (int v = 0; v < g_nview; v++) {
+    int x, y, w;
+    btn_rect(v, 0, &x, &y, &w);
+    if (inside(mx, my, x, y, w, 32))
+      return v * 2;
+    btn_rect(v, 1, &x, &y, &w);
+    if (g_item[g_view[v]].inst && inside(mx, my, x, y, w, 32))
+      return v * 2 + 1;
   }
   return -1;
 }
 
+static void store_click(int mx, int my) {
+  int h = hit_store(mx, my);
+  g_focus_search = h == 1000 || h == 1001;
+  if (!g_op.active)
+    g_msg[0] = 0;
+  if (h == 1001 || h >= 1100) {
+    g_q[0] = 0;
+    g_qf.len = 0;
+    if (h >= 1100)
+      g_cat = h - 1100;
+    g_scroll = 0;
+    if (g_searching)
+      load_catalog();
+    return;
+  }
+  if (h < 0 || h >= 1000)
+    return;
+  item_t *it = &g_item[g_view[h / 2]];
+  if (g_op.active && !strcmp(g_cur_pkg, it->pkg))
+    return;
+  if (h & 1) {
+    char t[160];
+    snprintf(t, sizeof(t), "¿Quitar %s?", it->name);
+    if (!g_op.active && aui_confirm(t, "Se desinstala el programa. Tus documentos no se tocan.", "Cancelar", "Quitar"))
+      start_remove(it);
+  } else if (it->inst) {
+    char d[300];
+    if (find_desktop(it->pkg, d, sizeof(d)))
+      open_desktop(d);
+    else
+      snprintf(g_msg, sizeof(g_msg), "%s no tiene ventana: escribe %s en la Terminal", it->name, it->pkg);
+  } else {
+    start_install(it);
+  }
+}
+
 static int run_store(void) {
-  g_win = aui__create_fixed_window(SW, SH + AUI_TITLEBAR_H, "Tienda");
+  uint32_t ss = sys_screen_size();
+  int sw = (int)(ss >> 16), sh = (int)(ss & 0xFFFF);
+  sw = sw <= 0 ? 1280 : sw;
+  sh = sh <= 0 ? 800 : sh;
+  if (!aui_canvas_resize(&g_cv, sw < 1100 ? sw - 40 : 1060, sh < 820 ? sh - 140 : 680))
+    return 1;
+  g_win = sys_win_create((sw - SW) / 2, (sh - SH - AUI_TITLEBAR_H) / 2, SW, SH + AUI_TITLEBAR_H, "Tienda");
   if (g_win < 0)
     return 1;
   sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
-  g_cv.px = (uint32_t *)malloc((size_t)SW * SH * 4);
-  g_cv.w = SW;
-  g_cv.h = SH;
-  if (!g_cv.px)
-    return 1;
   g_theme_seen = sys_theme_get();
   aui_dlg_accent = ACCENT;
   load_catalog();
@@ -928,16 +1015,17 @@ static int run_store(void) {
           do_search_or_catalog();
         } else if (c != '\t') {
           aui_field_key(&g_qf, (int)ev.x);
+          g_scroll = 0;
+          g_cat = 0;
+          if (g_searching)
+            load_catalog(); // al escribir se filtra el catálogo; Intro busca en todo
         }
         g_dirty = 1;
       } else if (ev.type == WINSRV_EV_MOUSE) {
         int btn = (int)(ev.data & 0xFF), rel = (ev.data >> 8) & 1, mo = (ev.data >> 9) & 1;
         if (btn == 64 || btn == 65) {
-          g_scroll += btn == 64 ? -2 : 2;
-          if (g_scroll < 0)
-            g_scroll = 0;
-          if (g_scroll > max_scroll())
-            g_scroll = max_scroll();
+          g_scroll += btn == 64 ? -60 : 60;
+          clamp_scroll();
           g_dirty = 1;
         } else if (btn == 0 && !rel && !mo) {
           store_click(ev.x, ev.y);
@@ -948,6 +1036,9 @@ static int run_store(void) {
           g_hover = h;
           g_dirty = 1;
         }
+      } else if (ev.type == WINSRV_EV_RESIZE) {
+        aui_canvas_resize(&g_cv, ev.x, ev.y);
+        g_dirty = 1;
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_dirty = 1;
       }
@@ -1117,18 +1208,23 @@ static int run_package(const char *file) {
     aui_fill_round(&g_cv, 20, 196, PW - 40, 66, 12, P->panel);
     char st[240];
     if (g_op.active)
-      snprintf(st, sizeof(st), "%s...  %d %%", op_stage(), op_percent());
+      snprintf(st, sizeof(st), "%s, %d %%", op_stage(), op_percent());
     else if (g_op.status == 0)
       snprintf(st, sizeof(st), "%s se ha instalado correctamente", pkg);
     else if (!valid)
       snprintf(st, sizeof(st), "Este fichero no es un paquete válido");
     else
-      fail_reason(st, sizeof(st), "No se pudo instalar");
+      snprintf(st, sizeof(st), "No se pudo instalar");
     text_fit(36, 206, st, PW - 72, g_op.done && g_op.status != 0 ? 0xFFE5533A : P->text, 1);
     if (g_op.active)
       draw_progress(36, 238, PW - 72, op_percent(), g_op.total <= 0, aui__now_ms());
-    else
-      text_fit(36, 234, g_op.line, PW - 72, P->dim, 0);
+    else if (g_op.status != 0 && valid) {
+      char why[300];
+      fail_reason(why, sizeof(why), "Motivo: ");
+      text_fit(36, 234, why, PW - 72, P->dim, 0);
+    } else
+      text_fit(36, 234, valid ? "La encontrarás en Aplicaciones." : "Puede estar incompleto. Descárgalo otra vez.", PW - 72,
+               P->dim, 0);
     // Botones
     int bx = PW - 24 - 120, by = PH - 20 - 36;
     if (!g_op.active) {

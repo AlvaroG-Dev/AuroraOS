@@ -4,6 +4,8 @@
 // borrado, con el ratón o el teclado (cifras, + - * / del teclado numérico,
 // '=' o Intro, Retroceso, Esc = AC). Encadena operaciones como una calculadora
 // de bolsillo (2 + 3 × 4 = 20) y repite la última con '=' seguidos.
+// La ventana se puede agrandar: las teclas crecen y, si hay sitio, sale al lado
+// el historial (un clic recupera el resultado).
 // Colores sólidos; el naranja de su icono como color propio; sigue el modo
 // claro/oscuro (sys_theme_get).
 
@@ -31,16 +33,17 @@
 
 extern void _exit(int status) __attribute__((noreturn));
 
-#define WIN_W 312
-#define WIN_H 430
+static aui_canvas_t cv; // cambia con la ventana
+#define WIN_W cv.w
+#define WIN_H cv.h
 #define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
 #define PAD 14
 #define GAP 8
-#define DISP_H 104
+#define HIST_W 236
+#define PANEL_W (WIN_W >= 560 ? WIN_W - HIST_W : WIN_W) // calculadora sin el historial
+#define DISP_H (WIN_H / 4 < 84 ? 84 : WIN_H / 4 > 170 ? 170 : WIN_H / 4)
 #define COLS 4
 #define ROWS 5
-#define BTN_W ((WIN_W - 2 * PAD - (COLS - 1) * GAP) / COLS)
-#define BTN_H ((WIN_H - DISP_H - 2 * PAD - (ROWS - 1) * GAP) / ROWS)
 #define ENTRY_MAX 16
 
 typedef struct {
@@ -57,15 +60,16 @@ static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFF14211B, 0xFF5F6E66,
                                     0xFFC5CCC8};
 static const palette_t *P = &PAL_DARK;
 
-static uint32_t g_px[WIN_W * WIN_H];
+#define g_px cv.px
 static const font_aa_t *g_font;
 static int g_win = -1;
 static int g_dirty = 1;
 static uint32_t g_theme_seen;
+static int g_hover = -1, g_hist_hover = -1;
 static int g_pressed = -1; // botón pulsado con el ratón (índice) o -1
 
 // ---- Botones ----
-enum { K_DIGIT, K_DOT, K_OP, K_EQ, K_AC, K_SIGN, K_PCT };
+enum { K_DIGIT, K_DOT, K_OP, K_EQ, K_AC, K_SIGN, K_PCT, K_BACK };
 typedef struct {
   const char *label;
   int kind;
@@ -74,29 +78,22 @@ typedef struct {
 } calc_key_t;
 
 static const calc_key_t k_keys[] = {
-    {"AC", K_AC, 0, 1},    {"+/-", K_SIGN, 0, 1}, {"%", K_PCT, 0, 1},
-    {"/", K_OP, '/', 1},   {"7", K_DIGIT, '7', 1}, {"8", K_DIGIT, '8', 1},
-    {"9", K_DIGIT, '9', 1}, {"x", K_OP, '*', 1},  {"4", K_DIGIT, '4', 1},
-    {"5", K_DIGIT, '5', 1}, {"6", K_DIGIT, '6', 1}, {"-", K_OP, '-', 1},
-    {"1", K_DIGIT, '1', 1}, {"2", K_DIGIT, '2', 1}, {"3", K_DIGIT, '3', 1},
-    {"+", K_OP, '+', 1},   {"0", K_DIGIT, '0', 2}, {",", K_DOT, 0, 1},
-    {"=", K_EQ, 0, 1},
+    {"AC", K_AC, 0, 1},     {"%", K_PCT, 0, 1},     {"", K_BACK, 0, 1},     {"/", K_OP, '/', 1},
+    {"7", K_DIGIT, '7', 1}, {"8", K_DIGIT, '8', 1}, {"9", K_DIGIT, '9', 1}, {"x", K_OP, '*', 1},
+    {"4", K_DIGIT, '4', 1}, {"5", K_DIGIT, '5', 1}, {"6", K_DIGIT, '6', 1}, {"-", K_OP, '-', 1},
+    {"1", K_DIGIT, '1', 1}, {"2", K_DIGIT, '2', 1}, {"3", K_DIGIT, '3', 1}, {"+", K_OP, '+', 1},
+    {"~", K_SIGN, 0, 1},    {"0", K_DIGIT, '0', 1}, {",", K_DOT, 0, 1},     {"=", K_EQ, 0, 1},
 };
 #define NKEYS ((int)(sizeof(k_keys) / sizeof(k_keys[0])))
 
 static void key_rect(int i, int *x, int *y, int *w, int *h) {
-  int col = 0, row = 0;
-  for (int k = 0; k < i; k++) {
-    col += k_keys[k].span;
-    if (col >= COLS) {
-      col = 0;
-      row++;
-    }
-  }
-  *x = PAD + col * (BTN_W + GAP);
-  *y = DISP_H + PAD + row * (BTN_H + GAP);
-  *w = k_keys[i].span * BTN_W + (k_keys[i].span - 1) * GAP;
-  *h = BTN_H;
+  // Se reparte por bordes: así no se pierden píxeles con tamaños no exactos.
+  int col = i % COLS, row = i / COLS;
+  int aw = PANEL_W - 2 * PAD + GAP, ah = WIN_H - DISP_H - PAD + GAP - 4;
+  *x = PAD + col * aw / COLS;
+  *w = PAD + (col + 1) * aw / COLS - GAP - *x;
+  *y = DISP_H + 4 + row * ah / ROWS;
+  *h = DISP_H + 4 + (row + 1) * ah / ROWS - GAP - *y;
 }
 
 // ---- Estado de la calculadora ----
@@ -108,6 +105,29 @@ static double g_last_rhs = 0; // para repetir '='
 static char g_last_op = 0;
 static int g_error = 0;
 static char g_expr[80] = ""; // línea pequeña: "12 + "
+
+// Historial: lo último, primero.
+#define HIST_MAX 40
+static struct { char expr[80]; char val[ENTRY_MAX + 4]; } g_hist[HIST_MAX];
+static int g_nhist;
+
+// "-1234567.5" -> "-1.234.567,5" (los signos los pone la fuente).
+static void group(char *out, size_t cap, const char *in) {
+  size_t o = 0;
+  if (*in == '-' && cap > 1)
+    out[o++] = *in++;
+  int n = 0;
+  while (in[n] >= '0' && in[n] <= '9')
+    n++;
+  for (int i = 0; i < n && o + 2 < cap; i++) {
+    out[o++] = in[i];
+    if ((n - i - 1) % 3 == 0 && i < n - 1)
+      out[o++] = '.';
+  }
+  for (in += n; *in && o + 1 < cap; in++)
+    out[o++] = *in == '.' ? ',' : *in;
+  out[o] = 0;
+}
 
 static double entry_value(void) { return strtod(g_entry, NULL); }
 
@@ -158,7 +178,12 @@ static void clear_all(void) {
   g_expr[0] = 0;
 }
 
+static void backspace(void);
 static void press(int kind, char arg) {
+  if (kind == K_BACK) {
+    backspace();
+    return;
+  }
   if (g_error && kind != K_AC) {
     if (kind != K_DIGIT && kind != K_DOT)
       return;
@@ -205,8 +230,9 @@ static void press(int kind, char arg) {
     g_typing = 0;
     g_last_op = 0;
     {
-      char a[32];
-      fmt_num(a, sizeof(a), g_acc);
+      char a[32], t[32];
+      fmt_num(t, sizeof(t), g_acc);
+      group(a, sizeof(a), t);
       snprintf(g_expr, sizeof(g_expr), "%s %s", a, op_glyph(arg));
     }
     break;
@@ -223,15 +249,24 @@ static void press(int kind, char arg) {
     } else {
       break;
     }
-    char a[32], b[32];
-    fmt_num(a, sizeof(a), g_acc);
-    fmt_num(b, sizeof(b), rhs);
+    char a[32], b[32], t[32];
+    fmt_num(t, sizeof(t), g_acc);
+    group(a, sizeof(a), t);
+    fmt_num(t, sizeof(t), rhs);
+    group(b, sizeof(b), t);
     snprintf(g_expr, sizeof(g_expr), "%s %s %s =", a, op_glyph(op), b);
     g_acc = apply(g_acc, op, rhs);
     set_entry_value(g_acc);
     g_last_rhs = rhs;
     g_last_op = op;
     g_op = 0;
+    if (!g_error) {
+      memmove(&g_hist[1], &g_hist[0], sizeof(g_hist[0]) * (HIST_MAX - 1));
+      snprintf(g_hist[0].expr, sizeof(g_hist[0].expr), "%s", g_expr);
+      snprintf(g_hist[0].val, sizeof(g_hist[0].val), "%s", g_entry);
+      if (g_nhist < HIST_MAX)
+        g_nhist++;
+    }
     break;
   }
   case K_AC:
@@ -281,34 +316,11 @@ static void backspace(void) {
 }
 
 // ---- Dibujo ----
-static void fill(int x, int y, int w, int h, uint32_t c) {
-  if (x < 0) { w += x; x = 0; }
-  if (y < 0) { h += y; y = 0; }
-  if (x + w > WIN_W) w = WIN_W - x;
-  if (y + h > WIN_H) h = WIN_H - y;
-  for (int j = 0; j < h; j++) {
-    uint32_t *r = &g_px[(y + j) * WIN_W + x];
-    for (int i = 0; i < w; i++)
-      r[i] = c;
-  }
-}
-
+static void fill(int x, int y, int w, int h, uint32_t c) { aui_fill(&cv, x, y, w, h, c); }
 static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
-  fill(x + r, y, w - 2 * r, h, c);
-  fill(x, y + r, r, h - 2 * r, c);
-  fill(x + w - r, y + r, r, h - 2 * r, c);
-  aui_corners(g_px, WIN_W, WIN_H, x, y, w, h, r, c);
+  aui_fill_round(&cv, x, y, w, h, r, c);
 }
-
-static void blend(int xx, int yy, uint32_t col, uint32_t a) {
-  if (xx < 0 || yy < 0 || xx >= WIN_W || yy >= WIN_H || !a)
-    return;
-  uint32_t d = g_px[yy * WIN_W + xx];
-  uint32_t r = (((col >> 16) & 0xFF) * a + ((d >> 16) & 0xFF) * (255 - a)) / 255;
-  uint32_t g = (((col >> 8) & 0xFF) * a + ((d >> 8) & 0xFF) * (255 - a)) / 255;
-  uint32_t b = ((col & 0xFF) * a + (d & 0xFF) * (255 - a)) / 255;
-  g_px[yy * WIN_W + xx] = 0xFF000000u | (r << 16) | (g << 8) | b;
-}
+static void blend(int x, int y, uint32_t col, uint32_t a) { aui_blend(&cv, x, y, col, a); }
 
 // Texto con fuentes ya rasterizadas a su tamaño (calc_fonts.h, Inter): sin
 // escalar, las cifras salen nítidas.
@@ -343,26 +355,57 @@ static void text_draw(const font_aa_t *f, int x, int y, const char *s, uint32_t 
 
 static void draw_display(void) {
   // Expresión (pequeña) y número (grande), alineados a la derecha.
-  int right = WIN_W - PAD - 6;
-  if (g_expr[0])
-    text_draw(&calc_expr, right - text_w(&calc_expr, g_expr), PAD, g_expr, P->dim);
-  char shown[ENTRY_MAX + 2];
-  snprintf(shown, sizeof(shown), "%s", g_entry);
-  for (char *c = shown; *c; c++)
-    if (*c == '.')
-      *c = ','; // coma decimal, como en español
+  int right = PANEL_W - PAD - 6, avail = PANEL_W - 2 * PAD - 12;
+  if (g_expr[0]) {
+    const char *e = g_expr; // si no cabe se ve el final, que es lo último tecleado
+    while (*e && text_w(&calc_expr, e) > avail)
+      e++;
+    text_draw(&calc_expr, right - text_w(&calc_expr, e), PAD, e, P->dim);
+  }
+  char shown[48];
+  group(shown, sizeof(shown), g_entry);
+  if (g_error)
+    snprintf(shown, sizeof(shown), "Error");
   // El tamaño más grande que quepa.
-  static const font_aa_t *const k_disp[] = {&calc_disp44, &calc_disp36, &calc_disp30, &calc_disp24};
-  const font_aa_t *f = k_disp[3];
-  int avail = WIN_W - 2 * PAD - 12;
-  for (int i = 0; i < 4; i++)
-    if (text_w(k_disp[i], shown) <= avail) {
+  static const font_aa_t *const k_disp[] = {&calc_disp64, &calc_disp54, &calc_disp44,
+                                            &calc_disp36, &calc_disp30, &calc_disp24};
+  const font_aa_t *f = k_disp[5];
+  for (int i = 0; i < 6; i++)
+    if (text_w(k_disp[i], shown) <= avail && digit_h(k_disp[i]) < DISP_H - 58) {
       f = k_disp[i];
       break;
     }
   // Base de las cifras a 14 px del borde de abajo del visor.
   int y = DISP_H - 14 - digit_h(f) - digit_top(f);
   text_draw(f, right - text_w(f, shown), y, shown, P->disp_text);
+}
+
+#define HIST_ROW 54
+#define HIST_TOP 50
+static int hist_rows(void) { return (WIN_H - HIST_TOP - 8) / HIST_ROW; }
+static void draw_history(void) {
+  if (PANEL_W == WIN_W)
+    return;
+  int x = PANEL_W;
+  fill(x, 0, 1, WIN_H, aui_mix(P->bg, P->fn, 160));
+  aui_text_box(&cv, x + 20, 12, HIST_W - 40, 28, "Historial", P->disp_text, font_system_ui_bold(), 0);
+  if (!g_nhist) {
+    aui_text_box(&cv, x + 20, HIST_TOP, HIST_W - 40, 24, "Aún no hay operaciones", P->dim, g_font, 0);
+    return;
+  }
+  for (int i = 0; i < g_nhist && i < hist_rows(); i++) {
+    int y = HIST_TOP + i * HIST_ROW;
+    char v[48];
+    if (g_hist_hover == i)
+      fill_round(x + 8, y, HIST_W - 16, HIST_ROW - 2, 10, P->num);
+    const char *e = g_hist[i].expr;
+    while (*e && text_w(&calc_expr, e) > HIST_W - 40)
+      e++;
+    text_draw(&calc_expr, x + HIST_W - 20 - text_w(&calc_expr, e), y + 5, e, P->dim);
+    group(v, sizeof(v), g_hist[i].val);
+    const font_aa_t *f = text_w(&calc_key, v) <= HIST_W - 40 ? &calc_key : &calc_expr;
+    text_draw(f, x + HIST_W - 20 - text_w(f, v), y + 22 + (24 - f->height) / 2, v, P->disp_text);
+  }
 }
 
 static void draw_keys(void) {
@@ -378,7 +421,7 @@ static void draw_keys(void) {
         bg = P->op_text; // operación pendiente: invertida
         fg = P->op;
       }
-    } else if (k->kind == K_AC || k->kind == K_SIGN || k->kind == K_PCT) {
+    } else if (k->kind == K_AC || k->kind == K_BACK || k->kind == K_PCT) {
       bg = P->fn;
       fg = P->fn_text;
     } else {
@@ -386,13 +429,32 @@ static void draw_keys(void) {
       fg = P->num_text;
     }
     if (i == g_pressed)
-      bg = P->pressed;
-    fill_round(x, y, w, h, 12, bg);
+      bg = k->kind == K_OP || k->kind == K_EQ ? aui_mix(P->op, 0xFF000000, 50) : P->pressed;
+    else if (i == g_hover)
+      bg = aui_mix(bg, P->disp_text, 22);
+    int m = w < h ? w : h;
+    fill_round(x, y, w, h, m / 2 < 18 ? m / 2 : 18, bg);
+    if (k->kind == K_BACK) {
+      // Tecla de borrar: flecha con aspa.
+      float cx = (float)x + (float)w / 2, cy = (float)y + (float)h / 2, t = 1.9f;
+      aui_line(&cv, cx - 13, cy, cx - 5, cy - 8, t, fg);
+      aui_line(&cv, cx - 13, cy, cx - 5, cy + 8, t, fg);
+      aui_line(&cv, cx - 5, cy - 8, cx + 12, cy - 8, t, fg);
+      aui_line(&cv, cx - 5, cy + 8, cx + 12, cy + 8, t, fg);
+      aui_line(&cv, cx + 12, cy - 8, cx + 12, cy + 8, t, fg);
+      aui_line(&cv, cx, cy - 3.5f, cx + 7, cy + 3.5f, t, fg);
+      aui_line(&cv, cx + 7, cy - 3.5f, cx, cy + 3.5f, t, fg);
+      continue;
+    }
     const char *lab = k->kind == K_AC && (g_typing && strcmp(g_entry, "0")) ? "C" : k->label;
-    const font_aa_t *f = &calc_key;
-    int tw = text_w(f, lab);
-    int lx = k->span > 1 ? x + BTN_W / 2 - tw / 2 : x + (w - tw) / 2;
-    text_draw(f, lx, y + (h - digit_h(f)) / 2 - digit_top(f), lab, fg);
+    const font_aa_t *f = h > 70 && w > 70 ? &calc_key30 : &calc_key;
+    int top = digit_top(f), hh = digit_h(f);
+    if (k->kind == K_OP || k->kind == K_EQ || k->kind == K_SIGN) { // por su tinta
+      const glyph_aa_t *g = &f->glyphs[(unsigned char)lab[0]];
+      top = f->height - g->bearing_y;
+      hh = g->height;
+    }
+    text_draw(f, x + (w - text_w(f, lab)) / 2, y + (h - hh) / 2 - top, lab, fg);
   }
 }
 
@@ -400,6 +462,7 @@ static void redraw(void) {
   fill(0, 0, WIN_W, WIN_H, P->bg);
   draw_display();
   draw_keys();
+  draw_history();
   sys_win_blit(g_win, 0, 0, WIN_W, WIN_H, 0, 0, WIN_W, g_px);
   g_dirty = 0;
 }
@@ -468,38 +531,50 @@ static void menu_cmd(int cmd) {
     paste_value();
 }
 
-// Teclado: scancodes del conjunto 1 (el compositor manda solo pulsaciones).
-static void on_scancode(int sc) {
-  static const char row_digits[] = {0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0'};
-  if (sc >= 0x02 && sc <= 0x0B) {
-    press(K_DIGIT, row_digits[sc]);
-    return;
-  }
-  switch (sc) {
-  case 0x47: press(K_DIGIT, '7'); break; // teclado numérico
-  case 0x48: press(K_DIGIT, '8'); break;
-  case 0x49: press(K_DIGIT, '9'); break;
-  case 0x4B: press(K_DIGIT, '4'); break;
-  case 0x4C: press(K_DIGIT, '5'); break;
-  case 0x4D: press(K_DIGIT, '6'); break;
-  case 0x4F: press(K_DIGIT, '1'); break;
-  case 0x50: press(K_DIGIT, '2'); break;
-  case 0x51: press(K_DIGIT, '3'); break;
-  case 0x52: press(K_DIGIT, '0'); break;
-  case 0x53: case 0x33: case 0x34: press(K_DOT, 0); break; // , . y supr del num.
-  case 0x4E: case 0x1B: press(K_OP, '+'); break;  // + numérico y '+' (ES)
-  case 0x4A: case 0x35: press(K_OP, '-'); break;  // - numérico y '-' (ES)
-  case 0x37: press(K_OP, '*'); break;             // * numérico
-  case 0x1C: case 0x0D: press(K_EQ, 0); break;    // Intro y '='
-  case 0x0E: backspace(); break;
-  case 0x01: press(K_AC, 0); break;               // Esc
-  default: break;
-  }
+// Teclado. Las teclas normales llegan ya traducidas (con su Mayús y su
+// distribución); el teclado numérico solo como scancode. Las flechas repiten
+// los códigos del numérico y además mandan ESC [ x: ver el bucle de eventos.
+static void on_char(int c) {
+  if (c >= '0' && c <= '9')
+    press(K_DIGIT, (char)c);
+  else if (c == '+' || c == '-' || c == '*' || c == '/')
+    press(K_OP, (char)c);
+  else if (c == 'x' || c == 'X')
+    press(K_OP, '*');
+  else if (c == ',' || c == '.')
+    press(K_DOT, 0);
+  else if (c == '=' || c == '\r' || c == '\n')
+    press(K_EQ, 0);
+  else if (c == '%')
+    press(K_PCT, 0);
+  else if (c == 0x7F || c == 0x08)
+    backspace();
+  else if (c == 'c' || c == 'C')
+    press(K_AC, 0);
+  else if (c == 0x03) // Ctrl+C
+    copy_value();
+  else if (c == 0x16) // Ctrl+V
+    paste_value();
+}
+
+// Carácter de una tecla del numérico, o 0.
+static int keypad_char(int sc) {
+  static const char k[] = {'7', '8', '9', 0, '4', '5', '6', 0, '1', '2', '3', '0', ','};
+  if (sc >= 0x47 && sc <= 0x53)
+    return sc == 0x4A ? '-' : sc == 0x4E ? '+' : k[sc - 0x47];
+  return 0;
+}
+
+static int hist_at(int x, int y) {
+  int i = (y - HIST_TOP) / HIST_ROW;
+  return PANEL_W < WIN_W && x > PANEL_W && y >= HIST_TOP && i < g_nhist && i < hist_rows() ? i : -1;
 }
 
 int main(void) {
   g_font = font_system_ui();
   if (!g_font)
+    return 1;
+  if (!aui_canvas_resize(&cv, 340, 500))
     return 1;
   g_win = sys_win_create(220, 120, WIN_W, WIN_H + TITLEBAR_H, "Calculadora");
   if (g_win < 0)
@@ -509,6 +584,7 @@ int main(void) {
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
 
+  int esc = 0, pad = 0, pad_ms = 0;
   for (;;) {
     winsrv_event_t ev;
     while (sys_win_poll_event(g_win, &ev, 0) > 0) {
@@ -519,9 +595,20 @@ int main(void) {
         int btn = (int)(ev.data & 0xFF);
         int released = (ev.data >> 8) & 1;
         int motion = (int)((ev.data >> 9) & 1);
+        int k = key_at(ev.x, ev.y), hi = hist_at(ev.x, ev.y);
+        if (motion && (k != g_hover || hi != g_hist_hover)) {
+          g_hover = k;
+          g_hist_hover = hi;
+          g_dirty = 1;
+        }
         if (btn != 0 || motion)
           continue;
-        int k = key_at(ev.x, ev.y);
+        if (!released && hi >= 0) {
+          set_entry_value(strtod(g_hist[hi].val, NULL));
+          g_typing = g_op != 0; // con una operación a medias, es su segundo número
+          g_dirty = 1;
+          continue;
+        }
         if (!released) {
           g_pressed = k;
           g_dirty = 1;
@@ -532,18 +619,38 @@ int main(void) {
           g_dirty = 1;
         }
       } else if (ev.type == WINSRV_EV_KEY) {
-        on_scancode(ev.x);
+        if ((pad = keypad_char(ev.x)) != 0)
+          pad_ms = 2;
       } else if (ev.type == WINSRV_EV_TTY_INPUT) {
-        if (ev.x == 0x03) // Ctrl+C
-          copy_value();
-        else if (ev.x == 0x16) // Ctrl+V
-          paste_value();
+        if (ev.x == 0x1B) {
+          esc = 1;
+          pad = 0; // era una flecha, no el teclado numérico
+        } else if (esc == 1 && (ev.x == '[' || ev.x == 'O')) {
+          esc = 2;
+        } else if (esc == 2) {
+          if (ev.x == '~' || ev.x >= 'A')
+            esc = 0;
+        } else {
+          esc = 0;
+          on_char(ev.x);
+        }
+      } else if (ev.type == WINSRV_EV_RESIZE) {
+        if (aui_canvas_resize(&cv, ev.x, ev.y))
+          redraw();
       } else if (ev.type == WINSRV_EV_MENU) {
         menu_cmd(ev.x);
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_pressed = -1;
         g_dirty = 1;
       }
+    }
+    if (esc == 1) { // Esc suelto
+      esc = 0;
+      press(K_AC, 0);
+    }
+    if (pad && --pad_ms <= 0) { // sin ESC detrás: era del teclado numérico
+      on_char(pad);
+      pad = 0;
     }
     uint32_t th = sys_theme_get();
     if (th != g_theme_seen) {

@@ -19,6 +19,8 @@
 #undef printf
 
 #include "../../../lib/font_system.c"
+#include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_icons.h"
 #include "terminal.c"
 
 extern int access(const char *path, int mode); // sin <unistd.h> (choca con lib/)
@@ -32,6 +34,7 @@ extern void _exit(int status) __attribute__((noreturn));
 #define PAD_X 12
 #define PAD_Y 10
 #define TERM_TITLEBAR_H 32
+#define CMD_CLEAR 1000
 
 static int g_cell_w = 8;
 static int g_cell_h = 20;
@@ -94,7 +97,29 @@ static int match_scroll(const uint8_t *b, int n, int *out_delta, int rows) {
 }
 
 // ---------------------------------------------------------------------------
+// Menú del botón derecho (copiar, pegar...).
+static aui_menu_t g_menu;
+static int g_menu_dirty;
+
+static void repaint_all(void) {
+  const uint32_t bg = 0xFF000000u | term_default_bg();
+  for (int i = 0; i < g_cw * g_ch; i++)
+    g_pixels[i] = bg;
+  dirty_mark(&g_term, 0, 0);
+  dirty_mark(&g_term, g_term.primary.cols - 1, g_term.primary.rows - 1);
+  terminal_render(&g_term, g_pixels, g_cw, PAD_X, PAD_Y, g_cell_w, g_cell_h, font_system_mono());
+  terminal_clear_dirty(&g_term);
+  aui_canvas_t cv = {g_pixels, g_cw, g_ch};
+  aui_menu_draw(&cv, &g_menu);
+  sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_pixels);
+  g_menu_dirty = 0;
+}
+
 static void flush_to_window(void) {
+  if (g_menu_dirty || (g_menu.open && g_term.any_dirty)) {
+    repaint_all();
+    return;
+  }
   if (!g_term.any_dirty)
     return;
   term_rect_t r = terminal_render(&g_term, g_pixels, g_cw, PAD_X, PAD_Y,
@@ -131,12 +156,12 @@ static void handle_mouse_event(const winsrv_event_t *ev) {
   int row = (ev->y - PAD_Y) / g_cell_h;
   if (col < 0)
     col = 0;
-  if (col >= COLS)
-    col = COLS - 1;
+  if (col >= g_term.primary.cols)
+    col = g_term.primary.cols - 1;
   if (row < 0)
     row = 0;
-  if (row >= ROWS)
-    row = ROWS - 1;
+  if (row >= g_term.primary.rows)
+    row = g_term.primary.rows - 1;
 
   // Seleccion con el raton (boton izquierdo; con Shift tambien si la app
   // pidio mouse tracking).
@@ -204,7 +229,7 @@ static void process_input(const uint8_t *buf, int n) {
   }
 
   int delta = 0;
-  if (match_scroll(buf, n, &delta, ROWS)) {
+  if (match_scroll(buf, n, &delta, g_term.primary.rows)) {
     terminal_scroll(&g_term, delta);
     return;
   }
@@ -262,6 +287,57 @@ static void term_paste(const char *text, size_t len) {
   }
 }
 
+// Orden de la barra de menús o del menú del botón derecho.
+static void term_command(int cmd) {
+  if (cmd == MENU_CMD_COPY) {
+    term_copy_selection();
+  } else if (cmd == MENU_CMD_SELALL) {
+    terminal_sel_set(&g_term, 0, 0, g_term.primary.cols - 1, g_term.primary.rows - 1);
+  } else if (cmd == MENU_CMD_PASTE) {
+    int n = sys_clip_get(NULL, 0);
+    char *buf = n > 0 ? malloc((size_t)n) : NULL;
+    if (buf) {
+      n = sys_clip_get(buf, n);
+      if (n > 0)
+        term_paste(buf, (size_t)n);
+      free(buf);
+      terminal_scroll_to_bottom(&g_term);
+    }
+  } else if (cmd == CMD_CLEAR && g_master >= 0) {
+    write(g_master, "\f", 1); // Ctrl+L: la shell limpia y repinta su línea
+  }
+}
+
+// Devuelve 1 si el evento es del menú y no debe llegar al terminal.
+static int menu_mouse(const winsrv_event_t *ev) {
+  int b = mouse_button(ev->data), pr = mouse_pressed(ev->data), mo = mouse_motion(ev->data);
+  if (g_menu.open) {
+    int h = aui_menu_hit(&g_menu, ev->x, ev->y);
+    if (mo) {
+      g_menu_dirty |= h != g_menu.hover;
+      g_menu.hover = h;
+    } else if (pr) {
+      g_menu.open = 0;
+      g_menu_dirty = 1;
+      if (h >= 0)
+        term_command(g_menu.item[h].id);
+    }
+    return 1;
+  }
+  if (b != 2 || !pr || mo || (g_term.mode_mouse && !(mouse_mods(ev->data) & 1)))
+    return 0;
+  aui_canvas_t cv = {g_pixels, g_cw, g_ch};
+  g_menu.n = 0;
+  aui_menu_add(&g_menu, "sim-edit-copy", "Copiar", MENU_CMD_COPY, !g_term.sel_on);
+  aui_menu_add(&g_menu, "sim-edit-paste", "Pegar", MENU_CMD_PASTE, sys_clip_get(NULL, 0) <= 0);
+  aui_menu_add(&g_menu, "sim-edit-select-all", "Seleccionar todo", MENU_CMD_SELALL, 0);
+  aui_menu_add(&g_menu, 0, "", 0, 0);
+  aui_menu_add(&g_menu, "sim-edit-clear", "Limpiar pantalla", CMD_CLEAR, g_term.using_alternate);
+  aui_menu_open(&g_menu, &cv, ev->x, ev->y);
+  g_menu_dirty = 1;
+  return 1;
+}
+
 // ---------------------------------------------------------------------------
 // [U4] Búsqueda de subcadena (este programa no incluye <string.h> de libc).
 static char *find_sub(char *hay, const char *needle) {
@@ -312,6 +388,7 @@ int main(int argc, char **argv) {
   sys_win_set_menu(win, MENU_CAP(MENU_CMD_PASTE) | MENU_CAP(MENU_CMD_COPY) |
                            MENU_CAP(MENU_CMD_SELALL));
 
+  sys_win_set_min_size(win, 360, 200);
   sys_win_set_cursor(win, 7);
   g_win = win;
   g_cw = win_w;
@@ -469,12 +546,9 @@ int main(int argc, char **argv) {
       if (th != theme_seen) {
         theme_seen = th;
         terminal_set_theme(&g_term, (int)(th & 1));
-        const uint32_t bgp = 0xFF000000u | term_default_bg();
-        for (int i = 0; i < g_cw * g_ch; i++)
-          g_pixels[i] = bgp;
-        flush_to_window();
-        // Blit completo: el margen (padding) también cambia de color.
-        sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_pixels);
+        // Siempre todo: el número también cambia con el estilo del escritorio
+        // aunque siga el mismo modo, y antes se borraba el texto sin repintarlo.
+        repaint_all();
       }
     }
     // 1. Eventos de la ventana.
@@ -489,24 +563,12 @@ int main(int argc, char **argv) {
         break;
 
       case WINSRV_EV_MOUSE:
-        handle_mouse_event(&ev);
+        if (!menu_mouse(&ev))
+          handle_mouse_event(&ev);
         break;
 
       case WINSRV_EV_MENU:
-        if (ev.x == MENU_CMD_COPY) {
-          term_copy_selection();
-        } else if (ev.x == MENU_CMD_SELALL) {
-          terminal_sel_set(&g_term, 0, 0, COLS - 1, ROWS - 1);
-        } else if (ev.x == MENU_CMD_PASTE) {
-          int n = sys_clip_get(NULL, 0);
-          char *buf = n > 0 ? malloc((size_t)n) : NULL;
-          if (buf) {
-            n = sys_clip_get(buf, n);
-            term_paste(buf, (size_t)n);
-            free(buf);
-            terminal_scroll_to_bottom(&g_term);
-          }
-        }
+        term_command(ev.x);
         break;
 
       case WINSRV_EV_FOCUS:
@@ -552,6 +614,7 @@ int main(int argc, char **argv) {
         g_pixels = new_pixels;
         g_cw = new_cw;
         g_ch = new_ch;
+        g_menu.open = 0;
 
         // Resize de la grid. Preserva el contenido visible top-left.
         terminal_resize(&g_term, new_cols, new_rows);

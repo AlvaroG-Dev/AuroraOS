@@ -15,7 +15,12 @@ conv() { # tamaño origen salida
 }
 S=$I/Adwaita/symbolic
 conv 128 $I/Aurora/scalable/places/folder.svg folder
-conv 128 $I/Aurora/scalable/mimetypes/text-x-generic.svg file
+# La hoja casi blanca no se veía sobre fondo claro: papel azulado con filete.
+sed 's/fill="#F2F2F7"/fill="#EDF2F7" stroke="#9DB0C3" stroke-width="1.6"/;s/#C7C7CC/#B3C2D1/;s/#8E8E93/#7F93A8/' \
+  $I/Aurora/scalable/mimetypes/text-x-generic.svg > /tmp/aurora-file.svg
+conv 128 /tmp/aurora-file.svg file
+conv 128 $I/Adwaita/scalable/mimetypes/package-x-generic.svg package
+conv 128 $I/Adwaita/scalable/mimetypes/video-x-generic.svg video
 conv 128 $I/Adwaita/scalable/mimetypes/image-x-generic.svg image
 conv 128 $I/Adwaita/scalable/mimetypes/audio-x-generic.svg audio
 conv 128 $I/Aurora/scalable/apps/application-x-executable.svg exec
@@ -38,8 +43,18 @@ done
 for n in preferences-desktop-appearance preferences-desktop-wallpaper video-display \
          preferences-desktop-display network-wired network-wireless-signal-excellent \
          bluetooth-active network-workgroup image-x-generic list-add list-remove \
-         zoom-in zoom-out zoom-fit-best go-previous go-next; do
+         zoom-in zoom-out zoom-fit-best go-previous go-next avatar-default system-users \
+         object-rotate-right object-rotate-left format-text-bold format-justify-left \
+         edit-undo edit-redo edit-copy edit-cut edit-paste media-eject edit-clear open-menu view-more \
+         media-playback-start media-playback-pause view-fullscreen applications-games \
+         applications-graphics applications-multimedia applications-engineering \
+         applications-utilities x-office-document emoji-objects dialog-password \
+         audio-volume-high display-brightness battery-full preferences-system-time \
+         input-keyboard system-lock-screen system-shutdown system-reboot weather-clear-night \
+         weather-clear audio-input-microphone utilities-terminal web-browser software-update-available \
+         tab-new user-info security-high focus-top-bar edit-select-all focus-windows drive-multidisk; do
   f=$(ls $S/*/$n-symbolic.svg 2>/dev/null | head -1)
   [ -n "$f" ] && conv 64 "$f" "sim-$n"
 done
+cp assets/brand/aurora-emblem-128.png "$OUT/aurora.png"
 ls "$OUT" | wc -l

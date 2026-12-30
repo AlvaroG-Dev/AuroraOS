@@ -34,8 +34,8 @@
 #include "../../../lib/text_aa.h"
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_dialogs.h"
 #include "../discos/discos_ui.h"
-#include "uitext.h"
 #include "fonts/interregular_13.h"
 #include "fonts/interregular_15.h"
 #include "fonts/intersemibold_15.h"
@@ -57,6 +57,7 @@ extern void _exit(int status) __attribute__((noreturn));
 #define O_TRUNC_ 01000
 #define WNOHANG_ 1
 
+typedef struct { int x, y, w, h; } rect_t;
 typedef struct {
   uint32_t bg, shadow, win, bar, card, line, text, dim, accent, accent_text, danger, field, off;
 } palette_t;
@@ -72,7 +73,7 @@ static int g_win = -1, g_dirty = 1;
 
 // ---- Pasos ----
 enum { S_WELCOME, S_DISK, S_ACCOUNT, S_SYSTEM, S_EXTRAS, S_INSTALL, S_DONE, S_DISKMGR, S_N };
-#define N_DOTS 5 // pasos con puntos: Bienvenida, Disco, Cuenta, Sistema, Extras
+#define N_DOTS 4 // pasos con puntos: Bienvenida, Disco, Cuenta, Sistema
 static int g_step = S_WELCOME;
 static int g_confirm; // hoja "borrar el disco e instalar"
 static int g_user_touched;
@@ -143,10 +144,6 @@ static void fill(int x, int y, int w, int h, uint32_t c) {
       r[i] = c;
   }
 }
-static void px(int x, int y, uint32_t c) {
-  if (x >= 0 && y >= 0 && x < W && y < H)
-    g_px[y * W + x] = c;
-}
 static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   if (r * 2 > h) r = h / 2;
   fill(x + r, y, w - 2 * r, h, c);
@@ -155,24 +152,38 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   aui_corners(g_px, W, H, x, y, w, h, r, c);
 }
 static void ring(int x, int y, int w, int h, int r, uint32_t line, uint32_t inner) {
+  int t = line == P->accent ? 2 : 1; // lo elegido se marca más
   fill_round(x, y, w, h, r, line);
-  fill_round(x + 2, y + 2, w - 4, h - 4, r > 2 ? r - 2 : r, inner);
+  fill_round(x + t, y + t, w - 2 * t, h - 2 * t, r > t ? r - t : r, inner);
 }
+// Círculo con borde suave (muestreo 4x4 en el contorno).
 static void circle(int cx, int cy, int r, uint32_t c) {
-  for (int j = -r; j <= r; j++)
-    for (int i = -r; i <= r; i++)
-      if (i * i + j * j <= r * r)
-        px(cx + i, cy + j, c);
+  aui_canvas_t cv = {g_px, W, H};
+  int R = (2 * r + 1) * 4; // radio r+0.5 en 1/8 px
+  for (int j = -r - 1; j <= r + 1; j++)
+    for (int i = -r - 1; i <= r + 1; i++) {
+      int n = 0;
+      for (int k = 0; k < 16; k++) {
+        int x = i * 8 + (k & 3) * 2 - 3, y = j * 8 + (k >> 2) * 2 - 3;
+        n += x * x + y * y <= R * R;
+      }
+      if (n)
+        aui_blend(&cv, cx + i, cy + j, c, (uint32_t)(n * 255 / 16));
+    }
 }
 // Fuentes del sistema (Inter): cuerpo, pequena, botones, titulo y cifra grande.
 enum { F_SMALL, F_BODY, F_BTN, F_TITLE, F_BIG };
 static const font_aa_t *k_fonts[] = {&font_inter_regular_regular_13, &font_inter_regular_regular_15,
                                      &font_inter_semibold_regular_15, &font_inter_semibold_regular_34,
                                      &font_inter_semibold_regular_48};
-static int text_wf(const char *s, int f) { return font_aa_text_width(k_fonts[f], s); }
+static int text_wf(const char *s, int f) { return ui_text_width(k_fonts[f], s); }
 static void textf(int x, int y, const char *s, uint32_t col, int f) {
-  rect_t clip = {0, 0, W, H};
-  gfx_draw_string_aa(g_px, W, clip, x, y, s, 0xFF000000u | (col & 0xFFFFFF), k_fonts[f]);
+  ui_draw_text(g_px, W, W, H, x, y, s, col & 0xFFFFFF, k_fonts[f]);
+}
+// Igual, pero acabado en «…» si pasa de maxw.
+static void textm(int x, int y, int maxw, const char *s, uint32_t col, int f) {
+  aui_canvas_t cv = {g_px, W, H};
+  aui_text_fit(&cv, x, y, maxw, s, col & 0xFFFFFF, k_fonts[f]);
 }
 static void text(int x, int y, const char *s, uint32_t col) { textf(x, y, s, col, F_BODY); }
 
@@ -502,7 +513,7 @@ static void start_install(void) {
     argv[a] = NULL;
     execv("/usr/sbin/aurora-install", argv);
     {
-      static const char m[] = "-1 No se encuentra /usr/sbin/aurora-install: la ISO esta incompleta o desactualizada (reconstruye con make installer-iso)\n";
+      static const char m[] = "-1 No se encuentra /usr/sbin/aurora-install: la ISO está incompleta o desactualizada (reconstruye con make installer-iso)\n";
       int pf = openat(-100, "/run/aurora-install.progress", O_WRONLY_ | O_CREAT_ | O_TRUNC_, 0644);
       if (pf >= 0) { write(pf, m, sizeof(m) - 1); close(pf); }
     }
@@ -526,7 +537,7 @@ static void poll_install(void) {
     int r = c_waitpid(g_pid, &st, WNOHANG_);
     if (r == g_pid) {
       g_pid = -1;
-      if (st != 0 || g_failed) { g_failed = 1; if (g_msg[0] == 0) scopy(g_msg, "La instalacion ha fallado", sizeof(g_msg)); }
+      if (st != 0 || g_failed) { g_failed = 1; if (g_msg[0] == 0) scopy(g_msg, "La instalación ha fallado", sizeof(g_msg)); }
       else g_pct = 100;
       g_step = S_DONE;
     }
@@ -591,6 +602,7 @@ static void draw_emblem(int cx, int top, int size) {
 #define WIN_H 640
 #define BAR_H 44
 static int WX, WY, WW, WH; // ventana (posicion y tamano fijo)
+static int g_mx = -1, g_my = -1; // puntero
 static rect_t g_btn_next, g_btn_back, g_btn_a, g_btn_ok, g_btn_cancel;
 static int g_next_on, g_back_on, g_a_on;
 static const char *g_next_lbl, *g_a_lbl;
@@ -602,12 +614,16 @@ static int g_close_on;
 
 static int hit(rect_t r, int x, int y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
 static void ctext(int cx, int y, const char *s, uint32_t col, int f) {
-  textf(cx - text_wf(s, f) / 2, y, s, col, f);
+  int w = text_wf(s, f), m = WW - 72; // nunca se sale de la ventana
+  if (w > m) textm(cx - m / 2, y, m, s, col, f);
+  else textf(cx - w / 2, y, s, col, f);
 }
 static void button(rect_t r, const char *lbl, int primary, uint32_t bg_override) {
-  if (bg_override) fill_round(r.x, r.y, r.w, r.h, 9, bg_override);
-  else if (primary) fill_round(r.x, r.y, r.w, r.h, 9, P->accent);
-  else fill_round(r.x, r.y, r.w, r.h, 9, P->card), ring(r.x, r.y, r.w, r.h, 9, P->line, P->card);
+  int hov = hit(r, g_mx, g_my);
+  uint32_t base = bg_override ? bg_override : primary ? P->accent : P->card;
+  if (hov) base = aui_mix(base, 0xFFFFFF, primary || bg_override ? 40 : 18);
+  if (primary || bg_override) fill_round(r.x, r.y, r.w, r.h, 10, base);
+  else ring(r.x, r.y, r.w, r.h, 10, P->line, base);
   uint32_t fg = (primary || bg_override) ? P->accent_text : P->text;
   textf(r.x + (r.w - text_wf(lbl, F_BTN)) / 2, r.y + (r.h - 19) / 2, lbl, fg, F_BTN);
 }
@@ -628,9 +644,15 @@ static void draw_field(int idx, int x, int y, int w, const char *label, const ch
   rect_t r = {x, y + 22, w, 42};
   g_field_rect[idx] = r;
   ring(r.x, r.y, r.w, r.h, 9, g_field == idx ? P->accent : P->line, P->field);
-  char shown[80]; int n = slen(val); if (n > 78) n = 78;
-  for (int i = 0; i < n; i++) shown[i] = secret ? '*' : val[i];
-  shown[n] = 0;
+  char buf[260]; int n = 0;
+  for (int i = 0; val[i] && n < 250; i++) {
+    if (!secret) buf[n++] = val[i];
+    else if (((unsigned char)val[i] & 0xC0) != 0x80) { buf[n++] = '\xE2'; buf[n++] = '\x80'; buf[n++] = '\xA2'; } // •
+  }
+  buf[n] = 0;
+  const char *shown = buf; // si no cabe se ve el final, donde está el cursor
+  while (*shown && text_wf(shown, F_BODY) > r.w - 32)
+    do shown++; while (((unsigned char)*shown & 0xC0) == 0x80);
   text(r.x + 14, r.y + 11, shown, P->text);
   if (g_field == idx && ((now_ms() / 500) & 1)) fill(r.x + 14 + text_wf(shown, F_BODY), r.y + 9, 2, 24, P->accent);
 }
@@ -660,8 +682,7 @@ static void draw_log_tail(int cxm, int y) {
   }
   fill_round(cxm - 300, y - 8, 600, 24 * cnt + 16, 10, P->field);
   for (int k = 0; k < cnt; k++) {
-    char t[100]; scopy(t, ln[k], sizeof(t));
-    ctext(cxm, y + k * 24, t, P->dim, F_SMALL);
+    textm(cxm - 284, y + k * 24, 568, ln[k], P->dim, F_SMALL);
   }
 }
 static void draw(void) {
@@ -709,7 +730,7 @@ static void draw(void) {
     button(g_btn_disks, "Discos", 0, 0);
     break;
   case S_DISK: {
-    ctext(cxm, ty, "Elige dónde instalar", P->text, F_TITLE);
+    ctext(cxm, ty - 14, "Elige dónde instalar", P->text, F_TITLE);
     {
       char fw[80] = "Arranque: ";
       sappend(fw, sequal(g_fw, "bios") ? "BIOS (heredado)" : "UEFI", sizeof(fw));
@@ -729,21 +750,21 @@ static void draw(void) {
       circle(r.x + 32, r.y + 31, 10, sel ? P->accent : P->off);
       if (!sel) circle(r.x + 32, r.y + 31, 7, P->card);
       else circle(r.x + 32, r.y + 31, 4, P->accent_text);
-      char l[96] = "Disco ("; sappend(l, g_disks[i].name, sizeof(l)); sappend(l, ")", sizeof(l));
+      char l[96] = "Disco "; sappend(l, g_disks[i].name, sizeof(l));
       text(r.x + 62, r.y + 11, l, dis ? P->dim : P->text);
       char sz[110];
       if (g_disks[i].mb >= 1024) { utoa_(g_disks[i].mb / 1024, sz); sappend(sz, " GB", sizeof(sz)); }
       else { utoa_(g_disks[i].mb, sz); sappend(sz, " MB", sizeof(sz)); }
-      if (g_disks[i].is_boot) sappend(sz, "  -  medio de instalación", sizeof(sz));
-      else if (g_disks[i].too_small) sappend(sz, "  -  demasiado pequeño", sizeof(sz));
+      if (g_disks[i].is_boot) sappend(sz, "  ·  medio de instalación", sizeof(sz));
+      else if (g_disks[i].too_small) sappend(sz, "  ·  demasiado pequeño", sizeof(sz));
       else if (g_disks[i].parts) {
         char n[12]; utoa_((unsigned long long)g_disks[i].parts, n);
-        sappend(sz, "  -  Ocupado", sizeof(sz));
+        sappend(sz, "  ·  Ocupado", sizeof(sz));
         if (g_disks[i].os[0]) { sappend(sz, " por ", sizeof(sz)); sappend(sz, g_disks[i].os, sizeof(sz)); }
         sappend(sz, " (", sizeof(sz)); sappend(sz, n, sizeof(sz)); sappend(sz, g_disks[i].parts == 1 ? " partición)" : " particiones)", sizeof(sz));
       }
-      else sappend(sz, "  -  libre", sizeof(sz));
-      text(r.x + 62, r.y + 34, sz, (!g_disks[i].is_boot && !g_disks[i].too_small && g_disks[i].parts) ? P->danger : P->dim);
+      else sappend(sz, "  ·  libre", sizeof(sz));
+      textm(r.x + 62, r.y + 34, r.w - 78, sz, (!g_disks[i].is_boot && !g_disks[i].too_small && g_disks[i].parts) ? P->danger : P->dim, F_BODY);
       yy += 70;
       // destinos junto a los otros sistemas de este disco
       int any = 0;
@@ -762,11 +783,11 @@ static void draw(void) {
         utoa_(g_tg[k].mb / 1024, n2);
         if (g_tg[k].kind == 1) { sappend(d, "Espacio libre de ", sizeof(d)); sappend(d, n2, sizeof(d)); sappend(d, " GB (sin tocar nada más)", sizeof(d)); }
         else { sappend(d, "Partición ", sizeof(d)); sappend(d, g_tg[k].part, sizeof(d)); sappend(d, " de ", sizeof(d)); sappend(d, n2, sizeof(d)); sappend(d, " GB sin datos (se borra y se usa)", sizeof(d)); }
-        text(t.x + 46, t.y + 13, d, P->text);
+        textm(t.x + 46, t.y + 13, t.w - 60, d, P->text, F_BODY);
         yy += 52;
       }
       if (g_disks[i].parts && !any && !g_disks[i].is_boot && !g_disks[i].too_small && yy + 22 <= limit) {
-        text(cx + 28, yy, "Sin huecos ni particiones vacías de 4 GB o más: reduce o borra una en «Discos».", P->dim);
+        textm(cx + 28, yy, cw - 28, "Sin sitio libre de 4 GB o más. Hazlo en «Discos».", P->dim, F_BODY);
         yy += 28;
       }
     }
@@ -789,7 +810,7 @@ static void draw(void) {
     draw_field(0, cx, fy, cw, "Nombre completo", g_full, 0);
     draw_field(1, cx, fy + 84, cw, "Nombre de usuario", g_user, 0);
     draw_field(2, cx, fy + 168, cw, "Contraseña", g_pass, !g_show_pass);
-    draw_field(3, cx, fy + 252, cw, "Repetir contraseña", g_pass2, !g_show_pass);
+    draw_field(3, cx, fy + 260, cw, "Repetir contraseña", g_pass2, !g_show_pass);
     {
       const char *sl = g_show_pass ? "Ocultar" : "Mostrar";
       g_show_rect = (rect_t){cx + cw - text_wf(sl, F_SMALL) - 8, fy + 164, text_wf(sl, F_SMALL) + 16, 22};
@@ -800,7 +821,7 @@ static void draw(void) {
       for (int i = 0; i < 4; i++) fill_round(cx + i * 54, fy + 238, 50, 4, 2, i < sc ? scol : P->line);
       if (sc) textf(cx + 4 * 54 + 6, fy + 233, k_sn[sc], P->dim, F_SMALL);
     }
-    if (g_err[0]) ctext(cxm, fy + 336, g_err, P->danger, F_BODY);
+    if (g_err[0]) ctext(cxm, fy + 340, g_err, P->danger, F_BODY);
     g_next_lbl = "Continuar"; g_next_on = 1; g_back_on = 1;
     break;
   }
@@ -841,9 +862,9 @@ static void draw(void) {
       g_root_minus = (rect_t){cx, by2, 40, 34};
       g_root_plus = (rect_t){cx + 48, by2, 40, 34};
       g_root_auto = (rect_t){cx + cw - 150, by2, 150, 34};
-      button(g_root_minus, "-", 0, 0); button(g_root_plus, "+", 0, 0);
+      button(g_root_minus, "−", 0, 0); button(g_root_plus, "+", 0, 0);
       button(g_root_auto, "Recomendado", g_root_custom == 0, 0);
-      textf(cx + 100, by2 + 8, "Tamaño del sistema; el resto es para /data", P->dim, F_SMALL);
+      textf(cx + 100, by2 + 8, "Tamaño del sistema. El resto es para tus archivos.", P->dim, F_SMALL);
     }
     g_next_lbl = "Instalar"; g_next_on = g_plan_ok; g_back_on = 1;
     break;
@@ -857,7 +878,7 @@ static void draw(void) {
       g_pkg_rect[i] = r;
       ring(r.x, r.y, r.w, r.h, 12, P->line, P->card);
       text(r.x + 20, r.y + 8, k_pkg_name[i], P->text);
-      char d[64]; d[0] = 0; scopy(d, k_pkg_desc[i], sizeof(d)); sappend(d, "  -  ", sizeof(d)); sappend(d, k_pkg_size[i], sizeof(d));
+      char d[64]; d[0] = 0; scopy(d, k_pkg_desc[i], sizeof(d)); sappend(d, "  ·  ", sizeof(d)); sappend(d, k_pkg_size[i], sizeof(d));
       text(r.x + 20, r.y + 29, d, P->dim);
       switch_ctl(r.x + r.w - 46 - 18, r.y + 14, g_pkg_on[i]);
     }
@@ -894,7 +915,7 @@ static void draw(void) {
       uint64_t ce = (now_ms() - g_t_copy0) / 1000;
       uint64_t left = ce * (uint64_t)(80 - g_pct) / (uint64_t)(g_pct - 20);
       char t[16]; utoa_(left / 60 + 1, t);
-      sappend(tm, "  -  quedan unos ", sizeof(tm)); sappend(tm, t, sizeof(tm)); sappend(tm, " min", sizeof(tm));
+      sappend(tm, "  ·  quedan unos ", sizeof(tm)); sappend(tm, t, sizeof(tm)); sappend(tm, " min", sizeof(tm));
     }
     ctext(cxm, ty + 372, tm, P->dim, F_SMALL);
     ctext(cxm, ty + 394, "No apagues el equipo.", P->dim, F_SMALL);
@@ -963,7 +984,7 @@ static void draw(void) {
       if (g_sel_tg < 0) sappend(l, "  (se borra todo su contenido)", sizeof(l));
       else if (g_tg[g_sel_tg].kind == 2) { sappend(l, "  (se borra solo ", sizeof(l)); sappend(l, g_tg[g_sel_tg].part, sizeof(l)); sappend(l, ")", sizeof(l)); }
       else sappend(l, "  (solo el espacio libre elegido)", sizeof(l));
-      text(lx, ly, l, P->danger);
+      textm(lx, ly, 492, l, P->danger, F_BODY);
       l[0] = 0; sappend(l, "Usuario: ", sizeof(l)); sappend(l, g_user, sizeof(l)); sappend(l, g_autologin ? "  (entra sin contraseña)" : "  (pide contraseña)", sizeof(l));
       text(lx, ly + 28, l, P->text);
       l[0] = 0; sappend(l, "Equipo: ", sizeof(l)); sappend(l, g_host, sizeof(l));
@@ -1187,6 +1208,13 @@ int main(void) {
         int btn = (int)(ev.data & 0xFF);
         int pressed = ((ev.data >> 8) & 1) == 0;
         int motion = (int)((ev.data >> 9) & 1);
+        if (motion && g_step != S_DISKMGR) { // resaltar el botón bajo el puntero
+          const rect_t *b[] = {&g_btn_next, &g_btn_back, &g_btn_a, &g_btn_disks, &g_btn_ok, &g_btn_cancel, &g_root_minus, &g_root_plus, &g_root_auto};
+          for (unsigned i = 0; i < sizeof(b) / sizeof(b[0]); i++)
+            if (hit(*b[i], g_mx, g_my) != hit(*b[i], ev.x, ev.y)) g_dirty = 1;
+          g_mx = ev.x; g_my = ev.y;
+        }
+        if (g_step == S_DISKMGR && (btn == 64 || btn == 65)) { dm_wheel(btn == 64 ? -1 : 1); g_dirty = 1; continue; }
         if (g_step == S_DISKMGR && btn == 0) {
           int dx0 = ev.x - WX, dy0 = ev.y - (WY + BAR_H + 1);
           if (pressed && !motion) on_click(ev.x, ev.y);

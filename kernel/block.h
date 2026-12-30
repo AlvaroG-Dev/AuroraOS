@@ -89,6 +89,9 @@ typedef struct block_device {
   void *private_data;
 
   struct block_device *next;
+
+  // Contadores de /proc/diskstats (los mantiene block.c; [0] lee, [1] escribe).
+  uint64_t st_ios[2], st_bytes[2], st_ns[2];
 } block_device_t;
 
 typedef struct block_ops {
