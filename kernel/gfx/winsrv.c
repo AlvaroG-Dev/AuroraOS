@@ -771,6 +771,12 @@ int winsrv_set_state(task_t *owner, int win_id, int state) {
     return -1;
   }
   window_t *win = e->win;
+  if (state & WINSRV_STATE_MIN_SIZE) {
+    win->min_w = (state >> 14) & 0x3FFF;
+    win->min_h = (state & 0x3FFF) + (win->height - win->content_h);
+    spin_unlock_irqrestore(&winsrv_lock, flags);
+    return 0;
+  }
   spin_unlock_irqrestore(&winsrv_lock, flags);
   switch (state) {
   case WINSRV_STATE_MINIMIZE:

@@ -25,27 +25,31 @@
 #include "../../../lib/aurora_ui.h"
 #include "discos_ui.h"
 
-#define WIN_W 1040
-#define WIN_H 640
+static aui_canvas_t cv;
+#define WIN_W cv.w
+#define WIN_H cv.h
+#define px cv.px
 #define TITLEBAR_H 38
 
 int main(void) {
+  if (!aui_canvas_resize(&cv, 1040, 660)) return 1;
   int win = sys_win_create(110, 60, WIN_W, WIN_H + TITLEBAR_H, "Discos");
   if (win < 0) return 1;
   sys_win_set_icon(win, "/system/icons/app-generic.bmp");
-  uint32_t *px = (uint32_t *)malloc((size_t)WIN_W * WIN_H * 4);
-  if (!px) return 1;
-  dm_open((aui_canvas_t){px, WIN_W, WIN_H}, 0);
+  sys_win_set_min_size(win, 800, 600); // las hojas de edición necesitan este hueco
+  dm_open(cv, 0);
   uint32_t theme = sys_theme_get();
   uint64_t last = 0;
   for (;;) {
     winsrv_event_t ev;
     while (sys_win_poll_event(win, &ev, 0) > 0) {
       if (ev.type == WINSRV_EV_CLOSE) { if (dm_busy()) continue; sys_win_destroy(win); _exit(0); }
+      else if (ev.type == WINSRV_EV_RESIZE) { if (aui_canvas_resize(&cv, ev.x, ev.y)) dm_resize(cv); }
       else if (ev.type == WINSRV_EV_TTY_INPUT) dm_on_char(ev.x);
       else if (ev.type == WINSRV_EV_MOUSE) {
         int btn = (int)(ev.data & 0xFF), released = (int)((ev.data >> 8) & 1), motion = (int)((ev.data >> 9) & 1);
-        if (btn == 0) dm_on_mouse(ev.x, ev.y, released ? 2 : (motion ? 1 : 0));
+        if (btn == 64 || btn == 65) dm_wheel(btn == 64 ? -1 : 1);
+        else if (btn == 0) dm_on_mouse(ev.x, ev.y, released ? 2 : (motion ? 1 : 0));
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) dm_g_dirty = 1;
     }
     uint64_t t = dm_now_ms();

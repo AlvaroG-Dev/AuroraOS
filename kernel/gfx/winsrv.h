@@ -94,6 +94,8 @@ int winsrv_set_title(task_t *owner, int win_id, const char *title);
 #define WINSRV_STATE_MINIMIZE 1
 #define WINSRV_STATE_MAXIMIZE 2
 #define WINSRV_STATE_RESTORE 3
+// Tamaño mínimo del contenido al redimensionar: bit 28 | ancho << 14 | alto.
+#define WINSRV_STATE_MIN_SIZE (1 << 28)
 int winsrv_set_state(task_t *owner, int win_id, int state);
 // app_id de la ventana (ASYS_WIN_SET_APP_ID): la agrupa en el Dock.
 int winsrv_set_app_id(task_t *owner, int win_id, const char *app_id);

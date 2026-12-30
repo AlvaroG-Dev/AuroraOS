@@ -153,6 +153,7 @@ typedef struct window {
 
   /* Maximizado / restauración */
   int maximized;
+  int min_w, min_h; /* tamaño exterior mínimo pedido por la app (0 = el general) */
   int tiled; /* ocupa media pantalla (arrastrada a un borde); restore_* guarda su tamaño */
   int pending_max; // 0 = ninguna, 1 = maximizar, 2 = restaurar al acabar la anim
   int restore_x, restore_y, restore_w, restore_h;
