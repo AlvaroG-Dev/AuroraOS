@@ -461,8 +461,11 @@ static int ip_route_lookup(uint32_t dst_ip, struct route_result *out) {
     }
   }
 
-  // 1) Misma red que algún netif.
-  for (netif_t *n = netif_first(); n && !best; n = n->next) {
+  // 1) Misma red que algún netif. El broadcast limitado no se encamina nunca:
+  // con un gateway antiguo (cambio de red Wi-Fi) el DISCOVER de DHCP salía hacia
+  // él, esperaba un ARP sin respuesta y la red nueva se quedaba sin IP.
+  for (netif_t *n = netif_first(); n && !best && dst_ip != IP_ADDR_BROADCAST;
+       n = n->next) {
     if (n->ip == 0)
       continue;
     if ((dst_ip & n->netmask) == (n->ip & n->netmask)) {
@@ -472,7 +475,7 @@ static int ip_route_lookup(uint32_t dst_ip, struct route_result *out) {
   }
 
   // 2) Sin match directo: gateway si lo hay.
-  if (!best) {
+  if (!best && dst_ip != IP_ADDR_BROADCAST) {
     for (netif_t *n = netif_first(); n; n = n->next) {
       if (n->gateway != 0) {
         best = n;
@@ -481,8 +484,8 @@ static int ip_route_lookup(uint32_t dst_ip, struct route_result *out) {
       }
     }
   }
-  // [DHCP] Si dst es broadcast limitado (255.255.255.255) y no hay ruta,
-  // usar cualquier netif que esté up aunque no tenga IP ni gateway.
+  // [DHCP] Si dst es broadcast limitado (255.255.255.255), usar una netif
+  // que esté up aunque no tenga IP ni gateway.
   // Necesario para DHCP DISCOVER antes de tener IP (src=0, dst=broadcast).
   if (!best && dst_ip == IP_ADDR_BROADCAST) {
     for (netif_t *n = netif_first(); n; n = n->next) {
@@ -509,12 +512,19 @@ int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto) {
 
   struct route_result route;
   int rc = ip_route_lookup(dst_ip, &route);
+  // Un broadcast con interfaz pedida (DHCP) sale por esa.
+  if (dst_ip == IP_ADDR_BROADCAST && skb->netif && skb->netif->is_up) {
+    route.netif = skb->netif;
+    route.next_hop = dst_ip;
+    rc = 0;
+  }
   if (rc != 0) {
     skb_free(skb);
     return rc;
   }
 
-  if (src_ip == 0)
+  // El broadcast con origen 0.0.0.0 (DHCP antes de tener IP) se queda así.
+  if (src_ip == 0 && dst_ip != IP_ADDR_BROADCAST)
     src_ip = route.netif->ip;
 
   // [SEC] Cortafuegos con estado (cadena OUT).
