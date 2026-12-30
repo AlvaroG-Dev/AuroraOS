@@ -375,6 +375,45 @@ static inline int aui_wrap(const font_aa_t *f, const char *s, int maxw,
 }
 
 // ---------------------------------------------------------------------------
+// Títulos y pantallas vacías
+// ---------------------------------------------------------------------------
+// Título grande de página. `y` es la parte alta de las mayúsculas.
+static inline void aui_title(aui_canvas_t *c, int x, int y, const char *s,
+                             uint32_t rgb) {
+  const font_aa_t *f = font_system_ui_title();
+  const glyph_aa_t *H = &f->glyphs['H'];
+  aui_text(c, x, y - (f->height - H->bearing_y), s, rgb, f);
+}
+
+// Pantalla vacía centrada en (x, y, w, h): icono simbólico en un disco, título
+// y explicación (se parte en líneas). Devuelve la y libre bajo el texto, para
+// poner ahí el botón de la acción principal.
+static inline int aui_empty(aui_canvas_t *c, int x, int y, int w, int h,
+                            const char *icon, const char *title,
+                            const char *text) {
+  const aui_pal_t *P = aui_pal();
+  const font_aa_t *fr = font_system_ui(), *ft = font_system_ui_title();
+  const char *ls[4];
+  int ll[4], tw = w - 48 > 420 ? 420 : w - 48;
+  int n = text ? aui_wrap(fr, text, tw, ls, ll, 4) : 0;
+  int lh = fr->height + 5, total = 72 + 20 + 24 + 8 + n * lh;
+  int top = y + (h - total) / 2;
+  aui_fill_round(c, x + w / 2 - 36, top, 72, 72, 36, P->field);
+  aic_draw(c, icon, x + w / 2 - 17, top + 19, 34, P->dim);
+  int ty = top + 92;
+  aui_text_centered(c, x, ty, w, 24, title, P->text, ft);
+  ty += 32;
+  for (int i = 0; i < n; i++, ty += lh) {
+    char tmp[160];
+    int len = ll[i] < 159 ? ll[i] : 159;
+    memcpy(tmp, ls[i], (size_t)len);
+    tmp[len] = 0;
+    aui_text_centered(c, x, ty, w, lh, tmp, P->dim, fr);
+  }
+  return ty + 14;
+}
+
+// ---------------------------------------------------------------------------
 // Diálogo modal estándar
 // ---------------------------------------------------------------------------
 #define AUI_DLG_W 440

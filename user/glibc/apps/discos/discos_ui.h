@@ -520,7 +520,7 @@ static dm_rc_t dm_g_f_ok, dm_g_f_cancel, dm_g_f_field[dm_MAXF], dm_g_f_choice[6]
 
 static void dm_button(dm_rc_t r, const char *s, int enabled, int primary) {
   uint32_t bg = primary ? dm_ACC : dm_P->field, fg = primary ? 0xFF04261A : (enabled ? dm_P->text : dm_P->dim);
-  if (!enabled) bg = aui_mix(dm_P->bg, dm_P->field, 150);
+  if (!enabled) { bg = dm_P->bg; fg = aui_mix(dm_P->bg, dm_P->dim, 150); } // apagado: sin baldosa
   aui_fill_round(&dm_g_cv, r.x, r.y, r.w, r.h, 9, bg);
   dm_ctxt(r.x, r.y, r.w, r.h, s, fg, 1);
 }
@@ -740,11 +740,11 @@ static void dm_draw_main(void) {
     }
     if (i == 8) on = !dm_g_loading;
     dm_g_tb_on[i] = on;
-    int w = dm_tw(lb, 1) + 22;
+    int w = dm_tw(lb, 1) + 18;
     if (bx + w > cx + cw) { bx = cx; by += 40; }
     dm_g_tb[i] = (dm_rc_t){bx, by, w, 34};
     dm_button(dm_g_tb[i], lb, on, 0);
-    bx += w + 6;
+    bx += w + 4;
   }
   int top = by + 48;
   if (dm_g_loading && !dm_g_nd) {
@@ -752,7 +752,13 @@ static void dm_draw_main(void) {
     dm_txt(cx + 10, top + 20, dots[(dm_now_ms() / 350) & 3], dm_P->dim, 1);
     return;
   }
-  if (!dm_g_nd) return;
+  if (!dm_g_nd) {
+    int ey = aui_empty(&dm_g_cv, dm_SIDE_W, top, W - dm_SIDE_W, H - top - 60, "sim-drive-harddisk",
+                       "No se ha encontrado ningún disco",
+                       "Conecta un disco o un pendrive USB y pulsa «Actualizar». Los discos aparecen en la columna de la izquierda.");
+    (void)ey;
+    return;
+  }
   dm_disk_t *d = &dm_g_disks[dm_g_sd];
   // Barra del disco: proporcional, con lo usado marcado dentro de cada particion.
   dm_rc_t br = {cx, top, cw, 96};
