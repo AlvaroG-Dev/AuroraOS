@@ -270,6 +270,48 @@ static void test_ip_output_loopback(void) {
 }
 REGISTER_TEST("net/ip: output loopback OK", test_ip_output_loopback);
 
+// Regresion: al cambiar de red Wi-Fi quedaba el gateway antiguo y el DISCOVER
+// (broadcast) se enviaba hacia el, esperando un ARP que nunca llegaba.
+static uint8_t g_bc_frame[64];
+static int g_bc_tx;
+static int bc_transmit(netif_t *n, skb_t *skb) {
+  (void)n;
+  if (skb_len(skb) >= 14 + IP_HDR_MIN_LEN) {
+    memcpy(g_bc_frame, skb_data(skb), 14 + IP_HDR_MIN_LEN);
+    g_bc_tx++;
+  }
+  skb_free(skb);
+  return 0;
+}
+static netif_ops_t g_bc_ops = {.transmit = bc_transmit};
+static netif_t g_bc_if;
+
+static void test_ip_broadcast_ignores_gateway(void) {
+  memset(&g_bc_if, 0, sizeof(g_bc_if));
+  memcpy(g_bc_if.name, "tbc0", 5);
+  g_bc_if.ops = &g_bc_ops;
+  g_bc_if.ip = 0x0AEF8B05u; // 10.239.139.5
+  g_bc_if.netmask = 0xFFFFFF00u;
+  g_bc_if.gateway = 0x0AEF8BB0u;
+  g_bc_if.is_up = 1;
+  g_bc_tx = 0;
+
+  skb_t *s = skb_alloc();
+  TEST_ASSERT(s != NULL, "skb_alloc");
+  if (!s)
+    return;
+  skb_put(s, 4);
+  s->netif = &g_bc_if;
+  TEST_ASSERT_EQ(ip_output(s, 0, IP_ADDR_BROADCAST, IP_PROTO_TEST), 0);
+  TEST_ASSERT_EQ(g_bc_tx, 1);
+  TEST_ASSERT(g_bc_frame[0] == 0xFF && g_bc_frame[5] == 0xFF, "MAC no broadcast");
+  uint32_t src = 0;
+  for (int i = 0; i < 4; i++)
+    src |= g_bc_frame[14 + 12 + i];
+  TEST_ASSERT_EQ(src, 0u);
+}
+REGISTER_TEST("net/ip: broadcast ignora el gateway", test_ip_broadcast_ignores_gateway);
+
 static void test_ip_output_no_route(void) {
   reset_state();
 
@@ -296,4 +338,4 @@ static void test_ip_output_no_route(void) {
   if (eth0)
     eth0->gateway = saved_gw;
 }
-REGISTER_TEST("net/ip: output sin ruta → error", test_ip_output_no_route);
+REGISTER_TEST("net/ip: output sin ruta → error", test_ip_output_no_route);

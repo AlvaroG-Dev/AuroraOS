@@ -13,5 +13,6 @@
 // del scheduler (kmain_task). No bloquea.
 void dhcp_start(netif_t *n);
 void dhcp_link_changed(netif_t *n); // el enlace ha vuelto: readquirir el lease
+void dhcp_link_down(netif_t *n);    // enlace caido: dejar de usar su gateway
 
-#endif
+#endif
