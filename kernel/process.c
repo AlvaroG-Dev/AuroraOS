@@ -2507,6 +2507,7 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
   child->userns = userns_get(parent->userns);
   child->mntns = vfs_mntns_get(parent->mntns);
   child->root = parent->root ? kstrdup(parent->root) : NULL;
+  child->fs_peer = 0;
   child->uts_host = parent->uts_host ? kstrdup(parent->uts_host) : NULL;
   child->ipcns = parent->ipcns;
   child->netns = parent->netns;

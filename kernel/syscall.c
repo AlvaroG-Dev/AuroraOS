@@ -1180,6 +1180,26 @@ static int64_t k_rename(uint64_t oldp, uint64_t newp, uint64_t a3, uint64_t a4,
 }
 
 // ---------- chdir / getcwd ----------
+// clone(CLONE_FS) sin CLONE_THREAD se emula con un fork: raiz y directorio actual dejan de
+// compartirse. Chromium lo necesita: su sandbox hace chroot("/proc/self/fdinfo") en un hijo
+// CLONE_FS|CLONE_VM|CLONE_VFORK y espera que el PADRE quede enjaulado (si no, aborta con
+// un CHECK y el zygote muere). Se copia al "par" cada cambio de raiz o cwd.
+static void fs_share_to_peer(process_t *p) {
+  if (!p || !p->fs_peer)
+    return;
+  process_t *q = process_find_by_pid(p->fs_peer);
+  if (!q || q == p)
+    return;
+  char *nr = p->root ? kstrdup(p->root) : NULL;
+  if (p->root && !nr)
+    return;
+  char *old = q->root;
+  q->root = nr;
+  if (old)
+    kfree(old);
+  memcpy(q->cwd, p->cwd, sizeof(q->cwd));
+}
+
 static int64_t k_chdir(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4,
                        uint64_t a5) {
   (void)a2;
@@ -1218,6 +1238,7 @@ static int64_t k_chdir(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4,
   for (size_t i = 0; i < plen; i++)
     proc->cwd[i] = p[i];
   proc->cwd[plen] = '\0';
+  fs_share_to_peer(proc);
   return 0;
 }
 
@@ -1242,6 +1263,7 @@ static int64_t k_fchdir(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
   if (len >= sizeof(proc->cwd))
     return -ENAMETOOLONG;
   memcpy(proc->cwd, node->name, len + 1);
+  fs_share_to_peer(proc);
   return 0;
 }
 
@@ -5588,9 +5610,20 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
         return nrc;
       int64_t frc = sys_clone_process(stack, f_ptid, f_set, f_clear);
       ns_rollback(parent, &sv);
+      if (frc > 0 && (flags & CLONE_FS)) {
+        process_t *c = process_find_by_pid((uint32_t)frc);
+        if (c)
+          c->fs_peer = parent->pid;
+      }
       return frc;
     }
-    return sys_clone_process(stack, f_ptid, f_set, f_clear);
+    int64_t frc = sys_clone_process(stack, f_ptid, f_set, f_clear);
+    if (frc > 0 && (flags & CLONE_FS)) {
+      process_t *c = process_find_by_pid((uint32_t)frc);
+      if (c)
+        c->fs_peer = parent->pid;
+    }
+    return frc;
   }
   if (flags & NS_FLAGS_CLONE)
     return -EINVAL; // CLONE_NEW* con CLONE_THREAD no existe
@@ -6209,6 +6242,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     goto out;
   }
   LOG_INFO("[EXECVE] pid=%u rc=%lld", proc->pid, (long long)rc);
+  proc->fs_peer = 0; // execve deja de compartir raiz y cwd (como Linux)
 
   // execve descarta el registro rseq: el area vivia en la imagen anterior y la
   // nueva libc la registra de nuevo. Si no, rseq_exit_to_user() escribiria en
@@ -6863,6 +6897,7 @@ static int64_t k_chroot(uint64_t path_ptr, uint64_t a2, uint64_t a3,
   if (old)
     kfree(old);
   LOG_INFO("[SEC] chroot pid=%u -> %s", (unsigned)p->pid, nr ? nr : "/");
+  fs_share_to_peer(p);
   return 0;
 }
 

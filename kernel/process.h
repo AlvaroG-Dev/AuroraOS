@@ -222,6 +222,7 @@ typedef struct process {
   struct user_ns *userns; // [S7] NULL = espacio de usuario inicial
   void *mntns;            // espacio de montaje (vfs.c); NULL = el inicial
   char *root;             // [S7] chroot (NULL = "/")
+  uint32_t fs_peer;       // pid con el que comparte raiz y cwd (clone CLONE_FS); 0 = nadie
   char *uts_host;         // [S7] hostname del espacio UTS propio (NULL = global)
   uint32_t ipcns;         // [S7] espacio IPC (0 = inicial)
   uint8_t netns;          // [S7] espacio de red aislado (sin AF_INET*/PACKET)
