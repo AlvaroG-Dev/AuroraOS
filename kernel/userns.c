@@ -27,6 +27,9 @@ user_ns_t *userns_create(const process_t *creator) {
   ns->id = __atomic_fetch_add(&g_userns_next_id, 1, __ATOMIC_RELAXED);
   ns->owner_kuid = creator->euid;
   ns->owner_kgid = creator->egid;
+  // Como Linux: un hijo hereda "setgroups deny". bubblewrap crea un segundo
+  // userns y escribe su gid_map sin volver a denegarlo.
+  ns->setgroups_deny = ns->parent ? ns->parent->setgroups_deny : 0;
   __atomic_add_fetch(&g_userns_count, 1, __ATOMIC_RELAXED);
   return ns;
 }
@@ -268,6 +271,8 @@ int userns_setgroups_write(process_t *w, user_ns_t *ns, const char *buf,
     return 0;
   }
   if (len >= 5 && !memcmp(buf, "allow", 5)) {
+    if (ns->parent && ns->parent->setgroups_deny)
+      return -EPERM; // no se puede reactivar lo que denego el padre
     ns->setgroups_deny = 0;
     return 0;
   }

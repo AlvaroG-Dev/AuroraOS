@@ -198,6 +198,9 @@ task_t *sched_signal_target_get(struct process *proc, task_t *prefer,
                                 uint64_t sigbit);
 // Un hilo vivo de `proc` distinto de `except` que aun no tenga `sigbit` en
 // sus pendientes propias, con referencia (para recorrerlos marcandolos).
+// Queda algun hilo de `proc` distinto de `except` sin terminar del todo (vivo o
+// todavia en una CPU)?
+int sched_has_other_threads(struct process *proc, task_t *except);
 task_t *sched_next_thread_get(struct process *proc, task_t *except,
                               uint64_t sigbit);
 

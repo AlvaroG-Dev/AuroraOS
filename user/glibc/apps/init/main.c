@@ -169,7 +169,7 @@ static void gpu_env_setup(void) {
 static struct passwd g_sess_pw;
 static char g_sess_buf[512];
 static int g_sess_ok;
-static char g_sess_env[4][160];
+static char g_sess_env[5][160];
 static char *g_sess_envp[96];
 
 static void write_session_file(const char *name) {
@@ -243,6 +243,8 @@ static void session_init(const char *name) {
   snprintf(g_sess_env[1], 160, "HOME=%s", res->pw_dir);
   snprintf(g_sess_env[2], 160, "USER=%s", res->pw_name);
   snprintf(g_sess_env[3], 160, "LOGNAME=%s", res->pw_name);
+  // XDG_DATA_HOME va en tmpfs: las apps de "flatpak --user" en la casa, para que duren.
+  snprintf(g_sess_env[4], 160, "FLATPAK_USER_DIR=%s/.local/share/flatpak", res->pw_dir);
   int j = 0;
   for (int i = 0; default_envp[i] && j < 90; i++) {
     const char *e = default_envp[i];
@@ -251,7 +253,7 @@ static void session_init(const char *name) {
       continue;
     g_sess_envp[j++] = default_envp[i];
   }
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < 5; i++)
     g_sess_envp[j++] = g_sess_env[i];
   g_sess_envp[j] = NULL;
 

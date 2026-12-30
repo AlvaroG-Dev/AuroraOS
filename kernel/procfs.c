@@ -8,6 +8,7 @@
 // correcto, y coherente con el modelo "reconstruir el árbol en cada
 // acceso" del VFS de Aurora.
 
+#include "pidfd_inotify.h"
 #include "ktime.h"
 #include "syscall.h"
 #include "cmdline.h"
@@ -2686,7 +2687,7 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
     "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
-    "fdinfo", "uid_map", "gid_map", "setgroups",
+    "fdinfo", "uid_map", "gid_map", "setgroups", "ns",
 };
 #define PROCFS_N_PID_ENTRIES                                                   \
   (sizeof(procfs_pid_entries) / sizeof(procfs_pid_entries[0]))
@@ -2814,7 +2815,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
   if (strcmp(dname, "/proc/sys/kernel") == 0) {
     static const char *l[] = {"hostname",    "printk",    "pid_max",
-                              "threads-max", "osrelease", "random"};
+                              "threads-max", "osrelease", "random",
+                              "overflowuid", "overflowgid"};
     const size_t N = sizeof(l) / sizeof(l[0]);
     if (index >= N) {
       out->name[0] = '\0';
@@ -2921,7 +2923,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         memcpy(out->name, n, l);
         out->name[l] = '\0';
         out->type = (strcmp(n, "fd") == 0 || strcmp(n, "task") == 0 ||
-                     strcmp(n, "fdinfo") == 0)
+                     strcmp(n, "fdinfo") == 0 || strcmp(n, "ns") == 0)
                         ? VFS_DIRECTORY
                         : VFS_FILE;
         out->size = 0;
@@ -2933,6 +2935,17 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         if (index == 0 && process_find_by_pid(pid_v)) {
           kfmt_u64(out->name, sizeof(out->name), pid_v);
           out->type = VFS_DIRECTORY;
+        } else {
+          out->name[0] = '\0';
+          out->type = 0;
+        }
+        return 0;
+      }
+      if (strcmp(slash, "/ns") == 0) {
+        out->size = 0;
+        if (index == 0 && process_find_by_pid(pid_v)) {
+          memcpy(out->name, "mnt", 4);
+          out->type = VFS_FILE;
         } else {
           out->name[0] = '\0';
           out->type = 0;
@@ -3631,6 +3644,40 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
         return NULL;
       return make_dir_node("fdinfo");
     }
+    // fdinfo/N: polkit saca de aqui el proceso de un pidfd ("Pid:").
+    if (strncmp(rest, "fdinfo/", 7) == 0) {
+      process_t *proc = process_find_by_pid(pid);
+      const char *d = rest + 7;
+      int fd = 0;
+      if (!proc || !*d)
+        return NULL;
+      for (; *d >= '0' && *d <= '9' && fd < MAX_PROCESS_FDS; d++)
+        fd = fd * 10 + (*d - '0');
+      if (*d || fd >= MAX_PROCESS_FDS || !proc->fds[fd])
+        return NULL;
+      char *b = (char *)kmalloc(128);
+      if (!b)
+        return NULL;
+      int l = snprintf(b, 128, "pos:\t0\nflags:\t02\n");
+      uint32_t target = pidfd_target(proc->fds[fd]->node);
+      if (target)
+        l += snprintf(b + l, 128 - l, "Pid:\t%u\nNSpid:\t%u\n", target, target);
+      return make_file_node("fdinfo", b, (size_t)l);
+    }
+    // ns: bubblewrap abre <pid>/ns del hijo y aborta si no existe. Solo "mnt":
+    // Chrome y Firefox deducen de ns/user, ns/pid y ns/net que sandbox usar.
+    if (strcmp(rest, "ns") == 0)
+      return process_find_by_pid(pid) ? make_dir_node("ns") : NULL;
+    if (strcmp(rest, "ns/mnt") == 0) {
+      process_t *proc = process_find_by_pid(pid);
+      char *b = proc ? (char *)kmalloc(40) : NULL;
+      if (!b)
+        return NULL;
+      int l = snprintf(b, 40, "mnt:[%u]\n",
+                       proc->mntns ? (unsigned)((uintptr_t)proc->mntns >> 6)
+                                   : 4026531840u);
+      return make_file_node("mnt", b, (size_t)l);
+    }
     if (strcmp(rest, "uid_map") == 0)
       return make_idmap_node("uid_map", pid, 0);
     if (strcmp(rest, "gid_map") == 0)
@@ -3795,11 +3842,9 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     memcpy(n->name, "self", 5);
     n->flags = VFS_FILE;
     n->is_symlink = 1;
-    size_t o = 0;
-    const char *pfx = "/proc/";
-    while (*pfx && o + 1 < sizeof(n->link_target))
-      n->link_target[o++] = *pfx++;
-    o += kfmt_u64(n->link_target + o, sizeof(n->link_target) - o, p->pid);
+    // Relativo, como en Linux: con el destino absoluto /proc/self/... fallaba
+    // en un procfs montado en otro sitio (bubblewrap lo usa en /oldroot/proc).
+    size_t o = kfmt_u64(n->link_target, sizeof(n->link_target), p->pid);
     n->link_target[o] = '\0';
     n->mode = S_IFLNK | 0777;
     n->uid = 0;

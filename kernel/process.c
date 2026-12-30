@@ -2679,6 +2679,61 @@ void process_set_exe_path(process_t *p, const char *path) {
   p->exe_path[n] = '\0';
 }
 
+// Como de_thread() de Linux: execve desde un proceso con hilos termina los
+// demas y el que llama pasa a ser el hilo principal (tid == pid). Lo usa, por
+// ejemplo, `flatpak run`, que tiene hilos de GLib y hace exec de bwrap.
+static int exec_de_thread(process_t *proc) {
+  task_t *cur = sched_current();
+  if (!cur || cur->proc != proc)
+    return -EINVAL;
+
+  unsigned long flags = spin_lock_irqsave(&process_lock);
+  if (proc->group_exiting || proc->exec_task) {
+    spin_unlock_irqrestore(&process_lock, flags);
+    return -EINTR; // otro hilo se adelanto: este va a morir
+  }
+  proc->exec_task = cur;
+  spin_unlock_irqrestore(&process_lock, flags);
+
+  for (;;) {
+    // Se repite en cada vuelta: un hilo que moria pudo crear otro.
+    task_t *t;
+    while ((t = sched_next_thread_get(proc, cur, 1ULL << SIGKILL)) != NULL) {
+      __atomic_fetch_or(&t->sig_pending, 1ULL << SIGKILL, __ATOMIC_RELEASE);
+      if (t->state == TASK_STOPPED)
+        sched_cont_task(t);
+      wait_queue_interrupt_task(t);
+      task_put(t);
+    }
+    if (__atomic_load_n(&proc->team_size, __ATOMIC_ACQUIRE) <= 1 &&
+        !sched_has_other_threads(proc, cur))
+      break;
+    if (proc->group_exiting ||
+        (__atomic_load_n(&cur->sig_pending, __ATOMIC_ACQUIRE) &
+         (1ULL << SIGKILL))) {
+      flags = spin_lock_irqsave(&process_lock);
+      proc->exec_task = NULL;
+      spin_unlock_irqrestore(&process_lock, flags);
+      return -EINTR;
+    }
+    sched_yield();
+  }
+
+  task_t *old = NULL;
+  flags = spin_lock_irqsave(&process_lock);
+  if (proc->task != cur) {
+    old = proc->task;
+    task_get(cur);
+    proc->task = cur;
+  }
+  cur->tid = 0; // hilo principal
+  proc->exec_task = NULL;
+  spin_unlock_irqrestore(&process_lock, flags);
+  if (old)
+    task_put(old);
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // [execve] Reemplazo in-place del espacio de usuario.
 //
@@ -2699,12 +2754,6 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     return -EINVAL;
   if (envc < 0 || envc > PROCESS_ENVP_MAX)
     return -EINVAL;
-
-  unsigned long exec_flags = spin_lock_irqsave(&process_lock);
-  int has_siblings = (proc->team_size > 1);
-  spin_unlock_irqrestore(&process_lock, exec_flags);
-  if (has_siblings)
-    return -EAGAIN;
 
   uint32_t tpid = proc->pid;
 
@@ -2887,6 +2936,17 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     vfs_node_free(exe_node);
     paging_free_user_space(new_pml4_phys);
     return -ENOMEM;
+  }
+
+  // Los demas hilos salen aqui, con la imagen nueva ya cargada: si algo
+  // falla antes, el proceso sigue intacto.
+  int dt = exec_de_thread(proc);
+  if (dt < 0) {
+    if (interp_inode)
+      vfs_node_free(interp_inode);
+    vfs_node_free(exe_node);
+    paging_free_user_space(new_pml4_phys);
+    return dt;
   }
 
   // ===== COMMIT =====

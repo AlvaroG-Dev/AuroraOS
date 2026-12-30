@@ -419,6 +419,8 @@ void signal_check_pending(void) {
       signal_dequeue_mask(cur, 1ULL << SIGKILL);
       if (proc->group_exiting) // otro hilo hizo exit_group o recibio una mortal
         process_exit_current(proc->group_exit_code);
+      if (proc->exec_task && proc->exec_task != cur) // otro hilo hace execve
+        process_exit_current(0);
       LOG_INFO("[SIG] PID=%u SIGKILL", proc->pid);
       proc->term_signal = SIGKILL;
       process_exit_group_current(128 + SIGKILL);

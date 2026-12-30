@@ -6,6 +6,7 @@ for a; do case "$a" in --create) create=1 ;; --*|-*) ;; *) files="$files $a" ;; 
 [ -n "$files" ] || files=$(ls /usr/lib/tmpfiles.d/*.conf /etc/tmpfiles.d/*.conf 2>/dev/null)
 set -f
 for f in $files; do
+  case "$f" in */*) ;; *) [ -f "/etc/tmpfiles.d/$f" ] && f=/etc/tmpfiles.d/$f || f=/usr/lib/tmpfiles.d/$f ;; esac
   [ -f "$f" ] || continue
   while IFS= read -r l; do
     case "$l" in ''|'#'*) continue ;; esac
