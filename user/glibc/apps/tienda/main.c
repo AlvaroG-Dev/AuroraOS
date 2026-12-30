@@ -28,6 +28,8 @@
 #undef printf
 #include <stdio.h>
 #include <time.h>
+#include <errno.h>
+extern unsigned int getuid(void);
 
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
@@ -1242,10 +1244,292 @@ static int run_package(const char *file) {
 // ---------------------------------------------------------------------------
 // Ventana de ejecución: .AppImage y otros ejecutables sueltos
 // ---------------------------------------------------------------------------
+// ¿Es un AppImage (ELF con la marca "AI" + tipo en el byte 8)?
+static int is_appimage(const char *file) {
+  unsigned char h[11] = {0};
+  FILE *f = fopen(file, "r");
+  if (!f)
+    return 0;
+  size_t n = fread(h, 1, sizeof(h), f);
+  fclose(f);
+  return n == sizeof(h) && h[0] == 0x7f && h[1] == 'E' && h[8] == 'A' && h[9] == 'I';
+}
+
+// ¿Tiene ya algún hijo? El arranque de un AppImage se descomprime y luego lanza
+// el programa como hijo: hasta entonces no hay nada que ver en pantalla.
+static int has_child(int pid) {
+  // Los hijos tienen un pid mayor: basta con mirar los siguientes.
+  for (int c = pid + 1; c < pid + 200; c++) {
+    char p[32], buf[256];
+    snprintf(p, sizeof(p), "/proc/%d/stat", c);
+    FILE *f = fopen(p, "r");
+    if (!f)
+      continue;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *par = strrchr(buf, ')'); // "pid (comm) estado ppid ..."
+    if (par && strlen(par) > 4 && atoi(par + 4) == pid)
+      return 1;
+  }
+  return 0;
+}
+
+// Lo que escribe el programa al arrancar, para saber por qué falla.
+static char g_run_log[64];
+static FILE *open_run_log(void) {
+  snprintf(g_run_log, sizeof(g_run_log), "/data/aurora-appimage.log");
+  FILE *f = fopen(g_run_log, "w");
+  if (!f) {
+    snprintf(g_run_log, sizeof(g_run_log), "/tmp/aurora-appimage-%u.log", getuid());
+    f = fopen(g_run_log, "w");
+  }
+  return f;
+}
+
+// ---------------------------------------------------------------------------
+// Bibliotecas que le faltan a un AppImage: buscarlas, instalarlas y reabrir
+// ---------------------------------------------------------------------------
+static int g_retry; // ya se instaló algo para este fichero: no volver a ofrecer
+
+// ¿El fallo del registro puede ser de bibliotecas?
+static int log_wants_deps(void) {
+  static char buf[8192];
+  FILE *f = fopen(g_run_log, "r");
+  if (!f)
+    return 0;
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = 0;
+  return strstr(buf, "shared librar") || strstr(buf, "shared object") || strstr(buf, "version `") ||
+         strstr(buf, "platform plugin");
+}
+
+static void wait_window(const char *base, const char *what, int pct, int indeterminate) {
+  winsrv_event_t ev;
+  while (sys_win_poll_event(g_win, &ev, 0) > 0) {
+  }
+  uint64_t now = aui__now_ms();
+  const aui_pal_t *P = (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
+  g_P = P;
+  aui_fill(&g_cv, 0, 0, PW, 200, P->bg);
+  draw_pkg_icon(28, 28, 64);
+  text_fit(112, 30, base, PW - 140, P->text, 1);
+  text_fit(112, 30 + g_fb->height + 4, what, PW - 140, P->dim, 0);
+  draw_progress(28, 130, PW - 56, pct, indeterminate, now);
+  sys_win_blit(g_win, 0, 0, PW, 200, 0, 0, PW, g_cv.px);
+  struct pollfd pfd = {-1, 0, 0};
+  poll(&pfd, 1, 30);
+}
+
+static int sudo_with_password(const char *pass) {
+  int p[2];
+  if (pipe(p) < 0)
+    return 0;
+  int c = fork();
+  if (c == 0) {
+    dup2(p[0], 0);
+    close(p[0]);
+    close(p[1]);
+    execl("/usr/bin/sudo", "sudo", "-S", "-v", (char *)NULL);
+    _exit(127);
+  }
+  close(p[0]);
+  if (write(p[1], pass, strlen(pass)) >= 0 && write(p[1], "\n", 1) < 0) {
+  }
+  close(p[1]);
+  int st = 0;
+  if (c < 0 || waitpid(c, &st, 0) != c)
+    return 0;
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+// Deja sudo listo para aurora-pkg. 0 = el usuario canceló o no puede.
+static int get_root(void) {
+  if (getuid() == 0)
+    return 1;
+  static char out[256];
+  char *argv[] = {"sudo", "-n", "true", NULL};
+  if (run_capture(argv, out, sizeof(out)) == 0)
+    return 1;
+  const char *label = "Escribe tu contraseña para instalarlas";
+  for (int i = 0; i < 3; i++) {
+    char pass[128] = "";
+    aui_prompt_secret = 1;
+    int ok = aui_prompt("Contraseña", label, "", "Instalar", pass, sizeof(pass));
+    aui_prompt_secret = 0;
+    if (!ok)
+      return 0;
+    ok = sudo_with_password(pass);
+    memset(pass, 0, sizeof(pass));
+    if (ok)
+      return 1;
+    label = "Contraseña incorrecta, prueba otra vez";
+  }
+  return 0;
+}
+
+#define MAX_DEPS 16
+// Mira qué le falta a la aplicación y lo resuelve. 0 = no era cosa de bibliotecas.
+static int fix_deps(const char *file, const char *base) {
+  static char out[8192], pkg[MAX_DEPS][80];
+  char old_need[96] = "", old_have[96] = "", nopkg[96] = "", newer[64] = "";
+  int npkg = 0, len = 0;
+  g_win = aui__create_fixed_window(PW, 200 + AUI_TITLEBAR_H, "Revisando la aplicación");
+  if (g_win < 0)
+    return 0;
+  sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
+  char *argv[] = {"/usr/bin/aurora-appimage-deps", "--maquina", (char *)file, NULL};
+  int pid = 0;
+  int fd = spawn_pipe(argv, &pid);
+  char what[96] = "Buscando qué le falta...";
+  while (fd >= 0) {
+    struct pollfd pf = {fd, POLLIN, 0};
+    if (poll(&pf, 1, 0) > 0) {
+      ssize_t r = read(fd, out + len, (size_t)(sizeof(out) - 1 - len));
+      if (r <= 0)
+        break;
+      len += (int)r;
+      out[len] = 0;
+      char *m = NULL;
+      for (char *q = out; (q = strstr(q, "MSG ")) != NULL; q += 4)
+        m = q + 4;
+      if (m)
+        snprintf(what, sizeof(what), "%.*s", (int)strcspn(m, "\n"), m);
+    }
+    wait_window(base, what, 0, 1);
+  }
+  if (fd >= 0) {
+    close(fd);
+    int st = 0;
+    waitpid(pid, &st, 0);
+  }
+  sys_win_destroy(g_win);
+  out[len] = 0;
+  for (char *s = NULL, *l = strtok_r(out, "\n", &s); l; l = strtok_r(NULL, "\n", &s)) {
+    char *a = strchr(l, ' ');
+    if (!a)
+      continue;
+    *a++ = 0;
+    char *b = strchr(a, ' ');
+    if (b)
+      *b++ = 0;
+    if (!strcmp(l, "PKG") && npkg < MAX_DEPS) {
+      int dup = 0;
+      for (int i = 0; i < npkg; i++)
+        dup |= !strcmp(pkg[i], a);
+      if (!dup)
+        snprintf(pkg[npkg++], sizeof(pkg[0]), "%s", a);
+    } else if (!strcmp(l, "OLD") && b) {
+      snprintf(old_need, sizeof(old_need), "%s", a);
+      snprintf(old_have, sizeof(old_have), "%s", b);
+    } else if (!strcmp(l, "NOPKG")) {
+      snprintf(nopkg, sizeof(nopkg), "%s", a);
+    } else if (!strcmp(l, "SYS")) {
+      snprintf(newer, sizeof(newer), "%s", a);
+    }
+  }
+
+  char h[160], body[420];
+  snprintf(h, sizeof(h), "No se pudo abrir %s", base);
+  if (newer[0] || old_need[0] || nopkg[0]) {
+    if (newer[0])
+      snprintf(body, sizeof(body),
+               "Pide %s: es para un sistema más nuevo. Aurora usa la base de Ubuntu 24.04; "
+               "descarga una versión de la aplicación para 24.04.",
+               newer);
+    else if (old_need[0])
+      snprintf(body, sizeof(body),
+               "La versión no coincide: pide %s y en Ubuntu 24.04 solo existe %s. "
+               "Descarga la versión de la aplicación para Ubuntu 24.04.",
+               old_need, old_have);
+    else
+      snprintf(body, sizeof(body), "Le falta %s y ningún paquete de Ubuntu 24.04 la trae.", nopkg);
+    aui_error(h, body);
+    return 1;
+  }
+  if (!npkg)
+    return 0;
+
+  int n = snprintf(body, sizeof(body), "Le faltan bibliotecas del sistema: ");
+  for (int i = 0; i < npkg && n < (int)sizeof(body) - 90; i++)
+    n += snprintf(body + n, sizeof(body) - n, "%s%s", i ? ", " : "", pkg[i]);
+  if (g_retry) { // ya se instaló y sigue faltando: no insistir
+    aui_error(h, body);
+    return 1;
+  }
+  snprintf(body + n, sizeof(body) - n, ". ¿Instalarlas y abrir la aplicación?");
+  if (!aui_confirm("Faltan bibliotecas", body, "Cancelar", "Instalar") || !get_root())
+    return 1;
+
+  g_win = aui__create_fixed_window(PW, 200 + AUI_TITLEBAR_H, "Instalando bibliotecas");
+  if (g_win < 0)
+    return 1;
+  sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
+  static char *iargv[MAX_DEPS + 3];
+  iargv[0] = "aurora-pkg";
+  iargv[1] = "install";
+  for (int i = 0; i < npkg; i++)
+    iargv[2 + i] = pkg[i];
+  iargv[2 + npkg] = NULL;
+  op_start("Instalando", base, iargv);
+  while (g_op.active) {
+    op_pump();
+    char st[128];
+    snprintf(st, sizeof(st), "%s...  %d %%", op_stage(), op_percent());
+    wait_window(base, st, op_percent(), g_op.total <= 0);
+  }
+  sys_win_destroy(g_win);
+  if (g_op.status != 0) {
+    fail_reason(body, sizeof(body), "No se pudieron instalar");
+    aui_error(h, body);
+    return 1;
+  }
+  execl("/usr/bin/tienda", "tienda", "--ejecutar", file, "--reintento", (char *)NULL);
+  return 1;
+}
+
+static void run_failed(const char *file, const char *base) {
+  if (is_appimage(file) && log_wants_deps() && fix_deps(file, base))
+    return;
+  // Del registro: la biblioteca que falta o, si no, la última línea.
+  static char tail[4096];
+  char why[220] = "El programa terminó con un error al arrancar.";
+  FILE *f = fopen(g_run_log, "r");
+  if (f) {
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, len > (long)sizeof(tail) - 1 ? len - (long)(sizeof(tail) - 1) : 0, SEEK_SET);
+    size_t n = fread(tail, 1, sizeof(tail) - 1, f);
+    fclose(f);
+    tail[n] = 0;
+    char *lib = strstr(tail, "error while loading shared libraries: ");
+    if (lib) {
+      lib += strlen("error while loading shared libraries: ");
+      char *end = strchr(lib, ':');
+      if (end)
+        *end = 0;
+      snprintf(why, sizeof(why), "Falta la biblioteca %s.\nRegistro: %s", lib, g_run_log);
+    } else if (n > 0) {
+      while (n && (tail[n - 1] == '\n' || tail[n - 1] == '\r'))
+        tail[--n] = 0;
+      char *last = strrchr(tail, '\n');
+      last = last ? last + 1 : tail;
+      if (strlen(last) > 120)
+        last[120] = 0;
+      snprintf(why, sizeof(why), "%s\nRegistro: %s", last, g_run_log);
+    }
+  }
+  char h[160];
+  snprintf(h, sizeof(h), "No se pudo abrir %s", base);
+  aui_error(h, why);
+}
+
 static int run_exec(const char *file) {
   const char *base = strrchr(file, '/');
   base = base ? base + 1 : file;
   chmod(file, 0755);
+  int appimage = is_appimage(file);
   g_win = aui__create_fixed_window(PW, 200 + AUI_TITLEBAR_H, "Abriendo aplicación");
   if (g_win < 0)
     return 1;
@@ -1256,19 +1540,30 @@ static int run_exec(const char *file) {
   if (!g_cv.px)
     return 1;
   aui_dlg_accent = ACCENT;
-  pid_t pid = fork();
+  FILE *lf = open_run_log();
+  int log = lf ? fileno(lf) : -1;
+  int pid = fork();
   if (pid == 0) {
     int nul = open("/dev/null", O_RDWR);
     if (nul >= 0) {
       dup2(nul, 0);
-      dup2(nul, 1);
-      dup2(nul, 2);
+      dup2(log >= 0 ? log : nul, 1);
+      dup2(log >= 0 ? log : nul, 2);
     }
-    execl("/usr/bin/aurora-run", "aurora-run", "--", file, (char *)NULL);
+    // --directo: sin él, aurora-run vuelve a mandar los .AppImage aquí y se
+    // abre una ventana tras otra sin fin.
+    execl("/usr/bin/aurora-run", "aurora-run", "--directo", "--", file, (char *)NULL);
     _exit(127);
   }
-  uint64_t t0 = aui__now_ms();
-  int st = 0, exited = 0;
+  if (lf)
+    fclose(lf);
+  if (pid < 0) {
+    sys_win_destroy(g_win);
+    aui_error("No se pudo abrir la aplicación", "No hay memoria para crear el proceso.");
+    return 1;
+  }
+  uint64_t t0 = aui__now_ms(), shown = 0, checked = 0;
+  int st = 0;
   for (;;) {
     winsrv_event_t ev;
     while (sys_win_poll_event(g_win, &ev, 0) > 0)
@@ -1277,31 +1572,44 @@ static int run_exec(const char *file) {
         _exit(0);
       }
     uint64_t now = aui__now_ms();
-    if (!exited && pid > 0 && waitpid(pid, &st, WNOHANG) == pid)
-      exited = 1;
-    if (exited && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+    if (waitpid(pid, &st, WNOHANG) == pid) {
       sys_win_destroy(g_win);
-      char h[160];
-      snprintf(h, sizeof(h), "No se pudo abrir %s", base);
-      aui_error(h, "El programa terminó con un error al arrancar.");
-      _exit(1);
-    }
-    // La app tarda en abrir su ventana: se da un margen y se cierra esta.
-    if (now - t0 > 6000 || (exited && now - t0 > 1200)) {
-      sys_win_destroy(g_win);
+      if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        run_failed(file, base);
+        _exit(1);
+      }
       _exit(0);
     }
+    if (!shown && now - checked > 500) {
+      checked = now;
+      if (!appimage || has_child(pid))
+        shown = now;
+    }
+    // Ya está en marcha: un margen para que salga su ventana (máximo 2 min).
+    if ((shown && now - shown > 6000) || now - t0 > 120000)
+      break;
     const aui_pal_t *P = (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
     g_P = P;
     aui_fill(&g_cv, 0, 0, PW, 200, P->bg);
     draw_pkg_icon(28, 28, 64);
     text_fit(112, 30, base, PW - 140, P->text, 1);
-    aui_text(&g_cv, 112, 30 + g_fb->height + 4, "Abriendo la aplicación...", P->dim, g_fr);
+    aui_text(&g_cv, 112, 30 + g_fb->height + 4,
+             appimage && !shown ? "Descomprimiendo la aplicación..." : "Abriendo la aplicación...",
+             P->dim, g_fr);
     draw_progress(28, 130, PW - 56, 0, 1, now);
     sys_win_blit(g_win, 0, 0, PW, 200, 0, 0, PW, g_cv.px);
     struct pollfd pfd = {-1, 0, 0};
     poll(&pfd, 1, 30);
   }
+  sys_win_destroy(g_win);
+  // Sin ventana, pero atento: si cae en los primeros minutos hay que decirlo.
+  while (waitpid(pid, &st, 0) < 0) {
+    if (errno != EINTR)
+      _exit(0);
+  }
+  if ((!WIFEXITED(st) || WEXITSTATUS(st) != 0) && aui__now_ms() - t0 < 120000)
+    run_failed(file, base);
+  _exit(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,8 +1620,10 @@ int main(int argc, char **argv) {
     return 1;
   if (argc >= 3 && !strcmp(argv[1], "--paquete"))
     return run_package(argv[2]);
-  if (argc >= 3 && !strcmp(argv[1], "--ejecutar"))
+  if (argc >= 3 && !strcmp(argv[1], "--ejecutar")) {
+    g_retry = argc >= 4 && !strcmp(argv[3], "--reintento");
     return run_exec(argv[2]);
+  }
   if (argc >= 3 && !strcmp(argv[1], "--instalar")) {
     static char *a[] = {"aurora-pkg", "install", NULL, NULL};
     a[2] = argv[2];

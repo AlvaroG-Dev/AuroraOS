@@ -1214,6 +1214,16 @@ int vfs_mkdir(const char *path, uint32_t mode) {
   // [3.4.d] Requerir W+X en el directorio padre.
   int acc = vfs_check_access(parent, VFS_W_OK | VFS_X_OK);
   if (acc != 0) {
+    // Como Linux: si ya existe es EEXIST aunque no se pueda escribir en el padre
+    // (mkdir -p de "/tmp" como usuario daba EACCES y los AppImage no se
+    // descomprimian).
+    if (vfs_check_access(parent, VFS_X_OK) == 0) {
+      vfs_node_t *old = vfs_lookup_nofollow(path);
+      if (old) {
+        vfs_node_free(old);
+        acc = -EEXIST;
+      }
+    }
     vfs_node_free(parent);
     return acc;
   }

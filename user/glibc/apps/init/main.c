@@ -46,6 +46,8 @@ static char *default_envp[] = {
     "SHELL=/bin/sh",
     "PWD=/",
     "TMPDIR=/tmp",
+    // Sin FUSE: los AppImage se descomprimen y se ejecutan (tambien en terminal).
+    "APPIMAGE_EXTRACT_AND_RUN=1",
     // Apps Wayland: las ventanas las gestiona aurora-wayland (ver abajo).
     "XDG_RUNTIME_DIR=/run/user/0",
     "WAYLAND_DISPLAY=wayland-0",

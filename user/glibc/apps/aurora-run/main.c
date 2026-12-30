@@ -245,6 +245,8 @@ static void desktop_env(void) {
       {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},
       {"QT_QPA_PLATFORMTHEME", "aurora"}, {"SDL_VIDEODRIVER", "wayland"},
       {"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0"}, {"MOZ_ENABLE_WAYLAND", "1"},
+      // Aurora no tiene FUSE: los AppImage se descomprimen en /tmp y se ejecutan.
+      {"APPIMAGE_EXTRACT_AND_RUN", "1"},
       {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"DOTNET_EnableDiagnostics", "0"},
       {"GTK_MODULES", "aurora-theme"},
       {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"GSETTINGS_BACKEND", "memory"},
@@ -673,7 +675,7 @@ static void gpu_log(const char *path, int st, long secs) {
 }
 
 int main(int argc, char **argv) {
-  int que = 0, terminal = 0, binfmt = 0;
+  int que = 0, terminal = 0, binfmt = 0, directo = 0;
   enum kind force = K_NONE;
   int i = 1;
   for (; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; i++) {
@@ -683,6 +685,8 @@ int main(int argc, char **argv) {
       terminal = 1;
     else if (!strcmp(argv[i], "--binfmt"))
       binfmt = 1;
+    else if (!strcmp(argv[i], "--directo")) // ya viene de la Tienda: no volver a ella
+      directo = 1;
     else if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "--verbose"))
       g_verbose = 1;
     else if (!strcmp(argv[i], "--con") && i + 1 < argc)
@@ -741,7 +745,7 @@ int main(int argc, char **argv) {
 
   // Paquetes: .deb se instala con la Tienda (ventana con el avance) y las
   // .AppImage se abren con una ventana de "Abriendo...".
-  if (force == K_NONE && !que && !terminal && is_file("/usr/bin/tienda")) {
+  if (force == K_NONE && !que && !terminal && !directo && is_file("/usr/bin/tienda")) {
     const char *mode = has_ext(path, ".deb") ? "--paquete"
                        : has_ext(path, ".appimage") ? "--ejecutar" : NULL;
     if (mode) {
