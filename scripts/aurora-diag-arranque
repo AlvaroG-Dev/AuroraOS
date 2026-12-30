@@ -12,7 +12,7 @@ D=$(mktemp -d /tmp/diag.XXXXXX); O=$D/diag; mkdir -p $O
   echo "--- df"; df -h; echo "--- pci"; grep . /sys/bus/pci/devices/*/uevent 2>/dev/null | grep -E 'PCI_ID|DRIVER'
   echo "--- dmesg"; dmesg
 } > $O/estado.txt 2>&1
-for f in /data/aurora.log /data/aurora.log.anterior /data/last_kmsg.log /proc/last_kmsg; do
+for f in /data/aurora-trial.log /data/aurora-trial.log.anterior /data/aurora.log /data/aurora.log.anterior /data/last_kmsg.log /proc/last_kmsg; do
   [ -r $f ] && tail -c 3000000 $f > $O/$(echo $f | tr / _ | sed 's/^_//')
 done
 part=$(sed -n 's/^part=//p' /proc/bootdev | head -1)
