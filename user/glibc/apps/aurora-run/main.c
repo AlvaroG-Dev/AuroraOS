@@ -418,6 +418,8 @@ static void fwd_term(int sig) {
 #define MAX_DEF_ARGS 16
 static char g_def_args[MAX_DEF_ARGS][96];
 static int g_def_nargs;
+static char g_def_root[MAX_DEF_ARGS][96]; // solo como root (Chromium se niega sin --no-sandbox)
+static int g_def_nroot;
 static void load_defaults(void) {
   static int done;
   if (done)
@@ -425,9 +427,10 @@ static void load_defaults(void) {
   done = 1;
   FILE *f = fopen(RUN_DEFAULTS, "r");
   if (!f) { // sin fichero: los valores de siempre
-    snprintf(g_def_args[0], sizeof(g_def_args[0]), "--no-sandbox");
-    snprintf(g_def_args[1], sizeof(g_def_args[1]), "--disable-gpu");
-    g_def_nargs = 2;
+    snprintf(g_def_args[0], sizeof(g_def_args[0]), "--disable-gpu");
+    g_def_nargs = 1;
+    snprintf(g_def_root[0], sizeof(g_def_root[0]), "--no-sandbox");
+    g_def_nroot = 1;
     return;
   }
   char line[256];
@@ -450,9 +453,14 @@ static void load_defaults(void) {
     } else if (!strncmp(p, "args chromium", 13)) {
       char *sv = NULL;
       strtok_r(p, " \t", &sv); // args
-      strtok_r(NULL, " \t", &sv); // chromium
-      for (char *t = strtok_r(NULL, " \t", &sv); t && g_def_nargs < MAX_DEF_ARGS; t = strtok_r(NULL, " \t", &sv))
-        snprintf(g_def_args[g_def_nargs++], sizeof(g_def_args[0]), "%s", t);
+      char *fam = strtok_r(NULL, " \t", &sv); // chromium | chromium-root
+      int root = fam && !strcmp(fam, "chromium-root");
+      for (char *t = strtok_r(NULL, " \t", &sv); t; t = strtok_r(NULL, " \t", &sv)) {
+        if (root && g_def_nroot < MAX_DEF_ARGS)
+          snprintf(g_def_root[g_def_nroot++], sizeof(g_def_root[0]), "%s", t);
+        else if (!root && g_def_nargs < MAX_DEF_ARGS)
+          snprintf(g_def_args[g_def_nargs++], sizeof(g_def_args[0]), "%s", t);
+      }
     }
   }
   fclose(f);
@@ -719,16 +727,36 @@ int main(int argc, char **argv) {
   if (k == K_LINUX && is_electron(path)) { // root y usuarios: el sandbox de Chromium no funciona aun (sin userns/seccomp completos)
     int has_ud = 0;
     load_defaults();
-    for (int d = 0; d < g_def_nargs; d++) {
-      size_t fl = strcspn(g_def_args[d], "=");
+    for (int d = 0; d < g_def_nargs + (getuid() == 0 ? g_def_nroot : 0); d++) {
+      const char *fl_s = d < g_def_nargs ? g_def_args[d] : g_def_root[d - g_def_nargs];
+      size_t fl = strcspn(fl_s, "=");
       int has = 0;
       for (int j = i + 1; j < argc; j++)
-        if (!strncmp(argv[j], g_def_args[d], fl))
+        if (!strncmp(argv[j], fl_s, fl))
           has = 1;
-      if (!strcmp(g_def_args[d], "--disable-gpu") && gpu == 1)
+      if (!strcmp(fl_s, "--disable-gpu") && gpu == 1)
         has = 1; // app con GPU (lista gpu-apps)
       if (!has && nc < MAX_ARGS + 4)
-        nargv[nc++] = g_def_args[d];
+        nargv[nc++] = (char *)fl_s;
+    }
+    // Perfil de Chrome/Chromium: XDG_CONFIG_HOME=/tmp/.config lo comparten root y el
+    // usuario, y lo que crea uno (ej. sudo google-chrome) el otro no puede escribirlo:
+    // Chrome moria con int3 al no poder crear su carpeta. Cada uno usa la suya, y el
+    // usuario la de su casa (persistente: el perfil sobrevive al reinicio).
+    {
+      const char *xc = getenv("XDG_CONFIG_HOME");
+      if (!xc || !*xc || !strcmp(xc, "/tmp/.config")) {
+        char cfg[512];
+        const char *hm = getenv("HOME");
+        if (getuid() == 0)
+          snprintf(cfg, sizeof(cfg), "%s", access("/data", W_OK) == 0 ? "/data/.config-root" : "/tmp/.config-root");
+        else if (hm && *hm && strncmp(hm, "/tmp", 4) && access(hm, W_OK) == 0)
+          snprintf(cfg, sizeof(cfg), "%s/.config", hm);
+        else
+          snprintf(cfg, sizeof(cfg), "/tmp/.config-u%u", (unsigned)getuid());
+        mkdir(cfg, 0700);
+        setenv("XDG_CONFIG_HOME", cfg, 1);
+      }
     }
     for (int j = i + 1; j < argc; j++)
       if (!strncmp(argv[j], "--user-data-dir", 15))
