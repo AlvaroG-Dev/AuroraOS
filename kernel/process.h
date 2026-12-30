@@ -338,6 +338,8 @@ typedef struct process {
   uint64_t run_ns;
   uint64_t utime_max, stime_max;   // lo ultimo que se dijo: no puede menguar
   uint64_t child_utime, child_stime; // de los hijos ya recogidos (y los suyos)
+  // Bytes leidos/escritos en disco por el proceso (/proc/<pid>/io).
+  uint64_t io_rbytes, io_wbytes;
 } process_t;
 
 // Serializa los cambios del espacio de direcciones (VMAs, next_mmap_addr,

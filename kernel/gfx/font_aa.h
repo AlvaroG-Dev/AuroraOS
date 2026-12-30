@@ -16,7 +16,36 @@ typedef struct {
   uint8_t height; // En la práctica: distancia de la línea superior a la
                   // línea base (ascent). baseline = y + height.
   glyph_aa_t glyphs[128]; // Mapeo ASCII básico
+  // Tabla ampliada (convert-font.py): `count` glifos por cada una de las
+  // `phases` posiciones subpíxel. Índices: ASCII, U+00A0..U+00FF y `extra`.
+  // Las fuentes antiguas la dejan a cero y se usa solo `glyphs`.
+  uint8_t phases;
+  uint16_t count, nextra;
+  const uint16_t *extra; // codepoints ordenados
+  const uint16_t *adv64; // avance en 1/64 px
+  const glyph_aa_t *ext;
 } font_aa_t;
+
+// Índice de `cp` en la tabla ampliada, o -1 si la fuente no lo tiene.
+static inline int font_aa_index(const font_aa_t *f, uint32_t cp) {
+  if (cp < 128)
+    return (int)cp;
+  if (!f->ext)
+    return -1;
+  if (cp >= 0xA0 && cp < 0x100)
+    return 128 + (int)(cp - 0xA0);
+  int lo = 0, hi = f->nextra - 1;
+  while (lo <= hi) {
+    int m = (lo + hi) / 2;
+    if (f->extra[m] == cp)
+      return 224 + m;
+    if (f->extra[m] < cp)
+      lo = m + 1;
+    else
+      hi = m - 1;
+  }
+  return -1;
+}
 
 // Dibuja una cadena UTF-8. Los caracteres Latin-1 habituales en español
 // (á é í ó ú ü ñ ¿ ¡ y variantes) se componen en tiempo de ejecución a

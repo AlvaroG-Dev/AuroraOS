@@ -81,6 +81,10 @@ static inline const glyph_aa_t *ui_resolve_glyph(const font_aa_t *f, uint32_t cp
   *acc = UI_ACC_NONE;
   if (cp < 128)
     return &f->glyphs[cp];
+  if (f->ext) { // glifo de verdad de la fuente, con su acento
+    int i = font_aa_index(f, cp);
+    return i >= 0 ? &f->ext[i] : &f->glyphs[(unsigned char)'?'];
+  }
   for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++)
     if (map[i].cp == cp) {
       *acc = map[i].acc;
@@ -134,11 +138,21 @@ static inline void ui_blend_px(uint32_t *buf, int stride, int bw, int bh, int x,
   buf[y * stride + x] = ui_over(buf[y * stride + x], rgb, a);
 }
 
+// Avance de `cp` en 1/64 px.
+static inline int ui_adv64(const font_aa_t *f, uint32_t cp) {
+  if (f->adv64) {
+    int i = font_aa_index(f, cp);
+    return f->adv64[i >= 0 ? i : '?'];
+  }
+  int acc;
+  return ui_resolve_glyph(f, cp, &acc)->advance * 64;
+}
+
 static inline int ui_text_width(const font_aa_t *f, const char *s) {
-  int w = 0, acc;
+  int w = 0;
   while (*s)
-    w += ui_resolve_glyph(f, ui_utf8_next(&s), &acc)->advance;
-  return w;
+    w += ui_adv64(f, ui_utf8_next(&s));
+  return (w + 32) >> 6;
 }
 
 // Dibuja `s` (UTF-8, `len` bytes o hasta el NUL si len < 0) con la esquina
@@ -147,6 +161,22 @@ static inline int ui_draw_text_n(uint32_t *buf, int stride, int bw, int bh, int 
                                  int y, const char *s, int len, uint32_t rgb,
                                  const font_aa_t *f) {
   const char *end = len < 0 ? 0 : s + len;
+  if (f->ext) { // fuente ampliada: posición subpíxel y acentos propios
+    int x64 = x * 64;
+    while (*s && (!end || s < end)) {
+      int gi = font_aa_index(f, ui_utf8_next(&s));
+      if (gi < 0)
+        gi = '?';
+      int q = f->phases > 1 ? (x64 + 8) >> 4 : ((x64 + 32) >> 6) * 4;
+      const glyph_aa_t *g = &f->ext[(f->phases > 1 ? (q & 3) : 0) * f->count + gi];
+      int gx = (q >> 2) + g->bearing_x, gy = y + f->height - g->bearing_y;
+      for (int j = 0; j < g->height; j++)
+        for (int i = 0; i < g->width; i++)
+          ui_blend_px(buf, stride, bw, bh, gx + i, gy + j, rgb, g->bitmap[j * g->width + i]);
+      x64 += f->adv64[gi];
+    }
+    return (x64 + 32) >> 6;
+  }
   while (*s && (!end || s < end)) {
     int acc;
     const glyph_aa_t *g = ui_resolve_glyph(f, ui_utf8_next(&s), &acc);

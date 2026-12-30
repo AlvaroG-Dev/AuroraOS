@@ -298,17 +298,19 @@ static inline void aui_text_bold(aui_canvas_t *c, int x, int y, const char *s,
 // Tinta real de `s`: x del primer píxel (respecto al origen del texto) y
 // anchura hasta el último. Sirve para centrar de verdad en horizontal.
 static inline void aui_text_ink(const font_aa_t *f, const char *s, int *x0, int *w) {
-  int total = 0, acc, first = 1, left = 0, right = 0;
+  int t64 = 0, acc, first = 1, left = 0, right = 0;
   while (*s) {
-    const glyph_aa_t *g = ui_resolve_glyph(f, ui_utf8_next(&s), &acc);
-    if (g->bitmap && g->width) {
+    uint32_t cp = ui_utf8_next(&s);
+    const glyph_aa_t *g = ui_resolve_glyph(f, cp, &acc);
+    int total = (t64 + 32) >> 6;
+    if (g->width) {
       if (first) {
         left = total + g->bearing_x;
         first = 0;
       }
       right = total + g->bearing_x + g->width;
     }
-    total += g->advance;
+    t64 += ui_adv64(f, cp);
   }
   *x0 = left;
   *w = right - left;
@@ -345,10 +347,9 @@ static inline int aui_wrap(const font_aa_t *f, const char *s, int maxw,
     int w = 0;
     while (*p && *p != '\n') {
       const char *q = p;
-      int acc;
       uint32_t cp = ui_utf8_next(&q);
-      int adv = ui_resolve_glyph(f, cp, &acc)->advance;
-      if (w + adv > maxw && p > line) {
+      int adv = ui_adv64(f, cp);
+      if (w + adv > maxw * 64 && p > line) {
         if (last_break)
           p = last_break;
         break;
@@ -372,6 +373,172 @@ static inline int aui_wrap(const font_aa_t *f, const char *s, int maxw,
         p++;
   }
   return n;
+}
+
+// Como aui_text, pero si `s` no cabe en `maxw` px lo acaba en "…". Devuelve la
+// anchura dibujada. Para nombres, rutas y todo lo que venga de fuera.
+static inline int aui_text_fit(aui_canvas_t *c, int x, int y, int maxw,
+                               const char *s, uint32_t rgb, const font_aa_t *f) {
+  int w = ui_text_width(f, s);
+  if (w <= maxw || maxw <= 0) {
+    if (maxw > 0)
+      aui_text(c, x, y, s, rgb, f);
+    return maxw > 0 ? w : 0;
+  }
+  int lim = (maxw - ui_text_width(f, "\xE2\x80\xA6")) * 64, t = 0;
+  const char *p = s;
+  while (*p) {
+    const char *q = p;
+    int a = ui_adv64(f, ui_utf8_next(&q));
+    if (t + a > lim)
+      break;
+    t += a;
+    p = q;
+  }
+  char tmp[512];
+  int n = (int)(p - s) < 500 ? (int)(p - s) : 500;
+  while (n > 0 && s[n - 1] == ' ')
+    n--;
+  memcpy(tmp, s, (size_t)n);
+  memcpy(tmp + n, "\xE2\x80\xA6", 4);
+  aui_text(c, x, y, tmp, rgb, f);
+  return maxw;
+}
+
+// Texto a una línea dentro de (x, y, w, h): centrado en vertical por las
+// mayúsculas y recortado con "…". `right` lo alinea a la derecha.
+static inline void aui_text_box(aui_canvas_t *c, int x, int y, int w, int h,
+                                const char *s, uint32_t rgb, const font_aa_t *f,
+                                int right) {
+  const glyph_aa_t *H = &f->glyphs['H'];
+  int ty = y + (h - H->height) / 2 - (f->height - H->bearing_y);
+  int tw = ui_text_width(f, s);
+  aui_text_fit(c, right && tw < w ? x + w - tw : x, ty, w, s, rgb, f);
+}
+
+// ---------------------------------------------------------------------------
+// Lienzo que cambia de tamaño con la ventana
+// ---------------------------------------------------------------------------
+// Con WINSRV_EV_RESIZE: aui_canvas_resize(&cv, ev.x, ev.y) y volver a dibujar.
+// Devuelve 0 si no hay memoria (el lienzo se queda como estaba).
+static inline int aui_canvas_resize(aui_canvas_t *c, int w, int h) {
+  if (w < 1 || h < 1 || w > 4096 || h > 4096)
+    return 0;
+  uint32_t *n = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
+  if (!n)
+    return 0;
+  free(c->px);
+  c->px = n;
+  c->w = w;
+  c->h = h;
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Botones, barras y gráficas
+// ---------------------------------------------------------------------------
+enum { AUI_BTN_NORMAL, AUI_BTN_PRIMARY, AUI_BTN_DANGER, AUI_BTN_OFF };
+
+// Botón estándar: icono simbólico opcional + texto, centrados juntos.
+static inline void aui_button(aui_canvas_t *c, int x, int y, int w, int h,
+                              const char *icon, const char *label, int style,
+                              int hover, uint32_t accent) {
+  const aui_pal_t *P = aui_pal();
+  const font_aa_t *f = font_system_ui();
+  uint32_t bg = hover ? P->hover : P->field, fg = P->text;
+  if (style == AUI_BTN_PRIMARY) {
+    bg = hover ? aui_mix(accent, 0xFFFFFFFF, 28) : accent;
+    fg = 0xFFFFFFFF;
+  } else if (style == AUI_BTN_DANGER) {
+    uint32_t red = aui_kind_color(AUI_ERROR);
+    bg = hover ? red : aui_mix(P->field, red, 40);
+    fg = hover ? 0xFFFFFFFF : red;
+  } else if (style == AUI_BTN_OFF) {
+    bg = P->field;
+    fg = aui_mix(P->field, P->dim, 150);
+  }
+  aui_fill_round(c, x, y, w, h, 9, bg);
+  int has = label && label[0], tw = has ? ui_text_width(f, label) : 0;
+  int iw = icon ? 16 : 0, gap = icon && has ? 8 : 0;
+  int room = w - 16 - iw - gap;
+  if (tw > room)
+    tw = room;
+  int x0 = x + (w - iw - gap - tw) / 2;
+  if (icon)
+    aic_draw(c, icon, x0, y + (h - 16) / 2, 16, fg);
+  if (has)
+    aui_text_box(c, x0 + iw + gap, y, tw, h, label, fg, f, 0);
+}
+// Anchura cómoda para ese botón.
+static inline int aui_button_w(const char *icon, const char *label) {
+  int has = label && label[0];
+  return (has ? ui_text_width(font_system_ui(), label) + 28 : 18) + (icon ? 16 + (has ? 8 : 0) : 0);
+}
+
+// Barra de progreso o de ocupación (pct 0..100).
+static inline void aui_meter(aui_canvas_t *c, int x, int y, int w, int h, int pct,
+                             uint32_t track, uint32_t col) {
+  aui_fill_round(c, x, y, w, h, h / 2, track);
+  if (pct > 100)
+    pct = 100;
+  int fw = w * pct / 100;
+  if (pct > 0)
+    aui_fill_round(c, x, y, fw < h ? h : fw, h, h / 2, col);
+}
+
+// Barra de desplazamiento fina en (x, y, h): `total` filas, `vis` a la vista,
+// `pos` la primera. No dibuja nada si cabe todo.
+static inline void aui_scrollbar(aui_canvas_t *c, int x, int y, int h, int total,
+                                 int vis, int pos, uint32_t col) {
+  if (total <= vis || total <= 0 || h < 30)
+    return;
+  int hh = h * vis / total;
+  if (hh < 28)
+    hh = 28;
+  int max = total - vis;
+  aui_fill_round(c, x, y + (h - hh) * (pos > max ? max : pos) / max, 6, hh, 3, col);
+}
+
+// Área bajo una curva de n muestras `v` (0..max) y su línea encima, suavizadas
+// columna a columna. Si `line` es 0 solo rellena.
+static inline void aui_area(aui_canvas_t *c, int x, int y, int w, int h,
+                            const float *v, int n, float max, uint32_t col,
+                            int fill_a, float th) {
+  if (n < 2 || w < 2 || max <= 0)
+    return;
+  float prev = 0, ph = (float)h - th;
+  for (int i = 0; i < w; i++) {
+    float p = (float)i * (float)(n - 1) / (float)(w - 1);
+    int k = (int)p;
+    if (k > n - 2)
+      k = n - 2;
+    float t = p - (float)k;
+    float val = v[k] + (v[k + 1] - v[k]) * t;
+    float top = th * 0.5f + ph * (1.0f - aui_clamp01(val / max)); // desde y
+    int j0 = (int)top;
+    for (int j = j0; j < h; j++) {
+      float cov = aui_clamp01((float)(j + 1) - top);
+      aui_blend(c, x + i, y + j, col, (uint32_t)(cov * (float)fill_a));
+    }
+    if (th > 0 && i > 0) {
+      // Trazo: distancia al segmento entre columnas vecinas.
+      float lo = prev < top ? prev : top, hi = prev < top ? top : prev;
+      float d = top - prev, k2 = 1.0f / aui_sqrt(1.0f + d * d), mid = (top + prev) * 0.5f;
+      for (int j = (int)(lo - th) - 1; j <= (int)(hi + th) + 1; j++) {
+        if (j < 0 || j >= h)
+          continue;
+        float cy = (float)j + 0.5f, off = cy - mid;
+        if (off < 0)
+          off = -off;
+        float cov = aui_clamp01(th * 0.5f + 0.5f - off * k2);
+        if (cy > lo && cy < hi && cov < 1.0f && d * d > 1.0f)
+          cov = cov > 0.75f ? cov : 0.75f;
+        if (cov > 0)
+          aui_blend(c, x + i, y + j, col, (uint32_t)(cov * 255.0f));
+      }
+    }
+    prev = top;
+  }
 }
 
 // ---------------------------------------------------------------------------
