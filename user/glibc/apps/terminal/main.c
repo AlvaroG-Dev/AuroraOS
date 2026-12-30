@@ -367,6 +367,8 @@ int main(int argc, char **argv) {
     setenv("GIT_CONFIG_SYSTEM", "/dev/null", 0);
   }
 
+  setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 0); // tambien si lo abre el Dock
+
   int master = open("/dev/ptmx", O_RDWR);
   if (master < 0)
     enter_dead_mode();

@@ -28,6 +28,8 @@
 #undef printf
 #include <stdio.h>
 #include <time.h>
+#include <errno.h>
+extern unsigned int getuid(void);
 
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
@@ -1146,10 +1148,90 @@ static int run_package(const char *file) {
 // ---------------------------------------------------------------------------
 // Ventana de ejecución: .AppImage y otros ejecutables sueltos
 // ---------------------------------------------------------------------------
+// ¿Es un AppImage (ELF con la marca "AI" + tipo en el byte 8)?
+static int is_appimage(const char *file) {
+  unsigned char h[11] = {0};
+  FILE *f = fopen(file, "r");
+  if (!f)
+    return 0;
+  size_t n = fread(h, 1, sizeof(h), f);
+  fclose(f);
+  return n == sizeof(h) && h[0] == 0x7f && h[1] == 'E' && h[8] == 'A' && h[9] == 'I';
+}
+
+// ¿Tiene ya algún hijo? El arranque de un AppImage se descomprime y luego lanza
+// el programa como hijo: hasta entonces no hay nada que ver en pantalla.
+static int has_child(int pid) {
+  dirent_t e;
+  for (uint64_t i = 0; readdir("/proc", i, &e) > 0; i++) {
+    if (e.name[0] < '1' || e.name[0] > '9')
+      continue;
+    char p[64], buf[256];
+    snprintf(p, sizeof(p), "/proc/%s/stat", e.name);
+    FILE *f = fopen(p, "r");
+    if (!f)
+      continue;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char *par = strrchr(buf, ')'); // "pid (comm) estado ppid ..."
+    if (par && strlen(par) > 4 && atoi(par + 4) == pid)
+      return 1;
+  }
+  return 0;
+}
+
+// Lo que escribe el programa al arrancar, para saber por qué falla.
+static char g_run_log[64];
+static FILE *open_run_log(void) {
+  snprintf(g_run_log, sizeof(g_run_log), "/data/aurora-appimage.log");
+  FILE *f = fopen(g_run_log, "w");
+  if (!f) {
+    snprintf(g_run_log, sizeof(g_run_log), "/tmp/aurora-appimage-%u.log", getuid());
+    f = fopen(g_run_log, "w");
+  }
+  return f;
+}
+
+static void run_failed(const char *base) {
+  // Del registro: la biblioteca que falta o, si no, la última línea.
+  static char tail[4096];
+  char why[220] = "El programa terminó con un error al arrancar.";
+  FILE *f = fopen(g_run_log, "r");
+  if (f) {
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, len > (long)sizeof(tail) - 1 ? len - (long)(sizeof(tail) - 1) : 0, SEEK_SET);
+    size_t n = fread(tail, 1, sizeof(tail) - 1, f);
+    fclose(f);
+    tail[n] = 0;
+    char *lib = strstr(tail, "error while loading shared libraries: ");
+    if (lib) {
+      lib += strlen("error while loading shared libraries: ");
+      char *end = strchr(lib, ':');
+      if (end)
+        *end = 0;
+      snprintf(why, sizeof(why), "Falta la biblioteca %s.\nRegistro: %s", lib, g_run_log);
+    } else if (n > 0) {
+      while (n && (tail[n - 1] == '\n' || tail[n - 1] == '\r'))
+        tail[--n] = 0;
+      char *last = strrchr(tail, '\n');
+      last = last ? last + 1 : tail;
+      if (strlen(last) > 120)
+        last[120] = 0;
+      snprintf(why, sizeof(why), "%s\nRegistro: %s", last, g_run_log);
+    }
+  }
+  char h[160];
+  snprintf(h, sizeof(h), "No se pudo abrir %s", base);
+  aui_error(h, why);
+}
+
 static int run_exec(const char *file) {
   const char *base = strrchr(file, '/');
   base = base ? base + 1 : file;
   chmod(file, 0755);
+  int appimage = is_appimage(file);
   g_win = aui__create_fixed_window(PW, 200 + AUI_TITLEBAR_H, "Abriendo aplicación");
   if (g_win < 0)
     return 1;
@@ -1160,19 +1242,30 @@ static int run_exec(const char *file) {
   if (!g_cv.px)
     return 1;
   aui_dlg_accent = ACCENT;
-  pid_t pid = fork();
+  FILE *lf = open_run_log();
+  int log = lf ? fileno(lf) : -1;
+  int pid = fork();
   if (pid == 0) {
     int nul = open("/dev/null", O_RDWR);
     if (nul >= 0) {
       dup2(nul, 0);
-      dup2(nul, 1);
-      dup2(nul, 2);
+      dup2(log >= 0 ? log : nul, 1);
+      dup2(log >= 0 ? log : nul, 2);
     }
-    execl("/usr/bin/aurora-run", "aurora-run", "--", file, (char *)NULL);
+    // --directo: sin él, aurora-run vuelve a mandar los .AppImage aquí y se
+    // abre una ventana tras otra sin fin.
+    execl("/usr/bin/aurora-run", "aurora-run", "--directo", "--", file, (char *)NULL);
     _exit(127);
   }
-  uint64_t t0 = aui__now_ms();
-  int st = 0, exited = 0;
+  if (lf)
+    fclose(lf);
+  if (pid < 0) {
+    sys_win_destroy(g_win);
+    aui_error("No se pudo abrir la aplicación", "No hay memoria para crear el proceso.");
+    return 1;
+  }
+  uint64_t t0 = aui__now_ms(), shown = 0, checked = 0;
+  int st = 0;
   for (;;) {
     winsrv_event_t ev;
     while (sys_win_poll_event(g_win, &ev, 0) > 0)
@@ -1181,31 +1274,44 @@ static int run_exec(const char *file) {
         _exit(0);
       }
     uint64_t now = aui__now_ms();
-    if (!exited && pid > 0 && waitpid(pid, &st, WNOHANG) == pid)
-      exited = 1;
-    if (exited && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+    if (waitpid(pid, &st, WNOHANG) == pid) {
       sys_win_destroy(g_win);
-      char h[160];
-      snprintf(h, sizeof(h), "No se pudo abrir %s", base);
-      aui_error(h, "El programa terminó con un error al arrancar.");
-      _exit(1);
-    }
-    // La app tarda en abrir su ventana: se da un margen y se cierra esta.
-    if (now - t0 > 6000 || (exited && now - t0 > 1200)) {
-      sys_win_destroy(g_win);
+      if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        run_failed(base);
+        _exit(1);
+      }
       _exit(0);
     }
+    if (!shown && now - checked > 500) {
+      checked = now;
+      if (!appimage || has_child(pid))
+        shown = now;
+    }
+    // Ya está en marcha: un margen para que salga su ventana (máximo 2 min).
+    if ((shown && now - shown > 6000) || now - t0 > 120000)
+      break;
     const aui_pal_t *P = (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
     g_P = P;
     aui_fill(&g_cv, 0, 0, PW, 200, P->bg);
     draw_pkg_icon(28, 28, 64);
     text_fit(112, 30, base, PW - 140, P->text, 1);
-    aui_text(&g_cv, 112, 30 + g_fb->height + 4, "Abriendo la aplicación...", P->dim, g_fr);
+    aui_text(&g_cv, 112, 30 + g_fb->height + 4,
+             appimage && !shown ? "Descomprimiendo la aplicación..." : "Abriendo la aplicación...",
+             P->dim, g_fr);
     draw_progress(28, 130, PW - 56, 0, 1, now);
     sys_win_blit(g_win, 0, 0, PW, 200, 0, 0, PW, g_cv.px);
     struct pollfd pfd = {-1, 0, 0};
     poll(&pfd, 1, 30);
   }
+  sys_win_destroy(g_win);
+  // Sin ventana, pero atento: si cae en los primeros minutos hay que decirlo.
+  while (waitpid(pid, &st, 0) < 0) {
+    if (errno != EINTR)
+      _exit(0);
+  }
+  if ((!WIFEXITED(st) || WEXITSTATUS(st) != 0) && aui__now_ms() - t0 < 120000)
+    run_failed(base);
+  _exit(0);
 }
 
 // ---------------------------------------------------------------------------
