@@ -294,6 +294,8 @@ struct vfs_node {
   int64_t atime_sec;
   int64_t ctime_sec;
   uint64_t blocks; // unidades de 512 bytes
+  // Espacio de montaje por cuyo arbol se llego (su `name` es relativo a el).
+  void *mntns;
 };
 
 // ---------------------------------------------------------------------------
@@ -464,6 +466,16 @@ int vfs_pivot_root(const char *new_root, const char *put_old);
 // -ENOENT si source_path no existe, -ENOTDIR si source_path no es
 // directorio, -EINVAL si los paths son inválidos, -ENOMEM.
 int vfs_mount_bind(const char *mount_path, const char *source_path);
+
+// Espacios de montaje (CLONE_NEWNS). `ns` es opaco; NULL = el inicial.
+void *vfs_mntns_clone(void *owner_userns);
+void *vfs_mntns_get(void *ns);
+void vfs_mntns_put(void *ns);
+void *vfs_mntns_owner(void *ns);
+int vfs_umount_detach(const char *path);
+int vfs_mount_info(const char *path, uint32_t *locked, int *inherited, int *is_bind);
+int vfs_mount_system(const char *target, const char *from, const char *sub);
+int vfs_canon_path(const char *path, char *out, size_t outlen);
 
 // Devuelve el fs_priv asociado al mount en `path`, o NULL si no existe.
 // El puntero es válido hasta que se llame a vfs_umount sobre ese mount.

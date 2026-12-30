@@ -2310,14 +2310,14 @@ static size_t kappend_dev(char *buf, size_t len, size_t cap, uint64_t dev) {
 }
 
 static char *gen_mountinfo(size_t *out_len) {
-  const size_t CAP = 4096;
+  const size_t CAP = 32768;
   char *buf = (char *)kmalloc(CAP);
   if (!buf)
     return NULL;
   buf[0] = '\0';
   size_t len = 0;
 
-#define MAX_MOUNTS 32
+#define MAX_MOUNTS 128
   struct mountinfo_entry *entries =
       (struct mountinfo_entry *)kmalloc(MAX_MOUNTS * sizeof(*entries));
   if (!entries) {
