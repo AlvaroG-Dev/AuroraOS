@@ -3,6 +3,7 @@
 #include "completion.h"
 #include "klog.h"
 #include "ktime.h"
+#include "process.h"
 #include "sched.h"
 #include "string.h"
 #include "uaccess.h"
@@ -138,7 +139,23 @@ int blk_submit(bio_t *bio) {
     LOG_ERR("[BLK] submit: %s sin ops->submit", bdev->name);
     return -EINVAL;
   }
+  if (bio->op != BIO_FLUSH) {
+    int w = bio->op == BIO_WRITE;
+    uint64_t bytes = (uint64_t)bio->count * bdev->sector_size;
+    // part_submit va directo al driver del disco: el disco se cuenta aqui.
+    for (block_device_t *d = bdev; d; d = d->is_partition ? d->parent : NULL) {
+      __atomic_fetch_add(&d->st_ios[w], 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&d->st_bytes[w], bytes, __ATOMIC_RELAXED);
+    }
+  }
   return bdev->ops->submit(bdev, bio);
+}
+
+// Tiempo de una operacion con espera, para el "% activo" del disco.
+static void blk_account_time(block_device_t *bdev, int op, uint64_t ns) {
+  int w = op == BIO_WRITE;
+  for (block_device_t *d = bdev; d; d = d->is_partition ? d->parent : NULL)
+    __atomic_fetch_add(&d->st_ns[w], ns, __ATOMIC_RELAXED);
 }
 
 void bio_endio(bio_t *bio, int error) {
@@ -173,16 +190,23 @@ int blk_submit_wait(bio_t *bio) {
   bio->end_io_data = &comp;
   bio->error = 0;
 
+  // part_submit cambia bio->bdev mientras dura la operacion.
+  block_device_t *bdev = bio->bdev;
+  int op = bio->op;
+  uint64_t t0 = ktime_ns();
   int rc = blk_submit(bio);
 
   if (rc == -EINPROGRESS) {
     wait_for_completion_uninterruptible(&comp);
+    blk_account_time(bdev, op, ktime_ns() - t0);
     bio->end_io = NULL;
     bio->end_io_data = NULL;
     return bio->error;
   }
 
   // Síncrono: el driver ya puso bio->error.
+  if (rc >= 0)
+    blk_account_time(bdev, op, ktime_ns() - t0);
   bio->end_io = NULL;
   bio->end_io_data = NULL;
   return (rc < 0) ? rc : bio->error;
@@ -224,6 +248,9 @@ int bdev_read(block_device_t *bdev, uint64_t lba, uint32_t count, void *buf) {
   if (!t || t->io_depth)
     return blk_submit_wait(&bio);
   uint64_t t0 = ktime_ns();
+  if (t->proc)
+    __atomic_fetch_add(&t->proc->io_rbytes, (uint64_t)count * bdev->sector_size,
+                       __ATOMIC_RELAXED);
   t->io_depth = 1;
   rc = blk_submit_wait(&bio);
   t->io_depth = 0;
@@ -252,6 +279,10 @@ int bdev_write(block_device_t *bdev, uint64_t lba, uint32_t count,
       .end_io_data = NULL,
       .next = NULL,
   };
+  process_t *p = process_current();
+  if (p)
+    __atomic_fetch_add(&p->io_wbytes, (uint64_t)count * bdev->sector_size,
+                       __ATOMIC_RELAXED);
   return blk_submit_wait(&bio);
 }
 

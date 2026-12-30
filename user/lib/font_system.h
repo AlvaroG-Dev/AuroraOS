@@ -13,3 +13,7 @@ const font_aa_t *font_system_ui(void);
 const font_aa_t *font_system_ui_bold(void);
 // Títulos de página y de estados vacíos: Inter SemiBold 22.
 const font_aa_t *font_system_ui_title(void);
+// Texto pequeño: ejes de gráficos, unidades y notas.
+const font_aa_t *font_system_ui_small(void);
+// Mono en negrita (terminal).
+const font_aa_t *font_system_mono_bold(void);

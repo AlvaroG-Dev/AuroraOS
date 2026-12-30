@@ -38,7 +38,10 @@ done
 for n in preferences-desktop-appearance preferences-desktop-wallpaper video-display \
          preferences-desktop-display network-wired network-wireless-signal-excellent \
          bluetooth-active network-workgroup image-x-generic list-add list-remove \
-         zoom-in zoom-out zoom-fit-best go-previous go-next; do
+         zoom-in zoom-out zoom-fit-best go-previous go-next avatar-default system-users \
+         object-rotate-right object-rotate-left format-text-bold format-justify-left \
+         edit-undo edit-redo edit-copy edit-clear open-menu view-more \
+         media-playback-start media-playback-pause view-fullscreen; do
   f=$(ls $S/*/$n-symbolic.svg 2>/dev/null | head -1)
   [ -n "$f" ] && conv 64 "$f" "sim-$n"
 done
