@@ -230,6 +230,9 @@ typedef struct ext2_fs {
   size_t dx_bytes;    // memoria en indices de directorio
   uint32_t gd_ndirty, gd_list[32]; // grupos con gd_dirty (si caben)
   int rd_inflight; // lecturas copiando bloques sin fs->lock
+  // Con fs->lock: si no es NULL, ext2_map no lee del disco; apunta aqui el bloque
+  // de indices que le falta y falla (ext2_map_load lo trae sin el cerrojo).
+  uint32_t *map_miss;
   // Liberaciones diferidas hasta que el inodo/dir que dejó de apuntar esté en
   // disco (barrera): evita que un corte deje un bloque libre y reutilizado
   // mientras otro inodo sin volcar aún lo referencia.
@@ -290,6 +293,27 @@ static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
   memcpy(out, (uint8_t *)bc_data(b) + off, sizeof(*out));
   bc_put(b);
   return 0;
+}
+
+// Bloque de indices de un fichero (indirecto o de extents).
+static bc_buf_t *ext2_map_get(ext2_fs_t *fs, uint32_t blk) {
+  if (!fs->map_miss)
+    return bc_get(fs->bdev, blk, fs->bs);
+  bc_buf_t *b = bc_get_cached(fs->bdev, blk, fs->bs);
+  if (!b)
+    *fs->map_miss = blk;
+  return b;
+}
+
+// Lee `blk` SIN fs->lock (se suelta y se vuelve a coger).
+static void ext2_map_load(ext2_fs_t *fs, uint32_t blk) {
+  __atomic_fetch_add(&fs->rd_inflight, 1, __ATOMIC_ACQUIRE);
+  mutex_unlock(&fs->lock);
+  bc_buf_t *b = bc_get(fs->bdev, blk, fs->bs);
+  if (b)
+    bc_put(b);
+  __atomic_fetch_sub(&fs->rd_inflight, 1, __ATOMIC_RELEASE);
+  mutex_lock(&fs->lock);
 }
 
 // ext4: busca `lblk` en el árbol de extents (cabecera en i_block o en un
@@ -376,7 +400,7 @@ static int ext4_extent_run(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t lblk,
     held = NULL;
     if (clo == 0 || chi != 0 || clo >= fs->blocks_count)
       return -EIO;
-    held = bc_get(fs->bdev, clo, fs->bs);
+    held = ext2_map_get(fs, clo);
     if (!held)
       return -EIO;
     node = bc_data(held);
@@ -435,7 +459,7 @@ static int ext2_bmap(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t lblk,
     }
     if (ptr < fs->first_data_block || ptr >= fs->blocks_count)
       return -EIO;
-    bc_buf_t *b = bc_get(fs->bdev, ptr, fs->bs);
+    bc_buf_t *b = ext2_map_get(fs, ptr);
     if (!b)
       return -EIO;
     memcpy(&ptr, (uint8_t *)bc_data(b) + (size_t)idx[d] * 4, 4);
@@ -3361,6 +3385,21 @@ static int ext2_prefetch_collect(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t lb,
   return cnt;
 }
 
+// Igual, soltando fs->lock mientras se leen los bloques de indices que falten.
+static int ext2_prefetch_collect_nl(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t lb,
+                                    uint64_t n, struct ext2_run *out, int max) {
+  for (int i = 0; i < 6; i++) {
+    uint32_t miss = 0;
+    fs->map_miss = &miss;
+    int nr = ext2_prefetch_collect(fs, ip, lb, n, out, max, NULL);
+    fs->map_miss = NULL;
+    if (nr || !miss)
+      return nr;
+    ext2_map_load(fs, miss);
+  }
+  return ext2_prefetch_collect(fs, ip, lb, n, out, max, NULL);
+}
+
 #define EXT2_FAULT_WIN (1024u * 1024u)     // ventana alrededor de un fallo
 #define EXT2_FAULT_WHOLE (2u * 1024u * 1024u) // ficheros menores: enteros
 
@@ -3385,7 +3424,7 @@ static void ext2_read_miss(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t lb,
     lb = w0 / fs->bs;
     n = (wl + fs->bs - 1) / fs->bs;
   }
-  int nr = ext2_prefetch_collect(fs, ip, lb, n, runs, 16, NULL);
+  int nr = ext2_prefetch_collect_nl(fs, ip, lb, n, runs, 16);
   mutex_unlock(&fs->lock);
   for (int i = 0; i < nr; i++)
     bc_readahead(fs->bdev, runs[i].pblk, runs[i].run, fs->bs);
@@ -3407,6 +3446,7 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
   uint8_t *dst = buf;
   size_t done = 0;
   int rc = 0;
+  int tries = 0;
   int seq = offset == 0 || offset == ip->ra_next;
   uint32_t shift = fs->log_bs + 10, bs = fs->bs;
   while (done < size && rc == 0) {
@@ -3425,6 +3465,9 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
       left = (size_t)(ip->size - pos);
     uint64_t rem = (boff + left + bs - 1) >> shift;
     uint32_t want = rem > EXT2_RD_BATCH ? EXT2_RD_BATCH : (uint32_t)rem;
+    uint32_t miss = 0;
+    if (tries < 6)
+      fs->map_miss = &miss;
     while (nb < want) {
       uint32_t p, run;
       rc = ext2_map(fs, ip, lb + nb, &p, &run);
@@ -3433,6 +3476,17 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
       for (; run && nb < want; run--)
         pb[nb++] = p ? p++ : 0;
     }
+    fs->map_miss = NULL;
+    if (rc != 0 && miss) { // faltan indices: lo que haya, o leerlos y repetir
+      rc = 0;
+      if (!nb) {
+        tries++;
+        ext2_map_load(fs, miss);
+        mutex_unlock(&fs->lock);
+        continue;
+      }
+    }
+    tries = 0;
     __atomic_fetch_add(&fs->rd_inflight, 1, __ATOMIC_ACQUIRE);
     mutex_unlock(&fs->lock);
     for (uint32_t i = 0; i < nb; i++) {
@@ -4293,7 +4347,8 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
   ext2_ino_t *ip = en->ip;
   if (EXT2_PG % fs->bs)
     return -ENODEV;
-  // Pagina aun no cacheada: traer su ventana (256 KiB) al bcache SIN el cerrojo
+  // Pagina aun no cacheada: traer su ventana (256 KiB, desde el grupo de 32
+  // paginas que mapeara fault_shared) al bcache SIN el cerrojo
   // del sistema de ficheros, para que otros procesos no esperen al disco.
   {
     struct ext2_run runs[8];
@@ -4301,8 +4356,8 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
     mutex_lock(&fs->lock);
     if ((ip->di.i_mode & S_IFMT) == S_IFREG && pgoff * EXT2_PG < ip->size &&
         !ext2_pg_find(ip, pgoff))
-      nr = ext2_prefetch_collect(fs, ip, pgoff * EXT2_PG / fs->bs,
-                                 64 * 1024 / fs->bs * 4, runs, 8, NULL);
+      nr = ext2_prefetch_collect_nl(fs, ip, (pgoff & ~31ull) * EXT2_PG / fs->bs,
+                                    64 * 1024 / fs->bs * 4, runs, 8);
     mutex_unlock(&fs->lock);
     for (int i = 0; i < nr; i++)
       bc_readahead(fs->bdev, runs[i].pblk, runs[i].run, fs->bs);
@@ -4331,7 +4386,12 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
         memset(mem, 0, EXT2_PG);
         // Como el fallo de un mmap privado: 256 KiB por adelantado (las paginas
         // vecinas de una biblioteca se piden enseguida; en USB cada viaje cuesta).
-        ext2_read_data_x(fs, ip, ip->size, pgoff * EXT2_PG, EXT2_PG, mem, 63);
+        if (ext2_read_data_x(fs, ip, ip->size, pgoff * EXT2_PG, EXT2_PG, mem, 63) < 0) {
+          pmm_free_page(ph);
+          kfree(pg);
+          rc = -EIO; // SIGBUS, no una pagina de ceros
+          goto out;
+        }
         pg->pgoff = pgoff;
         pg->phys = ph;
         pg->next = ip->pages;
@@ -4345,6 +4405,7 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
     if (rc == 0)
       *phys_out = pg->phys;
   }
+out:
   mutex_unlock(&fs->lock);
   return rc;
 }
@@ -4371,10 +4432,29 @@ int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out) {
 }
 
 
+// Todo lo de la pagina `po` esta en el bcache (o es hueco): copiarla no lee del disco.
+static int ext2_pg_ready(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t po) {
+  uint32_t miss = 0;
+  int ok = 1;
+  uint64_t lb = po * EXT2_PG / fs->bs, end = lb + EXT2_PG / fs->bs;
+  uint64_t last = (ip->size + fs->bs - 1) / fs->bs;
+  if (end > last)
+    end = last;
+  fs->map_miss = &miss;
+  for (; ok && lb < end; lb++) {
+    uint32_t p;
+    if (ext2_imap(fs, ip, lb, &p) != 0 || (p && !bc_present(fs->bdev, p)))
+      ok = 0;
+  }
+  fs->map_miss = NULL;
+  return ok;
+}
+
 // Fault-around con creacion: para las paginas [pgoff, pgoff+n) del fichero
 // devuelve la fisica de cada una (0 si no existe o no se pudo), CREANDO las que
 // falten con una sola toma del cerrojo. get_page ya trajo al bcache la ventana
-// de 256 KiB, asi que las lecturas son aciertos de cache. Antes solo se mapeaban
+// de 256 KiB; las que no esten alli se dejan (con el cerrojo no se lee del disco:
+// los demas procesos lo esperarian). Antes solo se mapeaban
 // las ya creadas y cada pagina de 4 KiB del binario (Electron: 224 MB) costaba
 // su propio fallo (350 mil en un arranque de VS Code).
 int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
@@ -4398,7 +4478,7 @@ int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
     if (po * EXT2_PG >= ip->size)
       break;
     ext2_pg_t *pg = ext2_pg_find(ip, po);
-    if (!pg && create) {
+    if (!pg && create && ext2_pg_ready(fs, ip, po)) {
       if (!ip->pg_hash) {
         ip->pg_hash = kzalloc(EXT2_PG_HASH * sizeof(ext2_pg_t *));
         if (!ip->pg_hash)
@@ -4412,7 +4492,11 @@ int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
       }
       uint8_t *mem = phys_to_virt(ph);
       memset(mem, 0, EXT2_PG);
-      ext2_read_data_x(fs, ip, ip->size, po * EXT2_PG, EXT2_PG, mem, 0);
+      if (ext2_read_data_x(fs, ip, ip->size, po * EXT2_PG, EXT2_PG, mem, 0) < 0) {
+        pmm_free_page(ph);
+        kfree(pg);
+        break;
+      }
       pg->pgoff = po;
       pg->phys = ph;
       pg->next = ip->pages;
@@ -4467,8 +4551,8 @@ static int ext2_warmd(void *arg) {
           break;
         struct ext2_run runs[16];
         mutex_lock(&fs->lock);
-        int nr = ext2_prefetch_collect(fs, en->ip, o / fs->bs,
-                                       (1u << 20) / fs->bs, runs, 16, NULL);
+        int nr = ext2_prefetch_collect_nl(fs, en->ip, o / fs->bs,
+                                          (1u << 20) / fs->bs, runs, 16);
         mutex_unlock(&fs->lock);
         for (int i = 0; i < nr; i++)
           bc_readahead(fs->bdev, runs[i].pblk, runs[i].run, fs->bs);

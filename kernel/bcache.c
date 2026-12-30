@@ -6,6 +6,7 @@
 
 #include "heap.h"
 #include "klog.h"
+#include "ktime.h"
 #include "mutex.h"
 #include "pmm.h"
 #include "sched.h"
@@ -73,6 +74,8 @@ struct bc_dev {
 static bc_dev_t g_dev[BC_MAX_DEV];
 
 static mutex_t g_bc_lock;
+static spinlock_t g_ra_lock;
+static wait_queue_t g_ra_wq;
 static wait_queue_t g_bc_loadq;
 static int g_bc_inited;
 static bc_buf_t *g_hash[BC_HASH_BUCKETS];
@@ -166,6 +169,8 @@ void bc_init(void) {
     return;
   mutex_init(&g_bc_lock);
   wait_queue_init(&g_bc_loadq);
+  spin_init(&g_ra_lock);
+  wait_queue_init(&g_ra_wq);
   for (uint32_t i = 0; i < BC_HLOCKS; i++)
     spin_init(&g_hlk[i].l);
   for (int i = 0; i < BC_MAX_DEV; i++) {
@@ -327,6 +332,15 @@ static int bc_args_ok(block_device_t *bdev, uint32_t bs) {
   return bs >= bdev->sector_size && (bs % bdev->sector_size) == 0;
 }
 
+// Esperar a que otro acabe de leer cuenta como espera al disco (task_t.io_ns).
+static void io_wait(wait_queue_t *q, bool (*cond)(void *), void *arg) {
+  task_t *t = sched_current();
+  uint64_t t0 = ktime_ns();
+  wait_event(q, cond, arg);
+  if (t && !t->io_depth)
+    t->io_ns += ktime_ns() - t0;
+}
+
 static bool bc_not_loading(void *arg) {
   return !__atomic_load_n(&((bc_buf_t *)arg)->loading, __ATOMIC_ACQUIRE);
 }
@@ -346,7 +360,7 @@ static bc_buf_t *bc_hit(bc_buf_t *b, uint32_t bs) {
   }
   stat_hit();
   if (!bc_not_loading(b)) {
-    wait_event(&g_bc_loadq, bc_not_loading, b);
+    io_wait(&g_bc_loadq, bc_not_loading, b);
     if (b->err) {
       bc_release_orphan(b);
       return NULL;
@@ -473,7 +487,7 @@ bc_buf_t *bc_get_cached(block_device_t *bdev, uint64_t blk, uint32_t bs) {
     return NULL;
   if (b->bs != bs || !bc_not_loading(b)) {
     // Si su lectura falla mientras tanto, lo libera quien quede el último.
-    wait_event(&g_bc_loadq, bc_not_loading, b);
+    io_wait(&g_bc_loadq, bc_not_loading, b);
     if (b->err)
       bc_release_orphan(b);
     else if (b->bs == bs)
@@ -496,6 +510,64 @@ int bc_present(block_device_t *bdev, uint64_t blk) {
   return r;
 }
 
+// Lecturas anticipadas en marcha.
+#define RA_SLOTS 32
+typedef struct {
+  block_device_t *bdev; // NULL = libre
+  uint64_t blk;
+  uint32_t n;
+} ra_slot_t;
+static ra_slot_t g_ra[RA_SLOTS];
+typedef struct {
+  block_device_t *bdev;
+  uint64_t blk;
+  uint32_t n;
+  ra_slot_t *got;
+} ra_want_t;
+
+// Se apunta si nadie esta leyendo nada de [blk, blk+n) (sin hueco, sigue sin apuntar).
+static bool ra_try(void *arg) {
+  ra_want_t *w = arg;
+  ra_slot_t *hole = NULL;
+  bool ok = true;
+  if (w->got)
+    return true;
+  unsigned long fl = spin_lock_irqsave(&g_ra_lock);
+  for (int i = 0; i < RA_SLOTS && ok; i++) {
+    ra_slot_t *s = &g_ra[i];
+    if (!s->bdev)
+      hole = s;
+    else if (s->bdev == w->bdev && s->blk < w->blk + w->n && w->blk < s->blk + s->n)
+      ok = false;
+  }
+  if (ok && hole) {
+    *hole = (ra_slot_t){w->bdev, w->blk, w->n};
+    w->got = hole;
+  }
+  spin_unlock_irqrestore(&g_ra_lock, fl);
+  return ok;
+}
+
+static ra_slot_t *ra_claim(block_device_t *bdev, uint64_t blk, uint32_t n) {
+  ra_want_t w = {bdev, blk, n, NULL};
+  if (!ra_try(&w)) {
+    io_wait(&g_ra_wq, ra_try, &w);
+  }
+  return w.got;
+}
+
+static void ra_release(ra_slot_t *s) {
+  if (!s)
+    return;
+  unsigned long fl = spin_lock_irqsave(&g_ra_lock);
+  s->bdev = NULL;
+  spin_unlock_irqrestore(&g_ra_lock, fl);
+  wake_up_all(&g_ra_wq);
+}
+
+static int bc_readahead_do(block_device_t *bdev, bc_dev_t *d, uint64_t blk,
+                           uint32_t n, uint32_t bs);
+
 // Lectura anticipada: trae de una sola petición los bloques consecutivos
 // blk..blk+count-1 que aún no estén en caché (se detiene en el primero que ya
 // esté). Los deja sin referencias. Devuelve cuántos cargó (0 si no hizo nada;
@@ -510,11 +582,19 @@ int bc_readahead(block_device_t *bdev, uint64_t blk, uint32_t count,
   if (!d)
     return 0;
   uint64_t nblocks = bdev->num_sectors * bdev->sector_size / bs;
+  // Varios procesos que arrancan a la vez piden los mismos trozos de las mismas
+  // bibliotecas: el primero los lee y los demas esperan a ese viaje.
+  ra_slot_t *slot = ra_claim(bdev, blk, count);
   uint32_t n = 0;
   while (n < count && blk + n < nblocks && !bc_present(bdev, blk + n))
     n++;
-  if (n == 0)
-    return 0;
+  int loaded = n ? bc_readahead_do(bdev, d, blk, n, bs) : 0;
+  ra_release(slot);
+  return loaded;
+}
+
+static int bc_readahead_do(block_device_t *bdev, bc_dev_t *d, uint64_t blk,
+                           uint32_t n, uint32_t bs) {
   uint8_t *tmp = kmalloc_dirty((size_t)n * bs);
   if (!tmp) {
     mutex_lock(&g_bc_lock);

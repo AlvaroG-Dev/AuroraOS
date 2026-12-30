@@ -116,7 +116,7 @@ int handle_page_fault(registers_t *regs);
 void kill_current_process(registers_t *regs, const char *reason);
 
 // Fallos resueltos y ciclos por tipo de VMA (/proc/aurora-prof).
-void pf_prof_read(int type, uint64_t *cnt, uint64_t *cyc);
+void pf_prof_read(int type, uint64_t *cnt, uint64_t *cyc, uint64_t *io_ns);
 
 // Indice de VMA (vma.c). Se modifica con mm_lock. Quien mira los VMA o las tablas
 // de OTRO proceso, o no tiene mm_lock, usa vma_readers_lock (spinlock, IRQ

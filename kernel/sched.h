@@ -159,6 +159,9 @@ typedef struct task {
   // Entregando un paquete por `lo`: los que salgan mientras, a la cola (loopback.c).
   struct skb *lo_head, *lo_tail;
   int lo_busy;
+  // Tiempo esperando lecturas de disco (block.c); lo resta el aviso PF-SLOW (pf.c).
+  int io_depth;
+  uint64_t io_ns;
 } task_t;
 
 void sched_init(void);

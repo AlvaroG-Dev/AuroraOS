@@ -459,14 +459,15 @@ static int vma_owns_pages(const vma_t *v) {
 // hilos fallando a la vez, un contador unico era otra linea de cache disputada.
 // ---------------------------------------------------------------------------
 static struct {
-  uint64_t cnt[8], cyc[8], resolved;
+  uint64_t cnt[8], cyc[8], io[8], resolved;
 } __attribute__((aligned(64))) g_pf_cpu[MAX_CPUS];
 
-void pf_prof_read(int type, uint64_t *cnt, uint64_t *cyc) {
-  *cnt = *cyc = 0;
+void pf_prof_read(int type, uint64_t *cnt, uint64_t *cyc, uint64_t *io_ns) {
+  *cnt = *cyc = *io_ns = 0;
   for (int i = 0; i < MAX_CPUS; i++) {
     *cnt += g_pf_cpu[i].cnt[type & 7];
     *cyc += g_pf_cpu[i].cyc[type & 7];
+    *io_ns += g_pf_cpu[i].io[type & 7];
   }
 }
 
@@ -893,6 +894,9 @@ static int mm_fault(struct process *proc, uint64_t cr2, uint64_t err,
   if (!proc || !proc->pml4_phys || cr2 >= USER_LIMIT)
     return MF_NONE;
   uint64_t t0 = rdtsc_now();
+  task_t *me = sched_current();
+  uint64_t io0 = me ? me->io_ns : 0;
+  uint64_t cpu0 = me ? me->run_ns : 0; // al ms, sin leer el reloj aqui
   uint64_t page = cr2 & ~0xFFFULL;
   int write = (err & 0x02) != 0;
   unsigned type = VMA_ANON;
@@ -968,9 +972,20 @@ again:;
   if (rc == MF_OK || rc == MF_MAJOR)
     g_pf_cpu[cpu].resolved++;
   uint64_t freq = klog_get_tsc_freq();
-  if (freq && dt > freq / 200)
-    LOG_WARN("[PF-SLOW] pid=%u cr2=%p type=%u total=%lu us", proc->pid,
-             (void *)page, type, (unsigned long)(dt / (freq / 1000000 + 1)));
+  uint64_t io = me ? me->io_ns - io0 : 0;
+  g_pf_cpu[cpu].io[type & 7] += io;
+  // Esperar al disco la primera vez que se toca un fichero no es un fallo lento: va
+  // a /proc/aurora-prof. Aqui, solo los que tardan por otra cosa.
+  if (freq && dt > freq / 200) {
+    uint64_t us = dt / (freq / 1000000 + 1);
+    uint64_t cpu1 = cpu0;
+    if (me)
+      sched_self_run_ns(&cpu1, NULL);
+    if (us > io / 1000 + 5000)
+      LOG_WARN("[PF-SLOW] pid=%u cr2=%p type=%u total=%lu us (disco %lu, cpu %lu)",
+               proc->pid, (void *)page, type, (unsigned long)us,
+               (unsigned long)(io / 1000), (unsigned long)((cpu1 - cpu0) / 1000));
+  }
   return rc;
 }
 
