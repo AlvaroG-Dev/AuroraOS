@@ -1439,23 +1439,62 @@ void terminal_blink_toggle(terminal_t *t) { (void)t; }
 // ============================================================================
 // Render
 // ============================================================================
-typedef struct {
-  uint8_t width;
-  uint8_t height;
-  int8_t bearing_x;
-  int8_t bearing_y;
-  uint8_t advance;
-  const uint8_t *bitmap;
-} ga_glyph_t;
-
-typedef struct {
-  uint8_t height;
-  ga_glyph_t glyphs[128];
-} ga_font_t;
+// Marcos y bloques (U+2500..U+259F): los rectos se trazan de borde a borde de la
+// celda para que las líneas se unan sin cortes; el resto usa el glifo.
+static void box_rect(uint32_t *px, int stride, int x, int y, int w, int h,
+                     uint32_t c, uint32_t a) {
+  for (int j = 0; j < h; j++)
+    for (int i = 0; i < w; i++) {
+      uint32_t *d = &px[(y + j) * stride + x + i];
+      *d = ui_over(*d, c, a);
+    }
+}
+static void draw_box(uint32_t *pix, int stride, int px, int py, int w, int h,
+                     uint32_t cp, uint32_t c, const glyph_aa_t *g, int gx, int gy) {
+  // brazos: 1 izquierda, 2 derecha, 4 arriba, 8 abajo; 16 = grueso
+  static const struct { uint16_t cp; uint8_t arms; } k[] = {
+      {0x2500, 3},  {0x2501, 19}, {0x2502, 12}, {0x2503, 28}, {0x250C, 10}, {0x250F, 26},
+      {0x2510, 9},  {0x2513, 25}, {0x2514, 6},  {0x2517, 22}, {0x2518, 5},  {0x251B, 21},
+      {0x251C, 14}, {0x2523, 30}, {0x2524, 13}, {0x252B, 29}, {0x252C, 11}, {0x2533, 27},
+      {0x2534, 7},  {0x253B, 23}, {0x253C, 15}, {0x254B, 31}, {0x2574, 1},  {0x2575, 4},
+      {0x2576, 2},  {0x2577, 8}};
+  if (cp == 0x2588 || (cp >= 0x2581 && cp <= 0x2587)) { // █ y ▁..▇
+    int e = cp == 0x2588 ? 8 : (int)(cp - 0x2580), hh = (h * e + 4) / 8;
+    box_rect(pix, stride, px, py + h - hh, w, hh, c, 255);
+    return;
+  }
+  if (cp >= 0x2589 && cp <= 0x258F) { // ▉..▏
+    box_rect(pix, stride, px, py, (w * (int)(0x2590 - cp) + 4) / 8, h, c, 255);
+    return;
+  }
+  if (cp == 0x2580 || cp == 0x2590) {
+    box_rect(pix, stride, cp == 0x2590 ? px + w / 2 : px, py, cp == 0x2590 ? w - w / 2 : w,
+             cp == 0x2580 ? h / 2 : h, c, 255);
+    return;
+  }
+  if (cp >= 0x2591 && cp <= 0x2593) {
+    box_rect(pix, stride, px, py, w, h, c, (cp - 0x2590) * 64);
+    return;
+  }
+  for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+    if (k[i].cp == cp) {
+      int a = k[i].arms, t = a & 16 ? 2 : 1, mx = px + (w - t) / 2, my = py + (h - t) / 2;
+      if (a & 1) box_rect(pix, stride, px, my, mx - px, t, c, 255);
+      if (a & 2) box_rect(pix, stride, mx + t, my, px + w - mx - t, t, c, 255);
+      if (a & 4) box_rect(pix, stride, mx, py, t, my - py, c, 255);
+      if (a & 8) box_rect(pix, stride, mx, my + t, t, py + h - my - t, c, 255);
+      box_rect(pix, stride, mx, my, t, t, c, 255);
+      return;
+    }
+  for (int y = 0; g->bitmap && y < g->height; y++)
+    for (int x = 0; x < g->width; x++)
+      if (gx + x >= px && gx + x < px + w && gy + y >= py && gy + y < py + h)
+        box_rect(pix, stride, gx + x, gy + y, 1, 1, c, g->bitmap[y * g->width + x]);
+}
 
 static void draw_glyph(uint32_t *pixels, int stride, int px, int py, int cell_w,
                        int cell_h, uint32_t cp, uint32_t fg, uint32_t bg,
-                       uint8_t attrs, const ga_font_t *font, int font_h,
+                       uint8_t attrs, const font_aa_t *font, int font_h,
                        int total_h_px) {
   int reverse = attrs & CELL_REVERSE;
   uint32_t bgc = reverse ? fg : bg;
@@ -1501,20 +1540,27 @@ static void draw_glyph(uint32_t *pixels, int stride, int px, int py, int cell_w,
 
   if (attrs & CELL_INVISIBLE)
     return;
-  if (cp >= 128)
-    return;
-
-  const ga_glyph_t *g = &font->glyphs[cp];
-  if (!g->bitmap || g->width == 0 || g->height == 0)
+  // Negrita de verdad, no solo un color más claro. La tabla ampliada trae
+  // acentos, comillas, flechas y los marcos y bloques de los programas de texto.
+  if (attrs & CELL_BOLD)
+    font = font_system_mono_bold();
+  int gi = font->ext ? font_aa_index(font, cp) : cp < 128 ? (int)cp : '?';
+  if (gi < 0)
+    gi = '?';
+  const glyph_aa_t *g = font->ext ? &font->ext[gi] : &font->glyphs[gi];
+  int no_ink = !g->bitmap || g->width == 0 || g->height == 0;
+  if (no_ink && !(attrs & CELL_UNDERLINE))
     return;
 
   if (attrs & CELL_BOLD) {
     uint32_t r = (fgc >> 16) & 0xFF;
     uint32_t gg = (fgc >> 8) & 0xFF;
     uint32_t b = fgc & 0xFF;
-    r = r + (255 - r) / 3;
-    gg = gg + (255 - gg) / 3;
-    b = b + (255 - b) / 3;
+    if (!g_theme_light) { // en claro aclarar el texto le quita contraste
+      r = r + (255 - r) / 5;
+      gg = gg + (255 - gg) / 5;
+      b = b + (255 - b) / 5;
+    }
     fgc = (r << 16) | (gg << 8) | b;
   }
   if (attrs & CELL_DIM) {
@@ -1524,15 +1570,16 @@ static void draw_glyph(uint32_t *pixels, int stride, int px, int py, int cell_w,
     fgc = (r << 16) | (gg << 8) | b;
   }
 
-  int baseline_y = py + (cell_h + font_h) / 2 - 3;
-  int gx = px + (cell_w - g->width) / 2 + g->bearing_x;
-  int gy = baseline_y - g->bearing_y;
+  (void)font_h;
+  int box = cp >= 0x2500 && cp < 0x25A0; // marcos y bloques: llenan la celda
+  int gx = px + g->bearing_x;
+  int gy = py + (cell_h - font->height) / 2 + font->height - g->bearing_y;
 
   uint32_t sr = (fgc >> 16) & 0xFF;
   uint32_t sg = (fgc >> 8) & 0xFF;
   uint32_t sb = fgc & 0xFF;
 
-  for (int y = 0; y < g->height; y++) {
+  for (int y = 0; !no_ink && !box && y < g->height; y++) {
     int yy = gy + y;
     if (yy < py || yy >= py + cell_h)
       continue;
@@ -1556,6 +1603,9 @@ static void draw_glyph(uint32_t *pixels, int stride, int px, int py, int cell_w,
       drow[xx] = 0xFF000000u | (r << 16) | (gg << 8) | b;
     }
   }
+
+  if (box)
+    draw_box(pixels, stride, px, py, cell_w, cell_h, cp, fgc, g, gx, gy);
 
   if (attrs & CELL_UNDERLINE) {
     int uy = py + cell_h - 2;
@@ -1723,7 +1773,7 @@ term_rect_t terminal_render(terminal_t *t, uint32_t *pixels, int stride,
   if (!t->any_dirty)
     return r;
 
-  const ga_font_t *font = (const ga_font_t *)font_p;
+  const font_aa_t *font = (const font_aa_t *)font_p;
   int font_h = font->height;
   screen_t *s = cur_screen(t);
 
