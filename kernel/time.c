@@ -5,6 +5,8 @@
 #include "apic.h"
 #include "cpu.h"
 #include "klog.h"
+#include "ktime.h"
+#include "ktimer.h"
 #include "panic.h"
 #include "sched.h"
 #include "vdso.h"
@@ -36,72 +38,72 @@ void pit_init(void) { pit_init_impl(); }
 // ---------------------------------------------------------------------------
 extern void compositor_notify_clock_tick(void);
 extern void compositor_frame_tick(void);
-extern void sched_wake_expired(void);
 extern void ahci_poll_ports(void);
 extern void arp_timer_tick(void);
-extern void tcp_timer_tick(void);
+extern void tcp_timer_kick(void);
 extern void ip_frag_timer_tick(void);
 extern volatile uint64_t g_pf_per_pid[128];
 
-// ---------------------------------------------------------------------------
-// [DIAG] Diagnóstico de gaps del LAPIC.
-//
-// g_lapic_last_tsc[] y g_tick_gap_count[] sirven para medir el gap entre
-// ticks consecutivos. Si un CPU pasa >2 ms con IF=0 (spinlock), el LAPIC
-// descarta los ticks intermedios y el siguiente tick llega con un delta
-// grande. Ese delta nos dice cuándo y cuánto tiempo estuvo el CPU "sordo".
-// ---------------------------------------------------------------------------
-static volatile uint64_t g_lapic_last_tsc[MAX_CPUS] = {0};
-static volatile uint64_t g_tick_gap_count[MAX_CPUS] = {0};
+static void time_program_next(void);
+
+// Un milisegundo mas en el contador global (solo CPU 0). Lo que se dispara
+// cada N ticks se mira aqui, tick a tick: si la CPU 0 estuvo sorda varios ms,
+// se recorren todos y ninguno se salta.
+static void tick_advance_one(void) {
+  tick_count++;
+  if (tick_count == 30ULL * KERNEL_HZ)
+    klog_throttle_enable(); // pasado el arranque y las pruebas: presupuesto de logs
+  compositor_frame_tick(); // ~62 fps mientras haya animaciones
+  if (tick_count % KERNEL_HZ == 0)
+    compositor_notify_clock_tick();
+  if ((tick_count & 1023) == 0)
+    arp_timer_tick(); // envejecimiento de ARP a 1 Hz
+}
+
+// Pone tick_count al dia con el reloj. Con TSC cuenta los ms que de verdad han
+// pasado (antes, un tick perdido con las IRQ cortadas retrasaba el reloj para
+// siempre); sin el, uno por interrupcion.
+#define TICK_CATCHUP_MAX 1000
+static uint64_t time_advance(void) {
+  uint64_t before = tick_count;
+  if (!ktime_hres()) {
+    tick_advance_one();
+  } else {
+    uint64_t now = ktime_ns() / NSEC_PER_TICK;
+    if (now > before + TICK_CATCHUP_MAX) // VM parada: no recorrer minutos
+      tick_count = now - TICK_CATCHUP_MAX;
+    while (tick_count < now)
+      tick_advance_one();
+  }
+  vdso_update_clock();
+  return before;
+}
 
 void time_tick(void) {
   int cpu = smp_processor_id();
   nmi_wd_tick_init();
   hangdump_tick();
+  lapic_ticks_per_cpu[cpu]++;
+  ktime_tick(cpu);
 
-  // [DIAG] Detectar gaps >2 ms entre ticks consecutivos.
-  {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    uint64_t now_tsc = ((uint64_t)hi << 32) | lo;
-    uint64_t prev = g_lapic_last_tsc[cpu];
-    if (prev != 0) {
-      uint64_t tsc_freq = klog_get_tsc_freq();
-      uint64_t delta_us =
-          tsc_freq ? ((now_tsc - prev) * 1000000ULL / tsc_freq) : 0;
-      (void)delta_us;
-    }
-    g_lapic_last_tsc[cpu] = now_tsc;
-    lapic_ticks_per_cpu[cpu]++;
-  }
+  uint64_t prev = 0;
+  if (cpu == 0)
+    prev = time_advance();
+  // Plazos vencidos de esta CPU, con tick_count ya al dia. Y la siguiente
+  // interrupcion, antes de nada que pueda cambiar de tarea.
+  (void)ktimers_run(ktime_ns());
+  time_program_next();
 
   // [FIX] El tick "global" (tick_count, wake_expired, ahci_poll) solo
   // desde CPU 0. El resto solo actualiza su contador y hace sched_tick.
   if (cpu == 0) {
-    tick_count++;
-    vdso_update_clock();
-    if (tick_count == 30ULL * KERNEL_HZ)
-      klog_throttle_enable(); // pasado el arranque y las pruebas: presupuesto de logs
-    compositor_frame_tick(); // ~62 fps mientras haya animaciones
-    if (tick_count % KERNEL_HZ == 0) {
-      compositor_notify_clock_tick();
-    }
-    // [FIX] sched_wake_expired a 125 Hz en vez de 1 kHz, y además en el
-    // tick en que vence el plazo más cercano (resolución de 1 ms).
-    if ((tick_count & 7) == 0 || tick_count >= sched_next_wake_deadline()) {
-      sched_wake_expired();
-    }
-    // Aging de ARP a 1 Hz.
-    if ((tick_count & 1023) == 0) {
-      arp_timer_tick();
-    }
-    tcp_timer_tick();
+    tcp_timer_kick();
     ip_frag_timer_tick();
     ahci_poll_ports();
 
     // [DIAG] Cerrojo de execve retenido > 10 s: vuelca quien lo tiene y las
     // tareas dormidas (direcciones simbolizables con addr2line sobre kernel.elf).
-    if ((tick_count % (5 * KERNEL_HZ)) == 0) {
+    if (tick_count / (5 * KERNEL_HZ) != prev / (5 * KERNEL_HZ)) {
       extern volatile uint64_t g_execve_since;
       extern volatile uint32_t g_execve_holder;
       extern void sched_dump_tasks(void);
@@ -115,13 +117,10 @@ void time_tick(void) {
       }
     }
     // [DIAG] Dump periódico cada 5 s.
-    if ((tick_count % (5 * KERNEL_HZ)) == 0) {
-      LOG_INFO("[TICKS] cpu0=%lu cpu1=%lu cpu2=%lu cpu3=%lu | "
-               "gaps0=%lu gaps1=%lu gaps2=%lu gaps3=%lu",
+    if (tick_count / (5 * KERNEL_HZ) != prev / (5 * KERNEL_HZ)) {
+      LOG_INFO("[TICKS] cpu0=%lu cpu1=%lu cpu2=%lu cpu3=%lu | reloj=%lu ms",
                lapic_ticks_per_cpu[0], lapic_ticks_per_cpu[1],
-               lapic_ticks_per_cpu[2], lapic_ticks_per_cpu[3],
-               g_tick_gap_count[0], g_tick_gap_count[1], g_tick_gap_count[2],
-               g_tick_gap_count[3]);
+               lapic_ticks_per_cpu[2], lapic_ticks_per_cpu[3], tick_count);
     }
   }
 
@@ -161,27 +160,92 @@ static int cpu_has_tsc_deadline(void) {
   return (ecx >> 24) & 1;
 }
 
-// Arma el siguiente disparo a `delta_ns` nanosegundos desde el TSC actual.
-static inline void lapic_timer_arm_tsc(uint64_t delta_ns) {
-  uint64_t freq = klog_get_tsc_freq();
-  if (freq == 0)
+static uint32_t g_lapic_ticks_per_ms = 0;
+static int g_tsc_deadline = 0;
+
+// ---------------------------------------------------------------------------
+// Siguiente interrupcion de cada CPU.
+//
+// El LAPIC se arma siempre de un disparo, para lo que llegue antes: el proximo
+// tick de 1 ms (alineado al reloj, asi no acumula deriva) o el primer ktimer
+// de la CPU. Un usleep(100) despierta a los 100 us y no en el tick siguiente.
+// Los ticks de cada CPU van desfasados para no pelear por sched_lock a la vez.
+//
+// Sin reloj por TSC, solo hay ticks: periodicos con el contador del LAPIC, o
+// de uno en uno con TSC-deadline.
+// ---------------------------------------------------------------------------
+#define TICK_SKEW_NS 61000ULL
+static uint64_t g_next_tick[MAX_CPUS];  // ktime_ns del proximo tick
+static uint64_t g_programmed[MAX_CPUS]; // ktime_ns de la IRQ armada
+static int g_timer_on[MAX_CPUS];
+static int g_periodic[MAX_CPUS]; // LAPIC en modo periodico
+
+static void lapic_arm_ns(int cpu, uint64_t delta_ns) {
+  if (g_tsc_deadline) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    uint64_t now = ((uint64_t)hi << 32) | lo;
+    uint64_t freq = klog_get_tsc_freq();
+    wrmsr(MSR_IA32_TSC_DEADLINE,
+          now + (delta_ns * (freq / 1000)) / 1000000ULL + 1);
     return;
-  uint32_t lo, hi;
-  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-  uint64_t now = ((uint64_t)hi << 32) | lo;
-
-  // Multiplicar primero y dividir después para no perder precisión.
-  // 1 ms = 1,000,000 ns. delta_ns * freq es como máximo ~1e16 para
-  // cualquier CPU moderna (freq < 10 GHz), cabe en uint64_t.
-  uint64_t delta = (delta_ns * freq) / 1000000000ULL;
-  if (delta == 0)
-    delta = 1;
-
-  wrmsr(MSR_IA32_TSC_DEADLINE, now + delta);
+  }
+  uint64_t n = delta_ns * g_lapic_ticks_per_ms / 1000000ULL + 1;
+  if (n > 0xFFFFFFFFULL)
+    n = 0xFFFFFFFFULL;
+  if (g_periodic[cpu]) {
+    g_periodic[cpu] = 0;
+    lapic_write(LAPIC_REG_LVT_TIMER,
+                LAPIC_TIMER_MODE_ONESHOT | LAPIC_TIMER_VECTOR);
+  }
+  lapic_write(LAPIC_REG_TIMER_INIT, (uint32_t)n);
 }
 
-// Estado del timer para fallback periódico.
-static uint32_t g_lapic_ticks_per_ms = 0;
+static void lapic_arm_periodic(int cpu) {
+  if (g_tsc_deadline) {
+    lapic_arm_ns(cpu, TICK_PERIOD_NS);
+    return;
+  }
+  if (g_periodic[cpu])
+    return;
+  g_periodic[cpu] = 1;
+  lapic_write(LAPIC_REG_LVT_TIMER,
+              LAPIC_TIMER_MODE_PERIODIC | LAPIC_TIMER_VECTOR);
+  lapic_write(LAPIC_REG_TIMER_INIT, g_lapic_ticks_per_ms);
+}
+
+static void time_arm_at(int cpu, uint64_t at) {
+  uint64_t now = ktime_ns();
+  g_programmed[cpu] = at;
+  lapic_arm_ns(cpu, at > now ? at - now : 0);
+}
+
+// IRQ desactivadas.
+static void time_program_next(void) {
+  int cpu = smp_processor_id();
+  if (!g_timer_on[cpu])
+    return; // aun con el PIT
+  if (!ktime_hres()) {
+    lapic_arm_periodic(cpu);
+    return;
+  }
+  uint64_t now = ktime_ns();
+  if (now >= g_next_tick[cpu]) {
+    uint64_t skew = (uint64_t)(cpu & 15) * TICK_SKEW_NS;
+    g_next_tick[cpu] =
+        ((now - skew) / TICK_PERIOD_NS + 1) * TICK_PERIOD_NS + skew;
+  }
+  uint64_t at = ktimers_next();
+  if (at > g_next_tick[cpu])
+    at = g_next_tick[cpu];
+  time_arm_at(cpu, at);
+}
+
+void time_program_event(uint64_t expires_ns) {
+  int cpu = smp_processor_id();
+  if (g_timer_on[cpu] && ktime_hres() && expires_ns < g_programmed[cpu])
+    time_arm_at(cpu, expires_ns);
+}
 
 // Calibración del modo periódico (fallback). Solo se usa si la CPU
 // no tiene TSC-deadline (QEMU con CPU genérico, CPUs viejas).
@@ -227,71 +291,58 @@ static void lapic_timer_calibrate(void) {
            g_lapic_ticks_per_ms);
 }
 
+static void lapic_timer_setup_cpu(int cpu) {
+  unsigned long fl;
+  __asm__ volatile("pushfq; pop %0; cli" : "=r"(fl) : : "memory");
+  lapic_write(LAPIC_REG_TIMER_DIV, g_tsc_deadline ? 0 : LAPIC_TIMER_DIV_1);
+  lapic_write(LAPIC_REG_LVT_TIMER,
+              (g_tsc_deadline ? LAPIC_LVT_TSC_DEADLINE
+                              : LAPIC_TIMER_MODE_ONESHOT) |
+                  LAPIC_TIMER_VECTOR);
+  // El SDM pide ordenar la escritura (MMIO) del LVT antes del MSR.
+  __asm__ volatile("mfence; lfence" : : : "memory");
+  g_timer_on[cpu] = 1;
+  time_program_next();
+  __asm__ volatile("push %0; popfq" : : "r"(fl) : "memory", "cc");
+}
+
 void lapic_timer_init(void) {
-  if (cpu_has_tsc_deadline()) {
-    // -----------------------------------------------------------------
-    // Path preferido: TSC-deadline. Inmune al P-state (Alder Lake).
-    // -----------------------------------------------------------------
-    LOG_INFO("[LAPIC-TIMER] Usando TSC-deadline");
-
-    lapic_write(LAPIC_REG_TIMER_DIV, 0);
-    lapic_write(LAPIC_REG_LVT_TIMER,
-                LAPIC_LVT_TSC_DEADLINE | LAPIC_TIMER_VECTOR);
-    lapic_timer_arm_tsc(TICK_PERIOD_NS);
-
-    LOG_INFO("[LAPIC-TIMER] TSC-deadline activo (%u Hz, periodo=%lu ns)",
-             KERNEL_HZ, (unsigned long)TICK_PERIOD_NS);
-  } else {
-    // -----------------------------------------------------------------
-    // Fallback: modo periódico. Necesario para QEMU con CPU genérico,
-    // CPUs Intel pre-Nehalem, y AMD pre-Zen.
-    // -----------------------------------------------------------------
-    LOG_WARN("[LAPIC-TIMER] CPU sin TSC-deadline (CPUID.1:ECX[24]=0). "
-             "Usando modo periódico.");
-
+  g_tsc_deadline = cpu_has_tsc_deadline();
+  if (!g_tsc_deadline) {
     lapic_timer_calibrate();
     if (g_lapic_ticks_per_ms == 0) {
       LOG_ERR("[LAPIC-TIMER] Calibración falló, timer no inicializado");
       return;
     }
-
-    uint32_t init_count = g_lapic_ticks_per_ms * (1000 / KERNEL_HZ);
-    lapic_write(LAPIC_REG_TIMER_DIV, LAPIC_TIMER_DIV_1);
-    lapic_write(LAPIC_REG_LVT_TIMER,
-                LAPIC_TIMER_MODE_PERIODIC | LAPIC_TIMER_VECTOR);
-    lapic_write(LAPIC_REG_TIMER_INIT, init_count);
-
-    LOG_INFO("[LAPIC-TIMER] Modo periódico: %u ticks (%u Hz)", init_count,
-             KERNEL_HZ);
   }
 
   // Enmascarar la IRQ 0 del IOAPIC (el PIT deja de entregar ticks).
   extern void ioapic_mask_irq(uint8_t irq, int masked);
   ioapic_mask_irq(0, 1);
-  LOG_INFO("[LAPIC-TIMER] IRQ 0 enmascarada en IOAPIC (PIT desactivado)");
+  ktime_init(klog_get_tsc_freq());
+  lapic_timer_setup_cpu(smp_processor_id());
+  LOG_INFO("[LAPIC-TIMER] %s, %s (tick de %u Hz); IRQ 0 (PIT) enmascarada",
+           g_tsc_deadline ? "TSC-deadline" : "contador del LAPIC",
+           ktime_hres() ? "alta resolucion" : "solo ticks", KERNEL_HZ);
 }
 
 void lapic_timer_init_ap(void) {
-  if (cpu_has_tsc_deadline()) {
-    lapic_write(LAPIC_REG_LVT_TIMER,
-                LAPIC_LVT_TSC_DEADLINE | LAPIC_TIMER_VECTOR);
-    lapic_timer_arm_tsc(TICK_PERIOD_NS);
+  if (!g_tsc_deadline && g_lapic_ticks_per_ms == 0)
     return;
-  }
-  // Fallback periódico.
-  if (g_lapic_ticks_per_ms == 0)
-    return;
-  uint32_t init_count = g_lapic_ticks_per_ms * (1000 / KERNEL_HZ);
-  lapic_write(LAPIC_REG_TIMER_DIV, LAPIC_TIMER_DIV_1);
-  lapic_write(LAPIC_REG_LVT_TIMER,
-              LAPIC_TIMER_MODE_PERIODIC | LAPIC_TIMER_VECTOR);
-  lapic_write(LAPIC_REG_TIMER_INIT, init_count);
+  lapic_timer_setup_cpu(smp_processor_id());
 }
 
 void lapic_timer_handler(void) {
-  // Rearmar ANTES de hacer el trabajo (solo en TSC-deadline).
-  if (cpu_has_tsc_deadline()) {
-    lapic_timer_arm_tsc(TICK_PERIOD_NS);
+  if (ktime_hres()) {
+    int cpu = smp_processor_id();
+    uint64_t now = ktime_ns();
+    if (now < g_next_tick[cpu]) {
+      // Entre ticks: solo hay plazos que atender.
+      (void)ktimers_run(now);
+      time_program_next();
+      sched_irq_resched();
+      return;
+    }
   }
   time_tick();
 }

@@ -5,6 +5,7 @@
 #   aurora-update check [--url U]      mira si hay version nueva (no cambia nada)
 #   aurora-update apply [--url U] [--yes]   descarga, verifica y aplica a la raiz
 #   aurora-update rollback             deshace la ultima actualizacion aplicada
+#   aurora-update etc [--yes]          que cambiaria en /etc; con --yes, lo aplica
 #   aurora-update bootloader           instala el cargador UEFI nuevo (con soporte de slots)
 #   aurora-update boot-check           confirma o revierte tras un arranque de prueba
 #   aurora-update daemon               (lo lanza init) boot-check + comprobacion periodica
@@ -17,7 +18,10 @@
 # de Configuracion escribe check|apply|rollback en /run/aurora-update/cmd.
 # Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
 # sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
-# ficheros del manifiesto: apt, /etc, /data y /home no se modifican.
+# ficheros del manifiesto: lo de apt, /data y /home no se modifica.
+# /etc: el sistema trae sus valores en /usr/share/aurora/etc y aurora-etc los compara con los tuyos
+# y con los de la version anterior. Tus cambios ganan siempre, no se borra ninguna configuracion
+# y queda copia en /data/update/etc-backup (ver user/glibc/apps/aurora-etc).
 # U0: raiz (apps, librerias, scripts). U1: kernel+initrd en slots A/B de la ESP
 # (\aurora\slots\<ver>\), con contador de arranque en \aurora\boot.state: el cargador
 # prueba el slot nuevo hasta 3 veces y, si no se confirma, vuelve al anterior; entonces
@@ -51,6 +55,12 @@ STAGE=$STATE/stage
 ESPDIR=${AURORA_UPDATE_ESP:-/run/aurora-esp}
 SLOTS_MAX_TRIES=3
 
+ETCM=$ROOT/usr/bin/aurora-etc
+etc_merge() {   # etc_merge status|apply|rollback
+  [ -x "$ETCM" ] || return 0
+  AURORA_UPDATE_ROOT=$ROOT AURORA_UPDATE_STATE=$STATE "$ETCM" "$1" 2>&1 | while IFS= read -r l; do say "$l"; done
+  return "${PIPESTATUS[0]}"
+}
 enc() { sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g'; }
 # En modo archive (GitHub Releases) los ficheros de boot/ van sueltos como boot-<nombre>.
 asset() { if [ "${MODE:-files}" = archive ]; then case $1 in boot/*) echo "boot-${1#boot/}"; return ;; esac; fi; echo "$1"; }
@@ -167,6 +177,17 @@ install_loader() {   # instala el cargador nuevo (BIOS o UEFI) ya descargado en 
     mv -f "$D/BOOTX64.NEW" "$D/BOOTX64.EFI"
   fi
 }
+loader_same() {   # el cargador ya instalado es identico al descargado en $STAGE?
+  local n=BOOTX64.EFI sz ns
+  is_bios && n=stage2.bin
+  [ -s "$STAGE/$n" ] || return 1
+  if is_bios; then
+    sz=$(wc -c < "$STAGE/$n"); ns=$(( (sz + 511) / 512 ))
+    [ "$(bios_s2_read "$ns" | head -c "$sz" | sha256sum | cut -d' ' -f1)" = "$LOADER_H" ]
+  else
+    [ "$(sha256sum "$ESPDIR/EFI/BOOT/BOOTX64.EFI" 2>/dev/null | cut -d' ' -f1)" = "$LOADER_H" ]
+  fi
+}
 loader_fetch() {   # descarga y verifica el cargador de este firmware a $STAGE; deja LOADER_H
   local n=BOOTX64.EFI; is_bios && n=stage2.bin
   grep -q "boot/$n" "$STAGE/BOOT.manifest" 2>/dev/null || { say "el servidor no ofrece $n"; return 1; }
@@ -176,19 +197,53 @@ loader_fetch() {   # descarga y verifica el cargador de este firmware a $STAGE; 
 }
 boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del slot en $SLOT
   SLOT=$(slot_name "$NEW_VER")
-  local d=$ESPDIR/aurora/slots/$SLOT; mkdir -p "$d" || return 1
-  # La ESP es pequena: solo se conservan el slot por defecto, el que esta corriendo y el nuevo.
-  local keep run x; keep=$(st_get default)
-  run=$(tr ' ' '\n' < "${AURORA_UPDATE_CMDLINE:-/proc/cmdline}" 2>/dev/null | sed -n 's/^aur\.slot=//p' | head -1)
+  local d=$ESPDIR/aurora/slots/$SLOT keep x need avail
+  keep=$(st_get default)
+  # La ESP es pequena: solo se conservan el slot por defecto y el nuevo (el que corre ya esta en RAM).
+  # Tambien se borran restos de copias a medias (*.new) de intentos fallidos.
   for x in "$ESPDIR"/aurora/slots/*; do
-    [ -d "$x" ] || continue; x=${x##*/}
-    case $x in "$SLOT"|"$keep"|"$run") continue ;; esac
+    [ -d "$x" ] || continue; rm -f "$x"/*.new; x=${x##*/}
+    case $x in "$SLOT"|"$keep") continue ;; esac
     rm -rf "$ESPDIR/aurora/slots/$x"
   done
+  sync
+  need=$(( ( $(wc -c < "$STAGE/boot/kernel.elf") + $(wc -c < "$STAGE/boot/initrd.tar") ) / 1024 + 2048 ))
+  [ -d "$d" ] && need=$(( need - $(du -sk "$d" | cut -f1) ))
+  avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+  if [ -n "$avail" ] && [ "$avail" -lt "$need" ] && [ -n "$keep" ] \
+     && [ -s "$ESPDIR/aurora/slots/$keep/kernel.elf" ] && [ -s "$ESPDIR/aurora/slots/$keep/initrd.tar" ] \
+     && [ -f "$ESPDIR/aurora/initrd.tar" ]; then
+    # Con un initrd de ~240 MB no caben base + dos slots en 512 MiB. El slot por defecto ya
+    # arranco bien (esta confirmado), asi que sirve de base: se libera la copia original.
+    say "ESP justa: borro el arranque base (aurora/kernel.elf e initrd.tar); queda el slot $keep"
+    rm -f "$ESPDIR/aurora/kernel.elf" "$ESPDIR/aurora/initrd.tar"; sync
+    avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+  fi
+  if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
+    say "ESP sin espacio: libre $((avail / 1024)) MiB, hacen falta $((need / 1024)) MiB. Contenido de aurora/:"
+    du -sk "$ESPDIR"/aurora/* "$ESPDIR"/aurora/slots/* 2>/dev/null | awk '{printf "  %d MiB  %s\n", $1/1024, $2}' | while read -r l; do say "$l"; done
+    return 1
+  fi
+  mkdir -p "$d" || return 1
   for f in kernel.elf initrd.tar; do
-    cp "$STAGE/boot/$f" "$d/$f.new" && sync && \
-    [ "$(sha256sum "$d/$f.new" | cut -d' ' -f1)" = "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ] || return 1
+    if ! { cp "$STAGE/boot/$f" "$d/$f.new" && sync && \
+      [ "$(sha256sum "$d/$f.new" | cut -d' ' -f1)" = "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ]; }; then
+      rm -f "$d/$f.new"; [ "$SLOT" = "$keep" ] || rm -rf "$d"; return 1
+    fi
     mv -f "$d/$f.new" "$d/$f"
+  done
+}
+boot_slot_verify() {   # desmonta y vuelve a montar la ESP para releer el slot del DISCO, no de la cache
+  [ -n "${AURORA_UPDATE_ESP:-}" ] && return 0
+  local d f
+  sync; umount "$ESPDIR" 2>/dev/null || return 0   # sin desmontar no se puede saltar la cache: se da por bueno
+  esp_mount || return 1
+  d=$ESPDIR/aurora/slots/$SLOT
+  for f in kernel.elf initrd.tar; do
+    if [ "$(sha256sum "$d/$f" 2>/dev/null | cut -d' ' -f1)" != "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ]; then
+      say "ERROR: $f del slot $SLOT no coincide al releerlo (tamano en ESP: $(wc -c < "$d/$f" 2>/dev/null), esperado: $(wc -c < "$STAGE/boot/$f"))"
+      [ "$SLOT" = "$(st_get default)" ] || rm -rf "$d"; return 1
+    fi
   done
 }
 boot_arm() {   # deja el slot en prueba: trial=<slot> tries=0, conservando default
@@ -205,7 +260,15 @@ take_lock() {
   fi
   echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT
 }
-case $cmd in check|apply|rollback|bootloader) take_lock ;; esac
+loader_stale() {   # el cargador de la ESP difiere del publicado? (0 = si; 1 = igual o no se sabe)
+  [ -s "$STAGE/BOOT.manifest" ] || return 1
+  esp_mount 2>/dev/null || return 1
+  local r=1
+  if loader_fetch >/dev/null 2>&1 && ! loader_same; then r=0; fi
+  esp_umount
+  return $r
+}
+case $cmd in check|apply|rollback|bootloader|etc) take_lock ;; esac
 
 case $cmd in
   status)
@@ -216,11 +279,23 @@ case $cmd in
     fetch_meta; plan
     echo "instalada: $INST_VER   servidor: $NEW_VER"
     if [ "$NT" = 0 ] && [ "$ND" = 0 ]; then echo "al dia."; else echo "pendiente: $NF ficheros ($NT entradas), $ND a borrar."; fi
-    if boot_wanted; then echo "kernel/initrd nuevos disponibles (se instalan con 'apply' en un slot de prueba)."; fi ;;
+    if boot_wanted; then echo "kernel/initrd nuevos disponibles (se instalan con 'apply' en un slot de prueba)."
+    elif loader_stale; then echo "el cargador de arranque de la ESP no es el publicado ('apply' lo actualiza)."; fi ;;
   apply)
     fetch_meta; plan
     BOOTCHG=0; boot_wanted && BOOTCHG=1
-    [ "$NT" != 0 ] || [ "$ND" != 0 ] || [ "$BOOTCHG" = 1 ] || { say "al dia ($NEW_VER)."; exit 0; }
+    if [ "$NT" = 0 ] && [ "$ND" = 0 ] && [ "$BOOTCHG" = 0 ]; then
+      # Todo al dia segun los manifiestos, pero el cargador de la ESP puede ser mas viejo que el
+      # publicado (p. ej. instalado desde una ISO anterior): se compara con el disco de verdad.
+      if loader_stale; then
+        say "el cargador de arranque de la ESP no es el publicado: lo actualizo"
+        esp_mount && loader_fetch && install_loader && say "cargador actualizado (sirve desde el proximo reinicio)" \
+          || say "AVISO: no se pudo actualizar el cargador ('aurora-update bootloader' da mas detalles)"
+        esp_umount
+        exit 0
+      fi
+      say "al dia ($NEW_VER)."; exit 0
+    fi
     say "actualizando $INST_VER -> $NEW_VER: $NF ficheros, $ND a borrar"
     if [ "$YES" != 1 ] && [ -t 0 ]; then printf 'Continuar? [s/N] '; read -r a; [ "$a" = s ] || [ "$a" = S ] || die cancelado; fi
     # 1) descargar y verificar TODO junto a su destino (.aurora-new); aun no cambia nada
@@ -261,11 +336,12 @@ case $cmd in
     # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
     if [ "$BOOTCHG" = 1 ]; then
       if ! esp_mount; then say "AVISO: no se pudo montar la ESP; kernel/initrd no se actualizan"; BOOTCHG=0
-      elif ! loader_has_slots && ! { say "el cargador no tiene slots A/B: lo actualizo primero"; loader_fetch && install_loader && loader_has_slots; }; then
+      elif ! { loader_fetch && { loader_same || { say "actualizo el cargador de arranque (menu de arranque nuevo)"; install_loader || say "AVISO: no se pudo escribir el cargador nuevo"; }; }; } && ! loader_has_slots; then
         say "AVISO: no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles); kernel/initrd no se actualizan"; esp_umount; BOOTCHG=0
       else
         boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }
         boot_slot_copy || { cleanup_new; esp_umount; die "no se pudo escribir el slot en la ESP; no se ha cambiado nada"; }
+        boot_slot_verify || { cleanup_new; esp_umount; die "el slot $SLOT de la ESP no coincide al releerlo del disco; no se ha cambiado nada"; }
       fi
     fi
     # 2) copia de seguridad de lo que se reemplaza/borra (y lista de lo nuevo)
@@ -282,23 +358,37 @@ case $cmd in
     while IFS=$'\t' read -r t h m o r; do
       d=$ROOT/$r
       case $t in
-        d) mkdir -p "$d"; chmod "$m" "$d"; [ -n "$ROOT" ] || chown "$o" "$d" ;;
+        d) mkdir -p "$d"; [ -n "$ROOT" ] || chown "$o" "$d"; chmod "$m" "$d" ;;
         l) ln -sfn "$h" "$d.aurora-new" && mv -T "$d.aurora-new" "$d" ;;
-        f) chmod "$m" "$d.aurora-new"; [ -n "$ROOT" ] || chown "$o" "$d.aurora-new"; mv -f "$d.aurora-new" "$d" ;;
+        f) [ -n "$ROOT" ] || chown "$o" "$d.aurora-new"; chmod "$m" "$d.aurora-new"; mv -f "$d.aurora-new" "$d" ;;
       esac
     done < "$STAGE/todo"
     while IFS=$'\t' read -r t r; do
       case $t in d) rmdir "$ROOT/$r" 2>/dev/null ;; *) rm -f "$ROOT/$r" ;; esac
     done < "$STAGE/del"
     mkdir -p "$SHARE"; cp "$STAGE/MANIFEST.root" "$INST_MAN"; echo "$NEW_VER" > "$SHARE/version"
+    : > "$STATE/backup/etc-merged"
+    etc_merge apply || say "AVISO: no se pudo actualizar todo /etc (lo pendiente queda como estaba)"
     sync
     if [ "$BOOTCHG" = 1 ]; then
       boot_arm && cp "$STAGE/BOOT.manifest" "$SHARE/boot.installed" && say "kernel/initrd nuevos en el slot $SLOT: se probaran en el proximo reinicio (hasta $SLOTS_MAX_TRIES intentos; si no arrancan, vuelve el anterior y se restaura la raiz)" \
         || say "AVISO: no se pudo activar el slot de prueba"
       esp_umount
     fi
+    # Sin kernel/initrd nuevos el cargador tambien puede haber cambiado (p. ej. un arreglo de lectura).
+    if [ "$BOOTCHG" = 0 ] && loader_stale; then
+      say "el cargador de arranque de la ESP no es el publicado: lo actualizo"
+      esp_mount && loader_fetch && install_loader && say "cargador actualizado (sirve desde el proximo reinicio)" \
+        || say "AVISO: no se pudo actualizar el cargador ('aurora-update bootloader' da mas detalles)"
+      esp_umount
+    fi
     say "actualizado a $NEW_VER. Para volver atras: aurora-update rollback"
     rm -rf "$STAGE" ;;
+  etc)
+    if [ "$YES" = 1 ]; then
+      [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "necesita root (sudo aurora-update etc --yes)"
+      etc_merge apply
+    else etc_merge status; fi ;;
   bootloader)
     fetch_meta
     esp_mount || die "no se pudo montar la ESP"
@@ -308,6 +398,8 @@ case $cmd in
     if is_bios; then say "cargador BIOS instalado (copias: aurora/stage2.old y aurora/mbr-before-update.bin en la ESP)"
     else say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)"; fi ;;
   daemon)
+    # 0) /etc pendiente: la version que instalo este script pudo ser anterior a aurora-etc.
+    "$0" etc --yes
     # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
     "$0" boot-check &
     # 2) servicio: atiende las ordenes del panel de Configuracion (/run/aurora-update/cmd:
@@ -355,6 +447,16 @@ case $cmd in
   boot-check)
     # Lo lanza init en cada arranque (en segundo plano). Si el kernel actual es un slot en
     # prueba: tras la espera, lo confirma. Si el cargador volvio atras: restaura la raiz.
+    # Restaura propietario y bits setuid/setgid del manifiesto. Versiones antiguas los perdian
+    # al aplicar (chown despues de chmod) y los bundles de CI llevaban uid 1001: sudo/su/login
+    # dejaban de ser setuid-root. Solo los ficheros con bits especiales (son pocos).
+    if [ -f "$INST_MAN" ]; then
+      awk -F'\t' '$1=="f" && $3 ~ /^[2467][0-7][0-7][0-7]$/ {print $3"\t"$4"\t"$5}' "$INST_MAN" | while IFS=$'\t' read -r m o r; do
+        [ -f "$ROOT/$r" ] || continue
+        [ "$(stat -c '%a %u:%g' "$ROOT/$r")" = "$m $o" ] && continue
+        chown "$o" "$ROOT/$r" && chmod "$m" "$ROOT/$r" && say "permisos restaurados: $r ($m $o)"
+      done
+    fi
     CL=$(cat /proc/cmdline 2>/dev/null)
     case " $CL " in *" aur.trial=1 "*|*" aur.slotfailed=1 "*) ;; *) exit 0 ;; esac
     case " $CL " in
@@ -395,6 +497,7 @@ case $cmd in
     B=$STATE/backup
     [ -f "$B/files.tar" ] || die "no hay copia de seguridad que restaurar"
     say "restaurando $(cat "$B/version")"
+    [ ! -f "$B/etc-merged" ] || etc_merge rollback || say "AVISO: no se pudo restaurar /etc"
     tar -C "${ROOT:-/}" --numeric-owner -xpf "$B/files.tar" || die "fallo al restaurar"
     while IFS= read -r r; do rm -f "$ROOT/$r"; done < "$B/added"
     if [ -f "$B/installed.manifest" ]; then cp "$B/installed.manifest" "$INST_MAN"; else rm -f "$INST_MAN"; fi

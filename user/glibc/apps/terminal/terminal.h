@@ -111,6 +111,10 @@ typedef struct {
   int history_head;
   int history_count;
   int scroll_offset;
+
+  // --- Seleccion de texto (coordenadas de pantalla visibles) ---
+  int sel_on;
+  int sel_ax, sel_ay, sel_bx, sel_by;
 } terminal_t;
 
 // --- API ---
@@ -121,6 +125,10 @@ void terminal_resize(terminal_t *t, int new_cols, int new_rows);
 void terminal_feed(terminal_t *t, const uint8_t *buf, size_t n);
 
 typedef struct { int x, y, w, h; } term_rect_t;
+
+void terminal_sel_set(terminal_t *t, int ax, int ay, int bx, int by);
+void terminal_sel_clear(terminal_t *t);
+int terminal_sel_text(terminal_t *t, char *out, int cap);
 
 term_rect_t terminal_render(terminal_t *t, uint32_t *pixels, int stride,
                             int pad_x, int pad_y,

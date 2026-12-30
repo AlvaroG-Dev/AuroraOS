@@ -8,17 +8,103 @@ export MOZ_ENABLE_WAYLAND=1 GDK_BACKEND=wayland MOZ_APP_REMOTINGNAME=firefox
 # El kernel ya los ofrece (seccomp, userns, chroot), pero el sandbox solo se enciende
 # si el usuario lo pide con `aurora-sandbox on` (crea /etc/aurora/sandbox) y la sonda
 # del kernel confirma que esta todo (`aurora-sandbox probe`). Si no, como antes.
+# Los procesos auxiliares de MEDIA y RED (RDD = video, utility = audio, GMP, socket)
+# van siempre sin seccomp: con `aurora-sandbox on` morian con "exited with status 1"
+# y YouTube decia "Este navegador no puede reproducir este video". Solo el proceso de
+# contenido sigue el interruptor del usuario.
+export MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1 \
+       MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1
 if [ -e /etc/aurora/sandbox ] && /usr/bin/aurora-sandbox probe -q 2>/dev/null; then
   :
 else
-  export MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 \
-         MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
+  export MOZ_DISABLE_CONTENT_SANDBOX=1
 fi
+# libpulse arranca el servidor de sonido solo, salvo si el usuario es root.
+[ "$(id -u)" = 0 ] && [ -x /usr/bin/aurora-pulseaudio ] && /usr/bin/aurora-pulseaudio --start 2>/dev/null
 export MOZ_CRASHREPORTER_DISABLE=1 MOZ_DBUS_REMOTE=0
+# El Dock lanza con XDG_CONFIG_HOME=/tmp/.config: Firefox (perfiles XDG) creaba alli
+# un perfil nuevo en cada arranque, distinto del de la terminal. Mismo perfil siempre.
+case "${XDG_CONFIG_HOME:-}" in /tmp/*) [ -n "$HOME" ] && [ -d "$HOME" ] && export XDG_CONFIG_HOME="$HOME/.config" ;; esac
 # Memoria compartida entre procesos: Firefox exige memfd con sellos (F_SEAL_*) y
 # sin esto cada pestana moria con "Shared memory PlatformHandle is not safe to
-# map". Hasta que el kernel de Aurora cumpla esa comprobacion, se salta.
+# map" (tambien en modo iGPU: firefox-gpu fallaba al abrir pestanas
+# porque salia antes de llegar aqui). Hasta que el kernel de Aurora cumpla esa comprobacion, se salta.
 export MOZ_SHM_NO_SEALS=1
 # Sin bus de sesion ni accesibilidad (no hay dbus): evita avisos y esperas.
 export GTK_A11Y=none NO_AT_BRIDGE=1
+# Firefox dibuja con la iGPU de Intel (i915/xe) si la hay; con cualquier otra tarjeta,
+# por software. Para forzar software: `firefox-sw`, `firefox --aurora-sw` o
+# AURORA_FIREFOX_GPU=0 (lo pone aurora-run si Firefox cae al abrir con la GPU).
+# El modo llega a Firefox por dos sitios: aurora.cfg (valores por omision, tambien en
+# un perfil recien creado) y el user.js de cada perfil, que ademas borra los restos
+# del otro modo que hubiera en prefs.js.
+gpu=${AURORA_FIREFOX_GPU:-auto}
+case "${1:-}" in
+  --aurora-gpu) gpu=1; shift ;;
+  --aurora-sw) gpu=0; shift ;;
+esac
+if [ "$gpu" != 0 ]; then
+  if grep -qsE 'DRIVER=(i915|xe)$' /sys/class/drm/card0/device/uevent; then
+    gpu=1
+  else
+    [ "$gpu" = 1 ] && echo "firefox: no hay driver i915/xe cargado; sigo por software" >&2
+    gpu=0
+  fi
+fi
+export AURORA_FIREFOX_GPU=$gpu
+if [ "$gpu" = 1 ]; then sw=false; else sw=true; fi
+# Los perfiles pueden estar en sitios distintos segun quien lance Firefox (terminal,
+# Dock con XDG_CONFIG_HOME=/tmp/.config, root...): se buscan todos, si no el user.js
+# (y con el el modo iGPU) no se aplicaba en el perfil que Firefox realmente usa.
+bases=$(for b in "$HOME/.mozilla/firefox" "${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox" \
+  "$HOME/.config/mozilla/firefox" /tmp/.config/mozilla/firefox /root/.mozilla/firefox; do echo "$b"; done
+  find "$HOME" /tmp/.config /root /home -maxdepth 5 -name profiles.ini 2>/dev/null | sed 's|/profiles.ini$||')
+for base in $(echo "$bases" | sort -u); do
+  [ -f "$base/profiles.ini" ] || continue
+  sed -n 's/^Path=//p' "$base/profiles.ini" | while IFS= read -r prof; do
+    case "$prof" in /*) d=$prof ;; *) d=$base/$prof ;; esac
+    [ -d "$d" ] || continue
+    cat > "$d/user.js" <<EOF2
+// Escrito por /usr/bin/firefox en cada arranque (modo iGPU = $gpu). No editar.
+user_pref("gfx.webrender.software", $sw);
+user_pref("layers.acceleration.disabled", $sw);
+user_pref("gfx.webrender.all", $( [ "$gpu" = 1 ] && echo true || echo false ));
+// OpenH264 (gmpopenh264) se cae en Aurora: H.264 va por el FFmpeg del sistema.
+user_pref("media.gmp-gmpopenh264.enabled", false);
+user_pref("media.gmp-gmpopenh264.autoupdate", false);
+user_pref("media.gmp-gmpopenh264.visible", false);
+user_pref("media.ffmpeg.enabled", true);
+// Sin sandbox en los procesos de media/red (ver arriba); el video se decodifica en el
+// proceso RDD, que es lo que Firefox usa por omision en Linux.
+user_pref("security.sandbox.rdd.level", 0);
+user_pref("security.sandbox.socket.process.level", 0);
+user_pref("security.sandbox.utility.level", 0);
+user_pref("security.sandbox.gmp.level", 0);
+user_pref("media.rdd-process.enabled", true);
+user_pref("media.utility-process.enabled", true);
+user_pref("media.mediasource.enabled", true);
+// Video por hardware (VA-API, i965) solo en modo iGPU.
+user_pref("media.hardware-video-decoding.enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
+user_pref("media.ffmpeg.vaapi.enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
+user_pref("media.hardware-video-decoding.force-enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
+user_pref("widget.dmabuf.force-enabled", $( [ "$gpu" = 1 ] && echo true || echo false ));
+// Menus y paneles con transparencia: sin ella su margen y sus esquinas redondeadas
+// salian blancos. La ventana principal la redondea Aurora: sin esquinas propias.
+user_pref("widget.transparent-windows", true);
+user_pref("widget.gtk.rounded-bottom-corners.enabled", false);
+EOF2
+  done
+done
+if [ "$gpu" = 1 ]; then
+  # Mesa crocus (HD 4600) por EGL sobre Wayland. Errores en /tmp/firefox-gpu.log.
+  unset LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE
+  export MOZ_WEBRENDER=1 MOZ_ACCELERATED=1
+  # VA-API: i965 (Intel hasta Gen9; Haswell). Comprobar con `vainfo`.
+  [ -e /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so ] && export LIBVA_DRIVER_NAME=${LIBVA_DRIVER_NAME:-i965}
+  exec /usr/lib/firefox/firefox "$@" 2>>/tmp/firefox-gpu.log
+fi
+# Firefox dibuja por software (gfx.webrender.software); sin esto
+# igualmente lanzaba gfxtest al abrir, que con el driver de la iGPU cargado
+# inicializa Mesa (crocus/llvmpipe) y retrasaba la primera ventana varios segundos.
+export MOZ_AVOID_OPENGL_ALTOGETHER=1
 exec /usr/lib/firefox/firefox "$@"

@@ -9,8 +9,10 @@
 #include "idt.h"
 #include "ipi.h"
 #include "klog.h"
+#include "ktime.h"
 #include "panic.h"
 #include "process.h"
+#include "smp_boot.h"
 #include "serial.h"
 #include "vmx.h"
 #include "spinlock.h"
@@ -68,14 +70,57 @@ static void sched_unlock_irqrestore(unsigned long flags) {
   __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory");
 }
 
+// CPU cuya idle esta mirando need_resched sin dormir: para despertarla basta con
+// escribirlo, sin IPI.
+static volatile uint8_t g_idle_polling[MAX_CPUS];
+#define IDLE_POLL_NS 30000
+
+// Antes de un hlt, si la vez anterior la despertaron enseguida (dos hilos que se
+// pasan trabajo por un pipe o un futex), se mira un poco need_resched: salir del
+// hlt por una IPI cuesta varios microsegundos en cada despertar. Si en ese rato no
+// llega nada se deja de hacer hasta que vuelva a compensar; una CPU de verdad
+// ociosa no gasta.
+static uint32_t idle_poll(task_t *cur, int cpu, uint32_t poll_ns) {
+  __atomic_store_n(&g_idle_polling[cpu], 1, __ATOMIC_SEQ_CST);
+  __asm__ volatile("sti");
+  uint64_t end = ktime_ns() + poll_ns;
+  int hit;
+  do {
+    for (int i = 0; i < 16; i++)
+      __asm__ volatile("pause");
+    hit = __atomic_load_n((int *)&cur->need_resched, __ATOMIC_ACQUIRE);
+  } while (!hit && ktime_ns() < end);
+  __asm__ volatile("cli");
+  __atomic_store_n(&g_idle_polling[cpu], 0, __ATOMIC_SEQ_CST);
+  return hit ? poll_ns : 0;
+}
+
 static void idle_loop(void) {
+  uint32_t poll_ns = 0;
   while (1) {
+    // La comprobacion y el hlt van con las IRQ cortadas: un aviso que llegue
+    // entre los dos queda pendiente y saca del hlt (sti deja pasar una
+    // instruccion). Antes se perdia hasta el siguiente tick.
+    __asm__ volatile("cli");
     task_t *cur = sched_current();
     if (cur &&
         __atomic_exchange_n((int *)&cur->need_resched, 0, __ATOMIC_ACQ_REL)) {
+      __asm__ volatile("sti");
       sched_yield();
+      continue;
     }
+    if (cur && poll_ns) {
+      poll_ns = idle_poll(cur, smp_processor_id(), poll_ns);
+      if (__atomic_load_n((int *)&cur->need_resched, __ATOMIC_SEQ_CST)) {
+        __asm__ volatile("sti");
+        continue;
+      }
+    }
+    uint64_t t0 = ktime_ns();
     __asm__ volatile("sti; hlt");
+    if (cur && cur->need_resched && ktime_ns() - t0 < IDLE_POLL_NS &&
+        smp_online_cpus() > 1)
+      poll_ns = IDLE_POLL_NS;
   }
 }
 
@@ -193,6 +238,8 @@ int preempt_count(void) {
 //   - id atómico (se llama desde cualquier CPU, p. ej. spawn en una syscall)
 //   - inicializa la entrada de wait queue embebida
 // ---------------------------------------------------------------------------
+static void sleep_timer_fn(ktimer_t *kt);
+
 static void task_init_common(task_t *task, uint64_t *sp, uint64_t cr3) {
   task->rsp = (uint64_t)sp;
   task->id = __sync_fetch_and_add(&next_id, 1);
@@ -203,7 +250,14 @@ static void task_init_common(task_t *task, uint64_t *sp, uint64_t cr3) {
   task->waiting_on = NULL;
   task->wake_reason = 0;
   task->preempt_count = 0;
-  task->next = task;
+  task->next = task->all_prev = task;
+  task->rq_next = task->rq_prev = NULL;
+  task->on_rq = 0;
+  task->last_cpu = -1;
+  task->lo_head = task->lo_tail = NULL;
+  task->lo_busy = 0;
+  task->io_depth = 0;
+  task->io_ns = 0;
   task->refcount = 1;
   task->need_resched = 0;
   task->cpu_affinity = -1;
@@ -219,6 +273,7 @@ static void task_init_common(task_t *task, uint64_t *sp, uint64_t cr3) {
   task->ss_flags = 2; // SS_DISABLE
   task->fault_valid = 0;
   task->clear_child_tid = NULL;
+  task->set_child_tid = NULL;
   task->rseq_ptr = 0;
   task->rseq_len = task->rseq_sig = 0;
   task->rseq_sw = task->rseq_seen = 0;
@@ -235,6 +290,19 @@ static void task_init_common(task_t *task, uint64_t *sp, uint64_t cr3) {
 
   task->wake_deadline = 0;
   task->yield_requested = 0;
+  ktimer_init(&task->sleep_timer, sleep_timer_fn);
+  task->sleep_timer_on = 0;
+  task->wake_boost = 0;
+  task->boost_next = task->boost_prev = NULL;
+  task->pf_disabled = 0;
+  task->pf_next = task->pf_spur_addr = 0;
+  task->pf_win = task->pf_spur_n = 0;
+  task->run_ns = 0;
+  task->run_start_ns = 0;
+  task->charge_ns = ktime_ns();
+  task->tick_user = task->tick_sys = 0;
+  task->slice_ns = 0;
+  task->robust_list = 0;
 
   task->wait_entry.task = NULL;
   task->wait_entry.next = NULL;
@@ -249,20 +317,57 @@ static void task_init_common(task_t *task, uint64_t *sp, uint64_t cr3) {
 // ---------------------------------------------------------------------------
 // Insertar una tarea en la lista circular (con spinlock)
 // ---------------------------------------------------------------------------
-static void task_list_insert(task_t *task) {
-  unsigned long flags = spin_lock_irqsave(&sched_lock);
+// Cola de tareas listas, en orden de llegada (sched_lock cogido). Una tarea esta en
+// ella si y solo si es TASK_READY y no es una idle: elegir la siguiente no recorre
+// las dormidas, que en un escritorio son cientos.
+static task_t *g_rq_head, *g_rq_tail;
 
+static void rq_add(task_t *t) {
+  if (t->on_rq || t->is_idle)
+    return;
+  t->on_rq = 1;
+  t->rq_next = NULL;
+  t->rq_prev = g_rq_tail;
+  if (g_rq_tail)
+    g_rq_tail->rq_next = t;
+  else
+    g_rq_head = t;
+  g_rq_tail = t;
+}
+
+static void rq_del(task_t *t) {
+  if (!t->on_rq)
+    return;
+  t->on_rq = 0;
+  if (t->rq_prev)
+    t->rq_prev->rq_next = t->rq_next;
+  else
+    g_rq_head = t->rq_next;
+  if (t->rq_next)
+    t->rq_next->rq_prev = t->rq_prev;
+  else
+    g_rq_tail = t->rq_prev;
+  t->rq_next = t->rq_prev = NULL;
+}
+
+static void task_list_insert_locked(task_t *task) {
   if (!task_list_head) {
     task_list_head = task;
-    task->next = task;
+    task->next = task->all_prev = task;
   } else {
-    task_t *tail = task_list_head;
-    while (tail->next != task_list_head)
-      tail = tail->next;
+    task_t *tail = task_list_head->all_prev;
     task->next = task_list_head;
+    task->all_prev = tail;
     tail->next = task;
+    task_list_head->all_prev = task;
   }
+  if (task->state == TASK_READY)
+    rq_add(task);
+}
 
+static void task_list_insert(task_t *task) {
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  task_list_insert_locked(task);
   spin_unlock_irqrestore(&sched_lock, flags);
 }
 
@@ -349,59 +454,54 @@ task_t *sched_create_task(void (*fn)(void)) {
   return task;
 }
 
-// ---------------------------------------------------------------------------
-// Reap de tareas muertas (llamado con sched_lock cogido)
-//
-// Solo cambia el nivel de log: LOG_INFO -> LOG_TRACE. Escribir por el
-// serial con sched_lock cogido e IRQs off bloquea a TODAS las CPUs que
-// esperen el lock durante milisegundos.
-// Solo se liberan tareas con on_cpu == 0 (otra CPU ya no las usa).
-// ---------------------------------------------------------------------------
+// Por CPU: tarea que un despertar expulso con el turno a medias. Lo termina antes
+// de que la rueda avance. Bajo sched_lock.
+static task_t *g_resume[MAX_CPUS];
+
+static inline void boost_clear(task_t *t);
+static void resume_forget(task_t *t) {
+  boost_clear(t);
+  for (int i = 0; i < MAX_CPUS; i++)
+    if (g_resume[i] == t)
+      g_resume[i] = NULL;
+}
+
+// Entierro de tareas muertas. sched_switch() las apunta aqui (por rq_next) al salir
+// de la CPU por ultima vez; se sueltan cuando esa CPU ya ha dejado su pila
+// (on_cpu == 0). Liberar va fuera de sched_lock.
+static task_t *g_dead;
+
 static void reap_dead_tasks(void) {
-  if (!task_list_head)
-    return;
-
-  task_t *cur = sched_current();
-
-  if (task_list_head->next == task_list_head) {
-    if (task_list_head->state == TASK_DEAD && !task_list_head->is_idle &&
-        task_list_head != cur &&
-        __atomic_load_n(&task_list_head->on_cpu, __ATOMIC_ACQUIRE) == 0) {
-      task_t *dead = task_list_head;
+  unsigned long flags = sched_lock_irqsave();
+  task_t *out = NULL;
+  for (task_t **pp = &g_dead; *pp;) {
+    task_t *t = *pp;
+    if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) != 0) {
+      pp = &t->rq_next;
+      continue;
+    }
+    *pp = t->rq_next;
+    if (t->next == t) {
       task_list_head = NULL;
-      LOG_TRACE("[SCHED] Limpiando última tarea zombie ID=%u (refcount=%d)",
-                dead->id, dead->refcount);
-      task_put(dead);
-    }
-    return;
-  }
-
-  task_t *prev = task_list_head;
-  for (int i = 0; i < 32 && task_list_head; i++) {
-    task_t *target = prev->next;
-    if (!target)
-      break;
-
-    if (target->state == TASK_DEAD && !target->is_idle && target != cur &&
-        __atomic_load_n(&target->on_cpu, __ATOMIC_ACQUIRE) == 0) {
-      if (target->next == target) {
-        task_list_head = NULL;
-        task_put(target);
-        break;
-      }
-      prev->next = target->next;
-      if (target == task_list_head) {
-        task_list_head = prev->next;
-      }
-      LOG_TRACE("[SCHED] Limpiando tarea zombie ID=%u (refcount=%d)",
-                target->id, target->refcount);
-      task_put(target);
     } else {
-      prev = prev->next;
-      if (prev == task_list_head)
-        break;
+      t->all_prev->next = t->next;
+      t->next->all_prev = t->all_prev;
+      if (task_list_head == t)
+        task_list_head = t->next;
     }
+    t->next = t->all_prev = t;
+    resume_forget(t);
+    t->rq_next = out;
+    out = t;
   }
+  __sync_lock_release(&sched_lock.locked);
+  while (out) { // con las IRQ cortadas: expulsados aqui, se perderian
+    task_t *t = out;
+    out = t->rq_next;
+    t->rq_next = NULL;
+    task_put(t);
+  }
+  __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
 }
 
 // ---------------------------------------------------------------------------
@@ -414,20 +514,13 @@ static void sched_check_invariants(task_t *t) {
   if (t->state == TASK_BLOCKED && t->waiting_on == NULL) {
     LOG_PANIC("sched: task %u BLOCKED sin waiting_on", t->id);
   }
-  if (t->state == TASK_READY && t->waiting_on != NULL) {
-    LOG_PANIC("sched: task %u READY con waiting_on != NULL", t->id);
-  }
-  if (t->state == TASK_RUNNING && t->waiting_on != NULL) {
-    LOG_PANIC("sched: task %u RUNNING con waiting_on != NULL", t->id);
-  }
+  // READY con waiting_on es normal: un plazo o una senal la despierta y ella
+  // misma se quita de la cola al volver a correr.
   if (t->refcount <= 0) {
     LOG_PANIC("sched: task %u con refcount=%d invalido", t->id, t->refcount);
   }
   if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) {
     LOG_PANIC("sched: task %u elegida con on_cpu=1 (sigue en otra CPU)", t->id);
-  }
-  if (t->state == TASK_STOPPED && t->waiting_on != NULL) {
-    LOG_PANIC("sched: task %u STOPPED con waiting_on != NULL", t->id);
   }
 }
 
@@ -459,19 +552,71 @@ uint64_t sched_rcu_qs_count(int cpu) {
   return __atomic_load_n(&g_rcu_qs_count[cpu], __ATOMIC_ACQUIRE);
 }
 
-static volatile uint64_t g_cpu_busy_ticks[MAX_CPUS];
-static volatile uint64_t g_cpu_idle_ticks[MAX_CPUS];
+// Tiempo de CPU. El total se mide con el reloj, al cambiar de tarea y en cada
+// tick; los ticks solo dicen como se reparte entre usuario y sistema. Contar
+// ticks enteros enganaba: quien duerme con plazos de 1 ms despierta justo con el
+// tick y parecia ocupar la CPU entera trabajando unos microsegundos.
+static struct {
+  uint64_t busy_ns, idle_ns, tick_user, tick_sys;
+} __attribute__((aligned(64))) g_cpu_time[MAX_CPUS];
 
+// En la CPU de `t`, con las IRQ cortadas.
+static void sched_charge(task_t *t, uint64_t now) {
+  uint64_t d = now > t->charge_ns ? now - t->charge_ns : 0;
+  t->charge_ns = now;
+  if (!d)
+    return;
+  __atomic_store_n(&t->run_ns, t->run_ns + d, __ATOMIC_RELAXED);
+  if (t->proc)
+    __atomic_fetch_add(&t->proc->run_ns, d, __ATOMIC_RELAXED);
+  uint64_t *c = t->is_idle ? &g_cpu_time[smp_processor_id()].idle_ns
+                           : &g_cpu_time[smp_processor_id()].busy_ns;
+  __atomic_store_n(c, *c + d, __ATOMIC_RELAXED);
+}
+
+void sched_self_run_ns(uint64_t *task_ns, uint64_t *proc_ns) {
+  unsigned long flags;
+  __asm__ volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
+  task_t *t = sched_current();
+  sched_charge(t, ktime_ns());
+  if (task_ns)
+    *task_ns = t->run_ns;
+  if (proc_ns)
+    *proc_ns = t->proc ? __atomic_load_n(&t->proc->run_ns, __ATOMIC_RELAXED) : 0;
+  __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
+}
+
+void cputime_split(uint64_t ns, uint64_t tick_user, uint64_t tick_sys,
+                   uint64_t *user, uint64_t *sys) {
+  while (tick_user + tick_sys >= (1u << 20)) { // que quepa el producto
+    tick_user >>= 1;
+    tick_sys >>= 1;
+  }
+  uint64_t n = tick_user + tick_sys;
+  *sys = n ? (ns / 1000) * tick_sys / n * 1000 : 0;
+  *user = ns - *sys;
+}
+
+void sched_cpu_times(int cpu, uint64_t *user, uint64_t *sys, uint64_t *idle) {
+  *user = *sys = *idle = 0;
+  if (cpu < 0 || cpu >= MAX_CPUS)
+    return;
+  *idle = __atomic_load_n(&g_cpu_time[cpu].idle_ns, __ATOMIC_RELAXED);
+  cputime_split(__atomic_load_n(&g_cpu_time[cpu].busy_ns, __ATOMIC_RELAXED),
+                g_cpu_time[cpu].tick_user, g_cpu_time[cpu].tick_sys, user, sys);
+}
+
+// En ms.
 uint64_t sched_cpu_busy_ticks(int cpu) {
   if (cpu < 0 || cpu >= MAX_CPUS)
     return 0;
-  return __atomic_load_n(&g_cpu_busy_ticks[cpu], __ATOMIC_RELAXED);
+  return __atomic_load_n(&g_cpu_time[cpu].busy_ns, __ATOMIC_RELAXED) / 1000000;
 }
 
 uint64_t sched_cpu_idle_ticks(int cpu) {
   if (cpu < 0 || cpu >= MAX_CPUS)
     return 0;
-  return __atomic_load_n(&g_cpu_idle_ticks[cpu], __ATOMIC_RELAXED);
+  return __atomic_load_n(&g_cpu_time[cpu].idle_ns, __ATOMIC_RELAXED) / 1000000;
 }
 
 // [DIAG] Detector de tarea que no suelta la CPU: si en cada tick la misma tarea
@@ -581,25 +726,44 @@ void sched_prof_tick(void) {
 
 }
 
-void sched_tick(void) {
-  // Lectura atomica: sched_yield() llega aqui con las IRQ activas.
-  task_t *curr = (task_t *)this_cpu_current_task();
-  if (!curr)
-    return;
-
-  // Carga por CPU para el monitor de rendimiento (solo escribe su CPU).
-  {
-    int ccpu = smp_processor_id();
-    volatile uint64_t *c =
-        curr->is_idle ? &g_cpu_idle_ticks[ccpu] : &g_cpu_busy_ticks[ccpu];
-    __atomic_store_n(c, *c + 1, __ATOMIC_RELAXED);
-  }
-
+static void sched_note_qs(const task_t *curr) {
   if (curr->preempt_count == 0) {
     int qcpu = smp_processor_id();
     __atomic_store_n(&g_rcu_qs_count[qcpu], g_rcu_qs_count[qcpu] + 1,
                      __ATOMIC_RELEASE);
   }
+}
+
+// Como entra la tarea actual al planificador.
+enum {
+  SCHED_TICK,  // tick: cambia si agoto su quantum o hay need_resched
+  SCHED_YIELD, // cede: a otra lista o, si no hay, al idle hasta la proxima IRQ
+  SCHED_BLOCK, // duerme si sigue BLOCKED; si ya la despertaron, sigue
+  SCHED_YIELD_USER, // cede solo si hay otra lista
+};
+static void sched_switch(int how);
+
+// Contabilidad: solo desde el tick de verdad. sched_yield() pasaba por aqui y
+// cada bloqueo contaba como 1 ms de CPU (tiempos de proceso, ITIMER_PROF y
+// carga inflados en quien duerme mucho).
+void sched_tick(void) {
+  task_t *curr = (task_t *)this_cpu_current_task();
+  if (!curr)
+    return;
+
+  sched_charge(curr, ktime_ns());
+  if (!curr->is_idle) {
+    int cpu = smp_processor_id();
+    if (curr->proc && !curr->syscall_regs) {
+      curr->tick_user++;
+      g_cpu_time[cpu].tick_user++;
+    } else {
+      curr->tick_sys++;
+      g_cpu_time[cpu].tick_sys++;
+    }
+  }
+
+  sched_note_qs(curr);
 
   process_account_tick(curr);
   this_cpu(ticks_since_resched)++;
@@ -621,67 +785,192 @@ void sched_tick(void) {
     ata_dma_poll_ports();
   }
 
+  sched_switch(SCHED_TICK);
+}
+
+// ---------------------------------------------------------------------------
+// Eleccion de la siguiente tarea (sched_lock cogido).
+//
+// Primero las recien despertadas (wake_boost): quien vuelve de un sleep, un
+// futex o un poll corre ya, no tras un quantum de cada tarea lista. Para que
+// no dejen sin CPU a las que solo calculan, tras WAKE_STREAK seguidas en una
+// CPU le toca a la rueda normal.
+//
+// Y ese turno tiene que servir: con miles de despertares por segundo, cada plazo
+// que vencia expulsaba en el acto a la que calculaba y la mandaba al final de la
+// rueda. Avanzaba microsegundos por vuelta, y si tenia un cerrojo (mm, un
+// fichero) arrastraba a todo el proceso. Ahora, agotada la racha, corre al menos
+// WAKE_PROTECT_NS sin que un despertar la expulse, y conserva lo que le quede
+// de turno (g_resume).
+// ---------------------------------------------------------------------------
+#define WAKE_STREAK 4
+#define WAKE_PROTECT_NS 1000000ull
+static uint64_t g_protect_until[MAX_CPUS]; // cada CPU, solo la suya
+static int g_nr_boost; // bajo sched_lock
+static uint8_t g_boost_streak[MAX_CPUS];
+
+// Recien despertadas, en orden de llegada: buscandolas por la lista general
+// ganaba siempre la mas cercana a la cabeza y las demas no corrian nunca.
+static task_t *g_boost_head, *g_boost_tail;
+
+static inline void boost_set(task_t *t) {
+  if (t->wake_boost || t->is_idle)
+    return;
+  t->wake_boost = 1;
+  g_nr_boost++;
+  t->boost_next = NULL;
+  t->boost_prev = g_boost_tail;
+  if (g_boost_tail)
+    g_boost_tail->boost_next = t;
+  else
+    g_boost_head = t;
+  g_boost_tail = t;
+}
+
+static inline void boost_clear(task_t *t) {
+  if (!t->wake_boost)
+    return;
+  t->wake_boost = 0;
+  g_nr_boost--;
+  if (t->boost_prev)
+    t->boost_prev->boost_next = t->boost_next;
+  else
+    g_boost_head = t->boost_next;
+  if (t->boost_next)
+    t->boost_next->boost_prev = t->boost_prev;
+  else
+    g_boost_tail = t->boost_prev;
+  t->boost_next = t->boost_prev = NULL;
+}
+
+static task_t *resume_take(int cpu) {
+  task_t *t = g_resume[cpu];
+  g_resume[cpu] = NULL;
+  if (t && t->state == TASK_READY &&
+      __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) == 0 &&
+      (t->cpu_affinity < 0 || t->cpu_affinity == cpu))
+    return t;
+  return NULL; // ya la eligio otra CPU, o se durmio
+}
+
+// READY y fuera de cualquier CPU, para `cpu`. *busy: lista, pero aun saliendo de
+// otra CPU.
+static inline int task_pickable(const task_t *p, int cpu, int *busy) {
+  if (p->state != TASK_READY || p->is_idle ||
+      (p->cpu_affinity >= 0 && p->cpu_affinity != cpu))
+    return 0;
+  if (__atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) != 0) {
+    *busy = 1;
+    return 0;
+  }
+  return 1;
+}
+
+static task_t *sched_pick(int cpu, int *busy) {
+  *busy = 0;
+  if (!g_rq_head)
+    return NULL;
+
+  if (g_boost_streak[cpu] < WAKE_STREAK) {
+    for (task_t *p = g_boost_head; p; p = p->boost_next)
+      if (task_pickable(p, cpu, busy)) {
+        g_boost_streak[cpu]++;
+        return p; // la rueda no avanza: no era su turno
+      }
+  }
+
+  g_boost_streak[cpu] = 0;
+  task_t *r = resume_take(cpu);
+  if (r)
+    return r;
+  for (task_t *p = g_rq_head; p; p = p->rq_next)
+    if (task_pickable(p, cpu, busy))
+      return p;
+  return NULL;
+}
+
+// CPUs con su idle puesta (sched_lock).
+static uint64_t g_idle_mask;
+
+static void sched_switch(int how) {
+  task_t *curr = (task_t *)this_cpu_current_task();
+  if (!curr)
+    return;
+
   int force =
       __atomic_exchange_n((int *)&curr->need_resched, 0, __ATOMIC_ACQ_REL);
 
-  if (!force && this_cpu(ticks_since_resched) < sched_quantum(curr))
+  if (how == SCHED_TICK && !force &&
+      this_cpu(ticks_since_resched) < sched_quantum(curr))
     return;
-  this_cpu(ticks_since_resched) = 0;
+
+  // Turno protegido (ver WAKE_STREAK): el aviso queda para la proxima IRQ.
+  if (how == SCHED_TICK && force && !curr->is_idle &&
+      curr->state == TASK_RUNNING &&
+      ktime_ns() < g_protect_until[smp_processor_id()]) {
+    __atomic_store_n((int *)&curr->need_resched, 1, __ATOMIC_RELEASE);
+    return;
+  }
 
   if (curr->preempt_count > 0) {
-    if (force)
+    if (force || how == SCHED_TICK) // pendiente para el proximo tick
       __atomic_store_n((int *)&curr->need_resched, 1, __ATOMIC_RELEASE);
     return;
   }
 
+  if (__atomic_load_n(&g_dead, __ATOMIC_RELAXED))
+    reap_dead_tasks();
+
   unsigned long flags = sched_lock_irqsave();
-
-  reap_dead_tasks();
-
   int cpu = smp_processor_id();
 
-  task_t *next = NULL;
-  if (task_list_head) {
-    task_t *p = task_list_head;
-    task_t *start = p;
-    do {
-      if (p->state == TASK_READY && !p->is_idle &&
-          __atomic_load_n(&p->on_cpu, __ATOMIC_ACQUIRE) == 0 &&
-          (p->cpu_affinity < 0 || p->cpu_affinity == cpu)) {
-        next = p;
-        task_list_head = p->next;
-        break;
-      }
-      p = p->next;
-    } while (p && p != start);
+  // Despertada antes de llegar a dormirse (o nunca se bloqueo): que siga.
+  if (how == SCHED_BLOCK &&
+      (curr->state == TASK_READY || curr->state == TASK_RUNNING)) {
+    curr->state = TASK_RUNNING;
+    rq_del(curr);
+    boost_clear(curr);
+    if (force)
+      __atomic_store_n((int *)&curr->need_resched, 1, __ATOMIC_RELEASE);
+    sched_unlock_irqrestore(flags);
+    return;
   }
+  int expired = this_cpu(ticks_since_resched) >= sched_quantum(curr);
+  this_cpu(ticks_since_resched) = 0;
+
+  int busy = 0;
+  task_t *next = sched_pick(cpu, &busy);
+  g_protect_until[cpu] = 0;
 
   if (!next) {
     if (curr->is_idle) {
-      curr->yield_requested = 0;
+      // Hay una tarea lista que otra CPU aun esta soltando: volver a mirar, no
+      // dormir hasta el siguiente tick.
+      if (busy)
+        __atomic_store_n((int *)&curr->need_resched, 1, __ATOMIC_RELEASE);
       sched_unlock_irqrestore(flags);
       return;
     }
     if (curr->state == TASK_BLOCKED || curr->state == TASK_STOPPED ||
-        curr->state == TASK_DEAD) {
+        curr->state == TASK_DEAD ||
+        (how == SCHED_YIELD && curr->state == TASK_RUNNING)) {
       next = idle_tasks[cpu];
-    } else if (curr->yield_requested) {
-      curr->yield_requested = 0;
-      next = idle_tasks[cpu];
+      if (busy)
+        __atomic_store_n((int *)&next->need_resched, 1, __ATOMIC_RELEASE);
     } else {
-      if (curr->state == TASK_READY)
-        curr->state = TASK_RUNNING;
+      curr->state = TASK_RUNNING;
+      rq_del(curr);
+      boost_clear(curr);
       sched_unlock_irqrestore(flags);
       return;
     }
-  } else {
-    curr->yield_requested = 0;
   }
 
   if (next == curr) {
     if (curr->state == TASK_READY)
       curr->state = TASK_RUNNING;
-    curr->yield_requested = 0;
+    rq_del(curr);
+    boost_clear(curr);
     sched_unlock_irqrestore(flags);
     return;
   }
@@ -691,9 +980,22 @@ void sched_tick(void) {
   task_t *old = curr;
   if (old->state == TASK_RUNNING && !old->is_idle) {
     old->state = TASK_READY;
+    rq_add(old);
+  } else if (old->state == TASK_DEAD && !old->is_idle) {
+    rq_del(old);
+    old->rq_next = g_dead;
+    __atomic_store_n(&g_dead, old, __ATOMIC_RELAXED);
   }
   next->state = TASK_RUNNING;
-  next->yield_requested = 0;
+  rq_del(next);
+  next->last_cpu = cpu;
+  if (next->is_idle)
+    g_idle_mask |= 1ULL << cpu;
+  else
+    g_idle_mask &= ~(1ULL << cpu);
+  if (!next->wake_boost && !next->is_idle && g_nr_boost > 0)
+    g_protect_until[cpu] = ktime_ns() + WAKE_PROTECT_NS;
+  boost_clear(next);
   __atomic_store_n((task_t *volatile *)&this_cpu(current_task), next,
                    __ATOMIC_RELEASE);
 
@@ -710,28 +1012,77 @@ void sched_tick(void) {
     else
       __atomic_fetch_add(&old->proc->ru_nvcsw, 1, __ATOMIC_RELAXED);
   }
+  uint64_t now_ns = ktime_ns();
+  uint64_t ran = now_ns > old->run_start_ns ? now_ns - old->run_start_ns : 0;
+  // Expulsada por un despertar con turno por gastar: lo acabara en esta CPU.
+  if (how == SCHED_TICK && force && !expired && old->state == TASK_READY &&
+      !old->is_idle) {
+    old->slice_ns += ran;
+    if (!g_resume[cpu])
+      g_resume[cpu] = old;
+  } else {
+    old->slice_ns = 0;
+  }
+  this_cpu(ticks_since_resched) = next->slice_ns / 1000000;
+  sched_charge(old, now_ns);
+  next->run_start_ns = next->charge_ns = now_ns;
   old->rseq_sw++; // rseq: la tarea sale de la CPU (preemption/migracion)
   vmx_sched_out(); // VMCLEAR del VMCS que aurora-vm dejo activo en esta CPU
   gdt_load_tls(next); // TLS de 32 bits (set_thread_area) de next en esta GDT
+  tlb_switch(next->cr3, next->is_idle);
   task_switch(old, next, &sched_lock);
 
   __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory");
 }
 
-void sched_yield(void) {
-  // [FIX sched_yield] Marcar la petición explícita de ceder antes de
-  // entrar al tick. sched_tick la leerá para saber que, aunque la
-  // tarea actual siga en TASK_RUNNING, debe saltar al idle si no hay
-  // otra READY.
-  //
-  // Sin esto, sched_yield no cede cuando todas las demás tareas han
-  // migrado a otros CPUs (sched_kick_idle_cpu salta al BSP), y la
-  // tarea actual se queda en un busy-loop del BSP a 100% CPU.
+// Desarma el plazo de la espera que acaba de terminar. Tras volver, su funcion
+// no esta corriendo en ninguna CPU.
+static void sleep_timer_stop(task_t *cur) {
+  if (cur && cur->sleep_timer_on) {
+    ktimer_cancel_sync(&cur->sleep_timer);
+    cur->sleep_timer_on = 0;
+    cur->wake_deadline = 0;
+  }
+}
+
+static void sched_leave(int how) {
   task_t *cur = sched_current();
   if (cur)
-    cur->yield_requested = 1;
-  this_cpu(ticks_since_resched) = SCHED_INTERVAL;
-  sched_tick();
+    sched_note_qs(cur);
+  sched_switch(how);
+  sleep_timer_stop(cur);
+}
+
+// Si no hay otra tarea lista, una tarea RUNNING cede al idle hasta la proxima
+// IRQ: los bucles de espera del kernel que llaman a sched_yield() dependen de
+// ello para no girar al 100 %.
+void sched_yield(void) { sched_leave(SCHED_YIELD); }
+
+void sched_block(void) { sched_leave(SCHED_BLOCK); }
+
+void sched_yield_user(void) { sched_leave(SCHED_YIELD_USER); }
+
+void sched_irq_resched(void) {
+  task_t *cur = sched_current();
+  // La idle mira need_resched al salir del hlt.
+  if (cur && cur->need_resched && !cur->is_idle)
+    sched_switch(SCHED_TICK);
+}
+
+void sched_cancel_block(void) {
+  task_t *cur = sched_current();
+  if (!cur)
+    return;
+  // RUNNING solo lo cambia la propia tarea; los demas estados, con sched_lock.
+  if (__atomic_load_n((int *)&cur->state, __ATOMIC_ACQUIRE) != TASK_RUNNING) {
+    unsigned long flags = sched_lock_irqsave();
+    if (cur->state != TASK_DEAD)
+      cur->state = TASK_RUNNING;
+    rq_del(cur);
+    boost_clear(cur);
+    sched_unlock_irqrestore(flags);
+  }
+  sleep_timer_stop(cur);
 }
 
 // [FIX] Una sola lectura de %gs:current_task (ver this_cpu_current_task):
@@ -762,29 +1113,54 @@ void sched_mark_need_resched(void) {
   }
 }
 
-// [C4] Publicación atómica de (state=BLOCKED, wake_deadline) bajo
-// sched_lock. Antes se hacía en wait.c bajo wq->lock, con el lector
-// (sched_wake_expired) leyendo bajo sched_lock. En x86 TSO la race
-// era benigna, pero hacerla explícita evita que un cambio futuro de
-// orden de escrituras introduzca un bug sutil.
-// Plazo (tick) mas cercano entre las tareas BLOCKED con wake_deadline.
-// Solo se escribe bajo sched_lock; time_tick() lo lee sin cerrojo para
-// llamar a sched_wake_expired() en el tick en que vence (resolucion de 1 ms)
-// sin recorrer la lista en cada tick. UINT64_MAX = ninguno.
-static volatile uint64_t g_next_wake_deadline = UINT64_MAX;
+// ---------------------------------------------------------------------------
+// Plazos de las esperas. Cada tarea lleva su ktimer: despierta en el ns pedido
+// (mas lo que tarde la IRQ), no en un tick, y sin recorrer la lista de tareas.
+// ---------------------------------------------------------------------------
+static void sleep_timer_fn(ktimer_t *kt) {
+  // La tarea no puede desaparecer: para salir de su espera pasa por
+  // ktimer_cancel_sync(), que espera a que esto acabe.
+  task_t *t =
+      (task_t *)((uint8_t *)kt - __builtin_offsetof(task_t, sleep_timer));
+  if (sched_make_ready(t) == 2)
+    sched_mark_need_resched(); // sin CPU ociosa: que esta la atienda ya
+}
 
-uint64_t sched_next_wake_deadline(void) {
-  return __atomic_load_n(&g_next_wake_deadline, __ATOMIC_RELAXED);
+// Un plazo en ticks se cumple cuando tick_count llega a `tick`. La CPU 0 lo
+// actualiza al empezar ese ms; el margen evita despertar en otra CPU un poco
+// antes, ver el tick anterior y volver a dormirse.
+#define TICK_SETTLE_NS 20000ULL
+uint64_t sched_tick_to_ns(uint64_t tick) {
+  if (tick >= (UINT64_MAX - TICK_SETTLE_NS) / NSEC_PER_TICK)
+    return KTIME_FOREVER;
+  uint64_t ns = tick * NSEC_PER_TICK + TICK_SETTLE_NS;
+  uint64_t now = ktime_ns();
+  if (ns <= now && sched_get_ticks() < tick)
+    ns = now + 5 * TICK_SETTLE_NS; // CPU 0 con retraso
+  return ns;
+}
+
+void sched_set_blocked_deadline_ns(task_t *t, uint64_t deadline_ns) {
+  if (t->sleep_timer_on) {
+    ktimer_cancel_sync(&t->sleep_timer);
+    t->sleep_timer_on = 0;
+  }
+  // Con las IRQ cortadas hasta armar el timer: expulsada entre medias se
+  // quedaria dormida sin plazo, y si venciera antes de BLOCKED se perderia.
+  unsigned long flags = sched_lock_irqsave();
+  t->state = TASK_BLOCKED;
+  rq_del(t);
+  t->wake_deadline = deadline_ns;
+  __sync_lock_release(&sched_lock.locked);
+  if (deadline_ns && deadline_ns != KTIME_FOREVER) {
+    t->sleep_timer_on = 1;
+    ktimer_start(&t->sleep_timer, deadline_ns);
+  }
+  __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
 }
 
 void sched_set_blocked_deadline(task_t *t, uint64_t deadline) {
-  unsigned long flags = spin_lock_irqsave(&sched_lock);
-  t->state = TASK_BLOCKED;
-  t->wake_deadline = deadline;
-  if (deadline && deadline < g_next_wake_deadline)
-    __atomic_store_n(&g_next_wake_deadline, deadline, __ATOMIC_RELAXED);
-  spin_unlock_irqrestore(&sched_lock, flags);
-
+  sched_set_blocked_deadline_ns(t, deadline ? sched_tick_to_ns(deadline) : 0);
 }
 
 // ===========================================================================
@@ -803,136 +1179,89 @@ static inline task_t *sched_read_current(int cpu) {
       (task_t *volatile *)&cpu_local_data[cpu].current_task, __ATOMIC_ACQUIRE);
 }
 
-// ===========================================================================
-// [HARDENING] Validar que un task_t vive dentro del rango del SLAB.
+// ---------------------------------------------------------------------------
+// [SMP 4.4] Busca una CPU ociosa para `t` y la avisa. Con sched_lock cogido, asi
+// ninguna cambia de tarea entre medias. Devuelve 1 si alguna queda avisada; *ipi es
+// la CPU a la que falta mandar la IPI (fuera del cerrojo), o -1.
 //
-// Las task_t se allocan con kmalloc(sizeof(task_t)) en sched_init y
-// sched_create_task. sizeof(task_t) > 512 B (por fpu_raw), así que caen
-// en la cache slab-1024. Cualquier puntero fuera de [SLAB_VMA, slab_top)
-// indica lectura stale de current_task o corrupción.
-//
-// La validación NO arregla el race si existe, pero convierte una escritura
-// silenciosa a memoria arbitraria en un LOG_WARN visible.
-// ===========================================================================
-static int sched_task_ptr_valid(const task_t *t) {
-  if (!t)
+// g_idle_mask la pone sched_switch(): no hay que mirar CPU por CPU.
+// ---------------------------------------------------------------------------
+static int kick_idle_locked(task_t *t, int *ipi) {
+  *ipi = -1;
+  // Aun en su CPU, a medio dormirse: al entrar a dormir lo ve ella misma.
+  if (t->last_cpu >= 0 && sched_read_current(t->last_cpu) == t)
+    return 1;
+  uint64_t idle = g_idle_mask;
+  if (t->cpu_affinity >= 0)
+    idle &= t->cpu_affinity < MAX_CPUS ? 1ULL << t->cpu_affinity : 0;
+  if (!idle)
     return 0;
-  extern uint64_t slab_vma_start(void);
-  extern uint64_t slab_vma_end(void);
-  uint64_t lo = slab_vma_start();
-  uint64_t hi = slab_vma_end();
-  if (lo == 0 || hi <= lo)
-    return 1; // SLAB no inicializado todavía, aceptar
-  uintptr_t p = (uintptr_t)t;
-  return p >= (uintptr_t)lo && p < (uintptr_t)hi;
-}
 
-// ---------------------------------------------------------------------------
-// [SMP 4.4] Despierta (IPI) a una CPU idle para que ejecute 't'.
-//
-// [FIX] Todas las lecturas de per_cpu(current_task, cpu) usan
-// sched_read_current() (carga atómica con barrera de adquisición) y
-// validan el puntero antes de escribir. Además, se toma sched_lock
-// durante TODO el bucle, no solo durante la parte final, para que
-// task_switch no cambie current_task en medio.
-// ---------------------------------------------------------------------------
-static void sched_kick_idle_cpu(task_t *t) {
   int me = smp_processor_id();
-
-  uint32_t dest_lapic = 0;
-  int send_ipi = 0;
-
-  unsigned long flags = spin_lock_irqsave(&sched_lock);
-
-  // --- Caso 1: t tiene afinidad fija ---
-  if (t->cpu_affinity >= 0) {
-    int cpu = t->cpu_affinity;
-
-    if (cpu == me) {
-      task_t *cur = sched_read_current(me);
-      if (cur && cur->is_idle && sched_task_ptr_valid(cur))
-        __atomic_store_n((int *)&cur->need_resched, 1, __ATOMIC_RELEASE);
-    } else if (cpu >= 0 && cpu < (int)MAX_CPUS) {
-      task_t *cur = sched_read_current(cpu);
-      if (cur && cur->is_idle && sched_task_ptr_valid(cur)) {
-        __atomic_store_n((int *)&cur->need_resched, 1, __ATOMIC_RELEASE);
-        dest_lapic = per_cpu(lapic_id, cpu);
-
-        if (dest_lapic != (uint32_t)per_cpu(lapic_id, me))
-          send_ipi = 1;
-      } else if (cur && !sched_task_ptr_valid(cur)) {
-        LOG_WARN("[SCHED] kick_idle: current_task[%d]=%p fuera de SLAB", cpu,
-                 (void *)cur);
+  int target = -1;
+  // Primero esta misma: si interrumpimos a su idle, atenderla aqui ahorra la IPI.
+  // Luego donde corrio la ultima vez, que conserva su cache. Y siempre una sin
+  // avisar: dos despertares seguidos a la misma dejaban al segundo esperando a que
+  // el primero acabara.
+  if ((idle >> me & 1) && !idle_tasks[me]->need_resched) {
+    target = me;
+  } else if (t->last_cpu >= 0 && (idle >> t->last_cpu & 1) &&
+             !idle_tasks[t->last_cpu]->need_resched) {
+    target = t->last_cpu;
+  } else {
+    static unsigned next_cpu;
+    unsigned start = next_cpu++ % MAX_CPUS;
+    uint64_t rot = start ? (idle >> start) | (idle << (64 - start)) : idle;
+    for (; rot; rot &= rot - 1) {
+      int cpu = (int)((start + (unsigned)__builtin_ctzll(rot)) % MAX_CPUS);
+      if (!idle_tasks[cpu]->need_resched) {
+        target = cpu;
+        break;
       }
     }
-
-    spin_unlock_irqrestore(&sched_lock, flags);
-
-    if (send_ipi)
-      ipi_send(dest_lapic, IPI_VECTOR_RESCHED);
-
-    return;
+    if (target < 0)
+      return 1; // todas las ociosas ya avisadas: la recogera la primera libre
   }
 
-  // --- Caso 2: sin afinidad, buscar cualquier CPU idle ---
-  static volatile int next_cpu = 0;
-  int start = __sync_fetch_and_add(&next_cpu, 1) % MAX_CPUS;
+  __atomic_store_n((int *)&idle_tasks[target]->need_resched, 1, __ATOMIC_SEQ_CST);
+  if (target != me && !__atomic_load_n(&g_idle_polling[target], __ATOMIC_SEQ_CST))
+    *ipi = target;
+  return 1;
+}
 
-  for (int i = 0; i < (int)MAX_CPUS; i++) {
-    int cpu = (start + i) % MAX_CPUS;
-    if (cpu == me)
-      continue;
-
-    task_t *cur = sched_read_current(cpu);
-    if (!cur || !cur->is_idle)
-      continue;
-
-    if (!sched_task_ptr_valid(cur)) {
-      LOG_WARN("[SCHED] kick_idle: current_task[%d]=%p fuera de SLAB", cpu,
-               (void *)cur);
-      continue;
-    }
-
-    __atomic_store_n((int *)&cur->need_resched, 1, __ATOMIC_RELEASE);
-    dest_lapic = per_cpu(lapic_id, cpu);
-
-    if (dest_lapic != (uint32_t)per_cpu(lapic_id, me))
-      send_ipi = 1;
-    break;
-  }
-
-  // Si el target resultó ser el propio CPU (o no encontramos idle), marcar
-  // la idle local para que el siguiente tick haga el switch.
-  if (!send_ipi) {
-    task_t *me_task = sched_read_current(me);
-    if (me_task && me_task->is_idle && sched_task_ptr_valid(me_task))
-      __atomic_store_n((int *)&me_task->need_resched, 1, __ATOMIC_RELEASE);
-  }
-
-  spin_unlock_irqrestore(&sched_lock, flags);
-
-  if (send_ipi)
-    ipi_send(dest_lapic, IPI_VECTOR_RESCHED);
+static int sched_kick_idle_cpu(task_t *t) {
+  int ipi;
+  unsigned long flags = sched_lock_irqsave();
+  int found = kick_idle_locked(t, &ipi);
+  __sync_lock_release(&sched_lock.locked);
+  if (ipi >= 0)
+    ipi_send(per_cpu(lapic_id, ipi), IPI_VECTOR_RESCHED);
+  __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
+  return found;
 }
 
 // ---------------------------------------------------------------------------
-// [SMP 4.4] sched_make_ready: solo la transición BLOCKED -> READY (bajo
-// sched_lock) y el aviso a una CPU idle si la tarea estaba dormida.
-// No resucita tareas DEAD ni RUNNING.
+// [SMP 4.4] sched_make_ready: BLOCKED -> READY y aviso a una CPU ociosa, con una
+// sola toma del cerrojo. No resucita tareas DEAD ni RUNNING. 0 = no estaba dormida,
+// 1 = hay una CPU avisada, 2 = todas ocupadas.
 // ---------------------------------------------------------------------------
-void sched_make_ready(task_t *t) {
+int sched_make_ready(task_t *t) {
   if (!t)
-    return;
-
-  unsigned long flags = spin_lock_irqsave(&sched_lock);
+    return 0;
+  int ipi = -1, found = 0;
+  unsigned long flags = sched_lock_irqsave();
   int was_blocked = (t->state == TASK_BLOCKED);
-  if (t->state == TASK_BLOCKED || t->state == TASK_READY) {
+  if (was_blocked) {
     t->state = TASK_READY;
+    rq_add(t);
+    boost_set(t);
+    found = kick_idle_locked(t, &ipi);
   }
-  spin_unlock_irqrestore(&sched_lock, flags);
-
-  if (was_blocked)
-    sched_kick_idle_cpu(t);
+  __sync_lock_release(&sched_lock.locked);
+  if (ipi >= 0)
+    ipi_send(per_cpu(lapic_id, ipi), IPI_VECTOR_RESCHED);
+  __asm__ volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
+  return !was_blocked ? 0 : found ? 1 : 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +1279,7 @@ void sched_stop_task(task_t *t) {
   unsigned long flags = spin_lock_irqsave(&sched_lock);
   if (t->state == TASK_RUNNING || t->state == TASK_READY) {
     t->state = TASK_STOPPED;
+    rq_del(t);
   }
   spin_unlock_irqrestore(&sched_lock, flags);
 }
@@ -959,8 +1289,10 @@ void sched_cont_task(task_t *t) {
     return;
   unsigned long flags = spin_lock_irqsave(&sched_lock);
   int was_stopped = (t->state == TASK_STOPPED);
-  if (was_stopped)
+  if (was_stopped) {
     t->state = TASK_READY;
+    rq_add(t);
+  }
   spin_unlock_irqrestore(&sched_lock, flags);
   if (was_stopped)
     sched_kick_idle_cpu(t);
@@ -1244,6 +1576,7 @@ __attribute__((noreturn)) void sched_start(task_t *task) {
   if (!task) {
     LOG_PANIC("[SCHED] sched_start: task == NULL");
   }
+  rq_del(task);
   if (task->state != TASK_READY) {
     LOG_PANIC("[SCHED] sched_start: task %u no está READY (state=%d)", task->id,
               task->state);
@@ -1257,9 +1590,11 @@ __attribute__((noreturn)) void sched_start(task_t *task) {
 
   task->state = TASK_RUNNING;
   task->on_cpu = 1;
+  task->last_cpu = smp_processor_id();
   __atomic_store_n((task_t *volatile *)&this_cpu(current_task), task,
                    __ATOMIC_RELEASE);
 
+  tlb_switch(task->cr3, task->is_idle);
   task_jump_to(task);
   __builtin_unreachable();
 }
@@ -1276,6 +1611,10 @@ __attribute__((noreturn)) void sched_start_ap(void) {
 
   idle->state = TASK_RUNNING;
   idle->on_cpu = 1;
+  idle->last_cpu = cpu;
+  unsigned long f = sched_lock_irqsave();
+  g_idle_mask |= 1ULL << cpu;
+  sched_unlock_irqrestore(f);
   __atomic_store_n((task_t *volatile *)&this_cpu(current_task), idle,
                    __ATOMIC_RELEASE);
 
@@ -1285,6 +1624,7 @@ __attribute__((noreturn)) void sched_start_ap(void) {
 
   LOG_INFO("[AP] CPU %d inició scheduler SMP (idle task ID=%u)", cpu, idle->id);
 
+  tlb_switch(idle->cr3, 1);
   task_jump_to(idle);
   __builtin_unreachable();
 }
@@ -1314,108 +1654,16 @@ void sched_publish_task(task_t *t) {
 }
 
 extern volatile uint64_t tick_count;
+size_t sched_stack_left(void) {
+  task_t *t = sched_current();
+  uint64_t sp = (uint64_t)__builtin_frame_address(0);
+  uint64_t base = t ? (uint64_t)t->stack : 0;
+  if (!base || sp < base || sp > base + TASK_STACK_SIZE)
+    return TASK_STACK_SIZE; // pila de arranque: sin limite conocido
+  return (size_t)(sp - base);
+}
+
 uint64_t sched_get_ticks(void) { return tick_count; }
-
-// ---------------------------------------------------------------------------
-// [FIX] Recorre la lista de tareas y despierta las que estén BLOCKED y
-// hayan pasado su wake_deadline.
-//
-// Dos cambios respecto a la versión anterior:
-//
-//  1) Sin kmalloc por llamada. La versión anterior reservaba un array
-//     en heap en cada tick (1 kHz en CPU0). Eso forzaba a heap_lock
-//     con sched_lock tomado y bloqueaba a cualquier CPU que estuviera
-//     intentando asignar memoria (mmap, mprotect, pipe, ...). El
-//     efecto medible era una pérdida de ~44% de ticks en la CPU donde
-//     corría el proceso.
-//
-//     Ahora usa un array de tamaño fijo en el stack (32 entries).
-//     Si hay más de 32 timeouts expirados en un mismo tick, se
-//     procesan 32 y los demás quedan para el siguiente tick. En la
-//     práctica nunca pasa.
-//
-//  2) La función se llama desde CPU0 a 125 Hz (tick_count & 7 en time.c)
-//     y, además, en el tick en que vence el plazo más cercano
-//     (g_next_wake_deadline, que se recalcula aquí). Así los plazos tienen
-//     resolución de 1 ms sin recorrer la lista en cada tick.
-// ---------------------------------------------------------------------------
-// [Plazos a 1 ms] Lo que despierta un plazo vencido pasa a READY; si hay
-// una CPU ociosa, sched_make_ready() ya la avisó. Si todas están ocupadas,
-// esperaría hasta SCHED_INTERVAL ticks: se pide un cambio (need_resched,
-// efectivo en su siguiente tick) a la CPU cuya tarea lleva más tiempo
-// seguida. Solo para despertares por plazo; el resto no cambia.
-static void sched_preempt_for_timeouts(void) {
-  int best = -1;
-  uint64_t best_ticks = 0;
-
-  for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
-    task_t *cur = sched_read_current(cpu);
-    if (!cur || !sched_task_ptr_valid(cur))
-      continue;
-    if (cur->is_idle)
-      return; // hay una CPU libre
-    uint64_t t = per_cpu(ticks_since_resched, cpu);
-    if (best < 0 || t > best_ticks) {
-      best = cpu;
-      best_ticks = t;
-    }
-  }
-  if (best >= 0) {
-    task_t *cur = sched_read_current(best);
-    if (cur && sched_task_ptr_valid(cur))
-      __atomic_store_n((int *)&cur->need_resched, 1, __ATOMIC_RELEASE);
-  }
-}
-
-void sched_wake_expired(void) {
-  uint64_t now = sched_get_ticks();
-#define WAKE_EXPIRED_BATCH 32
-  typedef struct {
-    task_t *task;
-    wait_queue_t *wq;
-    uint64_t wait_seq;
-  } timeout_target_t;
-  timeout_target_t targets[WAKE_EXPIRED_BATCH];
-
-  size_t n = 0;
-  uint64_t next = UINT64_MAX;
-  unsigned long flags = spin_lock_irqsave(&sched_lock);
-
-  if (task_list_head) {
-    task_t *p = task_list_head, *s = p;
-    do {
-      if (p->state == TASK_BLOCKED && p->wake_deadline > now &&
-          p->wake_deadline < next)
-        next = p->wake_deadline;
-      if (p->state == TASK_BLOCKED && p->wake_deadline > 0 &&
-          now >= p->wake_deadline && p->waiting_on) {
-        if (n >= WAKE_EXPIRED_BATCH) {
-          next = now + 1; // lote lleno: el resto, en el siguiente tick
-          break;
-        }
-        targets[n].task = p;
-        targets[n].wq = p->waiting_on;
-        targets[n].wait_seq = __atomic_load_n(&p->wait_seq, __ATOMIC_ACQUIRE);
-        p->wake_deadline = 0;
-        task_get(p);
-        n++;
-      }
-      p = p->next;
-    } while (p && p != s);
-  }
-  __atomic_store_n(&g_next_wake_deadline, next, __ATOMIC_RELAXED);
-
-  spin_unlock_irqrestore(&sched_lock, flags);
-
-  for (size_t i = 0; i < n; i++) {
-    wait_queue_wake_timeout_task(targets[i].wq, targets[i].task,
-                                 targets[i].wait_seq);
-    task_put(targets[i].task);
-  }
-  if (n > 0)
-    sched_preempt_for_timeouts();
-#undef WAKE_EXPIRED_BATCH
-}
 
 void __sched_canary_arm(void) {
   task_t *me = sched_current();
@@ -1509,7 +1757,8 @@ void mutex_stall_report(mutex_t *m) {
   static volatile int reports;
   if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) >= 6)
     return;
-  uint32_t oid = m->owner_id;
+  task_t *owner = m->owner;
+  uint32_t oid = owner ? owner->id : 0;
   task_t *me = sched_current();
   LOG_WARN("[MUTEX-STALL] m=%lx espera id=%u > 10 s; dueno id=%u tomado desde %lx",
            (unsigned long)m, me ? me->id : 0u, oid, (unsigned long)m->owner_ra);

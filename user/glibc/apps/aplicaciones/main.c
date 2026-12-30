@@ -134,6 +134,7 @@ static void flash(const char *m) {
 // ---- Ficheros ----
 static int g_modal;          // 1 mientras hay un diálogo abierto (no cerrar al perder el foco)
 static uint64_t g_t0;        // arranque del panel
+static int g_only_search;    // el repintado es solo el parpadeo del cursor de la busqueda
 static uint64_t g_esc_ms;    // instante del último Esc
 static void close_panel(void);
 
@@ -868,6 +869,63 @@ static int path_lookup(const char *name, char *out, size_t n) {
 
 #define RUNNER "/usr/bin/aurora-run"
 
+// Clic derecho en una app: deja su lanzador en ~/Escritorio (icono del escritorio).
+static void add_to_desktop(const app_t *a) {
+  char name[48] = "";
+  unsigned uid = 0;
+  char home[200] = "";
+  if (session_user(name, sizeof(name), &uid)) {
+    FILE *f = fopen("/etc/passwd", "r");
+    char ln[320];
+    size_t l = strlen(name);
+    while (f && fgets(ln, sizeof(ln), f)) {
+      if (strncmp(ln, name, l) != 0 || ln[l] != ':')
+        continue;
+      char *fld = ln;
+      for (int i = 0; i < 5 && fld; i++) {
+        fld = strchr(fld, ':');
+        if (fld)
+          fld++;
+      }
+      char *e = fld ? strchr(fld, ':') : NULL;
+      if (e) {
+        *e = 0;
+        snprintf(home, sizeof(home), "%s", fld);
+      }
+      break;
+    }
+    if (f)
+      fclose(f);
+  }
+  if (!home[0])
+    snprintf(home, sizeof(home), "/root");
+  char dir[260], path[400];
+  snprintf(dir, sizeof(dir), "%s/Escritorio", home);
+  mkdir(dir);
+  if (uid)
+    syscall(92, (uint64_t)dir, uid, uid, 0, 0);
+  char fn[64];
+  snprintf(fn, sizeof(fn), "%s", a->name);
+  for (char *c = fn; *c; c++)
+    if (*c == '/' || *c == '\\')
+      *c = '_';
+  snprintf(path, sizeof(path), "%s/%s.desktop", dir, fn);
+  FILE *o = fopen(path, "w");
+  if (!o) {
+    fail("No se pudo añadir al escritorio", "No se puede escribir en la carpeta Escritorio.");
+    return;
+  }
+  fprintf(o, "[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nIcon=%s\n%s%s",
+          a->name, a->exec, a->icon, a->terminal ? "Terminal=true\n" : "",
+          a->linux_app ? "" : "X-Aurora-Native=true\n");
+  fclose(o);
+  if (uid)
+    syscall(92, (uint64_t)path, uid, uid, 0, 0);
+  char body[160];
+  snprintf(body, sizeof(body), "%s está ahora en el escritorio.", a->name);
+  sys_notify("Añadido al escritorio", body, NULL, "Aplicaciones");
+}
+
 static void launch(const app_t *a) {
   char buf[256];
   snprintf(buf, sizeof(buf), "%s", a->exec);
@@ -889,7 +947,50 @@ static void launch(const app_t *a) {
   }
   int pid;
   if (!a->linux_app) {
-    pid = spawn_args(path, argv, ac);
+    // App nativa (corre como root): HOME y USER son los del usuario de la sesion, no
+    // "HOME=/data" del arranque, para que Archivos, Notas... abran su casa.
+    char su_name0[48] = "";
+    unsigned su_uid0 = 0;
+    static char *nenv[160];
+    static char e_home[300], e_user[80], e_logn[80];
+    int nn = 0;
+    if (session_user(su_name0, sizeof(su_name0), &su_uid0)) {
+      FILE *pf = fopen("/etc/passwd", "r");
+      char ln[512], home[256] = "";
+      while (pf && fgets(ln, sizeof(ln), pf)) {
+        size_t l = strlen(su_name0);
+        if (strncmp(ln, su_name0, l) != 0 || ln[l] != ':')
+          continue;
+        char *f = ln;
+        for (int k = 0; k < 5 && f; k++) { // saltar a el campo 6 (home)
+          f = strchr(f, ':');
+          if (f)
+            f++;
+        }
+        if (f) {
+          char *e = strchr(f, ':');
+          if (e)
+            *e = 0;
+          snprintf(home, sizeof(home), "%s", f);
+        }
+        break;
+      }
+      if (pf)
+        fclose(pf);
+      if (home[0]) {
+        for (char **e = environ; e && *e && nn < 150; e++)
+          if (strncmp(*e, "HOME=", 5) && strncmp(*e, "USER=", 5) && strncmp(*e, "LOGNAME=", 8))
+            nenv[nn++] = *e;
+        snprintf(e_home, sizeof(e_home), "HOME=%s", home);
+        snprintf(e_user, sizeof(e_user), "USER=%s", su_name0);
+        snprintf(e_logn, sizeof(e_logn), "LOGNAME=%s", su_name0);
+        nenv[nn++] = e_home;
+        nenv[nn++] = e_user;
+        nenv[nn++] = e_logn;
+        nenv[nn] = NULL;
+      }
+    }
+    pid = nn ? spawn_args_env(path, argv, ac, nenv) : spawn_args(path, argv, ac);
   } else if (a->terminal) {
     // Terminal=true: dentro del Terminal de Aurora ("terminal -e orden").
     char *targv[20];
@@ -1409,7 +1510,14 @@ static void redraw(void) {
     int y = top + 2 + (vh - 4 - h) * g_scroll / (ch - vh);
     fill_round(g_cw - 8, y, 4, h, 2, P->line);
   }
-  sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_px);
+  if (g_only_search) {
+    int sw = g_cw / 2 < 280 ? 280 : g_cw / 2 > 420 ? 420 : g_cw / 2;
+    int sx = (g_cw - sw) / 2, sy = (TOP_H - 40) / 2 + 4;
+    sys_win_blit(g_win, sx, sy, sw, 40, sx, sy, g_cw, g_px);
+  } else {
+    sys_win_blit(g_win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_px);
+  }
+  g_only_search = 0;
   g_dirty = 0;
 }
 
@@ -1574,6 +1682,18 @@ int main(int argc, char **argv) {
   if (!g_font)
     return 1;
   g_fp_loaded = fingerprint();
+  // aplicaciones --abrir FICHERO.desktop: lanza un lanzador suelto (iconos del
+  // escritorio) con las mismas reglas que desde esta pantalla, y sale.
+  if (argc > 2 && !strcmp(argv[1], "--abrir")) {
+    g_napps = 0;
+    g_parsing_native = 1; // sin filtrar por ids ya vistos
+    add_desktop(argv[2], "escritorio-lanzador");
+    if (g_napps > 0)
+      launch(&g_apps[0]);
+    else
+      fail("No se pudo abrir el lanzador", "El archivo no es un lanzador válido (.desktop).");
+    return 0;
+  }
   load_apps();
   // aplicaciones --lista: escribe las apps encontradas y sale (pruebas).
   if (argc > 1 && !strcmp(argv[1], "--lista")) {
@@ -1642,6 +1762,10 @@ int main(int argc, char **argv) {
           if (g_pressed >= 0)
             g_sel = g_pressed;
           g_dirty = 1;
+        } else if (btn == 2 && !motion && !released) {
+          int k = cell_at(ev.x, ev.y);
+          if (k >= 0)
+            add_to_desktop(&g_apps[g_vis[k]]);
         } else if (btn == 0 && !motion && released) {
           // El soltar del clic que abrio el panel (en el Dock) llega aqui sin su pulsacion:
           // no es "clic en el vacio" y no debe cerrarlo.
@@ -1672,6 +1796,8 @@ int main(int argc, char **argv) {
     }
     reap();
     static uint64_t next_scan;
+    if (!next_scan)
+      next_scan = now_ms() + 1500; // no escanear durante la animacion de apertura
     if (now_ms() >= next_scan) {
       next_scan = now_ms() + 2000;
       rescan();
@@ -1688,19 +1814,36 @@ int main(int argc, char **argv) {
       }
       g_dirty = 1;
     }
+    int pre = g_dirty;
     int b = (int)((now_ms() / 500) & 1);
     if (b != blink) { // cursor de la búsqueda
       blink = b;
       g_dirty = 1;
     }
-    if (g_msg[0] && now_ms() >= g_msg_until)
+    // Solo el parpadeo del cursor: se manda al compositor el recuadro de la búsqueda y no
+    // el panel entero (que obliga a desenfocar toda la pantalla dos veces por segundo).
+    g_only_search = !pre && g_dirty;
+    if (g_msg[0] && now_ms() >= g_msg_until) {
       g_dirty = 1;
-    if (icon_step()) {
-      g_dirty = 1;
-      continue;
+      g_only_search = 0;
+    }
+    // Iconos: con presupuesto de ~8 ms por vuelta y repintando entre medias, para que el
+    // panel salga de inmediato y la animacion de apertura no espere a decodificarlos todos.
+    int more = 0;
+    {
+      uint64_t t1 = now_ms() + 8;
+      int did = 0;
+      while (now_ms() < t1 && (more = icon_step()))
+        did = 1;
+      if (did) {
+        g_dirty = 1;
+        g_only_search = 0;
+      }
     }
     if (g_dirty)
       redraw();
+    if (more)
+      continue;
     struct pollfd pfd = {-1, 0, 0};
     poll(&pfd, 1, 30);
   }

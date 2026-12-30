@@ -62,6 +62,9 @@ static char *default_envp[] = {
     "SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR=0",
     "MOZ_ENABLE_WAYLAND=1",
     "ELECTRON_OZONE_PLATFORM_HINT=wayland",
+    // vsce-sign (.NET, verifica firmas de extensiones de VS Code) muere con su
+    // servidor de diagnostico (socket + FIFOs en /tmp): sin esto no se instalan extensiones.
+    "DOTNET_EnableDiagnostics=0",
     // OpenGL/EGL: por software (Mesa llvmpipe sobre wl_shm) salvo que haya
     // una GPU con driver de Linux (ver gpu_env_setup(): quita la linea).
     "EGL_PLATFORM=wayland",
@@ -263,6 +266,15 @@ static void session_init(const char *name) {
   for (int i = 0; own[i]; i++) {
     mkdir(own[i], 0755);
     chown(own[i], res->pw_uid, res->pw_gid);
+  }
+  // Carpetas del usuario (Descargas, Documentos...): GTK, Firefox y Wine leen
+  // $XDG_CONFIG_HOME (/tmp/.config) /user-dirs.dirs; apunta al de la casa.
+  {
+    char uf[300];
+    snprintf(uf, sizeof(uf), "%s/.config/user-dirs.dirs", res->pw_dir);
+    unlink("/tmp/.config/user-dirs.dirs");
+    if (access(uf, R_OK) == 0)
+      (void)symlink(uf, "/tmp/.config/user-dirs.dirs");
   }
   if (!strncmp(res->pw_dir, "/tmp/", 5)) { // HOME del live: en tmpfs
     mkdir(res->pw_dir, 0700);
@@ -580,6 +592,8 @@ static struct svc g_svcs[] = {
     {"/usr/bin/aurora-bt", "exec /usr/bin/aurora-bt daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Servicio Wi-Fi: reconecta a las redes guardadas (/data/aurora-wifi/known).
     {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    // Iconos del escritorio (~/Escritorio): capa bajo las ventanas.
+    {"/usr/bin/escritorio", "exec /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
 };
 #define SVC_N ((int)(sizeof(g_svcs) / sizeof(g_svcs[0])))
 
@@ -643,6 +657,7 @@ static void svc_tick(void) {
 
 static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
 static void run_wifi(void) { svc_start(&g_svcs[1]); }
+static void run_escritorio(void) { svc_start(&g_svcs[2]); }
 
 // aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
 // volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
@@ -829,12 +844,21 @@ int main(void) {
   int lck_restarts = 0;
   if (lck < 0)
     syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE
+  else {
+    // Lo pesado (fstab, servicios, precarga, Wayland, terminal) espera a que el
+    // bloqueo pinte su primer fotograma (hasta 6 s): antes todo arrancaba a la
+    // vez, el disco no daba abasto y la pantalla se quedaba en el fondo vacio
+    // varios segundos (Portege, 2026-12-26).
+    for (int i = 0; i < 120 && access("/run/aurora-lock-ready", F_OK) != 0; i++)
+      usleep(50000);
+  }
   run_fstab();
   run_cowspill();
   if (!testing)
     run_firewall();
   run_bluetooth();
   run_wifi();
+  run_escritorio();
   if (!testing)
     run_firstboot_packages();
   if (!testing)

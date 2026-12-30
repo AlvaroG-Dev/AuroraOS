@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 void compositor_init(void);
+void compositor_render_boot_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t pitch);
 
 // Seguras desde cualquier contexto/CPU.
 void compositor_invalidate_rect(rect_t damage);
@@ -36,6 +37,7 @@ void compositor_dock_pin(const char *name, const char *app_id,
 void compositor_set_app_id(window_t *win, const char *app_id);
 // Cambia el modo claro (1) / oscuro (0) y lo guarda en /data (ASYS_THEME_SET).
 void compositor_request_theme(int light);
+void compositor_restyle(void); /* repinta todo con el pre-ajuste actual */
 // Fondo de escritorio: ruta de un BMP 24/32 bits ("" o NULL = el del modo).
 // Se recuerda en /data/aurora-wallpaper. Contexto de proceso.
 int compositor_set_wallpaper(const char *path);
@@ -48,10 +50,20 @@ void compositor_begin_grab(window_t *win, int edges);
 void compositor_request_resize(window_t *win, int w, int h);
 // Siguiente peticion de lanzamiento pendiente, o 0 si no hay.
 uint32_t compositor_pop_launch(void);
+/* Iconos del escritorio: capa ARGB a pantalla completa + cola de clics sobre el
+ * fondo (kind<<28 | x<<14 | y; kind 1 = clic izquierdo). */
+uint32_t compositor_desktop_poll(void);
+int compositor_desktop_update(const uint32_t *src, int sw, int sh, int rx, int ry, int rw, int rh);
 
 void compositor_thread(void);
 void compositor_notify_event(void);
 void compositor_notify_clock_tick(void);
+// Guarda un ajuste pequeño en /data (contexto de proceso).
+/* 1 mientras el logo de arranque o el velo tapan el escritorio. */
+int compositor_curtain_active(void);
+void compositor_setting_save(const char *path, const char *txt);
+// Hilo que recuerda volumen y brillo entre arranques (levels.c).
+void levels_start(void);
 
 // Llamada desde time_tick() (CPU 0, cada tick): despierta al compositor a
 // ~62 fps mientras haya animaciones, sin busy-wait ni escanear tareas.

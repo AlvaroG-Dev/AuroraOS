@@ -55,6 +55,7 @@ struct backlight_device {
 	bool fb_bl_on[32];
 	int use_count;
 	struct list_head entry;
+	int kbl_id;	/* id en el registro de brillo del nucleo (kernel/backlight.c) */
 };
 #define to_backlight_device(obj) container_of(obj, struct backlight_device, dev)
 

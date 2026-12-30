@@ -27,6 +27,7 @@
 
 #include "tty.h"
 #include "gfx/window.h"
+#include "gfx/menubar.h"
 #include "gfx/winsrv.h"
 #include "klog.h"
 #include "process.h"
@@ -137,6 +138,20 @@ static void tty_echo_serial(char c) {
 //
 // El eco a serial se mantiene para debug (no afecta al usuario).
 // ---------------------------------------------------------------------------
+int tty_clip_shortcut(char c, int ctrl, int shift) {
+  if (!ctrl || !shift)
+    return 0;
+  if (c == 'C' || c == 'c' || c == 3) {
+    winsrv_post_to_focused(WINSRV_EV_MENU, MENU_CMD_COPY, 0, 0);
+    return 1;
+  }
+  if (c == 'V' || c == 'v' || c == 22) {
+    winsrv_post_to_focused(WINSRV_EV_MENU, MENU_CMD_PASTE, 0, 0);
+    return 1;
+  }
+  return 0;
+}
+
 void tty_receive_char(tty_t *tty, char c) {
   if (!tty || !tty_ready)
     return;

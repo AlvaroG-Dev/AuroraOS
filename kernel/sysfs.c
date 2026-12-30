@@ -300,7 +300,9 @@ static long cpu_range_show(void *ctx, char *buf, size_t size) {
 static const sysfs_dyn_attr_ops_t cpu_range_ops = {.show = cpu_range_show,
                                                    .store = NULL};
 
+void uiprefs_init(void);
 void sysfs_init(void) {
+  uiprefs_init(); /* /sys/kernel/aurora/{tz_offset,menubar,preset,power_save} */
   sysfs_dyn_add_attr("devices/system/cpu/online", &cpu_range_ops, NULL, 0444);
   sysfs_dyn_add_attr("devices/system/cpu/possible", &cpu_range_ops, NULL, 0444);
   sysfs_dyn_add_attr("devices/system/cpu/present", &cpu_range_ops, NULL, 0444);

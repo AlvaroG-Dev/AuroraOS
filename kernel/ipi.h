@@ -57,4 +57,17 @@ void ipi_tlb_shootdown(uint64_t addr);
 // mutuamente → deadlock.
 void ipi_tlb_shootdown_all(void);
 
+// Mapeos de USUARIO de un espacio (pml4_phys): invalida [start, end) solo en las
+// CPUs que lo tienen cargado. Con pocas paginas usa invlpg; si no, recarga CR3.
+// `tables`: ademas se van a liberar tablas de paginas (avisa tambien a las CPUs
+// ociosas que lo conservan). Llamar tras escribir los PTE, sin spinlocks.
+void tlb_flush_mm(uint64_t pml4_phys, uint64_t start, uint64_t end, int tables);
+// Solo en esta CPU: basta cuando los permisos se amplian.
+void tlb_flush_mm_local(uint64_t pml4_phys, uint64_t start, uint64_t end);
+// Ninguna CPU ociosa conserva ya este espacio (antes de liberar sus tablas).
+void tlb_release_mm(uint64_t pml4_phys);
+// Carga el espacio de `next_cr3` en esta CPU, con las IRQ cortadas. `idle`: la
+// tarea que entra es la ociosa; se queda con el que hubiera.
+void tlb_switch(uint64_t next_cr3, int idle);
+
 #endif

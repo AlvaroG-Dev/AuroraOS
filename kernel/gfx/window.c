@@ -1,9 +1,11 @@
 // kernel/gfx/window.c
+#include "uiprefs.h"
 #include "window.h"
 #include "../bmp.h"
 #include "../heap.h"
 #include "../klog.h"
 #include "../simd.h"
+#include "../string.h"
 #include "compositor.h"
 #include "font_manager.h"
 #include "gfx_filter.h"
@@ -19,6 +21,13 @@ static inline float win_sqrtf(float x) {
 
 #define SH AURORA_SHADOW_SIZE
 #define R AURORA_CORNER_RADIUS
+/* Opacidad minima del fondo de cristal (0x66 oscuro / 0x88 claro), escalada
+ * por el pre-ajuste de apariencia: Cristal la baja, Grafito la sube. */
+static inline int mica_alpha(void) {
+  int k = g_theme->light ? 0x88 : 0x66;
+  k = 255 - (255 - k) * uiprefs_preset()->glass_alpha_pct / 100;
+  return k < 0x30 ? 0x30 : (k > 255 ? 255 : k);
+}
 
 static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
@@ -223,7 +232,7 @@ window_t *window_create(int x, int y, int w, int h, const char *title,
 
   win->dirty = 1;
   win->content_dirty = 0;
-  win_clear(win, AURORA_SURFACE_CARD);
+  win_clear(win, (flags & WIN_FLAGS_ALPHA) ? 0 : AURORA_SURFACE_CARD);
 
   int i = 0;
   while (title && title[i] && i < 63) {
@@ -365,6 +374,30 @@ static void draw_window(window_t *win, rect_t s_clip) {
   if (sc.w <= 0 || sc.h <= 0)
     return;
 
+  /* Contenido opaco de una app ajena (Firefox, Wine...): el interior acaba siendo
+   * el contenido tal cual, asi que se copia sin limpiar, sombrear ni rellenar el
+   * fondo debajo. Lo demas (barra, bordes, esquinas) sigue el camino normal. */
+  if (win->content_opaque &&
+      !(win->flags & (WIN_FLAGS_NODECORATION | WIN_FLAGS_OVERLAY))) {
+    const int tb0 = AURORA_TITLEBAR_HEIGHT;
+    rect_t in = rect_clip(sc, (rect_t){SH + 2, SH + tb0, win->content_w - 4,
+                                       win->content_h - R});
+    if (in.w > 0 && in.h > 0) {
+      for (int y = in.y; y < in.y + in.h; y++)
+        simd_copy_normal(&win->surface[y * win->surface_w + in.x],
+                         &win->content_buffer[(y - SH - tb0) * win->content_w +
+                                              (in.x - SH)],
+                         (size_t)in.w);
+      int sx1 = sc.x + sc.w, sy1 = sc.y + sc.h;
+      int ix1 = in.x + in.w, iy1 = in.y + in.h;
+      draw_window(win, (rect_t){sc.x, sc.y, sc.w, in.y - sc.y});
+      draw_window(win, (rect_t){sc.x, iy1, sc.w, sy1 - iy1});
+      draw_window(win, (rect_t){sc.x, in.y, in.x - sc.x, in.h});
+      draw_window(win, (rect_t){ix1, in.y, sx1 - ix1, in.h});
+      return;
+    }
+  }
+
   for (int y = sc.y; y < sc.y + sc.h; y++)
     simd_fill_row(&win->surface[y * win->surface_w + sc.x], 0x00000000,
                   (size_t)sc.w);
@@ -373,12 +406,13 @@ static void draw_window(window_t *win, rect_t s_clip) {
   int focused = (win->flags & WIN_FLAGS_FOCUSED) ? 1 : 0;
 
   /* 1. Sombra (más tenue en ventanas inactivas) */
-  if (!(win->flags & WIN_FLAGS_OVERLAY)) /* el panel no lleva sombra: taparía el cristal */
+  if (!(win->flags & (WIN_FLAGS_OVERLAY | WIN_FLAGS_NOSHADOW))) /* el panel no lleva sombra: taparía el cristal */
     gfx_draw_shadow_aurora_ex(win->surface, win->surface_w, sc, win_local, R,
                               focused ? 256 : AURORA_SHADOW_INACTIVE);
 
-  if ((win->flags & WIN_FLAGS_NODECORATION) && (win->flags & WIN_FLAGS_OVERLAY)) {
-    /* Panel translúcido: el contenido se COPIA (alfa incluido) a la superficie;
+  if ((win->flags & WIN_FLAGS_NODECORATION) &&
+      (win->flags & (WIN_FLAGS_OVERLAY | WIN_FLAGS_ALPHA))) {
+    /* Panel translúcido o popup con alfa: el contenido se COPIA (alfa incluido) a la superficie;
      * mezclarlo sobre la superficie vacía lo dejaría opaco y oscuro (el blend
      * SIMD fija alfa 255). El compositor lo mezcla luego con lo de debajo. */
     int x0 = imax(sc.x, SH), x1 = imin(sc.x + sc.w, SH + win->content_w);
@@ -400,7 +434,8 @@ static void draw_window(window_t *win, rect_t s_clip) {
 
   /* 2. Cuerpo opaco con esquinas redondeadas. Con Mica la barra de título es
    * translúcida: el cuerpo empieza debajo de ella. */
-  const int mica = 1; /* cuerpo y barra de cristal (desenfoque en vivo) */
+  /* cuerpo y barra de cristal (desenfoque en vivo); el pre-ajuste Solido lo quita */
+  const int mica = uiprefs_preset()->glass_alpha_pct > 0;
   if (mica) {
     /* La sombra se queda solo FUERA de la ventana: dentro se multiplica por
      * (1 - cobertura) de la forma redondeada, así el antialiasing del contorno
@@ -469,7 +504,7 @@ static void draw_window(window_t *win, rect_t s_clip) {
       if (win->content_buffer && win->content_w > 2 && win->content_h > 2)
         tbc = win->content_buffer[win->content_w + 1];
       win->bar_ref = tbc;
-      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)(g_theme->light ? 0x88 : 0x66) << 24);
+      tbc = (tbc & 0x00FFFFFF) | ((uint32_t)mica_alpha() << 24);
     }
     gfx_fill_top_rounded_rect(win->surface, win->surface_w, sc, titlebar, R,
                               tbc);
@@ -520,8 +555,9 @@ static void draw_window(window_t *win, rect_t s_clip) {
    * poco saturado en modo claro. Texto, iconos y controles (con contraste o
    * color) se quedan opacos; el antialiasing del texto pasa suave de uno a
    * otro. */
-  if (mica && win->content_buffer && win->content_w > 2 && win->content_h > 2) {
-    const int k = g_theme->light ? 0x88 : 0x66;
+  if (mica && !win->content_opaque && win->content_buffer && win->content_w > 2 &&
+      win->content_h > 2) {
+    const int k = mica_alpha();
     /* Colores de fondo de la app: se muestrean en el margen izquierdo del
      * contenido (arriba, centro y abajo). Solo los píxeles casi iguales a uno
      * de ellos se vuelven translúcidos; un icono oscuro sobre fondo oscuro
@@ -623,6 +659,35 @@ void window_redraw_surface(window_t *win) {
   win->content_dirty = 0;
   spin_unlock_irqrestore(&win->content_lock, fl);
 
+  /* Contenido opaco (apps de Linux/Wine con su propio fondo): el desenfoque de
+   * cristal solo hace falta tras la barra de título. Se mira una rejilla de
+   * puntos del contenido cuando cambia. */
+  /* Solo apps ajenas (Linux/Wine: su app_id no empieza por "aurora."): las nativas
+   * pintan su fondo opaco y es el compositor quien lo vuelve cristal (6b), asi que
+   * un contenido "opaco" en ellas NO significa que no haya que desenfocar. */
+  int foreign = win->taskbar_item && win->taskbar_item->app_id[0] &&
+                strncmp(win->taskbar_item->app_id, "aurora.", 7) != 0;
+  if (!foreign && win->content_opaque) {
+    win->content_opaque = 0;
+    win->dirty = 1;
+  }
+  if (foreign && (content || win->dirty) && win->content_buffer && win->content_w > 8 &&
+      win->content_h > 8) {
+    int opq = 1;
+    for (int yy = 2; yy < win->content_h && opq; yy += 20)
+      for (int xx = 2; xx < win->content_w; xx += 20)
+        if ((win->content_buffer[yy * win->content_w + xx] >> 24) != 0xFF) {
+          opq = 0;
+          break;
+        }
+    if (opq != win->content_opaque) {
+      win->dirty = 1; /* cambia cristal <-> opaco: se repinta el cuerpo entero */
+      compositor_invalidate_rect((rect_t){win->x - SH, win->y - SH + win->anim_dy,
+                                          win->surface_w, win->surface_h});
+    }
+    win->content_opaque = opq;
+  }
+
   /* Si la app cambió su color de fondo (modo claro/oscuro), la barra de título
    * y el cristal, que lo toman de ahí, se repintan enteros: un redibujado
    * parcial de contenido los dejaría con el color anterior. */
@@ -692,7 +757,26 @@ rect_t window_visual_rect(const window_t *win) {
                   win->surface_h};
 }
 
+/* Zona de la ventana que tapa del todo lo que hay debajo: el contenido opaco de
+ * las apps ajenas (Firefox, Wine...), bajo la barra de titulo y sin la banda de
+ * las esquinas inferiores. Ahi draw_window() pinta el contenido sobre
+ * AURORA_WIN_BG (opaco) y no aplica el cristal. Vacio si no hay. */
+rect_t window_opaque_rect(const window_t *win) {
+  rect_t none = {0, 0, 0, 0};
+  if (!win || !win->surface || !win->content_opaque ||
+      (win->flags & (WIN_FLAGS_HIDDEN | WIN_FLAGS_NODECORATION | WIN_FLAGS_OVERLAY)) ||
+      win->anim_state != WIN_ANIM_NONE || win->anim_alpha < 255 ||
+      win->anim_scale < 256)
+    return none;
+  int tb = window_titlebar_h(win);
+  rect_t o = {win->x, win->y + win->anim_dy + tb, win->width, win->height - tb - R};
+  return (o.w > 0 && o.h > 0) ? o : none;
+}
+
 int window_covers(const window_t *win, rect_t r) {
+  rect_t op = window_opaque_rect(win);
+  if (op.w > 0 && rect_contains(op, r))
+    return 1;
   /* Pantalla de bloqueo: opaca y a pantalla completa. */
   if (win && (win->flags & WIN_FLAGS_LOCK))
     return !(win->flags & WIN_FLAGS_HIDDEN) && win->anim_state == WIN_ANIM_NONE &&
@@ -803,19 +887,18 @@ static void blit_surface(const window_t *win, uint32_t *dst, int dst_stride,
                                       win->surface_h});
   if (r.w <= 0 || r.h <= 0)
     return;
-  /* Con Mica el cuerpo es translúcido: no hay tramo opaco que copiar. */
-  int opaque = 0;
-  int wx = surf_x + SH, wy = surf_y + SH;
+  /* Con Mica el cuerpo es translúcido: solo se copia tal cual el contenido
+   * opaco de las apps ajenas (Firefox, Wine...). */
+  const rect_t op = window_opaque_rect(win);
   for (int y = r.y; y < r.y + r.h; y++) {
     uint32_t *drow = &dst[y * dst_stride];
     /* srow[x] = píxel de la superficie bajo la columna de pantalla x. */
     const uint32_t *sbase = &win->surface[(y - surf_y) * win->surface_w];
 #define srow(x) (&sbase[(x) - surf_x])
     int o0 = 0, o1 = 0; /* tramo opaco [o0, o1) en coordenadas de pantalla */
-    if (opaque && y >= wy && y < wy + win->height) {
-      int band = (y < wy + R) || (y >= wy + win->height - R);
-      o0 = band ? wx + R : wx;
-      o1 = band ? wx + win->width - R : wx + win->width;
+    if (y >= op.y && y < op.y + op.h) {
+      o0 = op.x;
+      o1 = op.x + op.w;
     }
     o0 = imax(o0, r.x);
     o1 = imin(o1, r.x + r.w);
@@ -850,7 +933,9 @@ void window_render_frame(window_t *win, uint32_t *dst, int dst_stride,
     if (win->anim_alpha > 0)
       gfx_blit_scaled_alpha(dst, dst_stride, clip, r.x, r.y, r.w, r.h,
                             win->surface, win->surface_w, win->surface_h,
-                            GFX_FILTER_BILINEAR, (uint8_t)win->anim_alpha);
+                            ((long)win->width * win->height > 200000L) ? GFX_FILTER_NEAREST
+                                                                       : GFX_FILTER_BILINEAR,
+                            (uint8_t)win->anim_alpha);
     return;
   }
 
@@ -978,11 +1063,23 @@ void win_update(window_t *win) {
 void window_start_open_animation(window_t *win) {
   if (!win)
     return;
+  // Ventanas grandes (Firefox, Wine...): reescalar con alfa 1,5 MP por fotograma
+  // en la CPU iba a saltos. Hasta ~0,35 MP animacion completa; hasta ~1 MP solo
+  // aparece con fundido (sin reescalar); mas grande, sin animacion.
+  long area = (long)win->width * win->height;
+  if (area > 1000000L || (win->flags & WIN_FLAGS_NOANIM)) {
+    win->anim_state = WIN_ANIM_NONE;
+    win->anim_t = 256;
+    win->anim_alpha = 255;
+    win->anim_dy = 0;
+    win->anim_scale = 256;
+    return;
+  }
   win->anim_state = WIN_ANIM_OPENING;
   win->anim_t = 0;
   win->anim_alpha = 0;
   win->anim_dy = 0;
-  win->anim_scale = WIN_ANIM_OPEN_SCALE;
+  win->anim_scale = area > 350000L ? 256 : WIN_ANIM_OPEN_SCALE;
 }
 
 void window_start_close_animation(window_t *win) {
@@ -1055,6 +1152,8 @@ void window_advance_animation(window_t *win, int dt_ms) {
     win->anim_alpha = (e * 255 + 128) / 256;
     win->anim_scale =
         WIN_ANIM_OPEN_SCALE + ((256 - WIN_ANIM_OPEN_SCALE) * e) / 256;
+    if ((long)win->width * win->height > 350000L)
+      win->anim_scale = 256; /* ventana grande: solo fundido */
     if (win->anim_t >= 256) {
       win->anim_state = WIN_ANIM_NONE;
       win->anim_alpha = 255;
@@ -1067,6 +1166,8 @@ void window_advance_animation(window_t *win, int dt_ms) {
     int e = ease_out_cubic_fp(256 - win->anim_t);
     win->anim_alpha = 255 - (e * 255 + 128) / 256;
     win->anim_scale = 256 - ((256 - WIN_ANIM_CLOSE_SCALE) * e) / 256;
+    if ((long)win->width * win->height > 350000L)
+      win->anim_scale = 256;
     if (win->anim_t <= 0) {
       win->anim_state = WIN_ANIM_NONE;
       win->anim_alpha = 0;

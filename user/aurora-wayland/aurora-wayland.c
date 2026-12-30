@@ -106,6 +106,9 @@ typedef struct {
 #define WIN_FLAGS_FIXED_SIZE (1 << 5)
 #define WIN_FLAGS_RAW_INPUT (1 << 6)
 #define WIN_FLAGS_POPUP (1 << 7)
+#define WIN_FLAGS_ALPHA (1 << 10)    /* el contenido lleva alfa (kernel/gfx/window.h) */
+#define WIN_FLAGS_NOSHADOW (1 << 11) /* ya trae su sombra */
+#define WIN_FLAGS_NOANIM (1 << 12)   /* aparece sin animacion */
 #define ASYS_WIN_CREATE_EX (ASYS_BASE + 0x17)
 static int win_create_ex(int x, int y, int w, int h, const char *title,
                          uint32_t flags) {
@@ -346,6 +349,7 @@ struct surface {
   struct region *in_reg;  /* region de entrada (NULL = toda la superficie) */
   struct wl_list pfb;     /* wp_presentation_feedback pendientes (del siguiente commit) */
   struct wl_list flink;   /* en g_frame_q mientras espera su "vsync" */
+  uint64_t fq_us;         /* cuando se encolo (diagnostico de latencia de frame callbacks) */
   int fq;                 /* 1 = en g_frame_q */
   uint64_t gpu_hash;      /* huella de la ultima lectura de un dmabuf de GPU (diagnostico) */
   struct wl_resource *sync_res;           /* wp_linux_drm_syncobj_surface_v1 (explicit sync) */
@@ -407,6 +411,8 @@ struct xsurf {
   int px, py;   /* posicion relativa a la geometria del padre */
   int pw, ph;   /* tamano pedido por el positioner */
   int grabbed;
+  int remap;       /* recolocar: la ventana se rehace en el siguiente volcado */
+  int own_margins; /* el contenido trae margen transparente (sombra del cliente) */
   int x_or; /* ventana X11 override-redirect (menus, tooltips): posicion absoluta */
 };
 
@@ -560,7 +566,14 @@ static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
   }
   struct wl_array states;
   wl_array_init(&states);
-  if (!tl_is_ssd(tl) && wl_resource_get_version(tl->res) >= 2) {
+  // Firefox pide la decoracion por el protocolo de KDE (GTK3), pero sigue
+  // redondeando el mismo las esquinas de arriba (browser.css) salvo que la
+  // ventana este "tiled": con GPU salian negras o blancas bajo la barra de
+  // Aurora. Solo con la ventana ya creada: GTK ignora los cambios de tamano que
+  // pide la propia app mientras esta tiled, y Firefox fija el suyo al abrir.
+  int ff = !tl->ssd && tl->xs->win_id >= 0 && !tl->xs->is_popup &&
+           strcasestr(tl->app_id, "firefox") != NULL;
+  if ((!tl_is_ssd(tl) || ff) && wl_resource_get_version(tl->res) >= 2) {
     static const uint32_t edges[4] = {
         XDG_TOPLEVEL_STATE_TILED_LEFT, XDG_TOPLEVEL_STATE_TILED_RIGHT,
         XDG_TOPLEVEL_STATE_TILED_TOP, XDG_TOPLEVEL_STATE_TILED_BOTTOM};
@@ -1094,6 +1107,13 @@ static void xs_unmap(struct xsurf *xs) {
   wl_list_remove(&xs->wlink);
 }
 
+// Los popups de Wayland (menus y paneles de Firefox, GTK, Qt) conservan su alfa:
+// las esquinas redondeadas y el margen de la sombra son transparentes. Los menus
+// X11 (override-redirect) siguen siendo opacos.
+static int popup_has_alpha(const struct xsurf *xs) {
+  return xs && xs->is_popup && !xs->x_or;
+}
+
 // Crea la ventana de Aurora de un toplevel (ventana normal con barra de
 // titulo) o de un popup (sin decoracion, sin Dock, sin foco).
 static void xs_map(struct xsurf *xs, int w, int h) {
@@ -1116,7 +1136,10 @@ static void xs_map(struct xsurf *xs, int w, int h) {
     if (xs->wy < 0) xs->wy = 0;
     id = win_create_ex(xs->wx, xs->wy, w, h, "popup",
                        WIN_FLAGS_NODECORATION | WIN_FLAGS_FIXED_SIZE |
-                           WIN_FLAGS_POPUP | WIN_FLAGS_RAW_INPUT);
+                           WIN_FLAGS_POPUP | WIN_FLAGS_RAW_INPUT |
+                           (popup_has_alpha(xs) ? WIN_FLAGS_ALPHA : 0) |
+                           (xs->own_margins ? WIN_FLAGS_NOSHADOW : 0) |
+                           (xs->remap ? WIN_FLAGS_NOANIM : 0));
   } else {
     if (xs->tl && xs->tl->min_w > w) w = xs->tl->min_w; /* respeta set_min_size */
     if (xs->tl && xs->tl->min_h > h) h = xs->tl->min_h;
@@ -1320,6 +1343,21 @@ static inline uint32_t blend_premul(uint32_t s, uint32_t d) {
   return out;
 }
 
+// ARGB premultiplicado -> alfa normal.
+static inline uint32_t unpremul(uint32_t p) {
+  uint32_t a = p >> 24;
+  if (a == 255)
+    return p;
+  if (!a)
+    return 0;
+  uint32_t out = a << 24;
+  for (int sh = 0; sh < 24; sh += 8) {
+    uint32_t v = (((p >> sh) & 255) * 255 + a / 2) / a;
+    out |= (v > 255 ? 255 : v) << sh;
+  }
+  return out;
+}
+
 // Pinta la superficie `s` (origen (ox,oy) en el canvas de la raiz) en `clip`.
 static void draw_surface(struct surface *root, struct surface *s, int ox, int oy,
                          rc_t clip) {
@@ -1363,6 +1401,8 @@ static void compose_node(struct surface *root, struct surface *s, int ox, int oy
   }
 }
 
+static void popup_children_remap(struct xsurf *xs);
+
 // Vuelca `d` de `px` (ancho `w`, alto `h`) a la ventana de Aurora de la raiz,
 // con la politica de geometria/recorte de decoraciones CSD.
 static void present(struct surface *s, const uint32_t *px, int w, int h, rc_t d) {
@@ -1400,18 +1440,62 @@ static void present(struct surface *s, const uint32_t *px, int w, int h, rc_t d)
   }
   xs->vx = gx;
   xs->vy = gy;
-  int fresh = 0;
+  int fresh = 0, old_id = -1;
+  if (xs->win_id >= 0 && popup_has_alpha(xs) &&
+      (xs->remap || xs->cw != (gw < 8 ? 8 : gw) || xs->ch != (gh < 8 ? 8 : gh))) {
+    // El popup crecio o se movio (los paneles de Firefox crecen al rellenarse): la
+    // ventana de Aurora tiene tamano fijo, asi que se cambia por otra. La vieja se
+    // cierra despues de pintar la nueva para que no parpadee.
+    old_id = xs->win_id;
+    wl_list_remove(&xs->wlink);
+    xs->win_id = -1;
+    xs->remap = 1;
+  }
   if (xs->win_id < 0) {
+    if (popup_has_alpha(xs)) {
+      // Bordes (centro de cada lado) transparentes: el cliente ya dibuja su sombra.
+      const uint32_t *o = px + (size_t)gy * w + gx;
+      xs->own_margins = (o[gw / 2] >> 24) < 128 && (o[(size_t)(gh / 2) * w] >> 24) < 128;
+    }
     xs_map(xs, gw, gh);
     fresh = 1;
+    xs->remap = 0;
   }
-  if (xs->win_id < 0)
+  if (xs->win_id < 0) {
+    if (old_id >= 0)
+      win_destroy(old_id);
     return;
+  }
   rc_t r = fresh ? (rc_t){0, 0, w, h} : d;
   r = rc_clip(r, (rc_t){gx, gy, gx + gw, gy + gh});
-  if (!rc_empty(r))
-    win_blit(xs->win_id, r.x0 - gx, r.y0 - gy, r.x0, r.y0, r.x1 - r.x0,
-             r.y1 - r.y0, w, (uint32_t *)px);
+  if (rc_empty(r))
+    return;
+  if (popup_has_alpha(xs)) {
+    // Wayland entrega el color premultiplicado; el compositor lo espera sin
+    // premultiplicar.
+    int rw = r.x1 - r.x0, rh = r.y1 - r.y0;
+    uint32_t *tmp = malloc((size_t)rw * rh * 4);
+    if (!tmp) {
+      if (old_id >= 0)
+        win_destroy(old_id);
+      return;
+    }
+    for (int y = 0; y < rh; y++) {
+      const uint32_t *src = px + (size_t)(r.y0 + y) * w + r.x0;
+      uint32_t *dst = tmp + (size_t)y * rw;
+      for (int x = 0; x < rw; x++)
+        dst[x] = unpremul(src[x]);
+    }
+    win_blit(xs->win_id, r.x0 - gx, r.y0 - gy, 0, 0, rw, rh, rw, tmp);
+    free(tmp);
+    if (old_id >= 0) {
+      win_destroy(old_id);
+      popup_children_remap(xs);
+    }
+    return;
+  }
+  win_blit(xs->win_id, r.x0 - gx, r.y0 - gy, r.x0, r.y0, r.x1 - r.x0,
+           r.y1 - r.y0, w, (uint32_t *)px);
 }
 
 // `d` (coordenadas de la superficie raiz) ha cambiado: componer y presentar.
@@ -1440,10 +1524,11 @@ static void root_update(struct surface *root, rc_t d) {
       return;
     if (!root->canvas_valid)
       d = all;
+    const uint32_t bg = popup_has_alpha(xs) ? 0 : 0xFF000000u;
     for (int y = d.y0; y < d.y1; y++) {
       uint32_t *row = root->canvas + (size_t)y * root->dw;
       for (int x = d.x0; x < d.x1; x++)
-        row[x] = 0xFF000000u;
+        row[x] = bg;
     }
     compose_node(root, root, 0, 0, d);
     root->canvas_valid = 1;
@@ -1451,6 +1536,21 @@ static void root_update(struct surface *root, rc_t d) {
   }
   root->pres_w = root->dw;
   root->pres_h = root->dh;
+}
+
+// Los submenus de un popup cuya ventana se acaba de rehacer: se rehacen tambien,
+// para que sigan por encima y en su sitio.
+static void popup_children_remap(struct xsurf *xs) {
+  struct xsurf *kids[8], *o;
+  int n = 0;
+  wl_list_for_each(o, &g_wins, wlink)
+    if (o->parent == xs && popup_has_alpha(o) && o->surface && n < 8)
+      kids[n++] = o;
+  for (int i = 0; i < n; i++) {
+    kids[i]->remap = 1;
+    root_update(kids[i]->surface,
+                (rc_t){0, 0, kids[i]->surface->dw, kids[i]->surface->dh});
+  }
 }
 
 // El dano `d` (coords de `s`) sube por el arbol hasta la raiz. Una
@@ -1574,9 +1674,13 @@ static struct wl_resource *dmabuf_make_buffer(struct wl_client *c,
     b->modifier = p->modifier;
     b->gpu = p->modifier != DRM_MOD_LINEAR;
     if (!b->gpu && !dmabuf_buf_map(b)) {
-      close(b->fd);
-      free(b);
-      b = NULL;
+      if (*gpuimp_driver()) {
+        b->gpu = 1; /* sin mmap: se lee por EGL como un tiled */
+      } else {
+        close(b->fd);
+        free(b);
+        b = NULL;
+      }
     }
   }
   if (!b) {
@@ -1690,6 +1794,25 @@ static int g_gpu_mods_n;
 static int g_dmabuf_tab_built;
 static int g_dmabuf_tab_fd = -1;
 
+/* Sin lectura de vuelta (iGPU Intel con LLC, memoria compartida con la CPU): solo se
+ * anuncia LINEAR, asi Mesa (crocus/iris) y glamor dibujan en buffers que la CPU lee
+ * tal cual por mmap del dma-buf. Se copia solo el dano, sin import EGL ni glReadPixels
+ * ni glFinish por fotograma. Los tiled que algun cliente mande igualmente se siguen
+ * aceptando (lectura por EGL). Se desactiva con /usr/share/aurora/gpu-readback o
+ * AW_GPU_READBACK=1. */
+static int g_gpu_direct = -1;
+static int gpu_direct(void) {
+  if (g_gpu_direct < 0) {
+    const char *d = gpuimp_driver();
+    g_gpu_direct = (!strcmp(d, "i915") || !strcmp(d, "xe")) && !getenv("AW_GPU_READBACK") &&
+                   access("/usr/share/aurora/gpu-readback", F_OK) != 0;
+    fprintf(stderr, "[aurora-wayland] GPU %s: %s\n", *d ? d : "?",
+            g_gpu_direct ? "buffers LINEAR leidos directamente (sin lectura de vuelta)"
+                         : "lectura de vuelta por EGL");
+  }
+  return g_gpu_direct;
+}
+
 static void dmabuf_tab_build(void) {
   if (g_dmabuf_tab_built)
     return;
@@ -1699,7 +1822,7 @@ static void dmabuf_tab_build(void) {
   for (int f = 0; f < 2; f++) {
     g_dmabuf_tab[g_dmabuf_tab_n].fmt = fmts[f];
     g_dmabuf_tab[g_dmabuf_tab_n++].mod = DRM_MOD_LINEAR;
-    for (int m = 0; m < g_gpu_mods_n; m++) {
+    for (int m = 0; m < g_gpu_mods_n && !gpu_direct(); m++) {
       if (g_gpu_mods[m] == DRM_MOD_LINEAR)
         continue;
       g_dmabuf_tab[g_dmabuf_tab_n].fmt = fmts[f];
@@ -1713,6 +1836,9 @@ static int dmabuf_mod_ok(uint64_t mod) {
   dmabuf_tab_build();
   for (int i = 0; i < g_dmabuf_tab_n; i++)
     if (g_dmabuf_tab[i].mod == mod)
+      return 1;
+  for (int i = 0; i < g_gpu_mods_n; i++) /* no anunciados, pero legibles por EGL */
+    if (g_gpu_mods[i] == mod)
       return 1;
   return 0;
 }
@@ -1830,10 +1956,11 @@ static void dmabuf_bind(struct wl_client *c, void *d, uint32_t v, uint32_t id) {
 }
 
 // Copia el buffer shm al almacen de la superficie; devuelve el dano en px de
-// buffer. En subsuperficies se conserva el alfa; la raiz se fuerza opaca.
+// buffer. En subsuperficies y popups se conserva el alfa; la raiz de una ventana
+// normal se fuerza opaca.
 static rc_t surface_ingest(struct surface *s, const uint8_t *src, int w, int h,
                            int stride, int argb) {
-  int keep_alpha = s->sub != NULL && argb;
+  int keep_alpha = argb && (s->sub != NULL || popup_has_alpha(s->xs));
   rc_t all = {0, 0, w, h};
   rc_t d = all;
   if (w == s->buf_w && h == s->buf_h && s->has_content &&
@@ -2137,8 +2264,13 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
         if (poll(&pf, 1, 0) == 0)
           n_wait++;
         int dmg_cli = s->dmg_x1 > s->dmg_x0 && s->dmg_y1 > s->dmg_y0;
+        static uint64_t rd_ns;
+        struct timespec r0, r1;
+        clock_gettime(CLOCK_MONOTONIC, &r0);
         const uint8_t *px = gpuimp_read(&db->gh, db->fd, db->w, db->h, (uint32_t)db->stride,
                                         (uint32_t)db->offset, db->format, db->modifier);
+        clock_gettime(CLOCK_MONOTONIC, &r1);
+        rd_ns += (uint64_t)((r1.tv_sec - r0.tv_sec) * 1000000000ll + (r1.tv_nsec - r0.tv_nsec));
         if (px) {
           /* Diagnostico: el cliente dice que cambio algo y leemos lo mismo que
            * la vez anterior = lectura desfasada (cache del import o sin sync). */
@@ -2159,12 +2291,44 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
           ingested = 1;
         }
         if (n_rd && n_rd % 300 == 0)
-          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas, %d con la GPU aun escribiendo, "
-                          "%d iguales a la anterior\n", n_rd, n_wait, n_same);
+          fprintf(stderr, "[aurora-wayland] gpuimp: %d lecturas (media %.2f ms), %d con la GPU aun "
+                          "escribiendo, %d iguales a la anterior\n", n_rd, rd_ns / 1e6 / n_rd, n_wait, n_same);
       } else if (db && tree_member && dmabuf_buf_map(db)) {
+        /* Buffer LINEAR de la GPU: hay que esperar a que acabe de dibujarlo (fence
+         * implicito del dma-buf, POLLIN) antes de leerlo con la CPU. Tope 20 ms. */
+        static int n_lin, n_lwait;
+        static uint64_t lin_ns, lin_wait_ns;
+        struct timespec t0, t1, t2;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (*gpuimp_driver()) {
+          struct pollfd pf = {.fd = db->fd, .events = POLLIN};
+          if (poll(&pf, 1, 0) == 0) {
+            n_lwait++;
+            /* La GPU aun dibuja este buffer: se avisa YA al cliente (frame done) para que
+             * prepare el siguiente mientras esperamos. Antes el aviso salia tras la espera
+             * mas la rejilla de 16,7 ms: render y espera iban en serie (~30 fps). */
+            struct wl_resource *fcb, *ftmp;
+            uint32_t ft = now_ms();
+            wl_resource_for_each_safe(fcb, ftmp, &s->frames) {
+              wl_callback_send_done(fcb, ft);
+              wl_resource_destroy(fcb);
+            }
+            wl_display_flush_clients(g_display);
+            poll(&pf, 1, 40); /* si vence, se lee un fotograma a medias (artefactos) */
+          }
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
         ingest_dmg = surface_ingest(s, db->map + db->offset, db->w, db->h,
                                     db->stride, db->format == DRM_FMT_ARGB8888);
         ingested = 1;
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        lin_wait_ns += (uint64_t)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec));
+        lin_ns += (uint64_t)((t2.tv_sec - t1.tv_sec) * 1000000000ll + (t2.tv_nsec - t1.tv_nsec));
+        if (++n_lin % 300 == 0) {
+          fprintf(stderr, "[aurora-wayland] directo: %d fotogramas, copia media %.2f ms, espera GPU "
+                          "media %.2f ms (%d esperaron)\n", n_lin, lin_ns / 1e6 / n_lin,
+                  lin_wait_ns / 1e6 / n_lin, n_lwait);
+        }
       }
       if (db) {
         static int dbg_c;
@@ -2226,6 +2390,11 @@ static void surface_commit(struct wl_client *c, struct wl_resource *r) {
   if (!s->fq && (!wl_list_empty(&s->frames) || !wl_list_empty(&s->pfb))) {
     int was_empty = wl_list_empty(&g_frame_q);
     s->fq = 1;
+    {
+      struct timespec tq;
+      clock_gettime(CLOCK_MONOTONIC, &tq);
+      s->fq_us = (uint64_t)tq.tv_sec * 1000000ull + tq.tv_nsec / 1000;
+    }
     wl_list_insert(g_frame_q.prev, &s->flink);
     /* Rejilla fija de ~60 Hz: el siguiente tick cae en el siguiente multiplo de 16.67 ms y no
      * "16 ms despues del commit" (eso sumaba la latencia del cliente y dejaba el ritmo en ~55). */
@@ -2246,6 +2415,27 @@ static int frame_tick(void *data) {
   wl_list_for_each_safe(s, tmp, &g_frame_q, flink) {
     wl_list_remove(&s->flink);
     s->fq = 0;
+    {
+      /* Diagnostico: cada ~2 s, cuantos frame callbacks se entregan por segundo y
+       * cuanto esperaron desde el commit (aurora-diag-lag busca "frame-cb"). */
+      static uint64_t w0, n, sum, mx;
+      struct timespec tn;
+      clock_gettime(CLOCK_MONOTONIC, &tn);
+      uint64_t nu = (uint64_t)tn.tv_sec * 1000000ull + tn.tv_nsec / 1000;
+      uint64_t lat = nu > s->fq_us ? nu - s->fq_us : 0;
+      if (!w0)
+        w0 = nu;
+      n++;
+      sum += lat;
+      if (lat > mx)
+        mx = lat;
+      if (nu - w0 >= 2000000ull) {
+        fprintf(stderr, "[aurora-wayland] frame-cb: %.1f/s, espera media %.1f ms, max %.1f ms\n",
+                n * 1e6 / (double)(nu - w0), sum / 1000.0 / (double)n, mx / 1000.0);
+        w0 = nu;
+        n = sum = mx = 0;
+      }
+    }
     surface_send_presented(s);
     uint32_t t = now_ms();
     struct wl_resource *cb, *ctmp;
@@ -2934,7 +3124,20 @@ static void popup_resource_destroy(struct wl_resource *r) {
   xs_unmap(xs);
 }
 static void popup_reposition(struct wl_client *c, struct wl_resource *r, struct wl_resource *pos, uint32_t token) {
-  (void)c; (void)r; (void)pos; (void)token;
+  (void)c;
+  struct xsurf *xs = wl_resource_get_user_data(r);
+  struct positioner *p = wl_resource_get_user_data(pos);
+  int ox = xs->px, oy = xs->py;
+  popup_place(p, &xs->px, &xs->py);
+  xs->pw = p->w;
+  xs->ph = p->h;
+  if (xs->win_id >= 0 && (ox != xs->px || oy != xs->py))
+    xs->remap = 1;
+  if (wl_resource_get_version(r) >= XDG_POPUP_REPOSITIONED_SINCE_VERSION)
+    xdg_popup_send_repositioned(r, token);
+  xdg_popup_send_configure(r, xs->px, xs->py, p->w, p->h);
+  xs->last_serial = wl_display_next_serial(g_display);
+  xdg_surface_send_configure(xs->res, xs->last_serial);
 }
 static const struct xdg_popup_interface popup_impl = {
     .destroy = noop_destroy,

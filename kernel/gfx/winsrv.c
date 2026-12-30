@@ -96,7 +96,8 @@ void winsrv_init(void) {
 // ---------------------------------------------------------------------------
 #define WINSRV_USER_FLAGS                                                      \
   (WIN_FLAGS_NODECORATION | WIN_FLAGS_FIXED_SIZE | WIN_FLAGS_POPUP |           \
-   WIN_FLAGS_RAW_INPUT | WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY)
+   WIN_FLAGS_RAW_INPUT | WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY |                  \
+   WIN_FLAGS_ALPHA | WIN_FLAGS_NOSHADOW | WIN_FLAGS_NOANIM)
 
 int winsrv_create_window(task_t *owner, int x, int y, int w, int h,
                          const char *title) {

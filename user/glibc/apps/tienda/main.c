@@ -32,6 +32,7 @@
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_dialogs.h"
+#include "../../../lib/image_dec.h"
 
 // Las cabeceras de userlib definen su propio open/read/...: de glibc solo se
 // declara lo que no tienen.
@@ -106,6 +107,8 @@ static const cat_t CATALOG[] = {
 typedef struct {
   char pkg[72], name[72], desc[160], cat[24];
   int inst;
+  int icon_tried;
+  uint32_t *icon; // 44x44 con alfa, o NULL (se dibuja el monograma)
 } item_t;
 #define MAX_ITEMS 80
 static item_t g_item[MAX_ITEMS];
@@ -173,6 +176,7 @@ static struct {
   char what[80];       // nombre visible
   char line[200];      // última línea de apt
   char acc[512];       // línea en curso
+  char err[200];       // última línea de error de apt / aurora-pkg
   int acc_len;
   int total;           // paquetes nuevos según apt (0 = aún no se sabe)
   int steps;           // pasos hechos (descargas + desempaquetados + configurados)
@@ -205,9 +209,31 @@ static const char *op_stage(void) {
   return "Preparando";
 }
 
+// Registro de lo que dijo aurora-pkg (para saber por qué falló una instalación).
+static void tienda_log(const char *l) {
+  static const char *const files[] = {"/data/aurora-tienda.log", "/tmp/aurora-tienda.log"};
+  for (unsigned i = 0; i < 2; i++) {
+    FILE *f = fopen(files[i], "a");
+    if (f) {
+      fprintf(f, "%s\n", l);
+      fclose(f);
+      return;
+    }
+  }
+}
+
+static int is_err_line(const char *l) {
+  return !strncmp(l, "E:", 2) || !strncmp(l, "Err:", 4) || !strncmp(l, "W: Failed", 9) ||
+         !strncmp(l, "curl:", 5) || !strncmp(l, "aurora-pkg", 10) || strstr(l, "sudo:") ||
+         strstr(l, "Permission denied") || strstr(l, "Read-only") || strstr(l, "No space");
+}
+
 static void op_feed_line(char *l) {
   if (!l[0])
     return;
+  tienda_log(l);
+  if (is_err_line(l))
+    snprintf(g_op.err, sizeof(g_op.err), "%s", l);
   snprintf(g_op.line, sizeof(g_op.line), "%s", l);
   if (g_op.base < 8)
     g_op.base++;
@@ -314,6 +340,9 @@ static void load_catalog(void) {
   g_searching = 0;
   for (int i = 0; i < N_CAT && g_nitem < MAX_ITEMS; i++) {
     item_t *it = &g_item[g_nitem++];
+    free(it->icon);
+    it->icon = NULL;
+    it->icon_tried = 0;
     snprintf(it->pkg, sizeof(it->pkg), "%s", CATALOG[i].pkg);
     snprintf(it->name, sizeof(it->name), "%s", CATALOG[i].name);
     snprintf(it->desc, sizeof(it->desc), "%s", CATALOG[i].desc);
@@ -338,6 +367,9 @@ static void do_search(const char *q) {
       continue;
     *sep = 0;
     item_t *it = &g_item[g_nitem++];
+    free(it->icon);
+    it->icon = NULL;
+    it->icon_tried = 0;
     snprintf(it->pkg, sizeof(it->pkg), "%s", l);
     snprintf(it->name, sizeof(it->name), "%s", l);
     snprintf(it->desc, sizeof(it->desc), "%s", sep + 3);
@@ -424,6 +456,218 @@ static inline int inside(int px, int py, int x, int y, int w, int h) {
 // ---------------------------------------------------------------------------
 // Tienda
 // ---------------------------------------------------------------------------
+
+// ---- Icono real del paquete (si esta instalado y trae uno en el tema) ----
+#define TICON 44
+static int file_exists(const char *p) {
+  FILE *f = fopen(p, "rb");
+  if (!f)
+    return 0;
+  fclose(f);
+  return 1;
+}
+static uint32_t *tienda_load_icon(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return NULL;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n <= 0 || n > (8 << 20)) {
+    fclose(f);
+    return NULL;
+  }
+  uint8_t *d = malloc((size_t)n);
+  if (!d || fread(d, 1, (size_t)n, f) != (size_t)n) {
+    free(d);
+    fclose(f);
+    return NULL;
+  }
+  fclose(f);
+  int w = 0, h = 0;
+  uint32_t *px = img_decode(d, (size_t)n, &w, &h);
+  free(d);
+  if (!px)
+    return NULL;
+  uint32_t *o = (uint32_t *)calloc(TICON * TICON, 4);
+  if (!o) {
+    free(px);
+    return NULL;
+  }
+  int dw = TICON, dh = TICON;
+  if (w > h)
+    dh = TICON * h / w;
+  else if (h > w)
+    dw = TICON * w / h;
+  if (dw < 1) dw = 1;
+  if (dh < 1) dh = 1;
+  int ox = (TICON - dw) / 2, oy = (TICON - dh) / 2;
+  for (int y = 0; y < dh; y++)
+    for (int x = 0; x < dw; x++) {
+      int x0 = x * w / dw, x1 = (x + 1) * w / dw, y0 = y * h / dh, y1 = (y + 1) * h / dh;
+      if (x1 <= x0) x1 = x0 + 1;
+      if (y1 <= y0) y1 = y0 + 1;
+      uint64_t r = 0, g = 0, b = 0, al = 0, cnt = 0;
+      for (int yy = y0; yy < y1 && yy < h; yy++)
+        for (int xx = x0; xx < x1 && xx < w; xx++) {
+          uint32_t c = px[(size_t)yy * w + xx], a = c >> 24;
+          r += ((c >> 16) & 0xFF) * a;
+          g += ((c >> 8) & 0xFF) * a;
+          b += (c & 0xFF) * a;
+          al += a;
+          cnt++;
+        }
+      uint32_t A = cnt ? (uint32_t)(al / cnt) : 0;
+      uint32_t R = al ? (uint32_t)(r / al) : 0, G = al ? (uint32_t)(g / al) : 0,
+               B = al ? (uint32_t)(b / al) : 0;
+      o[(oy + y) * TICON + ox + x] = (A << 24) | (R << 16) | (G << 8) | B;
+    }
+  free(px);
+  return o;
+}
+
+// Iconos bajados por aurora-store-icons (<paquete>_<icono>.png): indice de nombres.
+struct t_dirent64 {
+  uint64_t d_ino;
+  int64_t d_off;
+  unsigned short d_reclen;
+  unsigned char d_type;
+  char d_name[];
+};
+static int g_dirty;
+static char *g_sicons;  // nombres separados por '\n'
+static size_t g_sicons_len;
+static char g_sdir[64];
+static int g_sicons_ready;      // 1 = existe el marcador .listo
+static uint64_t g_sicons_check; // ms del ultimo vistazo
+static int g_sicons_started;
+
+static void sicons_load_index(void) {
+  free(g_sicons);
+  g_sicons = NULL;
+  g_sicons_len = 0;
+  int fd = (int)syscall(SYS_OPENAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)g_sdir,
+                        (uint64_t)(O_RDONLY | 0x10000), 0, 0);
+  if (fd < 0)
+    return;
+  size_t cap = 1 << 16;
+  g_sicons = (char *)malloc(cap);
+  static char buf[16384];
+  for (;;) {
+    long n = syscall(SYS_GETDENTS64, (uint64_t)fd, (uint64_t)buf, sizeof(buf), 0, 0);
+    if (n <= 0)
+      break;
+    for (long off = 0; off < n;) {
+      struct t_dirent64 *d = (struct t_dirent64 *)(buf + off);
+      off += d->d_reclen;
+      size_t l = strlen(d->d_name);
+      if (l < 5 || strcmp(d->d_name + l - 4, ".png"))
+        continue;
+      if (g_sicons_len + l + 2 > cap) {
+        cap *= 2;
+        char *nb = (char *)realloc(g_sicons, cap);
+        if (!nb)
+          break;
+        g_sicons = nb;
+      }
+      memcpy(g_sicons + g_sicons_len, d->d_name, l);
+      g_sicons_len += l;
+      g_sicons[g_sicons_len++] = '\n';
+    }
+  }
+  close(fd);
+}
+
+// Arranca la descarga una vez y vigila cuando termina para releer el indice.
+static void sicons_tick(void) {
+  uint64_t now = aui__now_ms();
+  if (!g_sdir[0]) {
+    snprintf(g_sdir, sizeof(g_sdir), "%s",
+             file_exists("/data/aurora-store-icons/.listo") || file_exists("/data") ? "/data/aurora-store-icons"
+                                                                                     : "/tmp/aurora-store-icons");
+    char m[96];
+    snprintf(m, sizeof(m), "%s/.listo", g_sdir);
+    g_sicons_ready = file_exists(m);
+    sicons_load_index();
+  }
+  if (g_sicons_ready || now - g_sicons_check < 4000)
+    return;
+  g_sicons_check = now;
+  char m[96];
+  snprintf(m, sizeof(m), "%s/.listo", g_sdir);
+  if (file_exists(m)) {
+    g_sicons_ready = 1;
+    sicons_load_index();
+    for (int i = 0; i < g_nitem; i++)
+      if (!g_item[i].icon) // reintentar los que no tenian icono
+        g_item[i].icon_tried = 0;
+    g_dirty = 1;
+    return;
+  }
+  if (!g_sicons_started && file_exists("/usr/bin/aurora-store-icons")) {
+    g_sicons_started = 1;
+    char *argv[] = {"/bin/sh", "-c", "exec /usr/bin/aurora-store-icons >/dev/null 2>&1", NULL};
+    spawn_args("/bin/sh", argv, 3);
+  }
+}
+
+static uint32_t *sicons_find(const char *pkg) {
+  if (!g_sicons)
+    return NULL;
+  size_t pl = strlen(pkg);
+  for (char *p = g_sicons; p < g_sicons + g_sicons_len;) {
+    char *e = memchr(p, '\n', (size_t)(g_sicons + g_sicons_len - p));
+    if (!e)
+      break;
+    if ((size_t)(e - p) > pl && !strncmp(p, pkg, pl) && p[pl] == '_') {
+      char name[200], path[300];
+      size_t l = (size_t)(e - p);
+      if (l >= sizeof(name))
+        l = sizeof(name) - 1;
+      memcpy(name, p, l);
+      name[l] = 0;
+      snprintf(path, sizeof(path), "%s/%s", g_sdir, name);
+      return tienda_load_icon(path);
+    }
+    p = e + 1;
+  }
+  return NULL;
+}
+
+static void tienda_find_icon(item_t *it) {
+  it->icon_tried = 1;
+  if (!it->inst) {
+    it->icon = sicons_find(it->pkg);
+    return;
+  }
+  char p[300];
+  snprintf(p, sizeof(p), "/tmp/aurora-icons/app-%s.bmp", it->pkg);
+  if (file_exists(p) && (it->icon = tienda_load_icon(p)))
+    return;
+  static const char *const themes[] = {"hicolor", "Adwaita", "Humanity"};
+  static const char *const sizes[] = {"64x64", "48x48", "128x128", "256x256", "32x32"};
+  for (unsigned t = 0; t < 3; t++)
+    for (unsigned z = 0; z < 5; z++) {
+      snprintf(p, sizeof(p), "/usr/share/icons/%s/%s/apps/%s.png", themes[t], sizes[z], it->pkg);
+      if (file_exists(p) && (it->icon = tienda_load_icon(p)))
+        return;
+    }
+  snprintf(p, sizeof(p), "/usr/share/pixmaps/%s.png", it->pkg);
+  if (file_exists(p))
+    it->icon = tienda_load_icon(p);
+  if (!it->icon)
+    it->icon = sicons_find(it->pkg);
+}
+
+static void tienda_draw_icon(int x, int y, const uint32_t *ic) {
+  for (int j = 0; j < TICON; j++)
+    for (int i = 0; i < TICON; i++) {
+      uint32_t c = ic[j * TICON + i];
+      if (c >> 24)
+        aui_blend(&g_cv, x + i, y + j, c & 0xFFFFFF, c >> 24);
+    }
+}
+
 #define SW 800
 #define SH 580
 #define ROW_H 68
@@ -488,10 +732,16 @@ static void draw_store(void) {
       h = h * 31 + (unsigned char)*c;
     static const uint32_t cols[] = {0xFF2E7CF6, 0xFFE5533A, 0xFF17A3A8, 0xFFE59A12,
                                     0xFF8B5CF6, 0xFF2DA66B, 0xFFEC4899, 0xFF64748B};
-    aui_fill_round(&g_cv, 28, y + 12, 44, 44, 11, cols[h % 8]);
-    char mono[8] = {0};
-    mono[0] = it->name[0] >= 'a' && it->name[0] <= 'z' ? (char)(it->name[0] - 32) : it->name[0];
-    aui_text_centered(&g_cv, 28, y + 12, 44, 44, mono, 0xFFFFFFFF, g_fb);
+    if (!it->icon_tried)
+      tienda_find_icon(it);
+    if (it->icon) {
+      tienda_draw_icon(28, y + 12, it->icon);
+    } else {
+      aui_fill_round(&g_cv, 28, y + 12, 44, 44, 11, cols[h % 8]);
+      char mono[8] = {0};
+      mono[0] = it->name[0] >= 'a' && it->name[0] <= 'z' ? (char)(it->name[0] - 32) : it->name[0];
+      aui_text_centered(&g_cv, 28, y + 12, 44, 44, mono, 0xFFFFFFFF, g_fb);
+    }
     int tx = 88, tw = SW - 24 - 112 - 16 - tx;
     text_fit(tx, y + 12, it->name, tw, P->text, 1);
     text_fit(tx, y + 12 + g_fb->height + 2, it->desc, tw, P->dim, 0);
@@ -553,12 +803,29 @@ static void start_remove(item_t *it) {
   op_start("Quitando", it->name, argv);
 }
 
+// Motivo legible de un fallo: solo se habla de internet si apt lo dice.
+static void fail_reason(char *out, size_t n, const char *what) {
+  const char *e = g_op.err[0] ? g_op.err : g_op.line;
+  if (strstr(e, "resolve") || strstr(e, "Temporary failure") || strstr(e, "Unable to connect") ||
+      strstr(e, "Connection") || strstr(e, "Could not connect") || strstr(e, "Network is unreachable") ||
+      strstr(e, "Failed to fetch") || strstr(e, "Timeout"))
+    snprintf(out, n, "%s: sin conexión con el servidor de paquetes (%s)", what, e);
+  else if (strstr(e, "Permission denied") || strstr(e, "sudo:") || strstr(e, "Read-only") ||
+           strstr(e, "necesita root"))
+    snprintf(out, n, "%s: sin permisos para instalar (%s)", what, e);
+  else if (e[0])
+    snprintf(out, n, "%s: no se pudo completar (%s)", what, e);
+  else
+    snprintf(out, n, "%s: no se pudo completar (código %d). Detalles en /data/aurora-tienda.log", what,
+             g_op.status);
+}
+
 static void finish_op_msg(void) {
   refresh_installed();
   if (g_op.status == 0)
     snprintf(g_msg, sizeof(g_msg), "%s: listo.", g_op.what);
   else
-    snprintf(g_msg, sizeof(g_msg), "%s: no se pudo completar. ¿Hay conexión a internet?", g_op.what);
+    fail_reason(g_msg, sizeof(g_msg), g_op.what);
   memset(&g_op, 0, sizeof(g_op)); // libera la barra
 }
 
@@ -699,6 +966,7 @@ static int run_store(void) {
       g_theme_seen = th;
       g_dirty = 1;
     }
+    sicons_tick();
     if (g_focus_search)
       g_dirty = 1;
     if (g_dirty) {
@@ -855,7 +1123,7 @@ static int run_package(const char *file) {
     else if (!valid)
       snprintf(st, sizeof(st), "Este fichero no es un paquete válido");
     else
-      snprintf(st, sizeof(st), "No se pudo instalar. ¿Hay conexión a internet?");
+      fail_reason(st, sizeof(st), "No se pudo instalar");
     text_fit(36, 206, st, PW - 72, g_op.done && g_op.status != 0 ? 0xFFE5533A : P->text, 1);
     if (g_op.active)
       draw_progress(36, 238, PW - 72, op_percent(), g_op.total <= 0, aui__now_ms());

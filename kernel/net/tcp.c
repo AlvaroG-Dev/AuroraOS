@@ -9,18 +9,25 @@
 #include "../klog.h"
 #include "../sched.h"
 #include "../spinlock.h"
+#include "loopback.h"
 #include "../string.h"
 #include "../time.h"
 #include "../uaccess.h"
 #include "checksum.h"
 #include "ip.h"
 #include "netif.h"
+#include "../kthread.h"
 
 // ---------------------------------------------------------------------------
 // Tabla hash
 // ---------------------------------------------------------------------------
-#define TCP_HASH_BUCKETS 64
-#define TCP_CONN_MAX 64
+// Firefox abre cientos de conexiones: con 64 en total, los socket() siguientes
+// fallaban y un servidor local no podia aceptar a nadie.
+#define TCP_HASH_BUCKETS 256
+#define TCP_CONN_MAX 4096
+#define TCP_ORPHAN_FIN2_MS 10000 // esperando el FIN del otro lado
+#define TCP_ORPHAN_TW_MS 2000    // TIME_WAIT
+#define TCP_ORPHAN_MAX_MS 60000  // tope para vaciar lo pendiente tras close()
 
 static tcp_conn_t *g_tcp_buckets[TCP_HASH_BUCKETS];
 static spinlock_t g_tcp_lock;
@@ -314,6 +321,7 @@ tcp_conn_t *tcp_conn_alloc(void) {
     return NULL;
   }
   c->state = TCP_STATE_CLOSED;
+  c->refs = 1;
   wait_queue_init(&c->handshake_wq);
   wait_queue_init(&c->rx_wq);
   spin_init(&c->rx_lock);
@@ -369,30 +377,73 @@ static void tcp_conn_destroy(tcp_conn_t *c) {
   kfree(c);
 }
 
+// La entrada y el temporizador usan la conexion fuera de g_tcp_lock mientras
+// otra CPU puede estar cerrandola: cada uno coge su referencia (con g_tcp_lock)
+// y la memoria se libera con la ultima.
+static void tcp_conn_put(tcp_conn_t *c) {
+  if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) != 0)
+    return;
+  tcp_conn_destroy(c);
+  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+  if (g_conn_count > 0)
+    g_conn_count--;
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+}
+
+// Suelta la referencia del dueno: fuera de la tabla y muerta.
 void tcp_conn_free(tcp_conn_t *c) {
   if (!c)
     return;
   tcp_conn_remove(c);
-  int freed = 0;
+  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
   tcp_conn_t *a = c->accept_head;
+  c->accept_head = c->accept_tail = NULL;
+  c->accept_count = 0;
+  if (c->is_listener) {
+    // Ningun hijo debe volver a mirar a este oyente. Los que aun no estaban en
+    // la cola de accept() se quedan sin dueno y los recoge el temporizador.
+    c->is_listener = 0;
+    for (int i = 0; i < TCP_HASH_BUCKETS; i++)
+      for (tcp_conn_t *p = g_tcp_buckets[i]; p; p = p->next)
+        if (p->parent_listener == c) {
+          p->parent_listener = NULL;
+          if (p->embryo)
+            p->state = TCP_STATE_CLOSED;
+        }
+  }
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  flags = spin_lock_irqsave(&c->rx_lock);
+  c->state = TCP_STATE_CLOSED;
+  spin_unlock_irqrestore(&c->rx_lock, flags);
   while (a) {
     tcp_conn_t *n = a->accept_next;
-    tcp_conn_remove(a);
-    tcp_conn_destroy(a);
-    freed++;
+    a->accept_next = NULL;
+    tcp_conn_free(a);
     a = n;
   }
-  tcp_conn_destroy(c);
-  freed++;
-  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
-  g_conn_count -= freed;
-  if (g_conn_count < 0)
-    g_conn_count = 0;
-  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  tcp_conn_put(c);
+}
+
+// Conexion sin dueno (cerrada por la aplicacion o a medio aceptar): la libera
+// quien antes lo pida, una sola vez.
+static void tcp_orphan_reap(tcp_conn_t *c) {
+  if (__atomic_exchange_n(&c->orphan, 0, __ATOMIC_ACQ_REL) ||
+      __atomic_exchange_n(&c->embryo, 0, __ATOMIC_ACQ_REL))
+    tcp_conn_free(c);
+}
+
+// Estados con enlace ya establecido: siguen procesando ACK y FIN.
+static int tcp_state_synced(int st) {
+  return st == TCP_STATE_ESTABLISHED || st == TCP_STATE_CLOSE_WAIT ||
+         st == TCP_STATE_FIN_WAIT_1 || st == TCP_STATE_FIN_WAIT_2 ||
+         st == TCP_STATE_CLOSING || st == TCP_STATE_LAST_ACK ||
+         st == TCP_STATE_TIME_WAIT;
 }
 
 int tcp_conn_insert(tcp_conn_t *c) {
-  if (!c || c->local_ip == 0 || c->local_port == 0)
+  if (!c || c->local_port == 0)
+    return -EINVAL;
+  if (c->local_ip == 0 && !c->is_listener) // solo un oyente va en 0.0.0.0
     return -EINVAL;
   if (!c->is_listener && (c->remote_ip == 0 || c->remote_port == 0))
     return -EINVAL;
@@ -452,8 +503,8 @@ void tcp_conn_remove(tcp_conn_t *c) {
   spin_unlock_irqrestore(&g_tcp_lock, flags);
 }
 
-tcp_conn_t *tcp_conn_lookup(uint32_t lip, uint16_t lp, uint32_t rip,
-                            uint16_t rp) {
+static tcp_conn_t *tcp_conn_find(uint32_t lip, uint16_t lp, uint32_t rip,
+                                 uint16_t rp, int get) {
   unsigned h = tcp_hash(lip, lp, rip, rp);
   unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
   tcp_conn_t *found = NULL;
@@ -461,6 +512,8 @@ tcp_conn_t *tcp_conn_lookup(uint32_t lip, uint16_t lp, uint32_t rip,
     if (p->local_ip == lip && p->local_port == lp && p->remote_ip == rip &&
         p->remote_port == rp) {
       found = p;
+      if (get)
+        __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
       break;
     }
   }
@@ -468,49 +521,86 @@ tcp_conn_t *tcp_conn_lookup(uint32_t lip, uint16_t lp, uint32_t rip,
   return found;
 }
 
+// Sin referencia: solo para quien ya sabe que no la van a cerrar (pruebas).
+tcp_conn_t *tcp_conn_lookup(uint32_t lip, uint16_t lp, uint32_t rip,
+                            uint16_t rp) {
+  return tcp_conn_find(lip, lp, rip, rp, 0);
+}
+
+// Devuelve el oyente con una referencia cogida.
 static tcp_conn_t *tcp_listener_lookup(uint32_t lip, uint16_t lp) {
-  unsigned h = tcp_hash(lip, lp, 0, 0);
   unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
   tcp_conn_t *found = NULL;
-  for (tcp_conn_t *p = g_tcp_buckets[h]; p; p = p->next) {
-    if (p->is_listener && p->local_ip == lip && p->local_port == lp) {
-      found = p;
+  // Primero el oyente atado a esa IP; si no hay, el de 0.0.0.0 (cualquiera).
+  for (int pass = 0; pass < 2 && !found; pass++) {
+    uint32_t want = pass == 0 ? lip : 0;
+    if (pass == 1 && lip == 0)
       break;
+    unsigned h = tcp_hash(want, lp, 0, 0);
+    for (tcp_conn_t *p = g_tcp_buckets[h]; p; p = p->next) {
+      if (p->is_listener && p->local_ip == want && p->local_port == lp) {
+        found = p;
+        __atomic_add_fetch(&p->refs, 1, __ATOMIC_RELAXED);
+        break;
+      }
     }
   }
   spin_unlock_irqrestore(&g_tcp_lock, flags);
   return found;
+}
+
+// /proc/net/tcp con el formato de Linux (IP en hexadecimal tal y como esta en
+// memoria en orden de red, puerto en orden de host). ss/netstat y los scripts
+// que esperan un puerto en escucha (estado 0A) lo leen.
+size_t tcp_proc_format(char *buf, size_t cap) {
+  static const uint8_t lst[] = {7, 0x0A, 2, 3, 1, 4, 5, 8, 0x0B, 9, 6};
+  size_t o = 0;
+  int sl = 0;
+  if (!buf || cap < 2)
+    return 0;
+  o += (size_t)snprintf(buf, cap,
+                        "  sl  local_address rem_address   st tx_queue rx_queue tr "
+                        "tm->when retrnsmt   uid  timeout inode\n");
+  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+  for (int i = 0; i < TCP_HASH_BUCKETS && o + 160 < cap; i++) {
+    for (tcp_conn_t *p = g_tcp_buckets[i]; p && o + 160 < cap; p = p->next) {
+      unsigned st = (unsigned)p->state < sizeof(lst) ? lst[p->state] : 7;
+      uint32_t l = __builtin_bswap32(p->local_ip), r = __builtin_bswap32(p->remote_ip);
+      o += (size_t)snprintf(buf + o, cap - o,
+                            "%s%d: %08X:%04X %08X:%04X %02X 00000000:00000000 00:00000000 "
+                            "00000000     0        0 0\n",
+                            sl < 10 ? "   " : sl < 100 ? "  " : " ", sl, l, p->local_port, r,
+                            p->remote_port, st);
+      sl++;
+    }
+  }
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  return o < cap ? o : cap - 1;
 }
 
 void tcp_flush(void) {
+  // El hilo tcp-timer puede estar usando alguna: se suelta la referencia de la
+  // tabla, no se libera a mano.
   unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
+  tcp_conn_t *all = NULL;
   for (int i = 0; i < TCP_HASH_BUCKETS; i++) {
-    tcp_conn_t *p = g_tcp_buckets[i];
-    while (p) {
-      tcp_conn_t *n = p->next;
-      skb_t *s = p->rx_head;
-      while (s) {
-        skb_t *sn = s->next;
-        skb_free(s);
-        s = sn;
-      }
-      s = p->ooo_head;
-      while (s) {
-        skb_t *sn = s->next;
-        skb_free(s);
-        s = sn;
-      }
-      s = p->rtx_head;
-      while (s) {
-        skb_t *sn = s->next;
-        skb_free(s);
-        s = sn;
-      }
-      kfree(p);
-      p = n;
+    while (g_tcp_buckets[i]) {
+      tcp_conn_t *p = g_tcp_buckets[i];
+      g_tcp_buckets[i] = p->next;
+      p->orphan = p->embryo = 0;
+      p->state = TCP_STATE_CLOSED;
+      p->next = all;
+      all = p;
     }
-    g_tcp_buckets[i] = NULL;
   }
+  spin_unlock_irqrestore(&g_tcp_lock, flags);
+  while (all) {
+    tcp_conn_t *n = all->next;
+    all->next = NULL;
+    tcp_conn_put(all);
+    all = n;
+  }
+  flags = spin_lock_irqsave(&g_tcp_lock);
   g_conn_count = 0;
   spin_unlock_irqrestore(&g_tcp_lock, flags);
 }
@@ -668,23 +758,35 @@ static int tcp_send_segment_ex(tcp_conn_t *c, uint16_t flags, uint32_t seq,
     c->rtt_probe_outstanding = 1;
   }
 
+  // En la cola de retransmision y con snd_nxt avanzado ANTES de emitir: el ACK
+  // puede llegar antes de que ip_output vuelva (siempre, en loopback) y se
+  // descartaba por acusar algo "no enviado".
+  int queued_tx = do_enqueue && payload_len > 0;
+  if (queued_tx) {
+    unsigned long rf = spin_lock_irqsave(&c->rx_lock);
+    if (copy) {
+      if (c->rtx_tail)
+        c->rtx_tail->next = copy;
+      else
+        c->rtx_head = copy;
+      c->rtx_tail = copy;
+      c->rtx_count++;
+    }
+    c->snd_nxt = seq + (uint32_t)payload_len;
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+  }
+
   int rc = ip_output(sk, c->local_ip, c->remote_ip, IP_PROTO_TCP);
   if (rc != 0) {
     LOG_DEBUG("[TCP] ip_output falló en flag=0x%x", flags);
-    if (copy)
-      skb_free(copy);
+    if (queued_tx && copy)
+      return 0; // cola del driver llena, etc.: lo reenvia el temporizador
+    if (queued_tx) {
+      unsigned long rf = spin_lock_irqsave(&c->rx_lock);
+      c->snd_nxt = seq;
+      spin_unlock_irqrestore(&c->rx_lock, rf);
+    }
     return rc;
-  }
-
-  if (copy) {
-    unsigned long rf = spin_lock_irqsave(&c->rx_lock);
-    if (c->rtx_tail)
-      c->rtx_tail->next = copy;
-    else
-      c->rtx_head = copy;
-    c->rtx_tail = copy;
-    c->rtx_count++;
-    spin_unlock_irqrestore(&c->rx_lock, rf);
   }
 
   unsigned long rx_flags = spin_lock_irqsave(&c->rx_lock);
@@ -700,6 +802,26 @@ static int tcp_send_segment(tcp_conn_t *c, uint16_t flags, uint32_t seq,
                             uint32_t ack, const void *payload,
                             size_t payload_len) {
   return tcp_send_segment_ex(c, flags, seq, ack, payload, payload_len, 1);
+}
+
+// Reenvia el segmento `v` de la cola. Se llama con rx_lock cogido y lo suelta:
+// los datos se copian antes, porque un ACK en otra CPU puede liberar `v`.
+static void tcp_rexmit_unlock(tcp_conn_t *c, skb_t *v, unsigned long rf) {
+  uint8_t *raw = skb_data(v);
+  size_t raw_len = skb_len(v);
+  size_t h2 = (size_t)((raw[12] >> 4) & 0x0F) * 4;
+  uint32_t seq = v->tcp_seq;
+  size_t plen = raw_len > h2 ? raw_len - h2 : 0;
+  skb_t *tmp = plen ? skb_alloc() : NULL;
+  uint8_t *d = tmp ? (uint8_t *)skb_put(tmp, plen) : NULL;
+  if (d)
+    memcpy(d, raw + h2, plen);
+  spin_unlock_irqrestore(&c->rx_lock, rf);
+  if (d)
+    (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, seq, c->rcv_nxt, d, plen,
+                              /*do_enqueue=*/0);
+  if (tmp)
+    skb_free(tmp);
 }
 
 static bool tcp_handshake_done(void *arg) {
@@ -818,8 +940,14 @@ static int tcp_consume_fin(tcp_conn_t *c, uint32_t fin_seq) {
   }
   c->rcv_nxt++;
   c->peer_closed = 1;
-  if (c->state == TCP_STATE_ESTABLISHED)
+  if (c->state == TCP_STATE_ESTABLISHED) {
     c->state = TCP_STATE_CLOSE_WAIT;
+  } else if (c->state == TCP_STATE_FIN_WAIT_1) {
+    c->state = TCP_STATE_CLOSING;
+  } else if (c->state == TCP_STATE_FIN_WAIT_2) {
+    c->state = TCP_STATE_TIME_WAIT;
+    c->orphan_tick = sched_get_ticks();
+  }
   spin_unlock_irqrestore(&c->rx_lock, flags);
   wake_up_all(&c->rx_wq);
   return 1;
@@ -906,14 +1034,32 @@ static int tcp_rx_queue_payload(tcp_conn_t *c, skb_t *skb, uint32_t seq,
 // ---------------------------------------------------------------------------
 // Handshake
 // ---------------------------------------------------------------------------
+// El saludo ha fracasado. connect() o el que haga poll lo recogen.
+static void tcp_connect_fail(tcp_conn_t *c, int err) {
+  unsigned long flags = spin_lock_irqsave(&c->rx_lock);
+  int mine = c->handshake_ok == 0;
+  if (mine) {
+    c->handshake_ok = err;
+    if (c->async) { // sin nadie esperando en connect()
+      c->so_error = -err;
+      c->peer_closed = 1;
+      c->state = TCP_STATE_CLOSED;
+    }
+  }
+  spin_unlock_irqrestore(&c->rx_lock, flags);
+  if (!mine)
+    return;
+  wake_up_all(&c->handshake_wq);
+  wake_up_all(&c->rx_wq);
+}
+
 static void tcp_handle_syn_sent(tcp_conn_t *c, skb_t *skb, const tcp_hdr_t *h,
                                 uint32_t src_ip) {
   (void)src_ip;
 
   if (h->flags & TCP_RST) {
     LOG_DEBUG("[TCP] connect: RST recibido");
-    c->handshake_ok = -ECONNREFUSED;
-    wake_up_all(&c->handshake_wq);
+    tcp_connect_fail(c, -ECONNREFUSED);
     skb_free(skb);
     return;
   }
@@ -976,6 +1122,7 @@ static void tcp_handle_syn_sent(tcp_conn_t *c, skb_t *skb, const tcp_hdr_t *h,
              c->wscale_negotiated ? c->snd_wscale : 0, c->srtt_ms, c->rto_ms);
 
     wake_up_all(&c->handshake_wq);
+    wake_up_all(&c->rx_wq); // poll: ya se puede escribir
     skb_free(skb);
     return;
   }
@@ -998,7 +1145,8 @@ static unsigned tcp_count_embryonic(const tcp_conn_t *listener) {
 }
 
 static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
-                              const tcp_hdr_t *h, uint32_t src_ip) {
+                              const tcp_hdr_t *h, uint32_t src_ip,
+                              uint32_t dst_ip) {
   if (tcp_count_embryonic(listener) >= TCP_SYN_RCVD_MAX) {
     skb_free(skb); // se descarta el SYN: el cliente reintenta
     return;
@@ -1009,7 +1157,8 @@ static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
     return;
   }
 
-  child->local_ip = listener->local_ip;
+  // Oyente en 0.0.0.0: la conexion usa la IP a la que llego el SYN.
+  child->local_ip = listener->local_ip ? listener->local_ip : dst_ip;
   child->local_port = listener->local_port;
   child->remote_ip = src_ip;
   child->remote_port = h->sport;
@@ -1042,9 +1191,12 @@ static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
   child->ssthresh = 65535;
   child->state = TCP_STATE_SYN_RECEIVED;
   child->parent_listener = listener;
+  child->embryo = 1;
+  __atomic_add_fetch(&child->refs, 1, __ATOMIC_RELAXED); // la de esta funcion
 
   if (tcp_conn_insert(child) != 0) {
-    tcp_conn_free(child);
+    tcp_orphan_reap(child);
+    tcp_conn_put(child);
     skb_free(skb);
     return;
   }
@@ -1052,11 +1204,12 @@ static void tcp_handle_listen(tcp_conn_t *listener, skb_t *skb,
   int rc = tcp_send_segment(child, TCP_SYN | TCP_ACK, child->snd_isn,
                             child->rcv_nxt, NULL, 0);
   if (rc != 0) {
-    tcp_conn_remove(child);
-    tcp_conn_free(child);
+    tcp_orphan_reap(child);
+    tcp_conn_put(child);
     skb_free(skb);
     return;
   }
+  tcp_conn_put(child);
 
   LOG_DEBUG("[TCP] listen: SYN de %u.%u.%u.%u:%u, SYN-ACK enviado",
             (src_ip >> 24) & 0xFF, (src_ip >> 16) & 0xFF, (src_ip >> 8) & 0xFF,
@@ -1103,9 +1256,15 @@ static void tcp_handle_syn_received(tcp_conn_t *c, skb_t *skb,
   c->last_ack_tick = sched_get_ticks();
   c->state = TCP_STATE_ESTABLISHED;
 
+  unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
   tcp_conn_t *lis = c->parent_listener;
+  if (!lis && c->embryo) { // el oyente se cerro entretanto
+    spin_unlock_irqrestore(&g_tcp_lock, flags);
+    c->state = TCP_STATE_CLOSED;
+    skb_free(skb);
+    return;
+  }
   if (lis) {
-    unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
     if (lis->accept_count >= TCP_ACCEPT_MAX) {
       spin_unlock_irqrestore(&g_tcp_lock, flags);
       LOG_WARN("[TCP] accept queue llena, drop conn");
@@ -1113,6 +1272,10 @@ static void tcp_handle_syn_received(tcp_conn_t *c, skb_t *skb,
       skb_free(skb);
       return;
     }
+    // Desde aqui la conexion es del oyente (cola de accept).
+    c->embryo = 0;
+    c->parent_listener = NULL;
+    __atomic_add_fetch(&lis->refs, 1, __ATOMIC_RELAXED);
     c->accept_next = NULL;
     if (lis->accept_tail)
       lis->accept_tail->accept_next = c;
@@ -1122,6 +1285,9 @@ static void tcp_handle_syn_received(tcp_conn_t *c, skb_t *skb,
     lis->accept_count++;
     spin_unlock_irqrestore(&g_tcp_lock, flags);
     wake_up_all(&lis->accept_wq);
+    tcp_conn_put(lis);
+  } else {
+    spin_unlock_irqrestore(&g_tcp_lock, flags);
   }
 
   LOG_INFO("[TCP] aceptada conexión local=%u.%u.%u.%u:%u remote=%u.%u.%u.%u:%u",
@@ -1201,9 +1367,7 @@ static void tcp_sack_retransmit(tcp_conn_t *c) {
       continue;
     c->rexmit_next = eq;
     c->last_ack_tick = sched_get_ticks();
-    spin_unlock_irqrestore(&c->rx_lock, rf);
-    (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, sq, c->rcv_nxt, raw + h2,
-                              raw_len - h2, /*do_enqueue=*/0);
+    tcp_rexmit_unlock(c, v, rf);
     return;
   }
   spin_unlock_irqrestore(&c->rx_lock, rf);
@@ -1221,7 +1385,6 @@ static void tcp_fast_retransmit(tcp_conn_t *c) {
   uint8_t doff = (raw[12] >> 4) & 0x0F;
   size_t h2 = (size_t)doff * 4;
   size_t plen = raw_len - h2;
-  uint8_t *payload = raw + h2;
   uint32_t seq = v->tcp_seq;
 
   // Actualizar ssthresh/cwnd (RFC 5681).
@@ -1239,18 +1402,47 @@ static void tcp_fast_retransmit(tcp_conn_t *c) {
   c->rexmit_next = seq + (uint32_t)plen;
   c->last_ack_tick = sched_get_ticks();
   c->rtx_consec_retries++;
-  spin_unlock_irqrestore(&c->rx_lock, rf);
+  tcp_rexmit_unlock(c, v, rf);
+}
 
-  LOG_DEBUG("[TCP] fast retransmit seq=%u len=%lu cwnd=%u ssthresh=%u", seq,
-            (unsigned long)plen, c->cwnd, c->ssthresh);
-
-  (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, seq, c->rcv_nxt, payload,
-                            plen, /*do_enqueue=*/0);
+// RST a un segmento que no es de ninguna conexion, como Linux: el cliente ve
+// "conexion rechazada" en vez de esperar 10 s.
+static void tcp_send_reset(uint32_t lip, uint32_t rip, const tcp_hdr_t *h,
+                           size_t payload_len) {
+  skb_t *sk = skb_alloc();
+  uint8_t *seg = sk ? (uint8_t *)skb_put(sk, TCP_HDR_MIN_LEN) : NULL;
+  if (!seg) {
+    if (sk)
+      skb_free(sk);
+    return;
+  }
+  uint32_t seq = (h->flags & TCP_ACK) ? h->ack : 0;
+  uint32_t ack = h->seq + (uint32_t)payload_len + !!(h->flags & TCP_SYN) +
+                 !!(h->flags & TCP_FIN);
+  memset(seg, 0, TCP_HDR_MIN_LEN);
+  seg[0] = (uint8_t)(h->dport >> 8);
+  seg[1] = (uint8_t)h->dport;
+  seg[2] = (uint8_t)(h->sport >> 8);
+  seg[3] = (uint8_t)h->sport;
+  for (int i = 0; i < 4; i++)
+    seg[4 + i] = (uint8_t)(seq >> (24 - 8 * i));
+  if (!(h->flags & TCP_ACK))
+    for (int i = 0; i < 4; i++)
+      seg[8 + i] = (uint8_t)(ack >> (24 - 8 * i));
+  seg[12] = (TCP_HDR_MIN_LEN / 4) << 4;
+  seg[13] = (uint8_t)(TCP_RST | ((h->flags & TCP_ACK) ? 0 : TCP_ACK));
+  uint16_t csum = tcp_checksum(lip, rip, seg, TCP_HDR_MIN_LEN);
+  seg[16] = (uint8_t)(csum >> 8);
+  seg[17] = (uint8_t)csum;
+  (void)ip_output(sk, lip, rip, IP_PROTO_TCP);
 }
 
 // ---------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------
+static void tcp_input_conn(tcp_conn_t *c, skb_t *skb, tcp_hdr_t *h, size_t len,
+                           uint32_t src_ip, uint32_t dst_ip);
+
 static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
                       uint8_t proto) {
   (void)proto;
@@ -1270,16 +1462,34 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
     return;
   }
 
-  tcp_conn_t *c = tcp_conn_lookup(dst_ip, hdr.dport, src_ip, hdr.sport);
-  if (!c) {
-    tcp_conn_t *lis = tcp_listener_lookup(dst_ip, hdr.dport);
-    if (lis && (hdr.flags & TCP_SYN) && !(hdr.flags & TCP_ACK)) {
-      tcp_handle_listen(lis, skb, &hdr, src_ip);
-      return;
-    }
-    skb_free(skb);
+  int is_syn = (hdr.flags & TCP_SYN) && !(hdr.flags & TCP_ACK);
+  tcp_conn_t *c = tcp_conn_find(dst_ip, hdr.dport, src_ip, hdr.sport, 1);
+  if (c && is_syn && c->orphan && c->state == TCP_STATE_TIME_WAIT) {
+    tcp_orphan_reap(c); // el cliente reutiliza el puerto: conexion nueva
+    tcp_conn_put(c);
+    c = NULL;
+  }
+  if (c) {
+    tcp_input_conn(c, skb, &hdr, len, src_ip, dst_ip);
+    tcp_conn_put(c);
     return;
   }
+  tcp_conn_t *lis = tcp_listener_lookup(dst_ip, hdr.dport);
+  if (lis && is_syn) {
+    tcp_handle_listen(lis, skb, &hdr, src_ip, dst_ip);
+  } else {
+    if (!(hdr.flags & TCP_RST))
+      tcp_send_reset(dst_ip, src_ip, &hdr, len - hdr.hdr_len);
+    skb_free(skb);
+  }
+  if (lis)
+    tcp_conn_put(lis);
+}
+
+// Segmento para una conexion conocida. Quien llama tiene una referencia.
+static void tcp_input_conn(tcp_conn_t *c, skb_t *skb, tcp_hdr_t *h, size_t len,
+                           uint32_t src_ip, uint32_t dst_ip) {
+  tcp_hdr_t hdr = *h;
 
   if (c->state == TCP_STATE_SYN_SENT) {
     tcp_handle_syn_sent(c, skb, &hdr, src_ip);
@@ -1290,7 +1500,7 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
     return;
   }
 
-  if (c->state == TCP_STATE_ESTABLISHED || c->state == TCP_STATE_CLOSE_WAIT) {
+  if (tcp_state_synced(c->state)) {
     if (hdr.flags & TCP_RST) {
       unsigned long rx_flags = spin_lock_irqsave(&c->rx_lock);
       c->state = TCP_STATE_CLOSED;
@@ -1304,12 +1514,22 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
 
     size_t payload_len = len - hdr.hdr_len;
 
+    // Datos nuevos para una conexion que la aplicacion ya cerro: RST.
+    if (c->orphan && payload_len > 0 &&
+        tcp_seq_before(c->rcv_nxt, hdr.seq + (uint32_t)payload_len)) {
+      tcp_send_reset(dst_ip, src_ip, &hdr, payload_len);
+      c->state = TCP_STATE_CLOSED; // la recoge el temporizador
+      skb_free(skb);
+      return;
+    }
+
     // Procesar ACK.
     if (hdr.flags & TCP_ACK) {
       unsigned long rx_flags = spin_lock_irqsave(&c->rx_lock);
       int acked_new = 0;
       int is_dup_ack = 0;
-      if (hdr.ack > c->snd_una && hdr.ack <= c->snd_nxt) {
+      if ((int32_t)(hdr.ack - c->snd_una) > 0 &&
+          (int32_t)(hdr.ack - c->snd_nxt) <= 0) {
         c->snd_una = hdr.ack;
         c->last_ack_tick = sched_get_ticks();
         c->rtx_consec_retries = 0;
@@ -1354,6 +1574,18 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
         // Dup ACK puro.
         is_dup_ack = 1;
         c->dup_ack_count++;
+      }
+      // Todo acusado, incluido nuestro FIN.
+      if (c->snd_una == c->snd_nxt) {
+        if (c->state == TCP_STATE_FIN_WAIT_1) {
+          c->state = TCP_STATE_FIN_WAIT_2;
+          c->orphan_tick = sched_get_ticks();
+        } else if (c->state == TCP_STATE_CLOSING) {
+          c->state = TCP_STATE_TIME_WAIT;
+          c->orphan_tick = sched_get_ticks();
+        } else if (c->state == TCP_STATE_LAST_ACK) {
+          c->state = TCP_STATE_CLOSED;
+        }
       }
 
       if (hdr.hdr_len > TCP_HDR_MIN_LEN)
@@ -1425,19 +1657,13 @@ static void tcp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
 
       // ACK parcial en recuperacion (NewReno): el siguiente hueco se
       // retransmite ya, sin esperar otro RTO (con backoff).
-      if (acked_new && c->in_fast_recovery && c->rtx_head &&
-          (int32_t)(c->snd_una - c->recover_seq) < 0) {
-        skb_t *v = c->rtx_head;
-        uint8_t *raw = skb_data(v);
-        size_t raw_len = skb_len(v);
-        size_t h2 = (size_t)((raw[12] >> 4) & 0x0F) * 4;
-        if (raw_len > h2) {
-          unsigned long pf = spin_lock_irqsave(&c->rx_lock);
+      if (acked_new && c->in_fast_recovery) {
+        unsigned long pf = spin_lock_irqsave(&c->rx_lock);
+        if (c->rtx_head && (int32_t)(c->snd_una - c->recover_seq) < 0) {
           c->last_ack_tick = sched_get_ticks();
+          tcp_rexmit_unlock(c, c->rtx_head, pf);
+        } else {
           spin_unlock_irqrestore(&c->rx_lock, pf);
-          (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, v->tcp_seq,
-                                    c->rcv_nxt, raw + h2, raw_len - h2,
-                                    /*do_enqueue=*/0);
         }
       }
     }
@@ -1539,11 +1765,18 @@ static uint32_t tcp_pick_isn(void) {
   return isn;
 }
 
-int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
-                uint64_t timeout_ms) {
+int tcp_connect_start(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
+                      uint64_t timeout_ms) {
   if (!c || remote_ip == 0 || remote_port == 0)
     return -EINVAL;
 
+  tcp_conn_remove(c); // por si un intento anterior fracaso
+  c->async = 1;
+  c->so_error = 0;
+  c->peer_closed = 0;
+  c->syn_rto = TCP_RTO_INITIAL_MS;
+  c->syn_retry_at = sched_get_ticks() + c->syn_rto;
+  c->syn_deadline = sched_get_ticks() + timeout_ms;
   c->remote_ip = remote_ip;
   c->remote_port = remote_port;
   c->snd_isn = tcp_pick_isn();
@@ -1582,41 +1815,27 @@ int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
     return -ENOMEM;
   }
 
-  uint64_t deadline = sched_get_ticks() + timeout_ms;
-  uint64_t syn_rto = TCP_RTO_INITIAL_MS;
-  uint64_t retry_at = sched_get_ticks() + syn_rto;
-  while (c->handshake_ok == 0) {
-    uint64_t now = sched_get_ticks();
-    if (now >= deadline) {
-      LOG_WARN("[TCP] connect timeout");
-      tcp_conn_remove(c);
-      c->state = TCP_STATE_CLOSED;
-      return -ETIMEDOUT;
-    }
-    if (now >= retry_at) {
-      (void)tcp_send_segment(c, TCP_SYN, c->snd_isn, 0, NULL, 0);
-      syn_rto = syn_rto * 2;
-      if (syn_rto > TCP_RTO_MAX_MS)
-        syn_rto = TCP_RTO_MAX_MS;
-      retry_at = now + syn_rto;
-      continue;
-    }
-    uint64_t wait = deadline - now;
-    if (wait > 100)
-      wait = 100;
-    if (retry_at - now < wait)
-      wait = retry_at - now;
-    wait_event_interruptible_timeout(&c->handshake_wq, tcp_handshake_done, c,
-                                     wait);
-  }
-
-  if (c->handshake_ok < 0) {
-    int err = c->handshake_ok;
-    tcp_conn_remove(c);
-    c->state = TCP_STATE_CLOSED;
-    return err;
-  }
   return 0;
+}
+
+int tcp_connect_wait(tcp_conn_t *c) {
+  // Los reenvios y el plazo los lleva el temporizador. Con una senal la conexion
+  // sigue su curso, como en Linux: antes se giraba aqui sin dormir ni volver.
+  int r = wait_event_interruptible(&c->handshake_wq, tcp_handshake_done, c);
+  if (r < 0 && c->handshake_ok == 0)
+    return -EINTR;
+  c->so_error = 0;
+  return c->handshake_ok < 0 ? c->handshake_ok : 0;
+}
+
+int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
+                uint64_t timeout_ms) {
+  int rc = tcp_connect_start(c, remote_ip, remote_port, timeout_ms);
+  return rc ? rc : tcp_connect_wait(c);
+}
+
+int tcp_take_error(tcp_conn_t *c) {
+  return c ? __atomic_exchange_n(&c->so_error, 0, __ATOMIC_ACQ_REL) : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1628,17 +1847,8 @@ int tcp_listen(tcp_conn_t *c, uint32_t local_ip, uint16_t local_port) {
   if (c->state != TCP_STATE_CLOSED)
     return -EINVAL;
 
-  if (local_ip == 0) {
-    for (netif_t *n = netif_first(); n; n = n->next) {
-      if (n->ip != 0) {
-        local_ip = n->ip;
-        break;
-      }
-    }
-    if (local_ip == 0)
-      return -EINVAL;
-  }
-
+  // local_ip 0 = escuchar en todas las IP (tcp_listener_lookup lo usa de
+  // comodin).
   c->local_ip = local_ip;
   c->local_port = local_port;
   c->remote_ip = 0;
@@ -1689,7 +1899,7 @@ tcp_conn_t *tcp_accept(tcp_conn_t *listener, uint64_t timeout_ms) {
     spin_unlock_irqrestore(&g_tcp_lock, flags);
     if (timeout_ms == 0)
       return NULL;
-    uint64_t wait = 100;
+    uint64_t wait = 1000; // red de seguridad
     if (deadline > 0) {
       uint64_t now = sched_get_ticks();
       if (now >= deadline)
@@ -1698,8 +1908,9 @@ tcp_conn_t *tcp_accept(tcp_conn_t *listener, uint64_t timeout_ms) {
       if (left < wait)
         wait = left;
     }
-    wait_event_interruptible_timeout(&listener->accept_wq,
-                                     tcp_accept_has_pending, listener, wait);
+    if (wait_event_interruptible_timeout(
+            &listener->accept_wq, tcp_accept_has_pending, listener, wait) < 0)
+      return NULL; // senal: sin esto se giraba aqui hasta el plazo
   }
 }
 
@@ -1735,10 +1946,22 @@ static int tcp_send_state_err(int state) {
   }
 }
 
+// POLLOUT: cabe algo en la ventana, o la conexion acabo (write da el error).
+int tcp_is_writable(tcp_conn_t *c) {
+  return c && !c->is_listener && c->state != TCP_STATE_SYN_SENT &&
+         tcp_send_can_progress(c);
+}
+
 int tcp_send(tcp_conn_t *c, const void *buf, size_t len) {
+  return tcp_send_flags(c, buf, len, 0);
+}
+
+int tcp_send_flags(tcp_conn_t *c, const void *buf, size_t len, int nonblock) {
   if (!c || !buf)
     return -EINVAL;
   // CLOSE_WAIT (el otro lado cerro su mitad): se puede seguir enviando.
+  if (c->state == TCP_STATE_SYN_SENT && nonblock)
+    return -EAGAIN;
   if (c->state != TCP_STATE_ESTABLISHED && c->state != TCP_STATE_CLOSE_WAIT)
     return tcp_send_state_err(c->state);
   if (len == 0)
@@ -1769,6 +1992,8 @@ int tcp_send(tcp_conn_t *c, const void *buf, size_t len) {
       return sent > 0 ? (int)sent : tcp_send_state_err(cur_state);
 
     if (credit == 0) {
+      if (nonblock)
+        return sent > 0 ? (int)sent : -EAGAIN;
       long r = wait_event_interruptible_timeout(&c->rx_wq,
                                                 tcp_send_can_progress, c, 1000);
       if (r < 0)
@@ -1796,19 +2021,19 @@ int tcp_send(tcp_conn_t *c, const void *buf, size_t len) {
     if (chunk > credit)
       chunk = credit;
 
-    int rc = tcp_send_segment(c, TCP_ACK | TCP_PSH, c->snd_nxt, c->rcv_nxt,
+    uint32_t seq0 = c->snd_nxt; // tcp_send_segment lo avanza
+    int rc = tcp_send_segment(c, TCP_ACK | TCP_PSH, seq0, c->rcv_nxt,
                               p + sent, chunk);
     if (!__atomic_exchange_n(&c->trace_tx_payload_logged, 1,
                              __ATOMIC_RELAXED)) {
       LOG_INFO("[TCP] primer payload TX local=%u remote=%u seq=%u "
                "len=%lu peer_mss=%u peer_win=%u cwnd=%u rc=%d",
-               c->local_port, c->remote_port, c->snd_nxt, (unsigned long)chunk,
+               c->local_port, c->remote_port, seq0, (unsigned long)chunk,
                c->peer_mss, c->peer_window, c->cwnd, rc);
     }
     if (rc != 0)
       return sent > 0 ? (int)sent : rc;
 
-    c->snd_nxt += (uint32_t)chunk;
     sent += chunk;
   }
   return (int)sent;
@@ -1884,7 +2109,7 @@ int tcp_recv_flags(tcp_conn_t *c, void *buf, size_t len, uint64_t timeout_ms,
     if (closed)
       return 0;
 
-    uint64_t wait = 100;
+    uint64_t wait = 1000; // red de seguridad
     if (deadline > 0) {
       uint64_t now = sched_get_ticks();
       if (now >= deadline)
@@ -1932,6 +2157,14 @@ int tcp_recv_nonblock(tcp_conn_t *c, void *buf, size_t len) {
 int tcp_is_readable(tcp_conn_t *c) {
   if (!c)
     return 0;
+  // Oyente: "legible" = hay una conexion esperando accept() (asi lo ven
+  // select/poll/epoll; sin esto `python3 -m http.server` nunca aceptaba).
+  if (c->is_listener) {
+    unsigned long gf = spin_lock_irqsave(&g_tcp_lock);
+    int pend = c->accept_head != NULL;
+    spin_unlock_irqrestore(&g_tcp_lock, gf);
+    return pend;
+  }
   unsigned long flags = spin_lock_irqsave(&c->rx_lock);
   int readable =
       c->rx_count > 0 || c->peer_closed || c->state == TCP_STATE_CLOSED;
@@ -1954,121 +2187,209 @@ int tcp_peer_closed(tcp_conn_t *c) {
 void tcp_close(tcp_conn_t *c) {
   if (!c)
     return;
-  if (c->state == TCP_STATE_ESTABLISHED || c->state == TCP_STATE_CLOSE_WAIT) {
-    (void)tcp_send_segment(c, TCP_FIN | TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL,
-                           0);
-    c->snd_nxt++;
-    if (c->state == TCP_STATE_ESTABLISHED)
-      c->state = TCP_STATE_FIN_WAIT_1;
-    else
-      c->state = TCP_STATE_LAST_ACK;
+  // Como Linux: close() no tira lo que aun no ha acusado el otro lado. La
+  // conexion queda huerfana en la tabla y el temporizador reenvia lo pendiente
+  // y el FIN. Antes se liberaba en el acto y un paquete perdido dejaba la
+  // respuesta a medias (http.server escribe y cierra).
+  unsigned long flags = spin_lock_irqsave(&c->rx_lock);
+  int st = c->state;
+  if (st != TCP_STATE_ESTABLISHED && st != TCP_STATE_CLOSE_WAIT) {
+    spin_unlock_irqrestore(&c->rx_lock, flags);
+    tcp_conn_free(c);
+    return;
   }
-  tcp_conn_free(c);
+  uint32_t fin_seq = c->snd_nxt++;
+  c->state = st == TCP_STATE_ESTABLISHED ? TCP_STATE_FIN_WAIT_1
+                                         : TCP_STATE_LAST_ACK;
+  c->close_tick = c->orphan_tick = sched_get_ticks();
+  if (!c->rtx_head)
+    c->last_ack_tick = c->orphan_tick;
+  c->rtx_consec_retries = 0;
+  skb_t *p = c->rx_head;
+  c->rx_head = c->rx_tail = NULL;
+  c->rx_count = 0;
+  spin_unlock_irqrestore(&c->rx_lock, flags);
+  while (p) {
+    skb_t *n = p->next;
+    skb_free(p);
+    p = n;
+  }
+  (void)tcp_send_segment(c, TCP_FIN | TCP_ACK, fin_seq, c->rcv_nxt, NULL, 0);
+  tcp_conn_t *h = tcp_conn_lookup(c->local_ip, c->local_port, c->remote_ip,
+                                  c->remote_port);
+  if (h != c) { // fuera de la tabla no la veria el temporizador
+    tcp_conn_free(c);
+    return;
+  }
+  // Ultimo uso de `c`: desde aqui puede liberarla el temporizador.
+  __atomic_store_n(&c->orphan, 1, __ATOMIC_RELEASE);
 }
 
 // ---------------------------------------------------------------------------
 // Timer tick: RTO, retransmisión, autotune backoff
 // ---------------------------------------------------------------------------
 #define TCP_DELACK_MS 40
+#define TCP_TIMER_BATCH 64
 
+// Otra CPU puede haber puesto la marca despues de leer `now`: 0, no un valor
+// enorme.
+static uint64_t tcp_since(uint64_t now, uint64_t mark) {
+  return now > mark ? now - mark : 0;
+}
+
+static void tcp_conn_timer(tcp_conn_t *c, uint64_t now) {
+  if (c->state == TCP_STATE_SYN_SENT && c->async) {
+    if (now >= c->syn_deadline) {
+      LOG_WARN("[TCP] connect timeout");
+      tcp_connect_fail(c, -ETIMEDOUT);
+    } else if (now >= c->syn_retry_at) {
+      c->syn_rto = c->syn_rto * 2 > TCP_RTO_MAX_MS ? TCP_RTO_MAX_MS : c->syn_rto * 2;
+      c->syn_retry_at = now + c->syn_rto;
+      (void)tcp_send_segment(c, TCP_SYN, c->snd_isn, 0, NULL, 0);
+    }
+    return;
+  }
+  // [SEC] Conexion a medio abrir que nunca completa el saludo: se da por
+  // muerta a los 30 s (deja de contar para el tope por escuchador).
+  if (c->state == TCP_STATE_SYN_RECEIVED && c->syn_sent_tick &&
+      tcp_since(now, c->syn_sent_tick) >= 30000) {
+    c->state = TCP_STATE_CLOSED;
+    c->peer_closed = 1;
+  }
+  // Sin dueno y acabadas.
+  if (c->embryo && c->state == TCP_STATE_CLOSED) {
+    tcp_orphan_reap(c);
+    return;
+  }
+  if (c->orphan) {
+    uint64_t idle = tcp_since(now, c->orphan_tick);
+    if (c->state == TCP_STATE_CLOSED ||
+        (c->state == TCP_STATE_TIME_WAIT && idle >= TCP_ORPHAN_TW_MS) ||
+        (c->state == TCP_STATE_FIN_WAIT_2 && idle >= TCP_ORPHAN_FIN2_MS) ||
+        tcp_since(now, c->close_tick) >= TCP_ORPHAN_MAX_MS) {
+      tcp_orphan_reap(c);
+      return;
+    }
+  }
+  if (!tcp_state_synced(c->state))
+    return;
+
+  // ACK retrasado vencido.
+  if (c->ack_pending && tcp_since(now, c->ack_tick) >= TCP_DELACK_MS) {
+    TCP_STAT(ack_timer);
+    (void)tcp_send_segment(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL, 0);
+  }
+
+  unsigned long rf = spin_lock_irqsave(&c->rx_lock);
+  uint32_t rto = c->rto_ms ? c->rto_ms : TCP_RTO_INITIAL_MS;
+  if (c->snd_una == c->snd_nxt || c->last_ack_tick == 0 ||
+      tcp_since(now, c->last_ack_tick) < rto) {
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+    return;
+  }
+  TCP_STAT(rtx_timeouts);
+  int cons = ++c->rtx_consec_retries;
+  int had_data = c->rtx_head != NULL;
+  c->last_ack_tick = now;
+  if (had_data) {
+    skb_t *v = c->rtx_head;
+    c->rtx_total_retries++;
+    c->rtt_probe_outstanding = 0; // Karn
+    if (!c->in_fast_recovery) {
+      uint16_t m = c->peer_mss ? c->peer_mss : 1460;
+      uint32_t fl = c->snd_nxt - c->snd_una;
+      c->ssthresh = fl / 2 < 2u * m ? 2u * m : fl / 2;
+      c->cwnd = m;
+      c->in_fast_recovery = 1;
+      c->recover_seq = c->snd_nxt;
+      c->rexmit_next = 0;
+    }
+    // RTO backoff exponencial.
+    c->rto_ms = rto * 2 > TCP_RTO_MAX_MS ? TCP_RTO_MAX_MS : rto * 2;
+    uint32_t seq = v->tcp_seq;
+    tcp_rexmit_unlock(c, v, rf);
+    LOG_WARN("[TCP] RTX %u->%u seq=%u intento=%d", c->local_port,
+             c->remote_port, seq, cons);
+    tcp_autotune_backoff(c); // la red está descartando
+  } else {
+    int fin = c->orphan && (c->state == TCP_STATE_FIN_WAIT_1 ||
+                            c->state == TCP_STATE_CLOSING ||
+                            c->state == TCP_STATE_LAST_ACK);
+    uint32_t seq = fin ? c->snd_nxt - 1 : c->snd_nxt;
+    if (fin)
+      c->rto_ms = rto * 2 > TCP_RTO_MAX_MS ? TCP_RTO_MAX_MS : rto * 2;
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+    (void)tcp_send_segment(c, fin ? TCP_FIN | TCP_ACK : TCP_ACK, seq,
+                           c->rcv_nxt, NULL, 0);
+  }
+
+  if (cons >= 6) {
+    LOG_ERR("[TCP] conn %u->%u abort tras %d reintentos", c->local_port,
+            c->remote_port, cons);
+    rf = spin_lock_irqsave(&c->rx_lock);
+    c->state = TCP_STATE_CLOSED;
+    c->peer_closed = 1;
+    spin_unlock_irqrestore(&c->rx_lock, rf);
+    wake_up_all(&c->rx_wq);
+    wake_up_all(&c->handshake_wq);
+  }
+}
+
+// Repasa todas las conexiones. Corre en un hilo, no en la interrupcion del
+// reloj: envia por el driver, y los cerrojos de los drivers de Linux
+// (spin_lock_bh) se cogen con las interrupciones abiertas. Desde el tick, si la
+// CPU 0 estaba dentro del driver de Wi-Fi, esperaba un cerrojo que tenia ella
+// misma: equipo congelado. Tampoco se envia con g_tcp_lock cogido.
 void tcp_timer_tick(void) {
-  uint64_t now = sched_get_ticks();
-
+  tcp_conn_t *batch[TCP_TIMER_BATCH];
   for (int i = 0; i < TCP_HASH_BUCKETS; i++) {
+    if (!__atomic_load_n(&g_tcp_buckets[i], __ATOMIC_RELAXED))
+      continue;
+    int n = 0;
     unsigned long flags = spin_lock_irqsave(&g_tcp_lock);
-    tcp_conn_t *c = g_tcp_buckets[i];
-    while (c) {
-      tcp_conn_t *next = c->next;
-      // [SEC] Conexion a medio abrir que nunca completa el saludo: se da por
-      // muerta a los 30 s (deja de contar para el tope por escuchador).
-      if (c->state == TCP_STATE_SYN_RECEIVED && c->syn_sent_tick &&
-          now - c->syn_sent_tick >= 30000) {
-        c->state = TCP_STATE_CLOSED;
-        c->peer_closed = 1;
-      }
-      // ACK retrasado vencido.
-      if (c->ack_pending && (c->state == TCP_STATE_ESTABLISHED ||
-                             c->state == TCP_STATE_CLOSE_WAIT) &&
-          now - c->ack_tick >= TCP_DELACK_MS) {
-        TCP_STAT(ack_timer);
-        (void)tcp_send_segment(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL, 0);
-      }
-      if ((c->state == TCP_STATE_ESTABLISHED ||
-           c->state == TCP_STATE_CLOSE_WAIT) &&
-          c->snd_una != c->snd_nxt && c->last_ack_tick > 0) {
-
-        uint32_t rto = c->rto_ms ? c->rto_ms : TCP_RTO_INITIAL_MS;
-        if (now - c->last_ack_tick >= rto) {
-          unsigned long rf = spin_lock_irqsave(&c->rx_lock);
-          skb_t *v = c->rtx_head;
-          int cons = 0;
-          TCP_STAT(rtx_timeouts);
-          if (v) {
-            cons = ++c->rtx_consec_retries;
-            c->rtx_total_retries++;
-            c->rtt_probe_outstanding = 0; // Karn
-            if (!c->in_fast_recovery) {
-              uint16_t m = c->peer_mss ? c->peer_mss : 1460;
-              uint32_t fl = c->snd_nxt - c->snd_una;
-              c->ssthresh = fl / 2 < 2u * m ? 2u * m : fl / 2;
-              c->cwnd = m;
-              c->in_fast_recovery = 1;
-              c->recover_seq = c->snd_nxt;
-              c->rexmit_next = 0;
-            }
-          }
-          spin_unlock_irqrestore(&c->rx_lock, rf);
-
-          // Backoff del autotune: la red está descartando.
-          tcp_autotune_backoff(c);
-
-          if (v) {
-            uint8_t *raw = skb_data(v);
-            size_t raw_len = skb_len(v);
-            uint8_t doff = (raw[12] >> 4) & 0x0F;
-            size_t h2 = (size_t)doff * 4;
-            size_t plen = raw_len - h2;
-            uint8_t *payload = raw + h2;
-            LOG_WARN("[TCP] RTX %u->%u seq=%u len=%lu intento=%d",
-                     c->local_port, c->remote_port, v->tcp_seq,
-                     (unsigned long)plen, cons);
-            (void)tcp_send_segment_ex(c, TCP_ACK | TCP_PSH, v->tcp_seq,
-                                      c->rcv_nxt, payload, plen,
-                                      /*do_enqueue=*/0);
-            rf = spin_lock_irqsave(&c->rx_lock);
-            c->last_ack_tick = now;
-            spin_unlock_irqrestore(&c->rx_lock, rf);
-
-            // RTO backoff exponencial.
-            uint32_t new_rto = rto * 2;
-            if (new_rto > TCP_RTO_MAX_MS)
-              new_rto = TCP_RTO_MAX_MS;
-            c->rto_ms = new_rto;
-          } else if (c->snd_una != c->snd_nxt) {
-            (void)tcp_send_segment(c, TCP_ACK, c->snd_nxt, c->rcv_nxt, NULL, 0);
-            rf = spin_lock_irqsave(&c->rx_lock);
-            c->last_ack_tick = now;
-            c->rtx_consec_retries++;
-            cons = c->rtx_consec_retries;
-            spin_unlock_irqrestore(&c->rx_lock, rf);
-          }
-
-          if (cons >= 6) {
-            LOG_ERR("[TCP] conn %u->%u abort tras %d reintentos", c->local_port,
-                    c->remote_port, cons);
-            rf = spin_lock_irqsave(&c->rx_lock);
-            c->state = TCP_STATE_CLOSED;
-            c->peer_closed = 1;
-            spin_unlock_irqrestore(&c->rx_lock, rf);
-            wake_up_all(&c->rx_wq);
-            wake_up_all(&c->handshake_wq);
-          }
-        }
-      }
-      c = next;
+    for (tcp_conn_t *c = g_tcp_buckets[i]; c && n < TCP_TIMER_BATCH;
+         c = c->next) {
+      __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED);
+      batch[n++] = c;
     }
     spin_unlock_irqrestore(&g_tcp_lock, flags);
+    for (int k = 0; k < n; k++) {
+      tcp_conn_timer(batch[k], sched_get_ticks());
+      tcp_conn_put(batch[k]);
+    }
   }
+}
+
+#define TCP_TIMER_PERIOD 10 // ms
+static wait_queue_t g_tcp_timer_wq;
+static volatile int g_tcp_timer_due;
+static int g_tcp_timer_running;
+
+static bool tcp_timer_due(void *arg) {
+  (void)arg;
+  return g_tcp_timer_due != 0;
+}
+
+static int tcp_timer_thread(void *arg) {
+  (void)arg;
+  for (;;) {
+    wait_event(&g_tcp_timer_wq, tcp_timer_due, NULL);
+    g_tcp_timer_due = 0;
+    tcp_timer_tick();
+  }
+  return 0;
+}
+
+// Desde la interrupcion del reloj: solo avisa al hilo, y solo si hay algo.
+void tcp_timer_kick(void) {
+  static uint64_t last;
+  uint64_t now = sched_get_ticks();
+  if (!g_tcp_timer_running || g_conn_count == 0 ||
+      now - last < TCP_TIMER_PERIOD)
+    return;
+  last = now;
+  g_tcp_timer_due = 1;
+  wake_up_all(&g_tcp_timer_wq);
 }
 
 // ---------------------------------------------------------------------------
@@ -2078,6 +2399,11 @@ void tcp_init(void) {
   memset(g_tcp_buckets, 0, sizeof(g_tcp_buckets));
   spin_init(&g_tcp_lock);
   g_conn_count = 0;
+  wait_queue_init(&g_tcp_timer_wq);
+  if (kthread_run(tcp_timer_thread, NULL, "tcp-timer"))
+    g_tcp_timer_running = 1;
+  else
+    LOG_ERR("[TCP] sin hilo de temporizador: no habra retransmisiones");
 
   int rc = ip_register_protocol(IP_PROTO_TCP, tcp_input);
   if (rc != 0) {

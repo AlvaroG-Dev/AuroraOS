@@ -1,6 +1,7 @@
 // kernel/sched.h
 #pragma once
 #include "idt.h"
+#include "ktimer.h"
 #include "wait.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -63,8 +64,8 @@ typedef struct task {
   volatile int on_cpu;
   wait_queue_entry_t wait_entry;
   volatile uint64_t wait_seq;
-  uint64_t wake_deadline;
-  volatile int yield_requested;
+  uint64_t wake_deadline; // plazo en curso, en ktime_ns() (0 = sin plazo)
+  volatile int yield_requested; // sin uso (switch.asm fija los offsets de abajo)
 
   uint64_t fs_base;
   // Base de %gs de userland (arch_prctl ARCH_SET_GS: Wine guarda ahí el TEB).
@@ -122,6 +123,45 @@ typedef struct task {
   uint64_t sig_saved_mask; // mascara previa a sigsuspend
   uint64_t sig_waiting;    // las que espera en sigtimedwait (si no, 0)
   int sig_suspend_active;
+  uint32_t *set_child_tid; // CLONE_CHILD_SETTID de fork: lo escribe el hijo al arrancar
+  uint64_t robust_list;  // set_robust_list(2): cabeza en userland (0 = ninguna)
+
+  // Plazo de la espera en curso (sched_set_blocked_deadline_ns). Lo arma la
+  // propia tarea y lo desarma al volver de sched_block()/sched_yield().
+  ktimer_t sleep_timer;
+  volatile int sleep_timer_on;
+
+  // Despertada de una espera y aun sin correr: el planificador la elige antes
+  // que a las que solo agotaron su quantum.
+  int wake_boost;
+  // > 0: un fallo de pagina en un acceso a userland no se resuelve (podria
+  // dormir), el acceso devuelve error. Para leer con un cerrojo cogido.
+  int pf_disabled;
+  // CPU consumida, en ns: total hasta la ultima vez que salio de una CPU, e
+  // instante en que entro (CLOCK_THREAD_CPUTIME_ID).
+  uint64_t run_ns;
+  uint64_t run_start_ns;
+  // Parte ya gastada de su turno cuando un despertar la expulso a medias.
+  uint64_t slice_ns;
+  struct task *boost_next, *boost_prev; // cola de recien despertadas
+  // Fallos de pagina seguidos: donde caeria el siguiente si recorre memoria en
+  // orden, y cuantas paginas se le dieron en el ultimo (pf.c).
+  uint64_t pf_next;
+  uint32_t pf_win;
+  uint32_t pf_spur_n; // fallos por TLB viejo seguidos en pf_spur_addr
+  uint64_t pf_spur_addr;
+  struct task *all_prev;          // lista de todas (la otra punta es `next`)
+  struct task *rq_next, *rq_prev; // cola de listas; muerta: lista de entierro
+  int on_rq;
+  int last_cpu; // ultima en la que corrio (-1 = ninguna): su cache
+  uint64_t charge_ns;           // hasta cuando esta apuntado en run_ns
+  uint64_t tick_user, tick_sys; // ticks en usuario y en syscalls (reparto)
+  // Entregando un paquete por `lo`: los que salgan mientras, a la cola (loopback.c).
+  struct skb *lo_head, *lo_tail;
+  int lo_busy;
+  // Tiempo esperando lecturas de disco (block.c); lo resta el aviso PF-SLOW (pf.c).
+  int io_depth;
+  uint64_t io_ns;
 } task_t;
 
 void sched_init(void);
@@ -137,6 +177,15 @@ task_t *sched_create_user_task_stopped(void (*fn)(void),
 
 void sched_tick(void);
 void sched_yield(void);
+// Duerme si la tarea sigue BLOCKED. Si ya la han despertado, vuelve enseguida
+// (sched_yield la mandaba igualmente a la cola, o a esperar al siguiente tick).
+void sched_block(void);
+// sched_yield(2) de userland: solo cede si hay otra tarea lista.
+void sched_yield_user(void);
+// Fin de una IRQ que pudo despertar a alguien: cambia de tarea si hace falta.
+void sched_irq_resched(void);
+// La tarea actual renuncia a dormirse: vuelve a RUNNING, sin plazo.
+void sched_cancel_block(void);
 task_t *sched_current(void);
 task_t *sched_find_task(uint32_t task_id);
 
@@ -152,9 +201,20 @@ task_t *sched_signal_target_get(struct process *proc, task_t *prefer,
 task_t *sched_next_thread_get(struct process *proc, task_t *except,
                               uint64_t sigbit);
 
+// Bytes que quedan en la pila de kernel de la tarea actual (el total si aun corre en la de arranque).
+size_t sched_stack_left(void);
 uint64_t sched_get_ticks(void);
+// CPU gastada por la tarea actual y por su proceso, en ns, al dia.
+void sched_self_run_ns(uint64_t *task_ns, uint64_t *proc_ns);
+// Tiempo de una CPU en usuario, en syscalls y ociosa, en ns.
+void sched_cpu_times(int cpu, uint64_t *user, uint64_t *sys, uint64_t *idle);
+// Reparte `ns` entre usuario y sistema segun los ticks vistos en cada uno.
+void cputime_split(uint64_t ns, uint64_t tick_user, uint64_t tick_sys,
+                   uint64_t *user, uint64_t *sys);
 
-void sched_make_ready(task_t *t);
+// BLOCKED -> READY. Devuelve 0 si no estaba dormida (otro se adelanto), 1 si
+// hay una CPU ociosa avisada para ella, 2 si todas estan ocupadas.
+int sched_make_ready(task_t *t);
 void sched_mark_need_resched(void);
 void sched_preempt_point(void);
 void sched_publish_task(task_t *t);
@@ -165,7 +225,12 @@ void sched_cont_task(task_t *t);
 task_t *sched_create_forked_user_task(registers_t *parent_regs, uint64_t cr3);
 void sched_inherit_fpu(task_t *child, const registers_t *entry_regs);
 
+// Marca la tarea BLOCKED con plazo opcional (0 = sin plazo), en ktime_ns() o
+// en ticks (sched_get_ticks()). Vencido, vuelve a READY; no la saca de ninguna
+// wait queue: eso lo hace ella al despertar.
+void sched_set_blocked_deadline_ns(task_t *t, uint64_t deadline_ns);
 void sched_set_blocked_deadline(task_t *t, uint64_t deadline);
+uint64_t sched_tick_to_ns(uint64_t tick);
 
 task_t *sched_create_forked_user_task_ex(registers_t *regs, uint64_t cr3,
                                          uint64_t rsp_override);
@@ -182,10 +247,6 @@ struct spinlock;
 extern void task_switch(task_t *old_task, task_t *new_task, void *lock);
 void task_entry_wrapper(void (*fn)(void));
 void task_die_hlt(void);
-
-void sched_wake_expired(void);
-// Tick del plazo de espera mas cercano (UINT64_MAX si no hay ninguno).
-uint64_t sched_next_wake_deadline(void);
 
 // [LinuxKPI RCU] Ticks de la CPU `cpu` que llegaron con preempt_count == 0
 // (estados quiescentes). 0 si la CPU nunca ha tenido un tick.

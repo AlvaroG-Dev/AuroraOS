@@ -1,0 +1,64 @@
+#!/bin/sh
+# Diagnostico de VS Code: (A) la terminal integrada no abre, (B) IntelliSense de C muy lento.
+# Uso: sudo aurora-diag-vscode      -> /data/aurora-diag-vscode.txt
+# No hace falta abrir VS Code. Tarda ~1-2 min.
+D=/data; [ -w /data ] || D=/tmp
+OUT=$D/aurora-diag-vscode.txt
+CODE=/usr/share/code/code
+APP=/usr/share/code/resources/app
+U=${SUDO_USER:-root}
+now() { date +%s.%N 2>/dev/null || date +%s; }
+secs() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.2f s", b-a}'; }
+cat > /tmp/diag-pty.js <<'JS'
+// Lo mismo que hace la terminal de VS Code: node-pty lanzando un shell.
+const sh = process.argv[2] || '/bin/sh';
+let pty;
+try { pty = require('/usr/share/code/resources/app/node_modules.asar/node-pty'); }
+catch (e) { console.log('NO CARGA node-pty:', e && e.message); process.exit(2); }
+let out = '';
+let p;
+try {
+  p = pty.spawn(sh, ['-c', 'echo PTY_OK; tty; id -u; echo $HOME'], {name:'xterm-256color', cols:80, rows:24, cwd: process.env.HOME || '/', env: process.env});
+} catch (e) { console.log('spawn FALLA:', e && e.message); process.exit(3); }
+p.onData(d => out += d);
+p.onExit(e => { console.log('salida', JSON.stringify(e), JSON.stringify(out)); process.exit(0); });
+setTimeout(() => { console.log('TIEMPO AGOTADO, recibido:', JSON.stringify(out)); process.exit(1); }, 10000);
+JS
+chmod 644 /tmp/diag-pty.js
+{
+echo "=== fecha / usuario ==="; date; id; echo "usuario que invoca sudo: $U"
+echo "=== A. terminal ==="
+ls -la /dev/ptmx /dev/pts 2>&1 | head
+echo "SHELL=$SHELL"; grep "^$U:" /etc/passwd
+echo "--- node-pty como root"
+ELECTRON_RUN_AS_NODE=1 timeout 30 $CODE /tmp/diag-pty.js 2>&1 | tail -5
+if [ "$U" != root ]; then
+  echo "--- node-pty como $U"
+  UH=$(grep "^$U:" /etc/passwd | cut -d: -f6)
+  sudo -u "$U" env HOME="$UH" ELECTRON_RUN_AS_NODE=1 timeout 30 $CODE /tmp/diag-pty.js 2>&1 | tail -5
+  echo "--- python pty como $U"
+  sudo -u "$U" python3 -c "import pty,os; print('python pty:', pty.openpty())" 2>&1 | tail -3
+fi
+echo "--- shell de login como lo pide VS Code (resolveShellEnv)"
+SH=$(grep "^$U:" /etc/passwd | cut -d: -f7); [ -n "$SH" ] || SH=/bin/sh
+sa=$(now); timeout 20 sudo -u "$U" "$SH" -ilc 'echo ENV_OK' 2>&1 | tail -3; echo "rc=$? en $(secs $sa $(now))"
+echo "=== B. IntelliSense: extensiones y coste del sistema de ficheros ==="
+for d in /data/vsc/ext /tmp/.config/Code/../.vscode/extensions $(grep "^$U:" /etc/passwd | cut -d: -f6)/.vscode/extensions; do [ -d "$d" ] && { echo "--- $d"; ls "$d"; }; done
+echo "--- procesos que mas CPU llevan"; ps 2>&1 | sort -k3 -r | head -8
+for pass in 1 2; do
+  echo "--- pasada $pass (la 1 es en frio, la 2 en caliente)"
+  for dir in /usr/include /usr/lib/gcc; do
+    [ -d $dir ] || continue
+    a=$(now); n=$(find $dir -type f 2>/dev/null | wc -l); b=$(now)
+    echo "find $dir: $n ficheros en $(secs $a $b)"
+    a=$(now); find $dir -type f 2>/dev/null | head -4000 | while read f; do stat "$f" >/dev/null 2>&1; done; b=$(now)
+    echo "stat de 4000 ficheros de $dir: $(secs $a $b)"
+    a=$(now); find $dir -type f -name '*.h' 2>/dev/null | head -3000 | xargs cat 2>/dev/null | wc -c | tr '\n' ' '; b=$(now)
+    echo "bytes leidos de 3000 cabeceras de $dir en $(secs $a $b)"
+  done
+done
+echo "--- contador de rendimiento del kernel"; grep -E "^(0|1|16|ticks_|lk|pf|wr)" /proc/aurora-prof 2>&1 | head -30
+echo "=== aurora.log ==="
+[ -r /data/aurora.log ] && grep -E 'PF-SLOW|MUTEX-STALL|SPIN|SYSCALL-GAP' /data/aurora.log | tail -30 | cut -c1-200
+} > "$OUT" 2>&1
+echo "Listo: $OUT ($(wc -l < $OUT) lineas)"

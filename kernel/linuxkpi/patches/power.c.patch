@@ -1,0 +1,107 @@
+--- a/power.c	2026-12-26 20:16:04.552119456 +0000
++++ b/power.c	2026-12-26 20:16:04.606308166 +0000
+@@ -877,13 +877,94 @@
+ 	return _iwl_mvm_disable_beacon_filter(mvm, vif);
+ }
+ 
++/*
++ * AuroraOS: ahorro de energia adaptativo. Por omision el Wi-Fi ahorra (BPS),
++ * pero con senal floja el firmware dormido entre DTIM pierde beacons y trafico:
++ * ping pasa y TCP se cuelga (Portege R30-A, AC 3160, 2026-12-24). Se apaga el
++ * ahorro mientras haya beacons perdidos (2 min desde el ultimo aviso), senal
++ * media por debajo de -78 dBm (vuelve por encima de -72) o una desconexion por
++ * beacons. La comprobacion periodica no manda nada al firmware salvo cambio.
++ */
++#define AUR_PS_WEAK_DBM		(-78)
++#define AUR_PS_OK_DBM		(-72)
++#define AUR_PS_MISS_HOLD	(120 * HZ)
++static struct iwl_mvm *aur_ps_mvm;
++static struct delayed_work aur_ps_work;
++static bool aur_ps_ready, aur_ps_off, aur_ps_weak;
++static unsigned long aur_ps_miss_until;
++static const char *aur_ps_why = "";
++
++static void aur_ps_sig_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
++{
++	struct iwl_mvm_vif *mvmvif = iwl_mvm_vif_from_mac80211(vif);
++	int *sig = data;
++
++	if (vif->type != NL80211_IFTYPE_STATION || !vif->cfg.assoc)
++		return;
++	if (mvmvif->deflink.bf_data.ave_beacon_signal)
++		*sig = mvmvif->deflink.bf_data.ave_beacon_signal;
++}
++
++static void aur_ps_work_fn(struct work_struct *w)
++{
++	struct iwl_mvm *mvm = READ_ONCE(aur_ps_mvm);
++	bool want, missing;
++	int sig = 0;
++
++	if (!mvm || !test_bit(IWL_MVM_STATUS_FIRMWARE_RUNNING, &mvm->status))
++		return; /* se rearma en la siguiente actualizacion de energia */
++	ieee80211_iterate_active_interfaces_atomic(mvm->hw,
++			IEEE80211_IFACE_ITER_NORMAL, aur_ps_sig_iter, &sig);
++	if (sig && sig < AUR_PS_WEAK_DBM)
++		aur_ps_weak = true;
++	else if (!sig || sig > AUR_PS_OK_DBM)
++		aur_ps_weak = false;
++	missing = time_before(jiffies, READ_ONCE(aur_ps_miss_until));
++	want = aur_ps_weak || missing;
++	if (want != aur_ps_off) {
++		mutex_lock(&mvm->mutex);
++		aur_ps_off = want;
++		iwl_mvm_power_update_mac(mvm);
++		mutex_unlock(&mvm->mutex);
++		IWL_INFO(mvm, "AuroraOS: ahorro de energia Wi-Fi %s (%s, senal %d dBm)\n",
++			 want ? "APAGADO" : "encendido",
++			 want ? (missing ? aur_ps_why : "senal floja") : "enlace estable",
++			 sig);
++	}
++	/* Con ahorro apagado se mira cada 10 s; con enlace bueno cada 30 s. */
++	schedule_delayed_work(&aur_ps_work, (want ? 10 : 30) * HZ);
++}
++
++static void aur_ps_arm(struct iwl_mvm *mvm, unsigned long delay)
++{
++	if (!aur_ps_ready) {
++		INIT_DELAYED_WORK(&aur_ps_work, aur_ps_work_fn);
++		aur_ps_ready = true;
++	}
++	WRITE_ONCE(aur_ps_mvm, mvm);
++	if (delay == 0)
++		mod_delayed_work(system_wq, &aur_ps_work, 0);
++	else if (!delayed_work_pending(&aur_ps_work))
++		schedule_delayed_work(&aur_ps_work, delay);
++}
++
++/* Llamado desde el aviso de beacons perdidos (mac-ctxt.c), en contexto RX. */
++void iwl_mvm_aur_ps_link_trouble(struct iwl_mvm *mvm, const char *why)
++{
++	aur_ps_why = why;
++	WRITE_ONCE(aur_ps_miss_until, jiffies + AUR_PS_MISS_HOLD);
++	if (!aur_ps_off)
++		aur_ps_arm(mvm, 0);
++}
++
+ static int iwl_mvm_power_set_ps(struct iwl_mvm *mvm)
+ {
+ 	bool disable_ps;
+ 	int ret;
+ 
+ 	/* disable PS if CAM */
+-	disable_ps = (iwlmvm_mod_params.power_scheme == IWL_POWER_SCHEME_CAM);
++	disable_ps = (iwlmvm_mod_params.power_scheme == IWL_POWER_SCHEME_CAM) ||
++		     aur_ps_off;
+ 	/* ...or if any of the vifs require PS to be off */
+ 	ieee80211_iterate_active_interfaces_atomic(mvm->hw,
+ 					IEEE80211_IFACE_ITER_NORMAL,
+@@ -961,6 +1042,8 @@
+ 
+ 	lockdep_assert_held(&mvm->mutex);
+ 
++	aur_ps_arm(mvm, 30 * HZ);
++
+ 	/* get vifs info */
+ 	ieee80211_iterate_active_interfaces_atomic(mvm->hw,
+ 					IEEE80211_IFACE_ITER_NORMAL,

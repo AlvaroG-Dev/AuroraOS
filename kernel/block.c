@@ -2,6 +2,8 @@
 #include "block.h"
 #include "completion.h"
 #include "klog.h"
+#include "ktime.h"
+#include "sched.h"
 #include "string.h"
 #include "uaccess.h"
 
@@ -217,7 +219,16 @@ int bdev_read(block_device_t *bdev, uint64_t lba, uint32_t count, void *buf) {
       .end_io_data = NULL,
       .next = NULL,
   };
-  return blk_submit_wait(&bio);
+  // Una particion o el disco "cow" leen a su vez de otro: solo cuenta el de fuera.
+  task_t *t = sched_current();
+  if (!t || t->io_depth)
+    return blk_submit_wait(&bio);
+  uint64_t t0 = ktime_ns();
+  t->io_depth = 1;
+  rc = blk_submit_wait(&bio);
+  t->io_depth = 0;
+  t->io_ns += ktime_ns() - t0;
+  return rc;
 }
 
 int bdev_write(block_device_t *bdev, uint64_t lba, uint32_t count,
@@ -247,6 +258,9 @@ int bdev_write(block_device_t *bdev, uint64_t lba, uint32_t count,
 int bdev_flush(block_device_t *bdev) {
   if (!bdev)
     return -EINVAL;
+  // La cache que se vacia es la del disco entero.
+  while (bdev->is_partition && bdev->parent)
+    bdev = bdev->parent;
   if (bdev->is_read_only)
     return 0;
   if (!bdev->ops || !bdev->ops->flush)

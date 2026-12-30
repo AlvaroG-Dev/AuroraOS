@@ -58,6 +58,7 @@ struct dma_alloc_req {
 #define AUR_USB_OP_XFER 6
 #define AUR_USB_OP_PORT_STATUS 7
 #define AUR_USB_OP_PORT_RESET 8
+#define AUR_USB_OP_ISOC 9
 #define AUR_USB_EVT_PORT_CHANGE 1
 #define AUR_USB_NOWAIT (1u << 0)
 #define AUR_USB_MAX_XFER 65536u
@@ -89,7 +90,12 @@ struct aur_usb_req {
   uint8_t parent_speed;
   uint8_t num_ports;
   uint8_t setup[8];
-  uint8_t _pad[16];
+  uint16_t iso_pkts;
+  uint8_t _pad[14];
+};
+struct aur_usb_iso_pkt {
+  uint32_t len;
+  int32_t status;
 };
 struct aur_usb_fetch {
   struct aur_usb_req req;
@@ -118,6 +124,7 @@ _Static_assert(sizeof(struct aur_usb_done) == 40, "ABI aur_usb_done");
 #define SPEED_SUPER 4
 #define SPEED_SUPER_PLUS 5
 #define EP_CONTROL 0
+#define EP_ISOC 1
 #define EP_BULK 2
 #define EP_INTERRUPT 3
 
@@ -196,6 +203,7 @@ typedef struct {
 #define TRB_SETUP 2
 #define TRB_DATA 3
 #define TRB_STATUS 4
+#define TRB_ISOCH 5
 #define TRB_LINK 6
 #define TRB_ENABLE_SLOT 9
 #define TRB_DISABLE_SLOT 10
@@ -216,6 +224,10 @@ typedef struct {
 #define TRB_IOC (1u << 5)
 #define TRB_IDT (1u << 6)
 #define TRB_DIR_IN (1u << 16)
+#define TRB_TBC(n) (((n) & 3u) << 7)
+#define TRB_BEI (1u << 9)
+#define TRB_TLBPC(n) (((n) & 0xFu) << 16)
+#define TRB_SIA (1u << 31)
 #define TRB_TYPE(x) (((x) & 0x3Fu) << 10)
 #define TRB_GET_TYPE(t) (((t).control >> 10) & 0x3F)
 #define TRT_NONE (0u << 16)
@@ -224,6 +236,9 @@ typedef struct {
 
 #define CC_SUCCESS 1
 #define CC_SHORT_PACKET 13
+#define CC_RING_UNDERRUN 14
+#define CC_RING_OVERRUN 15
+#define CC_MISSED_SERVICE 23
 #define CC_CTX_STATE_ERR 19
 #define EVT_CC(t) (((t).status >> 24) & 0xFFu)
 #define EVT_SLOT(t) (((t).control >> 24) & 0xFFu)
@@ -248,9 +263,11 @@ typedef struct {
 
 #define EP_DW1_CERR(c) (((c) & 0x3u) << 1)
 #define EP_DW1_EPTYPE(t) (((t) & 0x7u) << 3)
+#define EPTYPE_ISOC_OUT 1
 #define EPTYPE_BULK_OUT 2
 #define EPTYPE_INT_OUT 3
 #define EPTYPE_CONTROL 4
+#define EPTYPE_ISOC_IN 5
 #define EPTYPE_BULK_IN 6
 #define EPTYPE_INT_IN 7
 #define EP_DW1_MAX_PKT(p) (((uint32_t)(p) & 0xFFFFu) << 16)
@@ -279,6 +296,9 @@ typedef struct {
 #define MAX_REQS 32
 #define TD_MAX_TRBS 8
 #define SHORT_GRACE_MS 50
+#define ISO_RINGS 16      // endpoints isócronos a la vez
+#define ISO_TRBS 256      // anillo de un endpoint isócrono (1 página)
+#define ISO_MAX_PKTS 128  // paquetes por petición
 
 // ============================================================================
 // Estado global
@@ -298,6 +318,11 @@ struct epst {
   int req;          // índice de la petición en vuelo o -1
   int need_recover; // pendiente de Stop/Reset + Set TR Dequeue
   int stream;       // 1 + índice en streams[] (interrupt IN continuo), 0 = no
+  // Isócrono: varias peticiones a la vez en un anillo propio (req no se usa).
+  uint16_t raw_mps; // wMaxPacketSize entero
+  uint8_t interval, mult;
+  int iso_ring;     // 1 + índice en iso_used[], 0 = no
+  uint32_t iso_trbs; // TRBs en vuelo
 };
 
 struct slot {
@@ -334,6 +359,9 @@ struct req {
   uint32_t td_total;
   uint32_t olen;       // len pedido por el kernel (antes de redondear a MPS)
   int stream_wait;     // espera un informe de un stream (interrupt IN)
+  // isócrona: un TRB por paquete
+  uint32_t iso_next;               // primer paquete sin evento
+  uint16_t iso_idx[ISO_MAX_PKTS];  // índice de su TRB en el anillo
 };
 
 // Endpoints interrupt IN en modo continuo (ratón, teclado). El kernel pide los
@@ -390,6 +418,10 @@ static int pool_used[POOL_BUFS];
 static uint8_t *slots_virt;
 static uint64_t slots_phys;
 static struct slot slots[MAX_SLOTS + 1];
+
+static uint8_t *iso_virt;
+static uint64_t iso_phys;
+static uint8_t iso_used[ISO_RINGS];
 
 static struct req reqs[MAX_REQS];
 static trb_t cmd_evts[16];
@@ -694,11 +726,16 @@ static uint64_t req_buf_phys(struct req *q) {
 }
 
 static void req_start(int qi);
+static void iso_kick(unsigned slot, unsigned dci);
 
 // Libera el endpoint y, si no hay recuperación pendiente, arranca la
 // siguiente petición encolada para él.
 static void ep_release(unsigned slot, unsigned dci, int qi) {
   struct epst *e = &slots[slot].ep[dci];
+  if (e->type == EP_ISOC) {
+    iso_kick(slot, dci);
+    return;
+  }
   if (e->req == qi)
     e->req = -1;
   if (e->need_recover || e->req != -1)
@@ -813,6 +850,157 @@ static void xfer_event(int qi, const trb_t *e) {
   req_fail(qi, -EIO, 1);
 }
 
+// ---------------------------------------------------------------------------
+// Isócronas (audio USB)
+// ---------------------------------------------------------------------------
+static struct aur_usb_iso_pkt *iso_table(struct req *q) {
+  return (struct aur_usb_iso_pkt *)req_buf(q);
+}
+
+// Petición isócrona ACTIVA más antigua del endpoint, o -1.
+static int iso_oldest(unsigned slot, unsigned dci, int state) {
+  int best = -1;
+  for (int i = 0; i < MAX_REQS; i++) {
+    struct req *q = &reqs[i];
+    if (q->state == state && q->r.op == AUR_USB_OP_ISOC && q->r.slot == slot &&
+        q->dci == dci && (best < 0 || q->r.tag < reqs[best].r.tag))
+      best = i;
+  }
+  return best;
+}
+
+// Paquetes sin evento propio anteriores a `upto`: en OUT solo avisa el último
+// de la petición (salieron); en IN el servicio se perdió.
+static void iso_skip(struct req *q, uint32_t upto) {
+  struct aur_usb_iso_pkt *t = iso_table(q);
+  for (; q->iso_next < upto; q->iso_next++) {
+    if (q->r.is_in) {
+      t[q->iso_next].len = 0;
+      t[q->iso_next].status = -EXDEV;
+    } else {
+      t[q->iso_next].status = 0;
+    }
+  }
+}
+
+static void iso_finish(int qi) {
+  struct req *q = &reqs[qi];
+  struct epst *e = &slots[q->r.slot].ep[q->dci];
+  uint32_t n = q->r.iso_pkts;
+  iso_skip(q, n);
+  e->iso_trbs -= n;
+  req_finish(qi, 0,
+             q->r.is_in ? q->r.len
+                        : n * (uint32_t)sizeof(struct aur_usb_iso_pkt),
+             0, 0);
+}
+
+static void iso_fail_all(unsigned slot, unsigned dci, int status) {
+  int qi;
+  while ((qi = iso_oldest(slot, dci, RQ_ACTIVE)) >= 0)
+    req_finish(qi, status, 0, 0, 0);
+  slots[slot].ep[dci].iso_trbs = 0;
+}
+
+static void iso_event(unsigned slot, unsigned dci, const trb_t *ev) {
+  struct epst *e = &slots[slot].ep[dci];
+  uint32_t cc = EVT_CC(*ev), res = ev->status & 0xFFFFFF;
+  // Anillo vacío (Ring Underrun/Overrun): normal al parar o entre peticiones.
+  if (cc == CC_RING_UNDERRUN || cc == CC_RING_OVERRUN)
+    return;
+  int hit = -1;
+  uint32_t k = 0;
+  for (int i = 0; i < MAX_REQS && hit < 0; i++) {
+    struct req *q = &reqs[i];
+    if (q->state != RQ_ACTIVE || q->r.op != AUR_USB_OP_ISOC ||
+        q->r.slot != slot || q->dci != dci)
+      continue;
+    for (k = q->iso_next; k < q->r.iso_pkts; k++)
+      if (ring_phys(&e->ring, q->iso_idx[k]) == ev->param) {
+        hit = i;
+        break;
+      }
+  }
+  if (hit < 0)
+    return; // Missed Service sin TRB, o evento de antes de una recuperación
+  // Los TD van en orden: lo anterior ya pasó aunque su evento se perdiera.
+  int old;
+  while ((old = iso_oldest(slot, dci, RQ_ACTIVE)) >= 0 && old != hit)
+    iso_finish(old);
+
+  struct req *q = &reqs[hit];
+  struct aur_usb_iso_pkt *t = iso_table(q);
+  iso_skip(q, k);
+  int ok = cc == CC_SUCCESS || cc == CC_SHORT_PACKET;
+  t[k].status = ok ? 0 : cc == CC_MISSED_SERVICE ? -EXDEV : -EPROTO;
+  if (q->r.is_in)
+    t[k].len = ok && res <= t[k].len ? t[k].len - res : 0;
+  q->iso_next = k + 1;
+  if (q->iso_next == q->r.iso_pkts)
+    iso_finish(hit);
+  iso_kick(slot, dci);
+}
+
+// Pasa al anillo, en orden, las peticiones que quepan.
+static void iso_kick(unsigned slot, unsigned dci) {
+  struct epst *e = &slots[slot].ep[dci];
+  int qi, any = 0;
+  while (!e->need_recover && (qi = iso_oldest(slot, dci, RQ_QUEUED)) >= 0) {
+    struct req *q = &reqs[qi];
+    uint32_t n = q->r.iso_pkts;
+    if (e->iso_trbs + n > e->ring.size - 2)
+      break; // sale al completar las que están en vuelo
+    struct aur_usb_iso_pkt *t = iso_table(q);
+    uint64_t addr = req_buf_phys(q) + n * sizeof(*t);
+    for (uint32_t i = 0; i < n; i++) {
+      // Transacciones del paquete: solo HS con mult > 0 tiene más de una.
+      uint32_t burst = e->mult + 1u, pk = (t[i].len + e->mps - 1) / e->mps;
+      if (pk == 0)
+        pk = 1;
+      int last = i == n - 1;
+      trb_t trb = {0};
+      trb.param = addr;
+      trb.status = t[i].len;
+      trb.control = TRB_TYPE(TRB_ISOCH) | TRB_SIA |
+                    TRB_TBC((pk + burst - 1) / burst - 1) |
+                    TRB_TLBPC((pk - 1) % burst);
+      if (last)
+        trb.control |= TRB_IOC;
+      else if (q->r.is_in)
+        trb.control |= TRB_IOC | (hciversion >= 0x100 ? TRB_BEI : 0);
+      if (q->r.is_in)
+        trb.control |= TRB_ISP;
+      ring_enqueue(&e->ring, &trb);
+      q->iso_idx[i] = (uint16_t)(e->ring.enq - 1);
+      addr += t[i].len;
+    }
+    q->iso_next = 0;
+    e->iso_trbs += n;
+    q->state = RQ_ACTIVE;
+    q->deadline = q->r.timeout_ms ? now_ms() + q->r.timeout_ms : 0;
+    any = 1;
+  }
+  if (any)
+    ring_doorbell(slot, dci);
+}
+
+// Comprueba la tabla que mandó el kernel. 0 o -errno.
+static int iso_check(struct req *q) {
+  struct epst *e = &slots[q->r.slot].ep[q->dci];
+  uint32_t n = q->r.iso_pkts, max = (uint32_t)e->mps * (e->mult + 1u);
+  uint64_t total = n * sizeof(struct aur_usb_iso_pkt);
+  if (!e->configured || e->type != EP_ISOC)
+    return -ENODEV;
+  if (n == 0 || n > ISO_MAX_PKTS || q->r.len > BUF_SIZE || total > q->r.len)
+    return -EINVAL;
+  for (uint32_t i = 0; i < n; i++) {
+    if (iso_table(q)[i].len > max)
+      return -EMSGSIZE;
+    total += iso_table(q)[i].len;
+  }
+  return total > q->r.len ? -EINVAL : 0;
+}
+
 static void dispatch_event(const trb_t *e) {
   switch (TRB_GET_TYPE(*e)) {
   case TRB_CMD_COMPLETION:
@@ -827,6 +1015,10 @@ static void dispatch_event(const trb_t *e) {
     unsigned slot = EVT_SLOT(*e), dci = EVT_EP(*e);
     if (slot < 1 || slot > MAX_SLOTS || dci < 1 || dci > 31)
       break;
+    if (slots[slot].ep[dci].type == EP_ISOC) {
+      iso_event(slot, dci, e);
+      break;
+    }
     if (slots[slot].ep[dci].stream) {
       stream_event(&streams[slots[slot].ep[dci].stream - 1],
                    &slots[slot].ep[dci], e);
@@ -984,6 +1176,7 @@ static void recover_endpoint(unsigned slot, unsigned dci) {
     cmd_ep_state(TRB_RESET_EP, slot, dci);
 
   ring_reset(&e->ring);
+  e->iso_trbs = 0;
   if (cmd_set_tr_dequeue(slot, dci, ring_phys(&e->ring, 0), 1) != 0)
     fprintf(stderr, "[xhci.aur] slot %u dci %u: set_tr_dequeue falló\n", slot,
             dci);
@@ -1323,6 +1516,16 @@ static void check_timeouts(void) {
     struct req *q = &reqs[i];
     if (q->state != RQ_ACTIVE || q->finished)
       continue;
+    if (q->r.op == AUR_USB_OP_ISOC) {
+      if (q->deadline && now >= q->deadline) {
+        unsigned slot = q->r.slot, dci = q->dci;
+        fprintf(stderr, "[xhci.aur] isoc sin respuesta (slot %u dci %u)\n",
+                slot, dci);
+        iso_fail_all(slot, dci, -ETIMEDOUT);
+        slots[slot].ep[dci].need_recover = 1;
+      }
+      continue;
+    }
     if (q->r.op == AUR_USB_OP_XFER && q->short_seen &&
         now - q->t_short >= SHORT_GRACE_MS) {
       xfer_done(i, q->actual);
@@ -1515,6 +1718,13 @@ static int op_free_device(unsigned slot) {
   stream_kill_slot(slot);
   kill_slot_requests(slot);
   cmd_disable_slot(slot);
+  for (unsigned d = 1; d < 32; d++) {
+    struct epst *e = &slots[slot].ep[d];
+    if (e->iso_ring)
+      iso_used[e->iso_ring - 1] = 0;
+    e->iso_ring = 0;
+    e->iso_trbs = 0;
+  }
   dcbaa[slot] = 0;
   __sync_synchronize();
   slots[slot].used = 0;
@@ -1532,11 +1742,17 @@ static int op_configure_ep(const struct aur_usb_req *rq) {
     return -EINVAL;
   unsigned dci = 2 * ep_num + (dir_in ? 1 : 0);
   struct epst *e = &s->ep[dci];
-  if (e->configured)
+  // Audio: cada altsetting del mismo endpoint tiene otro tamaño de paquete.
+  int reconf = e->configured && e->type == EP_ISOC && rq->ep_type == EP_ISOC &&
+               (e->raw_mps != rq->max_packet || e->interval != rq->interval);
+  if (e->configured && !reconf)
     return 0;
 
   uint8_t eptype;
   switch (rq->ep_type) {
+  case EP_ISOC:
+    eptype = dir_in ? EPTYPE_ISOC_IN : EPTYPE_ISOC_OUT;
+    break;
   case EP_INTERRUPT:
     eptype = dir_in ? EPTYPE_INT_IN : EPTYPE_INT_OUT;
     break;
@@ -1547,9 +1763,46 @@ static int op_configure_ep(const struct aur_usb_req *rq) {
     return -EINVAL;
   }
 
-  slot_ring_init(s, slot, dci);
+  uint16_t mps = rq->max_packet;
+  uint8_t mult = 0;
+  if (rq->ep_type == EP_ISOC) {
+    if (rq->speed == SPEED_HIGH)
+      mult = (mps >> 11) & 3;
+    mps &= 0x7FF;
+    if (mps == 0 || mult > 2)
+      return -EINVAL;
+    if (!iso_virt) {
+      iso_virt = dma_alloc((size_t)ISO_RINGS * 4096, &iso_phys);
+      if (iso_virt && !dma_low_ok(iso_phys, (size_t)ISO_RINGS * 4096))
+        iso_virt = NULL;
+      if (!iso_virt)
+        return -ENOMEM;
+    }
+    if (reconf) {
+      iso_fail_all(slot, dci, -ESHUTDOWN);
+      if ((out_ep_ctx(s, dci)->dw0 & 7u) == EP_STATE_RUNNING)
+        cmd_ep_state(TRB_STOP_EP, slot, dci);
+      e->need_recover = 0;
+    }
+    if (!e->iso_ring) {
+      int i = 0;
+      while (i < ISO_RINGS && iso_used[i])
+        i++;
+      if (i == ISO_RINGS)
+        return -ENOMEM;
+      iso_used[i] = 1;
+      e->iso_ring = i + 1;
+    }
+    size_t off = (size_t)(e->iso_ring - 1) * 4096;
+    ring_setup(&e->ring, iso_virt + off, iso_phys + off, ISO_TRBS, 1);
+    e->iso_trbs = 0;
+  } else {
+    slot_ring_init(s, slot, dci);
+  }
   memset(s->in_ctx, 0, 4096);
   ((icc_t *)s->in_ctx)->add = ICC_ADD_SLOT | (1u << dci);
+  if (reconf)
+    ((icc_t *)s->in_ctx)->drop = 1u << dci;
   // El Slot Context de entrada parte del estado actual del slot (route, hub,
   // TT...) y conserva los endpoints ya configurados (Context Entries).
   ctx_t *sc = in_slot_ctx(s);
@@ -1561,8 +1814,9 @@ static int op_configure_ep(const struct aur_usb_req *rq) {
 
   ctx_t *ec = in_ep_ctx(s, dci);
   ec->dw0 = 0;
-  ec->dw1 = EP_DW1_CERR(3) | EP_DW1_EPTYPE(eptype) |
-            EP_DW1_MAX_PKT(rq->max_packet);
+  // Isócrono: sin reintentos (CErr 0) y Max Burst = transacciones extra.
+  ec->dw1 = EP_DW1_CERR(rq->ep_type == EP_ISOC ? 0 : 3) |
+            EP_DW1_EPTYPE(eptype) | ((uint32_t)mult << 8) | EP_DW1_MAX_PKT(mps);
   uint64_t deq = ring_phys(&e->ring, 0) | EP_DEQ_DCS;
   ec->dw2 = (uint32_t)deq;
   ec->dw3 = (uint32_t)(deq >> 32);
@@ -1592,20 +1846,33 @@ static int op_configure_ep(const struct aur_usb_req *rq) {
     ec->dw0 |= (interval_field & 0xFFu) << 16;
     max_esit = rq->max_packet;
     ec->dw0 |= ((max_esit >> 16) & 0xFFu) << 24;
+  } else if (rq->ep_type == EP_ISOC) {
+    // bInterval 1..16: período 2^(b-1) tramas (FS) o microtramas (HS).
+    uint32_t b = rq->interval < 1 ? 1 : rq->interval > 16 ? 16 : rq->interval;
+    uint32_t iv = b - 1 + (rq->speed == SPEED_FULL ? 3 : 0);
+    ec->dw0 |= (iv > 18 ? 18 : iv) << 16;
+    max_esit = (uint32_t)mps * (mult + 1u);
   }
-  uint32_t avg = rq->max_packet > 0 ? rq->max_packet : 8;
+  uint32_t avg = mps > 0 ? mps : 8;
   if (avg > 1024)
     avg = 1024;
+  if (rq->ep_type == EP_ISOC)
+    avg = max_esit;
   ec->reserved[0] = (avg & 0xFFFFu) | ((max_esit & 0xFFFFu) << 16);
   __sync_synchronize();
 
   int rc = cmd_ctx(TRB_CONFIGURE_EP, slot, s->in_phys);
-  if (rc != 0)
+  if (rc != 0) {
+    e->configured = 0;
     return rc;
+  }
   e->configured = 1;
   e->type = rq->ep_type;
   e->dir_in = (uint8_t)dir_in;
-  e->mps = rq->max_packet;
+  e->mps = mps;
+  e->raw_mps = rq->max_packet;
+  e->interval = rq->interval;
+  e->mult = mult;
   e->req = -1;
   e->stream = 0;
   return 0;
@@ -2080,6 +2347,21 @@ static void handle_new(int qi) {
     }
     q->state = RQ_QUEUED;
     req_start(qi);
+    return;
+  }
+  case AUR_USB_OP_ISOC: {
+    unsigned num = rq->ep_addr & 0x0F;
+    q->dci = 2 * num + ((rq->ep_addr & 0x80) ? 1 : 0);
+    if (rq->slot < 1 || rq->slot > MAX_SLOTS || !slots[rq->slot].used)
+      rc = -ENODEV;
+    else
+      rc = num == 0 ? -EINVAL : iso_check(q);
+    if (rc != 0) {
+      req_finish(qi, rc, 0, 0, 0);
+      return;
+    }
+    q->state = RQ_QUEUED;
+    iso_kick(rq->slot, q->dci);
     return;
   }
   case AUR_USB_OP_NEW_DEVICE:

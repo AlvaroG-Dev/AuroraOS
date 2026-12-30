@@ -1,0 +1,158 @@
+#!/bin/bash
+# aurora-diag-lag: UN solo comando para medir por que Firefox va pesado/lagueado.
+# Uso: aurora-diag-lag [sw]     (por omision con la iGPU, como Firefox; "sw" = sin GPU; tarda ~60 s; deja todo en /data/aurora-diag-lag.txt)
+# Luego manda ese fichero. No hace falta tocar nada mas (no uses el raton durante la prueba).
+MODE=${1:-gpu}; FFARG=--aurora-gpu; [ "$MODE" = sw ] && FFARG=--aurora-sw
+OUT=/data/aurora-diag-lag-$MODE.txt
+: > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-lag-$MODE.txt
+exec > "$OUT" 2>&1
+sec() { echo; echo "=== $* ==="; }
+sec "modo: $MODE"; sec sistema; uname -a; date; grep -m1 "model name" /proc/cpuinfo; grep -c ^processor /proc/cpuinfo
+grep -m4 "cpu MHz" /proc/cpuinfo; cat /proc/loadavg; grep -E "MemTotal|MemFree|MemAvailable|Cached|SwapTotal|SwapFree" /proc/meminfo
+sec "GPU: driver DRM y modo real"; grep -H . /sys/class/drm/card*/device/uevent 2>&1 | grep -E "DRIVER|PCI_ID"; ls /dev/dri 2>&1; echo "modo pedido: $MODE"
+sec "GPU: frecuencia y ahorro de energia (si va a la minima, el render tarda el doble)"; for f in /sys/class/drm/card0/gt_cur_freq_mhz /sys/class/drm/card0/gt_act_freq_mhz /sys/class/drm/card0/gt_min_freq_mhz /sys/class/drm/card0/gt_max_freq_mhz /sys/class/drm/card0/gt_boost_freq_mhz /sys/class/drm/card0/gt_RP0_freq_mhz /sys/class/drm/card0/gt_RPn_freq_mhz /sys/class/drm/card0/power/rc6_residency_ms /sys/class/drm/card0/gt/gt0/rps_cur_freq_mhz; do [ -r "$f" ] && echo "$f: $(cat $f 2>&1)"; done; ls /sys/class/drm/card0 2>&1 | head -n 30; dmesg 2>/dev/null | grep -iE "i915.*(rps|rc6|freq|guc|huc)|rps" | head -n 10
+sec "perfiles de Firefox encontrados"; find / -xdev -maxdepth 8 \( -name profiles.ini -o -name user.js \) 2>/dev/null | head -n 20; echo "HOME=$HOME XDG_CONFIG_HOME=$XDG_CONFIG_HOME"; for u in $(find / -xdev -maxdepth 8 -name user.js 2>/dev/null | head -n 5); do echo "-- $u"; grep -E "webrender|acceleration|dmabuf" $u; done
+sec "prefs de Firefox efectivas (user.js)"
+for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do
+  [ -f "$d/user.js" ] && { echo "-- $d"; grep -E "webrender|acceleration|dmabuf" "$d/user.js"; }
+done
+sec "LATENCIA DEL KERNEL (python3): despertar entre procesos/hilos y precision de las esperas"
+python3 - <<'PY' 2>&1
+import os, sys, time, threading, select, signal
+def _stuck(*a):
+    print('SE CUELGA en la ' + CUR[0]); sys.stdout.flush(); os._exit(0)
+CUR=['inicio']
+signal.signal(signal.SIGALRM, _stuck)  # sin hilos extra: fork() sigue siendo seguro
+def say(m): print(m); sys.stdout.flush()
+CUR[0]='prueba 1 (tuberias entre dos procesos)'; signal.alarm(10); say('prueba 1: tuberias entre dos procesos...')
+def pct(a,q): a=sorted(a); return a[min(len(a)-1,int(len(a)*q))]
+# 1) ping-pong por tuberias entre dos procesos
+r1,w1=os.pipe(); r2,w2=os.pipe()
+pid=os.fork()
+if pid==0:
+    os.close(w1); os.close(r2)
+    while True:
+        b=os.read(r1,1)
+        if not b: os._exit(0)
+        os.write(w2,b)
+t=[]
+for i in range(1500):
+    a=time.perf_counter(); os.write(w1,b"x"); os.read(r2,1); t.append((time.perf_counter()-a)*1e6)
+os.close(w1); os.waitpid(pid,0)
+say("tuberia ida y vuelta (2 procesos): media %.0f us  p50 %.0f  p99 %.0f  max %.0f" % (sum(t)/len(t),pct(t,.5),pct(t,.99),max(t)))
+signal.alarm(0); CUR[0]='prueba 2 (hilos con futex)'; signal.alarm(10); say('prueba 2: hilos con futex...')
+# 2) hilos con Condition (futex)
+c1=threading.Condition(); c2=threading.Condition(); st={"a":0}
+def eco():
+    for i in range(1000):
+        with c1:
+            while st["a"]!=1: c1.wait()
+            st["a"]=2
+        with c2: c2.notify()
+th=threading.Thread(target=eco); th.start(); t=[]
+for i in range(1000):
+    a=time.perf_counter()
+    with c2:
+        with c1: st["a"]=1; c1.notify()
+        while st["a"]!=2: c2.wait()
+    t.append((time.perf_counter()-a)*1e6)
+th.join()
+say("hilos futex ida y vuelta: media %.0f us  p50 %.0f  p99 %.0f  max %.0f" % (sum(t)/len(t),pct(t,.5),pct(t,.99),max(t)))
+signal.alarm(0); CUR[0]='prueba 3 (precision de esperas)'; signal.alarm(10); say('prueba 3: precision de esperas...')
+# 3) precision de esperas
+for ms in (1,5,16):
+    t=[]
+    for i in range(60):
+        a=time.perf_counter(); time.sleep(ms/1000); t.append((time.perf_counter()-a)*1000)
+    say("sleep(%d ms): media %.2f ms  max %.2f ms" % (ms,sum(t)/len(t),max(t)))
+t=[]
+for i in range(60):
+    a=time.perf_counter(); select.select([],[],[],0.005); t.append((time.perf_counter()-a)*1000)
+say("select 5 ms: media %.2f ms  max %.2f ms" % (sum(t)/len(t),max(t))); signal.alarm(0)
+PY
+mkdir -p /tmp/ffl && cat > /tmp/ffl/t.html <<'H'
+<!doctype html><meta charset=utf-8><body style="margin:0"><div id=o style="height:4000px;background:linear-gradient(#fff,#468)"></div><script>
+const r=[];let fr=[],last=performance.now(),n=0,phase="idle";
+function box(){const d=document.createElement("div");d.style.cssText="position:fixed;left:0;top:0;width:200px;height:200px;background:#e33";document.body.appendChild(d);return d}
+const b=box();
+function tick(t){const dt=t-last;last=t;fr.push(dt);n++;
+ b.style.transform="translate("+(n%600)+"px,"+(n%300)+"px)";
+ if(phase=="scroll")scrollBy(0,12);
+ requestAnimationFrame(tick)}
+requestAnimationFrame(tick);
+function stats(name){const a=fr.slice(2).sort((x,y)=>x-y);if(!a.length)return name+": sin datos";
+ const avg=a.reduce((s,x)=>s+x,0)/a.length;
+ return name+": frames="+a.length+" fps="+(1000/avg).toFixed(1)+" p50="+a[a.length>>1].toFixed(1)+"ms p95="+a[Math.floor(a.length*.95)].toFixed(1)+"ms max="+a[a.length-1].toFixed(1)+"ms >33ms="+a.filter(x=>x>33).length}
+function js(){const t=performance.now();let x=0;for(let i=0;i<3e7;i++)x+=i%7;return(performance.now()-t).toFixed(0)}
+function dom(){const t=performance.now();const c=document.createElement("div");document.body.appendChild(c);for(let i=0;i<5000;i++){const e=document.createElement("p");e.textContent="x"+i;c.appendChild(e)}c.offsetHeight;c.remove();return(performance.now()-t).toFixed(0)}
+setTimeout(()=>{r.push(stats("animacion (transform)"));fr=[];phase="scroll"},8000);
+setTimeout(()=>{r.push(stats("scroll continuo"));phase="idle";fr=[];r.push("JS 3e7 iter: "+js()+" ms");r.push("DOM 5000 nodos: "+dom()+" ms");r.push("userAgent="+navigator.userAgent);r.push("hardwareConcurrency="+navigator.hardwareConcurrency);
+ navigator.sendBeacon("http://127.0.0.1:8766/r",r.join("\n"))},16000);
+</script>
+H
+python3 - <<'P' > /tmp/ffl/srv.log 2>&1 &
+import http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(s):
+        n=int(s.headers.get('content-length',0)); open('/tmp/ffl/result.txt','wb').write(s.rfile.read(n)); s.send_response(204); s.end_headers()
+    def do_OPTIONS(s): s.send_response(204); s.send_header('Access-Control-Allow-Origin','*'); s.end_headers()
+    def log_message(*a): pass
+http.server.HTTPServer(('127.0.0.1',8766),H).serve_forever()
+P
+SRV=$!
+sleep 1; rm -f /tmp/ffl/result.txt
+G=/sys/class/drm/card0
+if [ "$2" = max ] && [ -w $G/gt_min_freq_mhz ]; then
+  echo "GPU: forzando frecuencia minima = maxima ($(cat $G/gt_max_freq_mhz) MHz)"; cat $G/gt_max_freq_mhz > $G/gt_min_freq_mhz 2>&1; echo "resultado: min ahora $(cat $G/gt_min_freq_mhz 2>&1)"
+fi
+rm -f /tmp/ffl/gpufreq.txt
+( for i in $(seq 1 120); do echo "$(cat $G/gt_cur_freq_mhz 2>/dev/null) $(cat $G/gt_act_freq_mhz 2>/dev/null)" >> /tmp/ffl/gpufreq.txt; sleep 0.5; done ) &
+echo "lanzando Firefox (~40 s, no toques el raton)..." >&2
+( aurora-run --con linux /usr/bin/firefox $FFARG --no-remote file:///tmp/ffl/t.html > /tmp/ffl/ff.out 2>&1 & )
+sleep 4
+snap() { for p in /proc/[0-9]*; do c=$({ tr '\0' ' ' < $p/cmdline; } 2>/dev/null); case "$c" in *firefox*|*aurora-wayland*|*aurora-desktop*) role=$(echo "$c" | sed 's/.*firefox-bin *//' | cut -c1-30); for t in $p/task/*; do
+  echo "${p#/proc/} ${t##*/} $(sed 's/^.*) //' $t/stat 2>/dev/null | cut -d' ' -f12,13) $(tr ' ' _ < $t/comm 2>/dev/null) $role"; done;; esac; done; }
+snap > /tmp/ffl/s1.txt; cp /proc/aurora-prof /tmp/ffl/p1.txt 2>/dev/null; grep -E "^cpu " /proc/stat > /tmp/ffl/c1.txt; grep -E "ctxt|intr" /proc/stat | cut -c1-40 > /tmp/ffl/x1.txt
+PP=$(for p in /proc/[0-9]*; do c=$({ tr '\0' ' ' < $p/cmdline; } 2>/dev/null); case "$c" in */usr/lib/firefox/firefox\ --no-remote*) echo ${p#/proc/}; break;; esac; done)
+sleep 1
+( for i in $(seq 1 80); do echo "$(cut -d' ' -f1 /proc/$PP/task/$PP/syscall 2>/dev/null) $(sed 's/^.*) //' /proc/$PP/task/$PP/stat | cut -c1) $(cat /proc/$PP/task/$PP/wchan 2>/dev/null)"; sleep 0.05; done > /tmp/ffl/samp.txt ) &
+sleep 5
+echo 'strace desactivado (cuelga el ptrace de Aurora)' > /tmp/ffl/strace.txt
+wait
+sleep 2
+snap > /tmp/ffl/s2.txt; cp /proc/aurora-prof /tmp/ffl/p2.txt 2>/dev/null; grep -E "^cpu " /proc/stat > /tmp/ffl/c2.txt
+for i in $(seq 1 30); do [ -s /tmp/ffl/result.txt ] && break; sleep 1; done
+sec "GPU: frecuencia MUESTREADA durante la prueba (cur act, cada 0,5 s; si todo es ~200-400 la GPU va frenada)"; awk '{n++; if(n==1||$1<cm)cm=$1; if($1>cx)cx=$1; if(n==1||$2<am)am=$2; if($2>ax)ax=$2; sc+=$1; sa+=$2} END{if(n)print "muestras",n,"| cur min",cm,"media",int(sc/n),"max",cx,"| act min",am,"media",int(sa/n),"max",ax}' /tmp/ffl/gpufreq.txt 2>/dev/null
+sec "LOG DEL KERNEL: quien lo inunda (lineas mas repetidas del final del log y tamano de /data/aurora.log)"; ls -l /data/aurora.log 2>&1; dmesg 2>/dev/null | tail -n 3000 | sed -E 's/^\[ *[0-9.]+\] //; s/[0-9a-fx]{4,}/N/g' | cut -c1-110 | sort | uniq -c | sort -rn | head -n 12; echo "-- ultimas 15 lineas"; dmesg 2>/dev/null | tail -n 15 | cut -c1-160
+sec "RESULTADOS (fps, tirones, JS, DOM)"; cat /tmp/ffl/result.txt 2>&1 || echo "SIN RESULTADO"
+sec "CPU total durante la animacion (user nice sys idle ...)"; cat /tmp/ffl/c1.txt /tmp/ffl/c2.txt
+sec "hilos que mas CPU gastaron en 14 s (ticks: utime+stime; pid tid nombre)"
+awk 'NR==FNR{a[$1"_"$2]=$3+$4; u[$1"_"$2]=$3; sy[$1"_"$2]=$4; next} {k=$1"_"$2; d=($3+$4)-a[k]; if(k in a && d>0) print d, "(user=" ($3-u[k]) " sys=" ($4-sy[k]) ")", k, $5, $6, $7}' /tmp/ffl/s1.txt /tmp/ffl/s2.txt | sort -rn | head -n 25
+sec "hilo principal de Firefox (pid $PP): estado y syscall en 80 muestras (syscall estado wchan)"; sort /tmp/ffl/samp.txt | uniq -c | sort -rn | head -n 15
+sec "strace -c del hilo principal (6 s)"; head -n 25 /tmp/ffl/strace.txt 2>&1
+sec "KERNEL: syscalls en la ventana (de /proc/aurora-prof): num nombre llamadas us_totales(incluye esperas)"
+NAMES="0 read 1 write 2 open 3 close 4 stat 5 fstat 7 poll 8 lseek 9 mmap 10 mprotect 11 munmap 12 brk 13 rt_sigaction 14 rt_sigprocmask 16 ioctl 17 pread64 18 pwrite64 19 readv 20 writev 21 access 22 pipe 23 select 24 sched_yield 25 mremap 28 madvise 32 dup 35 nanosleep 39 getpid 44 sendto 45 recvfrom 46 sendmsg 47 recvmsg 56 clone 72 fcntl 78 getdents 96 gettimeofday 98 getrusage 186 gettid 202 futex 203 sched_setaffinity 204 sched_getaffinity 217 getdents64 228 clock_gettime 230 clock_nanosleep 232 epoll_wait 233 epoll_ctl 257 openat 262 newfstatat 270 pselect6 271 ppoll 281 epoll_pwait 284 eventfd 290 eventfd2 291 epoll_create1 293 pipe2 302 prlimit64 318 getrandom 319 memfd_create 334 rseq 435 clone3"
+awk -v names="$NAMES" 'BEGIN{n=split(names,a," ");for(i=1;i<n;i+=2)nm[a[i]]=a[i+1]}
+ NR==FNR{ if($1 ~ /^[0-9]+$/){c1[$1]=$2;u1[$1]=$3} else if($1 ~ /^t[0-9]+$/){t1[$1]=$2} next}
+ { if($1 ~ /^[0-9]+$/){dc=$2-c1[$1];du=$3-u1[$1]; if(dc>0)print "S",du,$1,(($1 in nm)?nm[$1]:"?"),dc}
+   else if($1 ~ /^t[0-9]+$/){dt=$2-t1[$1]; if(dt>0){k=substr($1,2);print "T",dt,k,((k in nm)?nm[k]:"?"),0}} }' /tmp/ffl/p1.txt /tmp/ffl/p2.txt > /tmp/ffl/pd.txt 2>/dev/null
+echo "-- por tiempo total (us)"; grep '^S' /tmp/ffl/pd.txt | sort -k2 -rn | head -n 15
+echo "-- por CPU real dentro del kernel (ticks de muestreo)"; grep '^T' /tmp/ffl/pd.txt | sort -k2 -rn | head -n 15
+echo "-- fallos de pagina SOLO en la ventana (tipo fallos us; 5=fichero privado, 7=memoria compartida, 0=anonima)"
+awk 'NR==FNR{ if($1 ~ /^pf[0-9]$/){c[$1]=$2;u[$1]=$3} next} $1 ~ /^pf[0-9]$/{print $1, $2-c[$1], $3-u[$1]}' /tmp/ffl/p1.txt /tmp/ffl/p2.txt
+echo "-- FUNCIONES DEL KERNEL con mas ticks (muestreo del RIP; 1a lista = solo en la ventana, 2a = acumulado desde el arranque)"
+awk 'NR==FNR{ if($1=="kr"){k=$3; for(i=4;i<=NF;i++)k=k" "$i; c[k]=$2} next} $1=="kr"{k=$3; for(i=4;i<=NF;i++)k=k" "$i; d=$2-c[k]; if(d>0)print d, k}' /tmp/ffl/p1.txt /tmp/ffl/p2.txt | sort -rn | head -n 20
+echo "-- acumulado"; grep '^kr ' /tmp/ffl/p2.txt | head -n 20
+echo "-- contadores del final"; grep -E "^(ticks_|epoll_eval|klog_desc)" /tmp/ffl/p2.txt; grep -A12 -i "fallos\|pf" /tmp/ffl/p2.txt | head -n 25
+sec "COMPOSITOR (fases por fotograma, volcado/KMS): lineas COMP-PERF"
+{ dmesg 2>/dev/null; cat /data/aurora.log /var/log/aurora.log 2>/dev/null; } | grep -a "COMP-PERF" | tail -n 16
+sec "aurora-wayland: lineas de rendimiento"; { dmesg 2>/dev/null; cat /data/aurora.log 2>/dev/null; } | grep -a "aurora-wayland\].*\(ms\|us\|fps\|lectura\|fotogramas\)" | tail -n 10
+sec "frame callbacks (aurora-wayland): entregas por segundo y espera"; { dmesg 2>/dev/null; cat /data/aurora.log 2>/dev/null; } | grep -a "frame-cb" | tail -n 12
+sec "procesos"; awk '{print $1, $6, $7}' /tmp/ffl/s2.txt | sort -u | head -n 30
+sec "memoria/vm"; grep -E "MemAvailable|SwapFree" /proc/meminfo; grep -E "pgfault|pgmajfault|oom" /proc/vmstat 2>/dev/null
+sec "aurora-wayland (ultimas lineas de log)"; tail -n 20 /var/log/aurora-wayland.log 2>/dev/null; dmesg | grep -i -E "wayland|firefox|segfault|SIGSEGV" | tail -n 15
+sec "log del modo GPU"; tail -n 40 /tmp/firefox-gpu.log 2>&1
+sec "user.js tras la prueba"; for d in $HOME/.mozilla/firefox/*/ ${XDG_CONFIG_HOME:-$HOME/.config}/mozilla/firefox/*/; do [ -f "$d/user.js" ] && { echo "-- $d"; grep -E "webrender|acceleration|dmabuf" "$d/user.js"; }; done
+sec "salida de Firefox"; tail -n 25 /tmp/ffl/ff.out
+pkill -f /usr/lib/firefox 2>/dev/null; kill $SRV 2>/dev/null
+echo; echo "FIN: $OUT" >&2

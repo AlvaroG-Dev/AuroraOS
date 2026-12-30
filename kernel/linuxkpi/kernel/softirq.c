@@ -322,11 +322,11 @@ u64 lkpi_hrtimer_forward(struct hrtimer *t, ktime_t now, ktime_t interval)
 }
 EXPORT_SYMBOL(lkpi_hrtimer_forward);
 
-/* Ejecuta los vencidos; devuelve los jiffies hasta el siguiente (o MAX). */
-static long lkpi_run_hrtimers(void)
+/* Ejecuta los vencidos; devuelve el instante (ns) del siguiente, o U64_MAX. */
+static u64 lkpi_run_hrtimers(void)
 {
 	unsigned long flags;
-	long next = MAX_SCHEDULE_TIMEOUT;
+	u64 next = U64_MAX;
 	int batch = LKPI_SQ_BATCH;
 
 	raw_spin_lock_irqsave(&lkpi_sq_lock, flags);
@@ -337,11 +337,11 @@ static long lkpi_run_hrtimers(void)
 		ktime_t now = ktime_get();
 
 		if (now < t->node.expires) {
-			next = (long)nsecs_to_jiffies(t->node.expires - now);
+			next = t->node.expires;
 			break;
 		}
 		if (!batch--) {
-			next = 1;
+			next = now + NSEC_PER_MSEC;
 			break;
 		}
 		lkpi_hrtimer_dequeue(t);
@@ -499,7 +499,8 @@ static int lkpi_softirqd_fn(void *unused)
 {
 	current->__lkpi_softirq = 1;
 	while (!kthread_should_stop()) {
-		long next_t, next_h, timeout;
+		long next_t;
+		u64 deadline;
 		bool deferred;
 
 		WRITE_ONCE(lkpi_sq_kick, 0);
@@ -507,17 +508,21 @@ static int lkpi_softirqd_fn(void *unused)
 		lkpi_run_irq_works();
 		deferred = lkpi_run_tasklets();
 		next_t = lkpi_run_timers();
-		next_h = lkpi_run_hrtimers();
-		timeout = min(next_t, next_h);
-		if (deferred && timeout > 1)
-			timeout = 1;	/* tasklets desactivados: reintenta pronto */
+		deadline = lkpi_run_hrtimers();
+		if (deferred && next_t > 1)
+			next_t = 1;	/* tasklets desactivados: reintenta pronto */
+		if (next_t != MAX_SCHEDULE_TIMEOUT)
+			deadline = min(deadline, (u64)(jiffies + next_t) * NSEC_PER_MSEC);
 
 		set_current_state(TASK_INTERRUPTIBLE);
-		if (READ_ONCE(lkpi_sq_kick) || kthread_should_stop() || timeout <= 0) {
+		if (READ_ONCE(lkpi_sq_kick) || kthread_should_stop() || next_t <= 0) {
 			__set_current_state(TASK_RUNNING);
 			continue;
 		}
-		schedule_timeout(timeout);
+		if (deadline == U64_MAX)
+			schedule();
+		else
+			lkpi_schedule_until_ns(deadline);
 	}
 	current->__lkpi_softirq = 0;
 	return 0;

@@ -11,6 +11,38 @@
 
 #include "../lkpi_internal.h"
 
+/* Puente con el registro de brillo del nucleo (kernel/backlight.h): el panel y
+ * las apps controlan el brillo por ahi sin conocer la clase de Linux. */
+struct kbl_ops {
+	int (*get)(void *ctx);
+	int (*set)(void *ctx, int val);
+};
+extern int kbl_register(const char *name, int type, int max, const struct kbl_ops *ops,
+			void *ctx, int published);
+extern void kbl_unregister(int id);
+extern void kbl_note(int id, int val);
+
+static int lkpi_kbl_get(void *ctx)
+{
+	struct backlight_device *bd = ctx;
+	int rc = -ENXIO;
+
+	mutex_lock(&bd->ops_lock);
+	if (bd->ops && bd->ops->get_brightness)
+		rc = bd->ops->get_brightness(bd);
+	else if (bd->ops)
+		rc = bd->props.brightness;
+	mutex_unlock(&bd->ops_lock);
+	return rc;
+}
+
+static int lkpi_kbl_set(void *ctx, int val)
+{
+	return lkpi_backlight_device_set_brightness(ctx, val);
+}
+
+static const struct kbl_ops lkpi_kbl_ops = { lkpi_kbl_get, lkpi_kbl_set };
+
 static LIST_HEAD(lkpi_backlights);
 static DEFINE_MUTEX(lkpi_backlight_lock);
 
@@ -90,6 +122,8 @@ static ssize_t brightness_store(struct device *dev, struct device_attribute *att
 	if (rc)
 		return rc;
 	rc = lkpi_backlight_device_set_brightness(to_backlight_device(dev), brightness);
+	if (!rc)
+		kbl_note(to_backlight_device(dev)->kbl_id, (int)brightness);
 	return rc ? rc : count;
 }
 static DEVICE_ATTR_RW(brightness);
@@ -168,6 +202,7 @@ struct backlight_device *lkpi_backlight_device_register(const char *name, struct
 		return ERR_PTR(-ENOMEM);
 	mutex_init(&bd->update_lock);
 	mutex_init(&bd->ops_lock);
+	bd->kbl_id = -1; /* sysfs puede escribir antes de kbl_register() */
 	bd->dev.class = &lkpi_backlight_class;
 	bd->dev.parent = parent;
 	bd->dev.release = lkpi_bl_release;
@@ -189,6 +224,11 @@ struct backlight_device *lkpi_backlight_device_register(const char *name, struct
 	mutex_lock(&lkpi_backlight_lock);
 	list_add(&bd->entry, &lkpi_backlights);
 	mutex_unlock(&lkpi_backlight_lock);
+	if (bd->props.max_brightness > 0)
+		bd->kbl_id = kbl_register(dev_name(&bd->dev), bd->props.type, bd->props.max_brightness,
+					  &lkpi_kbl_ops, bd, 1);
+	else
+		bd->kbl_id = -1;
 	return bd;
 }
 EXPORT_SYMBOL(lkpi_backlight_device_register);
@@ -197,6 +237,8 @@ void lkpi_backlight_device_unregister(struct backlight_device *bd)
 {
 	if (IS_ERR_OR_NULL(bd))
 		return;
+	if (bd->kbl_id >= 0)
+		kbl_unregister(bd->kbl_id);
 	mutex_lock(&lkpi_backlight_lock);
 	list_del(&bd->entry);
 	mutex_unlock(&lkpi_backlight_lock);

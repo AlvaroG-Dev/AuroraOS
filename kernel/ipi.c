@@ -40,6 +40,12 @@
 // Suposición: las CPUs online son los ids 0..ncpus-1 y ncpus <= 64.
 // ---------------------------------------------------------------------------
 static volatile uint64_t tlb_addr = 0;
+// Peticion de tlb_flush_mm: tlb_mm != 0 => rango [tlb_start, tlb_end) de ese
+// espacio (tlb_tables: se liberan tablas).
+static volatile uint64_t tlb_mm, tlb_start, tlb_end;
+static volatile int tlb_tables;
+#define TLB_RANGE_PAGES 32 // a partir de aqui sale mas a cuenta recargar CR3
+static uint64_t tlb_kernel_cr3;
 static volatile uint64_t tlb_pending = 0;
 static spinlock_t tlb_shootdown_lock;
 
@@ -100,6 +106,41 @@ static inline void tlb_flush_local(uint64_t addr) {
   }
 }
 
+static inline void tlb_flush_local_range(uint64_t start, uint64_t end) {
+  if ((end - start) / 4096 > TLB_RANGE_PAGES) {
+    tlb_flush_local(0);
+    return;
+  }
+  for (uint64_t a = start; a < end; a += 4096)
+    __asm__ volatile("invlpg (%0)" : : "r"(a) : "memory");
+}
+
+static inline void tlb_load(cpu_local_t *c, uint64_t cr3) {
+  __atomic_store_n(&c->cr3_next, cr3, __ATOMIC_RELEASE);
+  write_cr3(cr3); // serializa: `next` ya es visible antes de llenar el TLB
+  __atomic_store_n(&c->cr3_cur, cr3, __ATOMIC_RELEASE);
+}
+
+void tlb_switch(uint64_t next_cr3, int idle) {
+  cpu_local_t *c = &cpu_local_data[smp_processor_id()];
+  if (idle) {
+    if (!tlb_kernel_cr3)
+      tlb_kernel_cr3 = next_cr3;
+    if (c->cr3_cur && c->cr3_cur != next_cr3)
+      __atomic_store_n(&c->tlb_lazy, 1, __ATOMIC_RELEASE);
+    return;
+  }
+  int dirty = 0;
+  if (c->tlb_lazy) {
+    // Orden con tlb_flush_mm: el deja dirty=1 y relee lazy; aqui lazy=0 y se
+    // relee dirty. Uno de los dos ve al otro.
+    __atomic_exchange_n(&c->tlb_lazy, 0, __ATOMIC_SEQ_CST);
+    dirty = __atomic_exchange_n(&c->tlb_dirty, 0, __ATOMIC_SEQ_CST);
+  }
+  if (next_cr3 && (dirty || c->cr3_cur != next_cr3))
+    tlb_load(c, next_cr3);
+}
+
 // Atiende la petición pendiente de ESTA CPU, si existe. Segura desde el
 // handler de la IPI y desde bucles de espera con IRQs apagadas.
 static void tlb_service(void) {
@@ -110,7 +151,15 @@ static void tlb_service(void) {
   // El emisor escribe tlb_addr ANTES de publicar tlb_pending con
   // release, y nosotros hemos leído el bit con acquire: tlb_addr es
   // el valor de esta ronda.
-  tlb_flush_local(tlb_addr);
+  if (tlb_mm) {
+    cpu_local_t *c = &cpu_local_data[smp_processor_id()];
+    if (tlb_tables && c->tlb_lazy && c->cr3_cur == tlb_mm)
+      tlb_load(c, tlb_kernel_cr3); // ociosa: soltar el espacio del todo
+    else
+      tlb_flush_local_range(tlb_start, tlb_end);
+  } else {
+    tlb_flush_local(tlb_addr);
+  }
 
   // El ack (limpiar el bit) no puede publicarse antes que la
   // invalidación.
@@ -129,6 +178,96 @@ void ipi_halt_others(void) {
   // Margen para que los APs entren en el handler (~1 ms).
   for (int i = 0; i < 1000; i++)
     __asm__ volatile("outb %%al, $0x80" : : "a"(0));
+}
+
+// Publica la peticion, avisa a `targets` y espera sus acks. Expulsion cortada.
+static void tlb_send(uint64_t targets, int ncpus, uint64_t mm, uint64_t start,
+                     uint64_t end, int tables) {
+  // Serializar shootdowns concurrentes. Mientras giramos atendemos las
+  // peticiones ajenas: así otro CPU que sostiene el lock y espera
+  // nuestro ack lo recibe aunque nosotros tengamos IRQs apagadas.
+  while (__sync_lock_test_and_set(&tlb_shootdown_lock.locked, 1)) {
+    tlb_service();
+    __asm__ volatile("pause");
+  }
+
+  tlb_mm = mm;
+  tlb_addr = mm ? 0 : start;
+  tlb_start = start;
+  tlb_end = end;
+  tlb_tables = tables;
+  __atomic_store_n(&tlb_pending, targets, __ATOMIC_SEQ_CST);
+  uint64_t all = (ncpus >= 64 ? ~0ULL : (1ULL << ncpus) - 1) &
+                 ~(1ULL << smp_processor_id());
+  if (targets == all) {
+    ipi_send_allbutself(IPI_VECTOR_TLB);
+  } else {
+    unsigned long f;
+    for (uint64_t t = targets; t; t &= t - 1) {
+      // El ICR son dos escrituras: que una IRQ no meta la suya en medio.
+      __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) : : "memory");
+      ipi_send((uint32_t)cpu_local_data[__builtin_ctzll(t)].lapic_id,
+               IPI_VECTOR_TLB);
+      __asm__ volatile("push %0; popfq" : : "r"(f) : "memory", "cc");
+    }
+  }
+
+  // Esperar a que todas las CPUs destino hayan invalidado.
+  uint64_t spins = 0;
+  while (__atomic_load_n(&tlb_pending, __ATOMIC_ACQUIRE) != 0) {
+    __asm__ volatile("pause");
+    if (++spins == 400000000ULL) {
+      LOG_ERR("[IPI] shootdown atascado: pending=0x%lx addr=0x%lx cpu=%d",
+              (unsigned long)tlb_pending, (unsigned long)start,
+              (int)smp_processor_id());
+      spins = 0;
+    }
+  }
+
+  __sync_lock_release(&tlb_shootdown_lock.locked);
+}
+
+static int tlb_ncpus(void) {
+  int n = smp_boot_params ? smp_aps_ready() + 1 : 1;
+  return n > MAX_CPUS ? MAX_CPUS : n;
+}
+
+void tlb_flush_mm(uint64_t pml4_phys, uint64_t start, uint64_t end,
+                  int tables) {
+  preempt_disable();
+  int me = smp_processor_id();
+  int ncpus = tlb_ncpus();
+  uint64_t targets = 0;
+  // Los PTE nuevos, visibles antes de mirar quien tiene cargado el espacio.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  for (int i = 0; i < ncpus; i++) {
+    cpu_local_t *c = &cpu_local_data[i];
+    if (i == me)
+      continue;
+    if (__atomic_load_n(&c->cr3_cur, __ATOMIC_ACQUIRE) != pml4_phys &&
+        __atomic_load_n(&c->cr3_next, __ATOMIC_ACQUIRE) != pml4_phys)
+      continue;
+    if (!tables && __atomic_load_n(&c->tlb_lazy, __ATOMIC_ACQUIRE)) {
+      __atomic_exchange_n(&c->tlb_dirty, 1, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&c->tlb_lazy, __ATOMIC_SEQ_CST))
+        continue; // lo recarga ella al volver
+    }
+    targets |= 1ULL << i;
+  }
+  if (read_cr3() == pml4_phys)
+    tlb_flush_local_range(start, end);
+  if (targets)
+    tlb_send(targets, ncpus, pml4_phys, start, end, tables);
+  preempt_enable();
+}
+
+void tlb_flush_mm_local(uint64_t pml4_phys, uint64_t start, uint64_t end) {
+  if (read_cr3() == pml4_phys)
+    tlb_flush_local_range(start, end);
+}
+
+void tlb_release_mm(uint64_t pml4_phys) {
+  tlb_flush_mm(pml4_phys, 0, ~0xFFFULL, 1);
 }
 
 // [H3] TLB shootdown cross-CPU.
@@ -153,33 +292,9 @@ void ipi_tlb_shootdown(uint64_t addr) {
   }
 
   uint64_t me = 1ULL << smp_processor_id();
-  uint64_t targets = ((1ULL << ncpus) - 1) & ~me;
+  uint64_t targets = (ncpus >= 64 ? ~0ULL : (1ULL << ncpus) - 1) & ~me;
 
-  // Serializar shootdowns concurrentes. Mientras giramos atendemos las
-  // peticiones ajenas: así otro CPU que sostiene el lock y espera
-  // nuestro ack lo recibe aunque nosotros tengamos IRQs apagadas.
-  while (__sync_lock_test_and_set(&tlb_shootdown_lock.locked, 1)) {
-    tlb_service();
-    __asm__ volatile("pause");
-  }
-
-  tlb_addr = addr;
-  __atomic_store_n(&tlb_pending, targets, __ATOMIC_RELEASE);
-  ipi_send_allbutself(IPI_VECTOR_TLB);
-
-  // Esperar a que todas las CPUs destino hayan invalidado.
-  uint64_t spins = 0;
-  while (__atomic_load_n(&tlb_pending, __ATOMIC_ACQUIRE) != 0) {
-    __asm__ volatile("pause");
-    if (++spins == 400000000ULL) {
-      LOG_ERR("[IPI] shootdown atascado: pending=0x%lx addr=0x%lx cpu=%d",
-              (unsigned long)tlb_pending, (unsigned long)addr,
-              (int)smp_processor_id());
-      spins = 0;
-    }
-  }
-
-  __sync_lock_release(&tlb_shootdown_lock.locked);
+  tlb_send(targets, ncpus, 0, addr, 0, 0);
   preempt_enable();
 }
 

@@ -289,8 +289,8 @@ EXPORT_SYMBOL(lkpi_in_serving_softirq);
 
 /*
  * Aparca la tarea actual si su __state no es TASK_RUNNING, hasta que
- * wake_up_process() la despierte o venza `deadline` (tick de Aurora; 0 =
- * sin plazo). Aurora despierta en el tick en que vence el plazo.
+ * wake_up_process() la despierte o venza `deadline` (ns de ktime_get(); 0 =
+ * sin plazo).
  */
 static void lkpi_park_current(struct task_struct *p, u64 deadline)
 {
@@ -304,12 +304,12 @@ static void lkpi_park_current(struct task_struct *p, u64 deadline)
 		return;
 	}
 	aurora_wait_queue_add_locked(park, at);
-	aurora_sched_set_blocked_deadline(at, deadline);
+	aurora_sched_set_blocked_deadline_ns(at, deadline);
 	aurora_spin_unlock_irqrestore(&park->lock, flags);
 
-	aurora_sched_yield();
+	aurora_sched_block();
 
-	/* Si vencio el plazo, Aurora ya nos saco de la cola; si no, no estamos. */
+	/* Quien despierta nos saca de la cola; si vencio el plazo, seguimos en ella. */
 	flags = aurora_spin_lock_irqsave(&park->lock);
 	aurora_wait_queue_remove_locked(park, at);
 	aurora_spin_unlock_irqrestore(&park->lock, flags);
@@ -338,16 +338,45 @@ long lkpi_schedule_timeout(long timeout)
 			return 0;
 		}
 		expire = jiffies + timeout;
-		deadline = expire;
+		deadline = (u64)expire * NSEC_PER_MSEC;
 	}
 	lkpi_park_current(p, deadline);
 	__set_current_state(TASK_RUNNING);
+	/* El plazo vence justo en el tick y jiffies lo sube la CPU 0: esperar a que
+	 * lo haga (unos us; mas si va con retraso), o el que cuente jiffies veria
+	 * uno de menos. En Linux, un plazo vencido implica jiffies >= expire. */
+	if (deadline) {
+		u64 now;
+
+		while (time_before(jiffies, expire) &&
+		       (now = aurora_ktime_ns()) >= deadline &&
+		       now < deadline + 20 * NSEC_PER_MSEC) {
+			if (now < deadline + 50000)
+				cpu_relax();
+			else
+				aurora_sched_yield();
+		}
+	}
 	if (timeout == MAX_SCHEDULE_TIMEOUT)
 		return MAX_SCHEDULE_TIMEOUT;
 	timeout = (long)(expire - jiffies);
 	return timeout < 0 ? 0 : timeout;
 }
 EXPORT_SYMBOL(lkpi_schedule_timeout);
+
+/* Como schedule_hrtimeout(): duerme hasta `deadline_ns` (ktime_get()) o hasta
+ * que la despierten. El estado lo ha puesto quien llama. */
+void lkpi_schedule_until_ns(u64 deadline_ns)
+{
+	if (WARN_ON_ONCE(lkpi_preempt_count() > 0)) {
+		__set_current_state(TASK_RUNNING);
+		cpu_relax();
+		return;
+	}
+	if (aurora_ktime_ns() < deadline_ns)
+		lkpi_park_current(current, deadline_ns);
+	__set_current_state(TASK_RUNNING);
+}
 
 void lkpi_schedule(void)
 {

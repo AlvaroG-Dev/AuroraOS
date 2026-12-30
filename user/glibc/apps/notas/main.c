@@ -851,6 +851,7 @@ int main(int argc, char **argv) {
   if (g_win < 0)
     return 1;
   sys_win_set_icon(g_win, "/system/icons/app-notas.bmp");
+  sys_win_set_cursor(g_win, 7);
   sys_win_set_menu(g_win, MENU_CAP(MENU_CMD_UNDO) | MENU_CAP(MENU_CMD_CUT) |
                               MENU_CAP(MENU_CMD_COPY) | MENU_CAP(MENU_CMD_PASTE) |
                               MENU_CAP(MENU_CMD_SELALL) | MENU_CAP(MENU_CMD_SAVE) | MENU_CAP(MENU_CMD_NEW) |

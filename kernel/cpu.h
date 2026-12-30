@@ -48,7 +48,18 @@ typedef struct {
   int lapic_id;
   void *current_task;
   uint64_t ticks_since_resched;
-} cpu_local_t;
+  // Tablas de pagina cargadas en esta CPU (tlb_switch, ipi.c). `next` se publica
+  // antes de escribir CR3 y `cur` despues: quien quita un mapeo avisa solo a las
+  // CPUs en las que alguno de los dos coincide.
+  volatile uint64_t cr3_next;
+  volatile uint64_t cr3_cur;
+  // La idle no cambia de CR3 (al volver el mismo proceso conserva su TLB).
+  // Mientras, no hace falta interrumpirla: se le deja `dirty` y lo recarga ella.
+  volatile int tlb_lazy;
+  volatile int tlb_dirty;
+  // En una linea de cache por CPU: kernel_stack/user_rsp se escriben en cada
+  // syscall y con varias CPUs por linea se la quitaban unas a otras.
+} __attribute__((aligned(128))) cpu_local_t;
 
 extern cpu_local_t cpu_local_data[MAX_CPUS];
 

@@ -409,29 +409,52 @@ void stage2_main(uint32_t drive, uint32_t e820_addr, uint32_t e820_count,
           }
         }
       } else {
+        /* Se sigue la cadena de clusters: el initrd puede estar
+         * fragmentado en la ESP (tras varias actualizaciones lo esta), y
+         * leerlo como si fuera contiguo metia datos de otros ficheros a
+         * partir del primer salto (Portege R30-A: lkpi_ttm.kur perdido). */
         uint32_t part_lba = bd_part_lba;
-        uint32_t lba = part_lba + (byte_off_in_fs / 512u);
-        while (remaining > 0) {
-          uint32_t nsec = (remaining + 511u) / 512u;
-          if (nsec > 64u)
-            nsec = 64u;
-          uint32_t nbytes = nsec * 512u;
-          if (nbytes > remaining)
-            nbytes = remaining;
-          if (int13_read_512(drive, lba, (uint16_t)nsec, (void *)dst) != 0) {
-            bios_log("[READ] FAIL en lba=%u\n", lba);
+        fat_run_it_t run;
+        uint32_t run_off = 0, run_len = 0, nruns = 0;
+        int rr;
+        (void)byte_off_in_fs;
+        fat16_run_begin(&initrd_file, &run);
+        while (remaining > 0 && (rr = fat16_run_next(&run, &run_off,
+                                                     &run_len)) != 0) {
+          if (rr < 0) {
+            bios_log("[READ] cadena FAT rota tras %u bytes\n",
+                     (uint32_t)(dst - phys));
             read_ok = 0;
             break;
           }
-          dst += nbytes;
-          lba += nsec;
-          remaining -= nbytes;
-          bios_splash_tick();
-          if (++it % 200 == 0) {
-            bios_log("[READ] %u / %u KB\n", (dst - phys) / 1024,
-                     initrd_file.size / 1024);
+          nruns++;
+          uint32_t lba = part_lba + run_off / 512u;
+          while (run_len > 0) {
+            uint32_t nsec = (run_len + 511u) / 512u;
+            if (nsec > 64u)
+              nsec = 64u;
+            uint32_t nbytes = nsec * 512u;
+            if (nbytes > run_len)
+              nbytes = run_len;
+            if (int13_read_512(drive, lba, (uint16_t)nsec, (void *)dst) != 0) {
+              bios_log("[READ] FAIL en lba=%u\n", lba);
+              read_ok = 0;
+              break;
+            }
+            dst += nbytes;
+            lba += nsec;
+            run_len -= nbytes;
+            remaining -= nbytes;
+            bios_splash_tick();
+            if (++it % 200 == 0) {
+              bios_log("[READ] %u / %u KB\n", (dst - phys) / 1024,
+                       initrd_file.size / 1024);
+            }
           }
+          if (!read_ok)
+            break;
         }
+        bios_log("[READ] initrd en %u tramos\n", nruns);
       }
       bios_log("[READ] fin: ok=%d leido=%u\n", read_ok, (uint32_t)(dst - phys));
       if (!read_ok) {

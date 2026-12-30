@@ -82,4 +82,10 @@ static inline bool pm_suspend_via_firmware(void) { return false; }
 static inline int device_wakeup_enable(struct device *dev) { return 0; }
 static inline void pm_wakeup_event(struct device *dev, unsigned int msec) { }
 static inline bool device_can_wakeup(struct device *dev) { return false; }
+/* Suspension forzada del sistema: el core de PM de la capa no la maneja; los drivers de sonido la usan al dormir. */
+static inline int pm_runtime_force_suspend(struct device *dev) { return 0; }
+static inline int pm_runtime_force_resume(struct device *dev) { return 0; }
+/* Autosuspend: la capa no suspende dispositivos por inactividad, el dispositivo sigue encendido. */
+static inline int pm_runtime_autosuspend(struct device *dev) { return 0; }
+static inline int pm_request_autosuspend(struct device *dev) { return 0; }
 #endif

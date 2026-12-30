@@ -21,6 +21,7 @@ extern char *crypt(const char *key, const char *salt);
 #include <pwd.h>
 #include <shadow.h>
 #include <stdio.h>
+#include <utime.h>
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
@@ -568,9 +569,7 @@ static int cmd_useradd(int argc, char **argv) {
   }
   char homebuf[256];
   if (!home) {
-    struct stat st;
-    snprintf(homebuf, sizeof(homebuf), "%s/%s",
-             stat("/data", &st) == 0 ? "/data/home" : "/home", name);
+    snprintf(homebuf, sizeof(homebuf), "/home/%s", name);
     home = homebuf;
   }
   char line[512];
@@ -619,13 +618,54 @@ static int in_group(const struct passwd *pw, const char *grp) {
 
 static int cmd_sudo(int argc, char **argv) {
   const char *target = "root";
-  int i = 1;
-  if (i < argc && !strcmp(argv[i], "-u") && i + 1 < argc) {
-    target = argv[i + 1];
-    i += 2;
+  int i = 1, nonint = 0, validate = 0;
+  // Opciones habituales de sudo. -n (sin preguntar) es la que importa: lsblk y
+  // otros scripts hacen `sudo -n true` para saber si pueden; antes se quedaba
+  // esperando una contrasena que nadie iba a escribir.
+  while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+    const char *o = argv[i];
+    if (!strcmp(o, "--")) {
+      i++;
+      break;
+    }
+    if (!strcmp(o, "-u") && i + 1 < argc) {
+      target = argv[i + 1];
+      i += 2;
+      continue;
+    }
+    if (!strncmp(o, "-u", 2) && o[2]) {
+      target = o + 2;
+      i++;
+      continue;
+    }
+    if (!strcmp(o, "-k") || !strcmp(o, "-K")) {
+      char ts[64];
+      snprintf(ts, sizeof(ts), "/run/aurora-sudo/%u", getuid());
+      unlink(ts);
+      i++;
+      if (i >= argc)
+        return 0;
+      continue;
+    }
+    if (!strcmp(o, "-v")) {
+      validate = 1;
+      i++;
+      continue;
+    }
+    // Banderas sin argumento: -n, -E, -H, -S, -i, -s y combinaciones (-nE).
+    int known = 1;
+    for (const char *c = o + 1; *c; c++) {
+      if (*c == 'n')
+        nonint = 1;
+      else if (!strchr("EHSisAbP", *c))
+        known = 0;
+    }
+    if (!known)
+      die("sudo: opcion no soportada: %s", o);
+    i++;
   }
-  if (i >= argc)
-    die("uso: sudo [-u usuario] orden [argumentos]");
+  if (i >= argc && !validate)
+    die("uso: sudo [-n] [-u usuario] orden [argumentos]");
   const struct passwd *me = caller_pw();
   if (!me)
     die("sudo: usuario desconocido (uid %u)", getuid());
@@ -636,20 +676,54 @@ static int cmd_sudo(int argc, char **argv) {
   if (getuid() != 0) {
     if (!in_group(&me_copy, "wheel"))
       die("sudo: %s no pertenece al grupo wheel", me_name);
-    if (access("/etc/sudo-nopasswd", F_OK) != 0) {
-      char pass[256];
-      if (read_secret("Password: ", pass, sizeof(pass)) != 0)
-        return 1;
+    // Como sudo: tras escribir bien la clave no se vuelve a pedir en 5 minutos.
+    char ts[64];
+    snprintf(ts, sizeof(ts), "/run/aurora-sudo/%u", getuid());
+    struct stat tst;
+    int fresh = geteuid() == 0 && stat(ts, &tst) == 0 && tst.st_uid == 0 &&
+                time(NULL) - tst.st_mtime >= 0 && time(NULL) - tst.st_mtime < 300;
+    if (!fresh && access("/etc/sudo-nopasswd", F_OK) != 0) {
+      if (nonint)
+        die("sudo: hace falta una contrasena");
+      if (geteuid() != 0)
+        die("sudo: /usr/bin/sudo no tiene el bit setuid de root (no puede leer /etc/shadow)");
       struct passwd *again = getpwnam(me_name);
-      int bad = !again || check_password(again, pass);
-      memset(pass, 0, sizeof(pass));
-      if (bad) {
-        klog("[AUDIT] sudo FALLIDO uid=%u", getuid());
-        sleep(2);
-        die("sudo: autenticacion fallida");
+      if (!again)
+        die("sudo: usuario desconocido %s", me_name);
+      if (account_locked(again)) {
+        struct spwd *sp = getspnam(me_name);
+        klog("[AUDIT] sudo: cuenta %s sin clave valida en /etc/shadow (%s)", me_name,
+             sp ? "bloqueada" : "sin entrada");
+        die("sudo: la cuenta %s no tiene contrasena en /etc/shadow; ponla con 'passwd'", me_name);
       }
+      int ok = 0;
+      for (int tries = 0; tries < 3 && !ok; tries++) {
+        char pass[256];
+        if (read_secret(tries ? "Lo siento, prueba otra vez.\nPassword: " : "Password: ", pass,
+                        sizeof(pass)) != 0)
+          return 1;
+        again = getpwnam(me_name);
+        ok = again && check_password(again, pass) == 0;
+        memset(pass, 0, sizeof(pass));
+        if (!ok) {
+          const char *h = again ? stored_hash(again) : NULL;
+          klog("[AUDIT] sudo FALLIDO uid=%u (hash %.3s, len %d)", getuid(), h ? h : "-",
+               h ? (int)strlen(h) : -1);
+          sleep(1);
+        }
+      }
+      if (!ok)
+        die("sudo: 3 intentos de contrasena incorrectos");
+      mkdir("/run/aurora-sudo", 0700);
+      int tfd = open(ts, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (tfd >= 0)
+        close(tfd);
+    } else if (fresh) {
+      utime(ts, NULL);
     }
   }
+  if (validate && i >= argc)
+    return 0;
   struct passwd *pw = getpwnam(target);
   if (!pw)
     die("sudo: usuario '%s' no existe", target);

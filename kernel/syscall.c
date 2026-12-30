@@ -59,6 +59,7 @@ int64_t k_msgctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #include "process.h"
 #include "sysctl.h"
 #include "rtc.h"
+#include "ktime.h"
 #include "sched.h"
 #include "serial.h"
 #include "seccomp.h"
@@ -105,20 +106,9 @@ registers_t *syscall_current_regs(void) {
 
 // ---------- helper de sleep ----------
 //
-// Duerme `ticks` sin wait queue permanente. Registra la tarea en una wq
-// local que nunca cumple condición: solo sale por timeout del scheduler
-// (sched_wake_expired, vía wait_event_interruptible_timeout).
-static bool sleep_never_true(void *arg) {
-  (void)arg;
-  return false;
-}
-
-static void sched_sleep_ticks(uint64_t ticks) {
-  if (ticks == 0)
-    return;
-  wait_queue_t wq;
-  wait_queue_init(&wq);
-  wait_event_interruptible_timeout(&wq, sleep_never_true, NULL, ticks);
+// Duerme `ms`. 0, o -EINTR si llega una senal entregable.
+static int sleep_ms_interruptible(uint64_t ms) {
+  return sleep_until_interruptible(ktime_after(ms * 1000000ULL));
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +184,15 @@ struct k_rusage {
   int64_t ru_nvcsw;             // 0x80
   int64_t ru_nivcsw;            // 0x88
 };
+
+// Unidad de times(), /proc/<pid>/stat y siginfo: 100 por segundo (AT_CLKTCK).
+#define USER_HZ_NS 10000000ULL
+
+static struct k_timeval_rs ns_to_tv(uint64_t ns) {
+  struct k_timeval_rs tv = {(int64_t)(ns / 1000000000ULL),
+                            (int64_t)(ns % 1000000000ULL / 1000)};
+  return tv;
+}
 _Static_assert(sizeof(struct k_rusage) == 144, "rusage layout x86_64");
 
 // ---------------------------------------------------------------------------
@@ -257,6 +256,7 @@ static uint32_t syscall_lookup_service(const char *name) {
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
+static void prof_sys_init(int cpu);
 void syscall_init(void) {
   for (int i = 0; i < KERNEL_SERVICES_MAX; i++) {
     g_services[i].name[0] = '\0';
@@ -273,6 +273,7 @@ void syscall_init(void) {
 
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
   wrmsr(MSR_SFMASK, MSR_SFMASK_BITS);
+  prof_sys_init(smp_processor_id());
 
   LOG_INFO("[SYSCALL] Syscalls inicializados (SCE, STAR, LSTAR).");
 }
@@ -286,6 +287,7 @@ void syscall_init_ap(void) {
   wrmsr(MSR_STAR, star);
   wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
   wrmsr(MSR_SFMASK, MSR_SFMASK_BITS);
+  prof_sys_init(smp_processor_id());
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +409,17 @@ uint64_t fs_dev_id(const void *fs) {
   return 32 + FS_DEV_MAX;
 }
 
+static uint32_t stat_nlink(const vfs_stat_t *vs) {
+  if (vs->nlink == VFS_NLINK_NONE)
+    return 0;
+  return vs->nlink ? vs->nlink : (vs->flags & VFS_DIRECTORY) ? 2 : 1;
+}
+static uint64_t stat_blocks(const vfs_stat_t *vs, uint64_t size) {
+  if (vs->blocks == VFS_BLOCKS_NONE)
+    return 0;
+  return vs->blocks ? vs->blocks : (size + 511) / 512;
+}
+
 // Traduce un vfs_stat_t de Aurora al struct stat de Linux.
 //
 // `dev` debe ser el device id del FS (fs_dev_id(vfs_node_sb(node))), no un valor
@@ -425,7 +438,7 @@ static void vfs_to_linux_stat(const vfs_stat_t *vs, uint64_t size, uint64_t dev,
   }
   out->st_dev = (int64_t)dev;
   out->st_ino = vs->inode;
-  out->st_nlink = vs->nlink ? vs->nlink : ((vs->flags & VFS_DIRECTORY) ? 2 : 1);
+  out->st_nlink = stat_nlink(vs);
   out->st_mode = mode;
   {
     process_t *sp_ = process_current();
@@ -435,7 +448,7 @@ static void vfs_to_linux_stat(const vfs_stat_t *vs, uint64_t size, uint64_t dev,
   out->st_rdev = (int64_t)vs->rdev;
   out->st_size = (int64_t)size;
   out->st_blksize = 512;
-  out->st_blocks = vs->blocks ? (int64_t)vs->blocks : (int64_t)((size + 511) / 512);
+  out->st_blocks = (int64_t)stat_blocks(vs, size);
   out->st_mtime_sec = vs->mtime_sec;
   out->st_mtime_nsec = 0;
   out->st_atime_sec = vs->atime_sec ? vs->atime_sec : vs->mtime_sec;
@@ -486,6 +499,8 @@ static int64_t k_pread64(uint64_t fd, uint64_t buf, uint64_t count,
     return -EFAULT;
   if (!access_ok((void *)buf, (size_t)count))
     return -EFAULT;
+  if ((int64_t)offset < 0)
+    return -EINVAL;
   return vfs_pread_for_proc(proc, (int)fd, (void *)buf, (size_t)count,
                             (uint64_t)offset);
 }
@@ -498,6 +513,8 @@ static int64_t k_pwrite64(uint64_t fd, uint64_t buf, uint64_t count,
     return -EFAULT;
   if (!access_ok((void *)buf, (size_t)count))
     return -EFAULT;
+  if ((int64_t)offset < 0)
+    return -EINVAL;
   return vfs_pwrite_for_proc(proc, (int)fd, (const void *)buf, (size_t)count,
                              (uint64_t)offset);
 }
@@ -517,8 +534,59 @@ static int64_t k_close(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
 
 // ---------- open / openat ----------
 // [glibc] Núcleo reutilizable: toma un path ABSOLUTO ya resuelto.
+static int64_t k_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg, uint64_t a4,
+                       uint64_t a5);
+
+// "/proc/self/fd/N", "/proc/<pid propio>/fd/N", "/dev/fd/N", "/dev/stdin"...:
+// devuelve N o -1. Sirve para reabrir tuberias como hace Linux (bash usa
+// /dev/fd/63 en `cmd < <(...)` y `diff <(a) <(b)`).
+static int proc_self_fd_num(process_t *proc, const char *p) {
+  const char *q = 0;
+  if (strncmp(p, "/dev/fd/", 8) == 0)
+    q = p + 8;
+  else if (strcmp(p, "/dev/stdin") == 0)
+    return 0;
+  else if (strcmp(p, "/dev/stdout") == 0)
+    return 1;
+  else if (strcmp(p, "/dev/stderr") == 0)
+    return 2;
+  else if (strncmp(p, "/proc/self/fd/", 14) == 0)
+    q = p + 14;
+  else if (strncmp(p, "/proc/thread-self/fd/", 21) == 0)
+    q = p + 21;
+  else if (strncmp(p, "/proc/", 6) == 0 && p[6] >= '0' && p[6] <= '9') {
+    const char *r = p + 6;
+    uint32_t pid = 0;
+    while (*r >= '0' && *r <= '9')
+      pid = pid * 10 + (uint32_t)(*r++ - '0');
+    if (pid != proc->pid || strncmp(r, "/fd/", 4) != 0)
+      return -1;
+    q = r + 4;
+  }
+  if (!q || !*q)
+    return -1;
+  int n = 0;
+  while (*q >= '0' && *q <= '9') {
+    n = n * 10 + (*q++ - '0');
+    if (n >= MAX_PROCESS_FDS)
+      return -1;
+  }
+  return *q ? -1 : n;
+}
+
 static int64_t do_open_resolved(process_t *proc, const char *kpath,
-                                int linux_flags) {
+                                int linux_flags, uint32_t mode) {
+  // open() de /dev/fd/N o /proc/self/fd/N de una tuberia: en Linux abre el
+  // mismo pipe. Aqui equivale a dup(N) (mismo extremo). Antes el nodo de
+  // procfs era un stub de solo stat y fallaba con EPERM.
+  {
+    int pfd = proc_self_fd_num(proc, kpath);
+    if (pfd >= 0 && proc->fds[pfd] && proc->fds[pfd]->node &&
+        vfs_node_is_pipe(proc->fds[pfd]->node))
+      return k_fcntl((uint64_t)pfd,
+                     (linux_flags & LINUX_O_CLOEXEC) ? 1030 : 0 /* F_DUPFD */,
+                     0, 0, 0);
+  }
   // [fix] O_TMPFILE = __O_TMPFILE (0x400000) | O_DIRECTORY (0x10000).
   // Hay que comprobar AMBOS bits: O_DIRECTORY solo (0x10000) es un
   // flag válido que `ls .` y `ls /` pasan en cada invocación, y un
@@ -553,74 +621,77 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
     return -ENOENT;
   }
 
-  // [fix] O_DIRECTORY (0x10000): falla con ENOTDIR si el path no es
-  // directorio. O_NOFOLLOW (0x20000): falla con ELOOP si el path final
-  // es un symlink. Ambos se comprueban con un lookup previo.
-  int want_dir = (linux_flags & 0x10000) != 0;
-  int no_follow = (linux_flags & 0x20000) != 0;
-  if (want_dir || no_follow) {
-    vfs_node_t *probe =
-        no_follow ? vfs_lookup_nofollow(kpath) : vfs_lookup(kpath);
-    // Con O_CREAT un fichero que aun no existe es normal (glibc sem_open /
-    // shm_open: O_CREAT|O_EXCL|O_NOFOLLOW): se crea mas abajo.
-    if (!probe && !want_dir && (linux_flags & LINUX_O_CREAT)) {
-      // nada que comprobar
-    } else {
-      if (!probe)
-        return -ENOENT;
-      int is_dir = (probe->flags & VFS_DIRECTORY) != 0;
-      int is_sym = probe->is_symlink;
-      vfs_node_free(probe);
+  if (linux_flags & 0x200000) // O_PATH: solo cuentan CLOEXEC, DIRECTORY y NOFOLLOW
+    linux_flags &= 0x200000 | LINUX_O_CLOEXEC | 0x30000;
+  int want_dir = (linux_flags & 0x10000) != 0;  // O_DIRECTORY
+  int no_follow = (linux_flags & 0x20000) != 0; // O_NOFOLLOW
 
-      if (no_follow && is_sym) {
-        // O_PATH|O_NOFOLLOW: el fd apunta al propio symlink (systemd/libudev).
-        if (linux_flags & 0x200000)
-          return vfs_open_nofollow_for_proc(proc, kpath, O_RDONLY);
-        return -ELOOP;
-      }
-      if (want_dir && !is_dir)
-        return -ENOTDIR;
-    }
-  }
-
-  int aflags;
-  switch (linux_flags & LINUX_O_ACCMODE) {
-  case LINUX_O_RDONLY:
-    aflags = O_RDONLY;
-    break;
-  case LINUX_O_WRONLY:
-    aflags = O_WRONLY;
-    break;
-  case LINUX_O_RDWR:
-    aflags = O_RDWR;
-    break;
-  default:
-    aflags = O_RDONLY;
-    break;
-  }
+  // O_NONBLOCK viaja hasta ops->open y queda en fd->flags (F_GETFL).
+  int aflags = (linux_flags & LINUX_O_ACCMODE) == LINUX_O_WRONLY  ? O_WRONLY
+               : (linux_flags & LINUX_O_ACCMODE) == LINUX_O_RDWR ? O_RDWR
+                                                                 : O_RDONLY;
+  aflags |= (linux_flags & LINUX_O_NONBLOCK);
+  if (linux_flags & 010000) // O_DSYNC (incluido en O_SYNC)
+    aflags |= VFS_O_SYNC;
 
   int created_here = 0;
-  if (linux_flags & LINUX_O_CREAT) {
-    vfs_node_t *probe = vfs_lookup(kpath);
-    if (probe) {
-      vfs_node_free(probe);
-      if (linux_flags & LINUX_O_EXCL)
-        return -EEXIST;
-    } else {
-      uint32_t create_mode = 0666 & ~proc->umask;
-      int crc = vfs_create(kpath, create_mode);
+  int fd;
+  // /dev/ptmx y /dev/pts/N los abre el VFS aparte.
+  int is_pty = strcmp(kpath, "/dev/ptmx") == 0 || strncmp(kpath, "/dev/pts/", 9) == 0;
+  if (is_pty) {
+    fd = vfs_open_for_proc(proc, kpath, aflags);
+  } else {
+    int excl = (linux_flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
+               (LINUX_O_CREAT | LINUX_O_EXCL);
+    // Con O_CREAT|O_EXCL un symlink cuenta como que ya existe, aunque cuelgue.
+    int lerr = 0;
+    vfs_node_t *node = vfs_lookup_err(kpath, no_follow || excl, &lerr);
+    if (node && excl) {
+      vfs_node_free(node);
+      return -EEXIST;
+    }
+    if (!node && lerr == -ENOENT && (linux_flags & LINUX_O_CREAT) && !want_dir) {
+      uint32_t cm = mode & 07777 & ~proc->umask;
+      int crc = vfs_create(kpath, cm);
+      if (crc == -EEXIST) { // otro se ha adelantado, o un enlace que cuelga
+        if (excl)
+          return crc;
+        char *to = (char *)kmalloc_dirty(VFS_PATH_MAX);
+        if (!to)
+          return -ENOMEM;
+        if (!no_follow && vfs_resolve_links(kpath, to) == 0)
+          crc = vfs_create(to, cm);
+        kfree(to);
+      }
       if (crc == 0)
         created_here = 1;
       else if (crc != -EEXIST)
         return crc;
+      node = vfs_lookup_err(kpath, no_follow, &lerr);
+    }
+    if (node && node->is_symlink) { // solo con O_NOFOLLOW
+      vfs_node_free(node);
+      // O_PATH|O_NOFOLLOW: el fd apunta al propio symlink (systemd/libudev).
+      if (linux_flags & 0x200000)
+        return vfs_open_nofollow_for_proc(proc, kpath, O_RDONLY);
+      return -ELOOP;
+    }
+    int is_dir = node && (node->flags & VFS_DIRECTORY) != 0;
+    if (!node) {
+      fd = lerr;
+    } else if (want_dir && !is_dir) {
+      vfs_node_free(node);
+      return -ENOTDIR;
+    } else if (is_dir && ((linux_flags & LINUX_O_CREAT) || aflags & (O_WRONLY | O_RDWR))) {
+      vfs_node_free(node);
+      return -EISDIR;
+    } else {
+      // Para truncar hace falta permiso de escritura en el mount.
+      fd = vfs_open_node_for_proc(
+          proc, node, aflags | (created_here ? 0 : linux_flags & LINUX_O_TRUNC),
+          created_here);
     }
   }
-
-  // O_NONBLOCK viaja hasta ops->open y queda en fd->flags (F_GETFL).
-  aflags |= (linux_flags & LINUX_O_NONBLOCK);
-  if (linux_flags & 010000) // O_DSYNC (incluido en O_SYNC)
-    aflags |= VFS_O_SYNC;
-  int fd = vfs_open_for_proc(proc, kpath, aflags);
   if (fd < 0) {
     // git/coreutils sondean ENOENT constantemente (buscan un objeto
     // loose antes de caer al packfile). Solo logueamos si NO es un
@@ -659,17 +730,16 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
 
 // Ahora do_open_common es solo "resolver user-ptr → path absoluto → open".
 static int64_t do_open_common(process_t *proc, const char *raw_path,
-                              int linux_flags) {
+                              int linux_flags, uint32_t mode) {
   char path[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, raw_path, path, sizeof(path));
   if (rc != 0)
     return rc;
-  return do_open_resolved(proc, path, linux_flags);
+  return do_open_resolved(proc, path, linux_flags, mode);
 }
 
 static int64_t k_openat(uint64_t dfd, uint64_t path, uint64_t flags,
                         uint64_t mode, uint64_t a5) {
-  (void)mode;
   (void)a5;
   process_t *proc = process_current();
   if (!proc)
@@ -721,28 +791,26 @@ static int64_t k_openat(uint64_t dfd, uint64_t path, uint64_t flags,
     int rc = jail_resolve(proc, rel[0] == '/', full, norm, sizeof(norm));
     if (rc != 0)
       return rc;
-    return do_open_resolved(proc, norm, (int)flags);
+    return do_open_resolved(proc, norm, (int)flags, (uint32_t)mode);
   }
 
-  return do_open_common(proc, (const char *)path, (int)flags);
+  return do_open_common(proc, (const char *)path, (int)flags, (uint32_t)mode);
 }
 
 static int64_t k_open(uint64_t path, uint64_t flags, uint64_t a3, uint64_t a4,
                       uint64_t a5) {
-  (void)a3;
   (void)a4;
   (void)a5;
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  return do_open_common(proc, (const char *)path, (int)flags);
+  return do_open_common(proc, (const char *)path, (int)flags, (uint32_t)a3);
 }
 
 // creat(path, mode) == open(path, O_CREAT|O_WRONLY|O_TRUNC, mode). glibc la usa
 // en wl-copy (fichero temporal del portapapeles).
 static int64_t k_creat(uint64_t path, uint64_t mode, uint64_t a3, uint64_t a4,
                        uint64_t a5) {
-  (void)mode;
   (void)a3;
   (void)a4;
   (void)a5;
@@ -750,7 +818,8 @@ static int64_t k_creat(uint64_t path, uint64_t mode, uint64_t a3, uint64_t a4,
   if (!proc)
     return -EFAULT;
   return do_open_common(proc, (const char *)path,
-                        LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_WRONLY);
+                        LINUX_O_CREAT | LINUX_O_TRUNC | LINUX_O_WRONLY,
+                        (uint32_t)mode);
 }
 
 // ---------- lseek ----------
@@ -819,9 +888,10 @@ static int64_t do_stat_path(process_t *proc, const char *upath,
     return rc;
 
   int no_follow = (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0;
-  vfs_node_t *node = no_follow ? vfs_lookup_nofollow(path) : vfs_lookup(path);
+  int lerr;
+  vfs_node_t *node = vfs_lookup_err(path, no_follow, &lerr);
   if (!node)
-    return -ENOENT;
+    return lerr;
 
   vfs_stat_t vs = {
       .flags = node->flags,
@@ -928,9 +998,10 @@ static int64_t k_fstatat(uint64_t dfd, uint64_t path, uint64_t statbuf,
     return -EFAULT;
 
   int no_follow = (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0;
-  vfs_node_t *node = no_follow ? vfs_lookup_nofollow(norm) : vfs_lookup(norm);
+  int lerr;
+  vfs_node_t *node = vfs_lookup_err(norm, no_follow, &lerr);
   if (!node)
-    return -ENOENT;
+    return lerr;
 
   vfs_stat_t vs = {
       .flags = node->flags,
@@ -972,9 +1043,10 @@ static int64_t k_access(uint64_t path, uint64_t mode, uint64_t a3, uint64_t a4,
   if (rc != 0)
     return rc;
 
-  vfs_node_t *node = vfs_lookup(p);
+  int lerr;
+  vfs_node_t *node = vfs_lookup_err(p, 0, &lerr);
   if (!node)
-    return -ENOENT;
+    return lerr;
 
   // [3.4.d] access(2) usa REAL uid/gid, no efectivos. Como hoy no hay
   // setuid activo, euid == uid siempre; cuando lo haya, habrá que
@@ -1071,9 +1143,10 @@ static int64_t k_unlinkat(uint64_t dfd, uint64_t path, uint64_t flags,
   int rc = resolve_at_path(proc, (int)dfd, (const char *)path, p, sizeof(p));
   if (rc != 0)
     return rc;
-  vfs_node_t *n = vfs_lookup_nofollow(p);
+  int lerr;
+  vfs_node_t *n = vfs_lookup_err(p, 1, &lerr);
   if (!n)
-    return -ENOENT;
+    return lerr;
   int is_dir = (n->flags & VFS_DIRECTORY) != 0;
   vfs_node_free(n);
   if ((flags & AT_REMOVEDIR) && !is_dir)
@@ -1142,9 +1215,10 @@ static int64_t k_chdir(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4,
   if (rc != 0)
     return rc;
 
-  vfs_node_t *node = vfs_lookup(p);
+  int lerr;
+  vfs_node_t *node = vfs_lookup_err(p, 0, &lerr);
   if (!node)
-    return -ENOENT;
+    return lerr;
   if (!(node->flags & VFS_DIRECTORY)) {
     vfs_node_free(node);
     return -ENOTDIR;
@@ -1289,17 +1363,37 @@ static int64_t k_msync(uint64_t addr, uint64_t len, uint64_t flags, uint64_t a4,
   uint64_t end = addr + len;
   if (end < addr)
     return -ENOMEM;
+  // El fsync va sin mm_lock (es E/S), y se sigue por direccion: entre medias otro
+  // hilo puede cambiar los mapeos.
   int rc = 0;
-  for (vma_t *v = proc->vma_list; v; v = v->next) {
-    if (v->end <= addr || v->start >= end)
-      continue;
-    if (v->type == VMA_SHARED && v->file_fd && v->file_fd->node &&
-        v->file_fd->node->ops && v->file_fd->node->ops->fsync) {
-      int r = v->file_fd->node->ops->fsync(v->file_fd->node);
-      if (r != 0)
-        rc = r;
+  vfs_node_t *last = NULL;
+  for (uint64_t at = addr; at < end;) {
+    mm_lock(proc);
+    vma_t *v = vma_first(proc, at);
+    vfs_node_t *n = NULL;
+    if (v && v->start < end) {
+      at = v->end;
+      if (v->type == VMA_SHARED && v->file_fd && v->file_fd->node &&
+          v->file_fd->node->ops && v->file_fd->node->ops->fsync &&
+          v->file_fd->node != last) {
+        n = v->file_fd->node;
+        vfs_node_ref(n);
+      }
+    } else {
+      at = end;
     }
+    mm_unlock(proc);
+    if (!n)
+      continue;
+    int r = n->ops->fsync(n);
+    if (r != 0)
+      rc = r;
+    if (last)
+      vfs_node_free(last);
+    last = n;
   }
+  if (last)
+    vfs_node_free(last);
   return rc;
 }
 
@@ -2471,6 +2565,9 @@ static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
         continue;
       if (!access_ok((void *)local[i].iov_base, (size_t)local[i].iov_len))
         return total > 0 ? total : -EFAULT;
+      // Con algo ya leido, un flujo vacio termina la llamada: no se espera a mas.
+      if (total > 0 && vfs_fd_would_block(proc, (int)fd))
+        return total;
       int64_t r = vfs_read_for_proc(proc, (int)fd, (void *)local[i].iov_base,
                                     (size_t)local[i].iov_len);
       if (r < 0)
@@ -2841,7 +2938,7 @@ static int64_t k_sched_yield(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a3;
   (void)a4;
   (void)a5;
-  sched_yield();
+  sched_yield_user();
   return 0;
 }
 
@@ -2955,61 +3052,34 @@ static int64_t k_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
   if (!access_ok((void *)dirp, count))
     return -EFAULT;
 
-  // Buffer en pila para un linux_dirent64 con nombre de hasta
-  // VFS_NAME_MAX-1 bytes. sizeof(linux_dirent64_t)=19 + 255 + NUL + padding ≈ 280.
-  uint8_t kbuf[320]; // 19 + 255 + NUL, alineado a 8
-  size_t pos = 0;
-  uint64_t index = f->offset;
-  uint64_t start_index = index;
+  // Se prepara todo en un buffer del kernel y se copia de una vez.
+  size_t want = count < 65536 ? (size_t)count : 65536;
   uint64_t t0 = sched_get_ticks();
-  vfs_rd_cursor_t cur = {0};
-
-  while (pos + sizeof(linux_dirent64_t) + 8 <= count) {
-    vfs_dirent_t ent;
-    int rc = vfs_readdir_node_c(f->node, index, &cur, &ent);
-    if (rc != 0)
-      break;
-    if (ent.name[0] == '\0')
-      break;
-
-    size_t namelen = strlen(ent.name);
-    size_t reclen = sizeof(linux_dirent64_t) + namelen + 1;
-    reclen = (reclen + 7) & ~7ULL;
-    if (pos + reclen > count)
-      break;
-    if (reclen > sizeof(kbuf))
-      break; // nombre imposible, no debería pasar
-
-    memset(kbuf, 0, reclen);
-    linux_dirent64_t *d = (linux_dirent64_t *)kbuf;
-    d->d_ino = (uint64_t)(index + 1);
-    d->d_off = (int64_t)(index + 1);
-    d->d_reclen = (uint16_t)reclen;
-    if (ent.type == VFS_DIRECTORY)
-      d->d_type = DT_DIR;
-    else if (ent.type == VFS_CHARDEVICE)
-      d->d_type = DT_CHR;
-    else if (ent.type == VFS_SYMLINK_ENT)
-      d->d_type = 10; // DT_LNK
-    else if (ent.type == VFS_FIFO_ENT)
-      d->d_type = 1; // DT_FIFO
-    else if (ent.type == VFS_SOCK_ENT)
-      d->d_type = 12; // DT_SOCK
-    else if (ent.type == VFS_BLK_ENT)
-      d->d_type = 6; // DT_BLK
-    else
-      d->d_type = DT_REG;
-    memcpy(d->d_name, ent.name, namelen);
-    d->d_name[namelen] = '\0';
-
-    // Copia al VA de userland. copy_to_user usa stac/clac y, si la
-    // página no es accesible, el fixup devuelve -EFAULT sin panickear.
-    if (copy_to_user((uint8_t *)dirp + pos, kbuf, reclen) < 0)
-      return pos > 0 ? (int64_t)pos : -EFAULT;
-
-    pos += reclen;
-    index++;
+  uint8_t small[512];
+  uint8_t *kb = want <= sizeof(small) ? small : (uint8_t *)kmalloc_dirty(want);
+  if (!kb)
+    return -ENOMEM;
+  f = vfs_fd_get_ref(proc, (int)fd);
+  if (!f) {
+    if (kb != small)
+      kfree(kb);
+    return -EBADF;
   }
+  mutex_lock(&f->lock);
+  uint64_t dpos = f->offset;
+  int64_t gr = vfs_getdents(f->node, &dpos, kb, want);
+  if (gr > 0 && copy_to_user((void *)dirp, kb, (size_t)gr) < 0)
+    gr = -EFAULT;
+  if (gr >= 0)
+    f->offset = dpos;
+  mutex_unlock(&f->lock);
+  if (kb != small)
+    kfree(kb);
+  if (gr < 0) {
+    vfs_fd_put_ref(f);
+    return gr;
+  }
+  size_t pos = (size_t)gr;
 
   if (g_strace_comm[0] && pos > 0 && (f->node->name[0] == '/' || strlen(f->node->name) <= 3)) {
     // Diagnostico: nombres que vera el usuario (Chromium sandbox).
@@ -3033,10 +3103,9 @@ static int64_t k_getdents64(uint64_t fd, uint64_t dirp, uint64_t count,
 
   uint64_t dt = sched_get_ticks() - t0;
   if (dt > 20)
-    LOG_WARN("[GETDENTS] %s: %lu entradas en %lu ms", f->node->name,
-             (unsigned long)(index - start_index), (unsigned long)dt);
-
-  f->offset = index;
+    LOG_WARN("[GETDENTS] %s: %lu bytes en %lu ms", f->node->name,
+             (unsigned long)pos, (unsigned long)dt);
+  vfs_fd_put_ref(f);
   return (int64_t)pos;
 }
 
@@ -3068,7 +3137,7 @@ static int64_t k_uname(uint64_t buf, uint64_t a2, uint64_t a3, uint64_t a4,
     hnl = sizeof(u.nodename) - 1;
   memcpy(u.nodename, hn, hnl); // sethostname se refleja en uname
   strcpy(u.release, "0.1.0");
-  strcpy(u.version, "Aurora OS v0.1.0");
+  strcpy(u.version, "AuroraOS 0.1.0");
   strcpy(u.machine, "x86_64");
   size_t dnl = strlen(g_domainname);
   if (dnl >= sizeof(u.domainname))
@@ -3408,11 +3477,14 @@ static int64_t k_faccessat(uint64_t dirfd, uint64_t path, uint64_t mode,
   int rc = resolve_at_path(proc, (int)dirfd, (const char *)path, p, sizeof(p));
   if (rc != 0)
     return rc;
-  vfs_node_t *nd = (flags & 0x100) ? vfs_lookup_nofollow(p) : vfs_lookup(p);
+  int lerr;
+  vfs_node_t *nd = vfs_lookup_err(p, (flags & 0x100), &lerr);
   if (!nd)
-    return -ENOENT;
+    return lerr;
+  int acc = (flags & 0x200) /* AT_EACCESS */ ? vfs_check_access(nd, (int)mode)
+                                             : vfs_check_access_real(nd, (int)mode);
   vfs_node_free(nd);
-  return 0;
+  return acc;
 }
 
 // ---------- pipe2 ----------
@@ -3815,58 +3887,94 @@ static int64_t k_ioctl(uint64_t fd, uint64_t req, uint64_t arg, uint64_t a4,
 #define CLOCK_REALTIME_ 0
 #define CLOCK_MONOTONIC_ 1
 
-// gettimeofday()/CLOCK_REALTIME deben conservar fracciones de segundo.
-// El RTC CMOS solo ofrece segundos enteros; anclamos esa lectura una sola
-// vez al contador monotónico del kernel y avanzamos con los ticks de 1 ms.
-// Así las duraciones medidas por Bash (time) no quedan cuantizadas a 1 s.
-static volatile uint32_t g_realtime_offset_state = 0;
-static int64_t g_realtime_offset_ms = 0;
+int64_t kernel_realtime_ms(void) { return ktime_real_ns() / 1000000; }
 
-static int64_t realtime_now_ms(void);
-int64_t kernel_realtime_ms(void) { return realtime_now_ms(); }
+static int put_timespec(uint64_t uptr, uint64_t ns) {
+  struct {
+    int64_t sec;
+    int64_t nsec;
+  } ts = {(int64_t)(ns / 1000000000ULL), (int64_t)(ns % 1000000000ULL)};
+  if (!access_ok((void *)uptr, sizeof(ts)) ||
+      copy_to_user((void *)uptr, &ts, sizeof(ts)) < 0)
+    return -EFAULT;
+  return 0;
+}
 
-static int64_t realtime_now_ms(void) {
-  uint32_t state = __atomic_load_n(&g_realtime_offset_state, __ATOMIC_ACQUIRE);
-  if (state != 2) {
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&g_realtime_offset_state, &expected, 1, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-      int64_t vo = vdso_realtime_offset_ms();
-      if (vo > 0) {
-        g_realtime_offset_ms = vo;
-      } else {
-        uint64_t ticks = sched_get_ticks();
-        int64_t epoch = rtc_get_epoch();
-        g_realtime_offset_ms =
-            (epoch > 0) ? (epoch * 1000LL - (int64_t)ticks) : 0;
-      }
-      __atomic_store_n(&g_realtime_offset_state, 2, __ATOMIC_RELEASE);
-    } else {
-      while (__atomic_load_n(&g_realtime_offset_state, __ATOMIC_ACQUIRE) != 2)
-        __asm__ volatile("pause");
-    }
+// Reloj de CPU: 2 = proceso actual, 3 = hilo actual, negativo = el de
+// clock_getcpuclockid()/pthread_getcpuclockid(): (~id << 3) | hilo << 2 | tipo.
+static int cpu_clock_ns(int clockid, uint64_t *out) {
+  uint32_t id = 0;
+  int thread = clockid == 3;
+  if (clockid < 0) {
+    id = (uint32_t) ~(clockid >> 3);
+    thread = (clockid & 4) != 0;
+    if ((clockid & 3) == 3)
+      return -EINVAL;
   }
+  task_t *self = sched_current();
+  if (thread) {
+    if (id == 0 || id == task_tid(self)) {
+      sched_self_run_ns(out, NULL);
+      return 0;
+    }
+    task_t *t = sched_find_tid_get(id);
+    if (!t || t->proc != self->proc) {
+      if (t)
+        task_put(t);
+      return -EINVAL;
+    }
+    *out = __atomic_load_n(&t->run_ns, __ATOMIC_RELAXED);
+    task_put(t);
+    return 0;
+  }
+  process_t *p = process_current();
+  if (id != 0 && (!p || id != p->pid)) {
+    p = process_find_by_pid(id);
+    if (!p)
+      return -EINVAL;
+    *out = __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED);
+    return 0;
+  }
+  sched_self_run_ns(NULL, out);
+  return 0;
+}
 
-  return g_realtime_offset_ms + (int64_t)sched_get_ticks();
+static int clock_read(int clockid, uint64_t *ns) {
+  switch (clockid) {
+  case 0:  // REALTIME
+  case 5:  // REALTIME_COARSE
+  case 8:  // REALTIME_ALARM
+  case 11: // TAI (sin tabla de segundos intercalares, como Linux al arrancar)
+    *ns = (uint64_t)ktime_real_ns();
+    return 0;
+  case 1: // MONOTONIC
+  case 4: // MONOTONIC_RAW
+  case 6: // MONOTONIC_COARSE
+  case 7: // BOOTTIME (sin suspension)
+  case 9: // BOOTTIME_ALARM
+    *ns = ktime_ns();
+    return 0;
+  case 10:
+    return -EINVAL;
+  default:
+    return clockid > 11 ? -EINVAL : cpu_clock_ns(clockid, ns);
+  }
 }
 
 static int64_t k_clock_getres(uint64_t clockid, uint64_t res_ptr, uint64_t a3,
                               uint64_t a4, uint64_t a5) {
-  (void)clockid;
   (void)a3;
   (void)a4;
   (void)a5;
+  int id = (int)clockid;
+  uint64_t v;
+  int r = clock_read(id, &v);
+  if (r < 0)
+    return r;
   if (!res_ptr)
-    return -EFAULT;
-  if (!access_ok((void *)res_ptr, 16))
-    return -EFAULT;
-  struct {
-    int64_t tv_sec;
-    int64_t tv_nsec;
-  } ts = {0, 1000000}; // 1 ms
-  if (copy_to_user((void *)res_ptr, &ts, sizeof(ts)) < 0)
-    return -EFAULT;
-  return 0;
+    return 0;
+  // 1 ns, como Linux con temporizadores de alta resolucion.
+  return put_timespec(res_ptr, id == 5 || id == 6 || !ktime_hres() ? 1000000 : 1);
 }
 
 static int64_t k_clock_gettime(uint64_t clockid, uint64_t tp, uint64_t a3,
@@ -3874,32 +3982,9 @@ static int64_t k_clock_gettime(uint64_t clockid, uint64_t tp, uint64_t a3,
   (void)a3;
   (void)a4;
   (void)a5;
-  if (!access_ok((void *)tp, 16))
-    return -EFAULT;
-
-  struct {
-    int64_t sec;
-    int64_t nsec;
-  } ts;
-
-  if (clockid == CLOCK_REALTIME_) {
-    int64_t now_ms = realtime_now_ms();
-    ts.sec = now_ms / 1000;
-    ts.nsec = (now_ms % 1000) * 1000000;
-  } else if (clockid == 2) { // CLOCK_PROCESS_CPUTIME_ID: CPU del proceso (ticks de 1 ms)
-    process_t *cp = process_current();
-    uint64_t t = cp ? cp->cpu_ticks_user + cp->cpu_ticks_sys : 0;
-    ts.sec = (int64_t)(t / 1000);
-    ts.nsec = (int64_t)((t % 1000) * 1000000);
-  } else {
-    uint64_t t = sched_get_ticks();
-    ts.sec = (int64_t)(t / 1000);
-    ts.nsec = (int64_t)((t % 1000) * 1000000);
-  }
-
-  if (copy_to_user((void *)tp, &ts, sizeof(ts)) < 0)
-    return -EFAULT;
-  return 0;
+  uint64_t ns = 0;
+  int r = clock_read((int)clockid, &ns);
+  return r < 0 ? r : put_timespec(tp, ns);
 }
 
 static int64_t k_gettimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a3,
@@ -3916,9 +4001,9 @@ static int64_t k_gettimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a3,
     if (!access_ok((void *)tv_ptr, sizeof(tv)))
       return -EFAULT;
 
-    int64_t now_ms = realtime_now_ms();
-    tv.sec = now_ms / 1000;
-    tv.usec = (now_ms % 1000) * 1000;
+    int64_t now = ktime_real_ns();
+    tv.sec = now / 1000000000LL;
+    tv.usec = now % 1000000000LL / 1000;
     if (copy_to_user((void *)tv_ptr, &tv, sizeof(tv)) < 0)
       return -EFAULT;
   }
@@ -3943,7 +4028,7 @@ static int64_t k_time(uint64_t tloc, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
 
-  int64_t epoch = realtime_now_ms() / 1000;
+  int64_t epoch = ktime_real_ns() / 1000000000LL;
   if (tloc && copy_to_user((void *)tloc, &epoch, sizeof(epoch)) < 0)
     return -EFAULT;
   return epoch;
@@ -3970,212 +4055,225 @@ struct k_timespec {
 #define POLLHUP 0x0010
 #define POLLNVAL 0x0020
 
-static uint64_t ts_to_ticks(int64_t sec, int64_t nsec) {
-  if (sec < 0 || nsec < 0)
+// Plazos de poll/select: instante de ktime_ns(), 0 = sin plazo. Un plazo
+// relativo de 0 es un instante ya pasado: mirar una vez y volver.
+static int64_t read_rel_timespec(uint64_t uptr, uint64_t *deadline) {
+  struct k_timespec ts;
+  *deadline = 0;
+  if (!uptr)
     return 0;
-  uint64_t s = (uint64_t)sec;
-  uint64_t ns = (uint64_t)nsec;
-  // KERNEL_HZ = 1000 en Aurora.
-  uint64_t ticks = s * 1000ULL + ns / 1000000ULL;
-  return ticks;
+  if (!access_ok((void *)uptr, sizeof(ts)) ||
+      copy_from_user(&ts, (void *)uptr, sizeof(ts)) < 0)
+    return -EFAULT;
+  if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+    return -EINVAL;
+  *deadline = ktime_after(ktime_from_ts(ts.tv_sec, ts.tv_nsec));
+  return 0;
 }
 
-// Cond para wait_event: ¿alguno de los fds está listo?
-struct poll_ctx {
-  struct k_pollfd *fds;
-  uint32_t nfds;
-  process_t *proc;
-  int any_ready;
+// Linux deja en el plazo del usuario lo que quedaba (select, pselect6, ppoll).
+// Si no se puede escribir, se ignora: el resultado de la llamada ya vale.
+static void put_remaining(uint64_t uptr, uint64_t deadline, bool usec) {
+  if (!uptr || !deadline)
+    return;
+  uint64_t now = ktime_ns();
+  uint64_t left = deadline > now ? deadline - now : 0;
+  int64_t v[2] = {(int64_t)(left / 1000000000ULL),
+                  (int64_t)(left % 1000000000ULL / (usec ? 1000 : 1))};
+  (void)copy_to_user((void *)uptr, v, sizeof(v));
+}
+
+// Un fd en espera: referencia al fichero (no puede liberarse mientras) y enlace
+// en su cola, para que cualquiera de ellos despierte a poll.
+struct poll_ent {
+  file_descriptor_t *file;
+  wait_queue_t *target;
+  wait_queue_sub_t sub;
+  uint32_t seq;  // avisos de `target`
+  uint32_t seen; // `seq` la ultima vez que se miro el fd
 };
 
-static bool poll_any_ready(void *arg) {
+struct poll_ctx {
+  struct k_pollfd *fds;
+  struct poll_ent *ents;
+  uint32_t nfds;
+  process_t *proc;
+  int ready;
+  bool full; // mirar todos, no solo los que han avisado
+};
+
+// Evalua los fds y dice si alguno tiene eventos. Corre desde wait_event_*() con
+// la tarea ya BLOCKED: no debe coger mutex ni soltar la ultima referencia de un
+// fichero. Tras la primera vuelta dormido solo se miran los que han avisado: con
+// cientos de fds, repasarlos todos por cada aviso era casi todo el coste.
+static bool poll_scan(void *arg) {
   struct poll_ctx *ctx = (struct poll_ctx *)arg;
-  ctx->any_ready = 0;
+  bool full = ctx->full;
+  int ready = 0;
+  ctx->full = false;
   for (uint32_t i = 0; i < ctx->nfds; i++) {
-    int32_t fd = ctx->fds[i].fd;
-    ctx->fds[i].revents = 0;
-    if (fd < 0)
+    struct k_pollfd *p = &ctx->fds[i];
+    struct poll_ent *e = &ctx->ents[i];
+    if (p->fd < 0) {
+      p->revents = 0;
       continue;
-    if (fd >= MAX_PROCESS_FDS || !ctx->proc->fds[fd]) {
-      ctx->fds[i].revents = POLLNVAL;
-    } else {
-      ctx->fds[i].revents =
-          (int16_t)vfs_node_poll(ctx->proc->fds[fd]->node, ctx->fds[i].events);
     }
-    if (ctx->fds[i].revents) {
-      ctx->any_ready = 1;
-      break;
+    uint32_t seq = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if (!full && seq == e->seen) {
+      if (p->revents)
+        ready++;
+      continue;
     }
+    e->seen = seq;
+    // Cerrado por otro hilo durante la espera: POLLNVAL.
+    p->revents = e->file && ctx->proc->fds[p->fd]
+                     ? (int16_t)vfs_node_poll(e->file->node, p->events)
+                     : POLLNVAL;
+    if (p->revents)
+      ready++;
   }
-  return ctx->any_ready;
+  ctx->ready = ready;
+  return ready > 0;
 }
 
-// Núcleo. timeouts en ticks: 0 = no bloquear, >0 = bloquear hasta N ticks,
-// UINT64_MAX = bloquear indefinidamente.
-#define POLL_BLOCK_FOREVER UINT64_MAX
+#define POLL_STACK_FDS 16
+#define POLL_NET_NS 1000000000ULL       // red de seguridad: volver a mirar
+#define POLL_NET_NOWQ_NS 100000000ULL   // el nodo no dice en que cola avisa
+extern wait_queue_t *drm_syncobj_wq(void);
 
-static int64_t do_poll_common(struct k_pollfd *kfds, uint32_t nfds,
-                              uint64_t timeout_ticks) {
+// Repaso mientras se espera un fence de la GPU, por si el hardware no llega a
+// avisar: cada 1 ms al principio (un fotograma), y cada vez mas espaciado. Un
+// programa parado con un fence pendiente despertaba 1000 veces por segundo.
+uint64_t poll_fence_net_ns(uint64_t waited_ns) {
+  if (waited_ns < 20000000ULL)
+    return 1000000ULL;
+  return waited_ns < 100000000ULL ? 4000000ULL : 16000000ULL;
+}
+
+// `ents` sin inicializar, nfds elementos. deadline: ktime_ns(), 0 = sin plazo.
+// Devuelve cuantos fds tienen eventos.
+static int64_t do_poll_common(struct k_pollfd *kfds, struct poll_ent *ents,
+                              uint32_t nfds, uint64_t deadline) {
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
+  if (nfds == 0)
+    return sleep_until_interruptible(deadline);
+  struct poll_ctx ctx = {
+      .fds = kfds, .ents = ents, .nfds = nfds, .proc = proc, .full = true};
+  for (uint32_t i = 0; i < nfds; i++) {
+    ents[i].file = kfds[i].fd < 0 ? NULL : vfs_fd_get_ref(proc, kfds[i].fd);
+    ents[i].target = NULL;
+    ents[i].seq = ents[i].seen = 0;
+  }
 
-  int forever = (timeout_ticks == POLL_BLOCK_FOREVER);
-  uint64_t deadline = 0;
-  if (!forever)
-    deadline = sched_get_ticks() + timeout_ticks;
+  int64_t ret = 0;
+  if (poll_scan(&ctx)) {
+    ret = ctx.ready;
+    goto out;
+  }
+  uint64_t start = ktime_ns();
+  if (deadline && start >= deadline)
+    goto out;
+
+  wait_queue_t wq;
+  wait_queue_init(&wq);
+  uint64_t net = POLL_NET_NS;
+  bool fence = false;
+  wait_queue_t *fence_wq = drm_syncobj_wq();
+  for (uint32_t i = 0; i < nfds; i++) {
+    file_descriptor_t *f = ents[i].file;
+    if (!f || !f->node || !f->node->ops || !f->node->ops->poll)
+      continue;
+    wait_queue_t *t = f->node->ops->poll_wq ? f->node->ops->poll_wq(f->node)
+                                            : NULL;
+    if (!t) {
+      t = &f->read_wq;
+      net = POLL_NET_NOWQ_NS;
+    }
+    // La interrupcion de la GPU despierta esta cola en cuanto el fence se
+    // cumple; el sondeo cubre un aviso que el hardware no llegue a dar.
+    if (t == fence_wq)
+      fence = true;
+    ents[i].target = t;
+    wait_queue_sub_attach(t, &ents[i].sub, &wq, &ents[i].seq);
+  }
 
   for (;;) {
-    int ready_count = 0;
-    wait_queue_t *wq = NULL;
-
-    for (uint32_t i = 0; i < nfds; i++) {
-      int32_t fd = kfds[i].fd;
-      kfds[i].revents = 0;
-      if (fd < 0)
-        continue;
-      if (fd >= MAX_PROCESS_FDS || !proc->fds[fd]) {
-        kfds[i].revents = POLLNVAL;
-        ready_count++;
-        continue;
-      }
-      file_descriptor_t *f = proc->fds[fd];
-      int rev = vfs_node_poll(f->node, kfds[i].events);
-      if (rev) {
-        kfds[i].revents = (int16_t)rev;
-        ready_count++;
-      } else if (!wq && f->node && f->node->ops && f->node->ops->poll) {
-        if (f->node->ops->poll_wq)
-          wq = f->node->ops->poll_wq(f->node);
-        if (!wq)
-          wq = &f->read_wq;
-      }
+    uint64_t now = ktime_ns();
+    uint64_t until = now + (fence ? poll_fence_net_ns(now - start) : net);
+    if (deadline && deadline < until)
+      until = deadline;
+    ctx.full = true;
+    int r = wait_event_interruptible_until(&wq, poll_scan, &ctx, until);
+    if (r < 0) {
+      ret = -EINTR;
+      break;
     }
-
-    if (ready_count > 0)
-      return ready_count;
-
-    // Nadie listo. Calcular cuánto dormir sin perder el deadline.
-    uint64_t now = sched_get_ticks();
-    uint64_t wait_ticks;
-    if (forever) {
-      wait_ticks = 100; // 100 ms máx por iteración, para no quedar atrapados
-                        // si la wq nunca se despierta por otra vía.
-    } else {
-      if (now >= deadline)
-        return 0;
-      wait_ticks = deadline - now;
-      if (wait_ticks > 100)
-        wait_ticks = 100;
+    if (r > 0) {
+      ret = ctx.ready;
+      break;
     }
-
-    if (wq) {
-      struct poll_ctx ctx = {
-          .fds = kfds, .nfds = nfds, .proc = proc, .any_ready = 0};
-      long r = wait_event_interruptible_timeout(wq, poll_any_ready, &ctx,
-                                                wait_ticks);
-      if (r < 0)
-        return -EINTR;
-    } else {
-      sched_sleep_ticks(wait_ticks);
-    }
-
-    // Si el timeout total ya se agotó, salir.
-    if (!forever && sched_get_ticks() >= deadline)
-      return 0;
+    if (deadline && ktime_ns() >= deadline)
+      break;
   }
+
+  for (uint32_t i = 0; i < nfds; i++)
+    if (ents[i].target)
+      wait_queue_sub_detach(ents[i].target, &ents[i].sub);
+out:
+  for (uint32_t i = 0; i < nfds; i++)
+    if (ents[i].file)
+      vfs_fd_put_ref(ents[i].file);
+  return ret;
+}
+
+static int64_t do_poll_user(uint64_t fds_ptr, uint64_t nfds,
+                            uint64_t deadline) {
+  if (nfds > MAX_PROCESS_FDS)
+    return -EINVAL;
+  size_t bytes = nfds * sizeof(struct k_pollfd);
+  if (nfds && !access_ok((void *)fds_ptr, bytes))
+    return -EFAULT;
+  struct k_pollfd small[POLL_STACK_FDS], *kfds = small;
+  struct poll_ent small_ents[POLL_STACK_FDS], *ents = small_ents;
+  if (nfds > POLL_STACK_FDS) {
+    ents = (struct poll_ent *)kmalloc_dirty(nfds * sizeof(*ents) + bytes);
+    if (!ents)
+      return -ENOMEM;
+    kfds = (struct k_pollfd *)(ents + nfds);
+  }
+  int64_t r = -EFAULT;
+  if (!nfds || copy_from_user(kfds, (void *)fds_ptr, bytes) >= 0) {
+    r = do_poll_common(kfds, ents, (uint32_t)nfds, deadline);
+    if (r >= 0 && nfds && copy_to_user((void *)fds_ptr, kfds, bytes) < 0)
+      r = -EFAULT;
+  }
+  if (ents != small_ents)
+    kfree(ents);
+  return r;
 }
 
 static int64_t k_poll(uint64_t fds_ptr, uint64_t nfds, uint64_t timeout_ms,
                       uint64_t a4, uint64_t a5) {
   (void)a4;
   (void)a5;
-  if (nfds == 0) {
-    // Poll sin fds: solo esperar.
-    uint64_t t = (int64_t)timeout_ms < 0 ? POLL_BLOCK_FOREVER
-                                         : (uint64_t)(int64_t)timeout_ms;
-    if (t == POLL_BLOCK_FOREVER)
-      return 0;
-    sched_sleep_ticks(t);
-    return 0;
-  }
-  if (nfds > 1024)
-    return -EINVAL;
-  if (!access_ok((void *)fds_ptr, nfds * sizeof(struct k_pollfd)))
-    return -EFAULT;
-  struct k_pollfd kfds[16];
-  struct k_pollfd *big = NULL;
-  if (nfds > 16) {
-    big = (struct k_pollfd *)kmalloc(nfds * sizeof(struct k_pollfd));
-    if (!big)
-      return -ENOMEM;
-  }
-  struct k_pollfd *dst = big ? big : kfds;
-  if (copy_from_user(dst, (void *)fds_ptr, nfds * sizeof(struct k_pollfd)) <
-      0) {
-    if (big)
-      kfree(big);
-    return -EFAULT;
-  }
-  uint64_t ticks;
-  int64_t t = (int64_t)timeout_ms;
-  if (t < 0)
-    ticks = POLL_BLOCK_FOREVER;
-  else
-    ticks = (uint64_t)t; /* ms == ticks en Aurora (1000 Hz) */
-  int64_t r = do_poll_common(dst, (uint32_t)nfds, ticks);
-  if (r >= 0) {
-    if (copy_to_user((void *)fds_ptr, dst, nfds * sizeof(struct k_pollfd)) < 0)
-      r = -EFAULT;
-  }
-  if (big)
-    kfree(big);
-  return r;
+  int32_t ms = (int32_t)timeout_ms; // int en el ABI: -1 llega como 0xffffffff
+  return do_poll_user(fds_ptr, nfds,
+                      ms < 0 ? 0 : ktime_after((uint64_t)ms * 1000000ULL));
 }
 
 static int64_t k_ppoll(uint64_t fds_ptr, uint64_t nfds, uint64_t ts_ptr,
-                       uint64_t a4, uint64_t a5) {
-  (void)a4;
-  (void)a5; /* a4=sigmask, a5=sigsetsize: ignorados */
-  uint64_t ticks = POLL_BLOCK_FOREVER;
-  if (ts_ptr) {
-    if (!access_ok((void *)ts_ptr, sizeof(struct k_timespec)))
-      return -EFAULT;
-    struct k_timespec ts;
-    if (copy_from_user(&ts, (void *)ts_ptr, sizeof(ts)) < 0)
-      return -EFAULT;
-    ticks = ts_to_ticks(ts.tv_sec, ts.tv_nsec);
-  }
-  if (nfds == 0) {
-    if (ticks == POLL_BLOCK_FOREVER)
-      return 0;
-    sched_sleep_ticks(ticks);
-    return 0;
-  }
-  if (nfds > 1024)
-    return -EINVAL;
-  if (!access_ok((void *)fds_ptr, nfds * sizeof(struct k_pollfd)))
-    return -EFAULT;
-  struct k_pollfd kfds[16];
-  struct k_pollfd *big = NULL;
-  if (nfds > 16) {
-    big = (struct k_pollfd *)kmalloc(nfds * sizeof(struct k_pollfd));
-    if (!big)
-      return -ENOMEM;
-  }
-  struct k_pollfd *dst = big ? big : kfds;
-  if (copy_from_user(dst, (void *)fds_ptr, nfds * sizeof(struct k_pollfd)) <
-      0) {
-    if (big)
-      kfree(big);
-    return -EFAULT;
-  }
-  int64_t r = do_poll_common(dst, (uint32_t)nfds, ticks);
-  if (r >= 0)
-    if (copy_to_user((void *)fds_ptr, dst, nfds * sizeof(struct k_pollfd)) < 0)
-      r = -EFAULT;
-  if (big)
-    kfree(big);
+                       uint64_t sigmask, uint64_t sigsetsize) {
+  uint64_t deadline;
+  int64_t r = read_rel_timespec(ts_ptr, &deadline);
+  if (r == 0)
+    r = sigmask_push(sigmask, sigsetsize);
+  if (r < 0)
+    return r;
+  r = do_poll_user(fds_ptr, nfds, deadline);
+  sigmask_pop(r);
+  put_remaining(ts_ptr, deadline, false);
   return r;
 }
 
@@ -4187,6 +4285,17 @@ struct k_timeval {
 };
 
 extern int rtc_set_epoch(int64_t epoch);
+
+// Mueve ya el reloj del sistema y el del vDSO (el RTC lo pone quien llama) y
+// recoloca lo que espera a una hora de pared.
+static void realtime_set(int64_t ns) {
+  int64_t old = ktime_real_offset_ns();
+  ktime_set_real_ns(ns);
+  int64_t delta = ktime_real_offset_ns() - old;
+  timerfd_clock_was_set(delta);
+  ptimer_clock_was_set(delta);
+  compositor_notify_clock_tick();
+}
 
 static int64_t k_clock_settime(uint64_t clockid, uint64_t tp, uint64_t a3,
                                uint64_t a4, uint64_t a5) {
@@ -4208,6 +4317,7 @@ static int64_t k_clock_settime(uint64_t clockid, uint64_t tp, uint64_t a3,
     return -EINVAL;
   if (!rtc_set_epoch(ts.tv_sec))
     return -EIO;
+  realtime_set((int64_t)ktime_from_ts(ts.tv_sec, ts.tv_nsec));
   return 0;
 }
 
@@ -4225,10 +4335,11 @@ static int64_t k_settimeofday(uint64_t tv_ptr, uint64_t tz_ptr, uint64_t a3,
     struct k_timeval tv;
     if (copy_from_user(&tv, (void *)tv_ptr, sizeof(tv)) < 0)
       return -EFAULT;
-    if (tv.tv_sec < 0)
+    if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000)
       return -EINVAL;
     if (!rtc_set_epoch(tv.tv_sec))
       return -EIO;
+    realtime_set((int64_t)ktime_from_ts(tv.tv_sec, tv.tv_usec * 1000));
   }
   return 0;
 }
@@ -4255,13 +4366,14 @@ static int64_t k_adjtimex(uint64_t tx_ptr, uint64_t a2, uint64_t a3,
 }
 
 // ---------- set_robust_list ----------
-static int64_t k_set_robust_list(uint64_t a1, uint64_t a2, uint64_t a3,
+static int64_t k_set_robust_list(uint64_t head, uint64_t len, uint64_t a3,
                                  uint64_t a4, uint64_t a5) {
-  (void)a1;
-  (void)a2;
   (void)a3;
   (void)a4;
   (void)a5;
+  if (len != 24) // sizeof(struct robust_list_head)
+    return -EINVAL;
+  sched_current()->robust_list = head; // se lee al morir el hilo
   return 0;
 }
 
@@ -4328,6 +4440,8 @@ struct plock {
   int used;
 };
 static struct plock g_plocks[PLOCK_MAX];
+// 0 = no hay ninguno puesto y close() no tiene nada que buscar.
+static int g_plock_any;
 static spinlock_t g_plock_lock;
 
 static int plock_overlap(const struct plock *l, uint64_t s, uint64_t e) {
@@ -4398,13 +4512,24 @@ static int plock_insert(void *fs, uint64_t ino, uint64_t owner, uint32_t pid,
     l->end = e;
     l->type = type;
     l->used = 1;
+    __atomic_store_n(&g_plock_any, 1, __ATOMIC_RELEASE);
     return 0;
   }
   return -ENOLCK;
 }
 
+// Tras soltar (con g_plock_lock): ¿queda alguno puesto?
+static void plock_recount(void) {
+  int any = 0;
+  for (int i = 0; i < PLOCK_MAX && !any; i++)
+    any = g_plocks[i].used;
+  __atomic_store_n(&g_plock_any, any, __ATOMIC_RELEASE);
+}
+
 // Cierre de un fd (POSIX: suelta todos los locks del proceso sobre el fichero).
 void posix_lock_release_file(uint32_t pid, void *fs, uint64_t ino) {
+  if (!__atomic_load_n(&g_plock_any, __ATOMIC_ACQUIRE))
+    return;
   unsigned long fl = spin_lock_irqsave(&g_plock_lock);
   for (int i = 0; i < PLOCK_MAX; i++) {
     struct plock *l = &g_plocks[i];
@@ -4412,25 +4537,32 @@ void posix_lock_release_file(uint32_t pid, void *fs, uint64_t ino) {
         l->ino == ino)
       l->used = 0;
   }
+  plock_recount();
   spin_unlock_irqrestore(&g_plock_lock, fl);
 }
 
 void posix_lock_release_pid(uint32_t pid) {
+  if (!__atomic_load_n(&g_plock_any, __ATOMIC_ACQUIRE))
+    return;
   unsigned long fl = spin_lock_irqsave(&g_plock_lock);
   for (int i = 0; i < PLOCK_MAX; i++)
     if (g_plocks[i].used && g_plocks[i].pid == pid &&
         g_plocks[i].owner == (uint64_t)pid)
       g_plocks[i].used = 0;
+  plock_recount();
   spin_unlock_irqrestore(&g_plock_lock, fl);
 }
 
 // La descripción OFD muere: soltar sus locks.
 void posix_lock_release_ofd(void *desc) {
+  if (!__atomic_load_n(&g_plock_any, __ATOMIC_ACQUIRE))
+    return;
   unsigned long fl = spin_lock_irqsave(&g_plock_lock);
   for (int i = 0; i < PLOCK_MAX; i++)
     if (g_plocks[i].used && g_plocks[i].owner == (uint64_t)desc &&
         g_plocks[i].pid == 0)
       g_plocks[i].used = 0;
+  plock_recount();
   spin_unlock_irqrestore(&g_plock_lock, fl);
 }
 
@@ -4516,9 +4648,7 @@ static int64_t k_fcntl_lock(process_t *proc, file_descriptor_t *f, uint64_t cmd,
     spin_unlock_irqrestore(&g_plock_lock, fx);
     if (rc != -EAGAIN || !wait)
       return rc;
-    wait_queue_t wq;
-    wait_queue_init(&wq);
-    if (wait_event_interruptible_timeout(&wq, sleep_never_true, NULL, 10) < 0)
+    if (sleep_ms_interruptible(10) < 0)
       return -EINTR;
   }
 }
@@ -4701,201 +4831,161 @@ static int64_t k_dup(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
 }
 
 // select/pselect6: convertimos fd_set a un array de pollfd y reusamos
-// do_poll_common. No implementamos el enmascarado de señales (sigmask
-// se ignora). El tamaño de fd_set en x86_64 Linux es 128 bytes (1024 bits).
+// do_poll_common. El tamaño de fd_set en x86_64 Linux es 128 bytes (1024 bits).
 #define FD_SET_BYTES 128
 
 static int64_t do_select_common(uint64_t nfds, uint64_t readfds,
                                 uint64_t writefds, uint64_t exceptfds,
-                                uint64_t ticks) {
-  if (nfds == 0) {
-    if (ticks == POLL_BLOCK_FOREVER)
-      return 0;
-    sched_sleep_ticks(ticks);
-    return 0;
-  }
+                                uint64_t deadline) {
+  if ((int64_t)nfds < 0)
+    return -EINVAL;
+  if (nfds == 0)
+    return do_poll_common(NULL, NULL, 0, deadline);
   if (nfds > 1024)
     nfds = 1024;
 
-  uint8_t kr[FD_SET_BYTES], kw[FD_SET_BYTES], ke[FD_SET_BYTES];
-  memset(kr, 0, sizeof(kr));
-  memset(kw, 0, sizeof(kw));
-  memset(ke, 0, sizeof(ke));
-  if (readfds)
-    if (copy_from_user(kr, (void *)readfds, sizeof(kr)) < 0)
-      return -EFAULT;
-  if (writefds)
-    if (copy_from_user(kw, (void *)writefds, sizeof(kw)) < 0)
-      return -EFAULT;
-  if (exceptfds)
-    if (copy_from_user(ke, (void *)exceptfds, sizeof(ke)) < 0)
-      return -EFAULT;
-
-  // Contar fds únicos y construir pollfds.
-  struct k_pollfd *pfds = (struct k_pollfd *)kmalloc(nfds * sizeof(*pfds));
-  if (!pfds)
-    return -ENOMEM;
+  // Solo lo que ocupan nfds bits, en palabras de 64 como Linux: con menos de
+  // 1024, el resto del fd_set no es del usuario (puede ni estar reservado).
+  size_t bytes = (nfds + 63) / 64 * 8;
+  uint64_t kset[3][FD_SET_BYTES / 8];
+  uint64_t uset[3] = {readfds, writefds, exceptfds};
+  static const short set_ev[3] = {POLLIN, POLLOUT, POLLPRI};
   uint32_t npfd = 0;
-  for (uint64_t i = 0; i < nfds; i++) {
-    short ev = 0;
-    if (readfds && (kr[i / 8] & (1u << (i % 8))))
-      ev |= POLLIN;
-    if (writefds && (kw[i / 8] & (1u << (i % 8))))
-      ev |= POLLOUT;
-    if (exceptfds && (ke[i / 8] & (1u << (i % 8))))
-      ev |= POLLPRI;
-    if (!ev)
-      continue;
-    pfds[npfd].fd = (int32_t)i;
-    pfds[npfd].events = ev;
-    pfds[npfd].revents = 0;
-    npfd++;
+  for (int k = 0; k < 3; k++) {
+    memset(kset[k], 0, bytes);
+    if (uset[k] && copy_from_user(kset[k], (void *)uset[k], bytes) < 0)
+      return -EFAULT;
+  }
+  if (nfds % 64)
+    for (int k = 0; k < 3; k++)
+      kset[k][nfds / 64] &= (1ULL << (nfds % 64)) - 1;
+  for (size_t w = 0; w < bytes / 8; w++)
+    for (uint64_t any = kset[0][w] | kset[1][w] | kset[2][w]; any; any &= any - 1)
+      npfd++;
+
+  struct poll_ent small_ents[POLL_STACK_FDS], *ents = small_ents;
+  struct k_pollfd small[POLL_STACK_FDS], *pfds = small;
+  if (npfd > POLL_STACK_FDS) {
+    ents =
+        (struct poll_ent *)kmalloc_dirty(npfd * (sizeof(*ents) + sizeof(*pfds)));
+    if (!ents)
+      return -ENOMEM;
+    pfds = (struct k_pollfd *)(ents + npfd);
+  }
+  uint32_t np = 0;
+  for (size_t w = 0; w < bytes / 8; w++) {
+    uint64_t any = kset[0][w] | kset[1][w] | kset[2][w];
+    for (; any; any &= any - 1) {
+      int bit = __builtin_ctzll(any);
+      short ev = 0;
+      for (int k = 0; k < 3; k++)
+        if (kset[k][w] >> bit & 1)
+          ev |= set_ev[k];
+      pfds[np++] = (struct k_pollfd){(int32_t)(w * 64 + (size_t)bit), ev, 0};
+    }
   }
 
-  int64_t r = do_poll_common(pfds, npfd, ticks);
-  if (r < 0) {
-    kfree(pfds);
-    return r;
+  int64_t r = do_poll_common(pfds, ents, npfd, deadline);
+  // Un fd no abierto es EBADF, no "listo".
+  for (uint32_t k = 0; r > 0 && k < npfd; k++)
+    if (pfds[k].revents & POLLNVAL)
+      r = -EBADF;
+  if (r >= 0) {
+    static const short set_rev[3] = {POLLIN | POLLHUP | POLLERR,
+                                     POLLOUT | POLLERR | POLLHUP, POLLPRI};
+    int64_t total = 0;
+    for (int k = 0; k < 3; k++)
+      memset(kset[k], 0, bytes);
+    for (uint32_t i = 0; i < npfd; i++)
+      for (int k = 0; k < 3; k++)
+        if ((pfds[i].events & set_ev[k]) && (pfds[i].revents & set_rev[k])) {
+          kset[k][pfds[i].fd / 64] |= 1ULL << (pfds[i].fd % 64);
+          total++;
+        }
+    r = total;
+    for (int k = 0; k < 3; k++)
+      if (uset[k] && copy_to_user((void *)uset[k], kset[k], bytes) < 0)
+        r = -EFAULT;
   }
-
-  // Escribir de vuelta los fd_sets.
-  uint8_t or_[FD_SET_BYTES], ow[FD_SET_BYTES], oe[FD_SET_BYTES];
-  memset(or_, 0, sizeof(or_));
-  memset(ow, 0, sizeof(ow));
-  memset(oe, 0, sizeof(oe));
-  int total = 0;
-  for (uint32_t k = 0; k < npfd; k++) {
-    int fd = pfds[k].fd;
-    int rev = pfds[k].revents;
-    if (!rev)
-      continue;
-    if ((rev & (POLLIN | POLLHUP | POLLERR)) && readfds) {
-      or_[fd / 8] |= (1u << (fd % 8));
-      total++;
-    }
-    if ((rev & POLLOUT) && writefds) {
-      ow[fd / 8] |= (1u << (fd % 8));
-      total++;
-    }
-    if ((rev & POLLPRI) && exceptfds) {
-      oe[fd / 8] |= (1u << (fd % 8));
-      total++;
-    }
-  }
-  if (readfds && copy_to_user((void *)readfds, or_, sizeof(or_)) < 0) {
-    kfree(pfds);
-    return -EFAULT;
-  }
-  if (writefds && copy_to_user((void *)writefds, ow, sizeof(ow)) < 0) {
-    kfree(pfds);
-    return -EFAULT;
-  }
-  if (exceptfds && copy_to_user((void *)exceptfds, oe, sizeof(oe)) < 0) {
-    kfree(pfds);
-    return -EFAULT;
-  }
-  kfree(pfds);
-  return total;
+  if (ents != small_ents)
+    kfree(ents);
+  return r;
 }
 
 static int64_t k_select(uint64_t nfds, uint64_t r, uint64_t w, uint64_t e,
                         uint64_t tv_ptr) {
-  uint64_t ticks = POLL_BLOCK_FOREVER;
+  uint64_t deadline = 0;
   if (tv_ptr) {
-    if (!access_ok((void *)tv_ptr, 16))
+    struct k_timeval tv;
+    if (!access_ok((void *)tv_ptr, sizeof(tv)) ||
+        copy_from_user(&tv, (void *)tv_ptr, sizeof(tv)) < 0)
       return -EFAULT;
-    struct {
-      int64_t sec;
-      int64_t usec;
-    } tv;
-    if (copy_from_user(&tv, (void *)tv_ptr, sizeof(tv)) < 0)
-      return -EFAULT;
-    if (tv.sec < 0 || tv.usec < 0)
+    if (tv.tv_sec < 0 || tv.tv_usec < 0)
       return -EINVAL;
-    ticks = (uint64_t)tv.sec * 1000ULL + (uint64_t)tv.usec / 1000ULL;
+    // Como Linux, admite tv_usec >= 1 s.
+    uint64_t rel = ktime_from_ts(tv.tv_sec, 0);
+    rel += (uint64_t)tv.tv_usec > (KTIME_FOREVER - rel) / 1000
+               ? KTIME_FOREVER - rel
+               : (uint64_t)tv.tv_usec * 1000;
+    deadline = ktime_after(rel);
   }
-  return do_select_common(nfds, r, w, e, ticks);
+  int64_t ret = do_select_common(nfds, r, w, e, deadline);
+  put_remaining(tv_ptr, deadline, true);
+  return ret;
 }
 
 static int64_t k_pselect6(uint64_t nfds, uint64_t r, uint64_t w, uint64_t e,
                           uint64_t ts_ptr) {
-  /* sigmask (r9 en el ABI) ignorado: no entregamos señales todavía. */
-  uint64_t ticks = POLL_BLOCK_FOREVER;
-  if (ts_ptr) {
-    if (!access_ok((void *)ts_ptr, sizeof(struct k_timespec)))
-      return -EFAULT;
-    struct k_timespec ts;
-    if (copy_from_user(&ts, (void *)ts_ptr, sizeof(ts)) < 0)
-      return -EFAULT;
-    ticks = ts_to_ticks(ts.tv_sec, ts.tv_nsec);
-  }
-  return do_select_common(nfds, r, w, e, ticks);
+  // Sexto argumento (r9): {const sigset_t *ss; size_t ss_len}.
+  registers_t *regs = syscall_current_regs();
+  uint64_t sig_ptr = regs ? regs->r9 : 0, sig[2] = {0, 0};
+  if (sig_ptr && (!access_ok((void *)sig_ptr, sizeof(sig)) ||
+                  copy_from_user(sig, (void *)sig_ptr, sizeof(sig)) < 0))
+    return -EFAULT;
+  uint64_t deadline;
+  int64_t ret = read_rel_timespec(ts_ptr, &deadline);
+  if (ret == 0)
+    ret = sigmask_push(sig[0], sig[1]);
+  if (ret < 0)
+    return ret;
+  ret = do_select_common(nfds, r, w, e, deadline);
+  sigmask_pop(ret);
+  put_remaining(ts_ptr, deadline, false);
+  return ret;
 }
 
-// ---------- nanosleep ----------
+// ---------- nanosleep / clock_nanosleep ----------
+static int64_t read_timespec(uint64_t uptr, uint64_t *ns) {
+  struct k_timespec ts;
+  if (!access_ok((void *)uptr, sizeof(ts)) ||
+      copy_from_user(&ts, (void *)uptr, sizeof(ts)) < 0)
+    return -EFAULT;
+  if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+    return -EINVAL;
+  *ns = ktime_from_ts(ts.tv_sec, ts.tv_nsec);
+  return 0;
+}
+
 static int64_t k_nanosleep(uint64_t req_ptr, uint64_t rem_ptr, uint64_t a3,
                            uint64_t a4, uint64_t a5) {
   (void)a3;
   (void)a4;
   (void)a5;
-  if (!access_ok((void *)req_ptr, sizeof(struct k_timespec)))
+  uint64_t rel;
+  int64_t r = read_timespec(req_ptr, &rel);
+  if (r < 0)
+    return r;
+  if (rel == 0)
+    return 0;
+  uint64_t deadline = ktime_after(rel);
+  if (sleep_until_interruptible(deadline) == 0)
+    return 0;
+  uint64_t now = ktime_ns();
+  if (now >= deadline)
+    return 0; // la senal llego con el plazo ya cumplido
+  if (rem_ptr && put_timespec(rem_ptr, deadline - now) < 0)
     return -EFAULT;
-  struct k_timespec ts;
-  if (copy_from_user(&ts, (void *)req_ptr, sizeof(ts)) < 0)
-    return -EFAULT;
-  if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
-    return -EINVAL;
-
-  uint64_t ticks = ts_to_ticks(ts.tv_sec, ts.tv_nsec);
-  uint64_t deadline = sched_get_ticks() + ticks;
-  int interrupted = 0;
-
-  process_t *self = process_current();
-  uint32_t spid = self ? self->pid : 0;
-
-  // Bucle hasta agotar el deadline. Si se interrumpe, devolvemos en rem el
-  // tiempo REAL restante para que BusyBox retome donde lo dejó.
-  while (1) {
-    uint64_t now = sched_get_ticks();
-    if (now >= deadline)
-      break;
-    uint64_t remaining = deadline - now;
-
-    wait_queue_t wq;
-    wait_queue_init(&wq);
-    long r = wait_event_interruptible_timeout(&wq, sleep_never_true, NULL,
-                                              remaining);
-    if (r < 0) {
-      interrupted = 1;
-      break;
-    }
-  }
-
-  uint64_t now_end = sched_get_ticks();
-  uint64_t left = (now_end < deadline) ? (deadline - now_end) : 0;
-
-  // [DIAG] Si esto sale con left≈100000 e interrupted=0 el bug está en el
-  // wait; con interrupted=1 fue una señal (mira pending/blocked).
-  LOG_TRACE("[NANOSLEEP] pid=%u req=%lu ticks left=%lu interrupted=%d "
-            "pending=0x%lx blocked=0x%lx",
-            spid, (unsigned long)ticks, (unsigned long)left, interrupted,
-            (unsigned long)signal_pending_of(sched_current()),
-            (unsigned long)sched_current()->sig_blocked);
-
-  if (rem_ptr) {
-    struct k_timespec rem;
-    if (interrupted) {
-      rem.tv_sec = (int64_t)(left / 1000);
-      rem.tv_nsec = (int64_t)((left % 1000) * 1000000);
-    } else {
-      rem.tv_sec = 0;
-      rem.tv_nsec = 0;
-    }
-    if (copy_to_user((void *)rem_ptr, &rem, sizeof(rem)) < 0)
-      return -EFAULT;
-  }
-
-  return interrupted ? -EINTR : 0;
+  return -EINTR;
 }
 
 // ---------- [4.1] statfs / fstatfs ----------
@@ -5062,13 +5152,13 @@ static void vfs_to_statx(const vfs_stat_t *vs, uint64_t size, uint64_t dev,
 
   out->stx_mask = STATX_BASIC_STATS;
   out->stx_blksize = 512;
-  out->stx_nlink = vs->nlink ? vs->nlink : ((vs->flags & VFS_DIRECTORY) ? 2 : 1);
+  out->stx_nlink = stat_nlink(vs);
   out->stx_uid = vs->uid;
   out->stx_gid = vs->gid;
   out->stx_mode = (uint16_t)(mode & 0xFFFF);
   out->stx_ino = vs->inode;
   out->stx_size = size;
-  out->stx_blocks = vs->blocks ? vs->blocks : (size + 511) / 512;
+  out->stx_blocks = stat_blocks(vs, size);
   out->stx_atime.tv_sec = vs->atime_sec ? vs->atime_sec : vs->mtime_sec;
   out->stx_mtime.tv_sec = vs->mtime_sec;
   out->stx_ctime.tv_sec = vs->ctime_sec ? vs->ctime_sec : vs->mtime_sec;
@@ -5178,9 +5268,10 @@ static int64_t k_statx(uint64_t dfd, uint64_t path_uptr, uint64_t flags,
       return rc;
   }
 
-  vfs_node_t *node = no_follow ? vfs_lookup_nofollow(path) : vfs_lookup(path);
+  int lerr;
+  vfs_node_t *node = vfs_lookup_err(path, no_follow, &lerr);
   if (!node)
-    return -ENOENT;
+    return lerr;
 
   vfs_stat_t vs = {
       .flags = node->flags,
@@ -5457,6 +5548,9 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
   // Se emula con fork COW arrancando el hijo en la pila indicada (el padre no
   // se bloquea; si el exec del hijo falla, sale con 127 como en vfork).
   if (!(flags & CLONE_THREAD)) {
+    uint32_t *f_ptid = (flags & CLONE_PARENT_SETTID) ? (uint32_t *)ptid : NULL;
+    uint32_t *f_set = (flags & CLONE_CHILD_SETTID) ? (uint32_t *)ctid : NULL;
+    uint32_t *f_clear = (flags & CLONE_CHILD_CLEARTID) ? (uint32_t *)ctid : NULL;
     if (flags & NS_FLAGS_CLONE) {
       // Solo el hijo cambia de espacios: se aplican al padre, se hace el
       // fork (que hereda) y se restauran.
@@ -5464,11 +5558,11 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
       int nrc = ns_enter(parent, flags, &sv);
       if (nrc < 0)
         return nrc;
-      int64_t frc = sys_fork_ex((flags & CLONE_VFORK) ? stack : 0);
+      int64_t frc = sys_clone_process(stack, f_ptid, f_set, f_clear);
       ns_rollback(parent, &sv);
       return frc;
     }
-    return sys_fork_ex((flags & CLONE_VFORK) ? stack : 0);
+    return sys_clone_process(stack, f_ptid, f_set, f_clear);
   }
   if (flags & NS_FLAGS_CLONE)
     return -EINVAL; // CLONE_NEW* con CLONE_THREAD no existe
@@ -5490,7 +5584,9 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
                                        ctid_set_ptr, ctid_clear_ptr);
   if (!child)
     return -ENOMEM;
-  return (int64_t)child->id;
+  int64_t tid = task_tid(child);
+  task_put(child);
+  return tid;
 }
 
 // ---------------------------------------------------------------------------
@@ -5622,12 +5718,8 @@ static int64_t k_wait4(uint64_t pid, uint64_t status_ptr, uint64_t options,
       struct k_rusage kr;
       memset(&kr, 0, sizeof(kr));
 
-      // Kernel HZ = 1000 (LAPIC a 1 kHz).
-      //   ticks → timeval = (sec = ticks/1000, usec = (ticks%1000)*1000)
-      kr.ru_utime.tv_sec = (int64_t)(ru.utime_ticks / 1000);
-      kr.ru_utime.tv_usec = (int64_t)((ru.utime_ticks % 1000) * 1000);
-      kr.ru_stime.tv_sec = (int64_t)(ru.stime_ticks / 1000);
-      kr.ru_stime.tv_usec = (int64_t)((ru.stime_ticks % 1000) * 1000);
+      kr.ru_utime = ns_to_tv(ru.utime_ns);
+      kr.ru_stime = ns_to_tv(ru.stime_ns);
       kr.ru_maxrss = ru.maxrss_kb;
       kr.ru_minflt = (int64_t)ru.minflt;
       kr.ru_majflt = (int64_t)ru.majflt;
@@ -5658,6 +5750,119 @@ static mutex_t g_execve_lock = {0};
 extern volatile uint64_t tick_count;
 volatile uint64_t g_execve_since = 0;
 volatile uint32_t g_execve_holder = 0;
+
+// ¿Es una app grafica? (kernel -> aurora-run). Reconoce Chromium/Electron por el
+// icudtl.dat de su carpeta y el resto de apps por las bibliotecas graficas de sus
+// DT_NEEDED (Wayland, X11, GTK, Qt, SDL, EGL/GL, Vulkan). Los comandos (ls, bash...)
+// no enlazan ninguna: no se tocan. Si falla cualquier lectura, devuelve 0.
+static int exec_needs_gui_lib(const char *name) {
+  static const char *const pre[] = {
+      "libwayland-client", "libX11.so", "libxcb.so", "libgtk-", "libgdk-",
+      "libQt5Gui", "libQt6Gui", "libSDL2", "libSDL3", "libglfw", "libEGL.so",
+      "libGL.so", "libvulkan", NULL};
+  for (int i = 0; pre[i]; i++)
+    if (!strncmp(name, pre[i], strlen(pre[i])))
+      return 1;
+  return 0;
+}
+
+static int exec_is_gui_app(const char *path) {
+  char probe[VFS_PATH_MAX];
+  size_t pl = strlen(path);
+  if (pl < 2 || pl + 16 >= VFS_PATH_MAX)
+    return 0;
+  memcpy(probe, path, pl + 1);
+  char *sl = NULL;
+  for (char *q = probe; *q; q++)
+    if (*q == '/')
+      sl = q;
+  if (!sl)
+    return 0;
+  strcpy(sl + 1, "icudtl.dat");
+  vfs_node_t *pn = vfs_lookup(probe);
+  if (pn) {
+    vfs_node_free(pn);
+    return 1;
+  }
+  vfs_node_t *n = vfs_lookup(path);
+  if (!n)
+    return 0;
+  int res = 0;
+  uint8_t *buf = NULL;
+  if ((n->flags & VFS_DIRECTORY) || !n->ops || !n->ops->read)
+    goto out;
+  buf = (uint8_t *)kmalloc(4096 + 8192 + 8192);
+  if (!buf)
+    goto out;
+  uint8_t *ph = buf, *dyn = buf + 4096, *str = buf + 4096 + 8192;
+  uint8_t eh[64];
+  if (n->ops->read(n, 0, 64, (char *)eh) < 64 || memcmp(eh, "\x7f" "ELF", 4) || eh[4] != 2)
+    goto out;
+  uint64_t phoff = *(uint64_t *)(eh + 0x20);
+  uint16_t phsz = *(uint16_t *)(eh + 0x36), phn = *(uint16_t *)(eh + 0x38);
+  if (phsz != 56 || phn == 0 || phn > 70 || phoff > (1u << 20))
+    goto out;
+  if (n->ops->read(n, phoff, (size_t)phn * 56, (char *)ph) < (int64_t)phn * 56)
+    goto out;
+  uint64_t dyn_off = 0, dyn_sz = 0;
+  for (int i = 0; i < phn; i++) {
+    uint8_t *h = ph + i * 56;
+    if (*(uint32_t *)h == 2) { // PT_DYNAMIC
+      dyn_off = *(uint64_t *)(h + 8);
+      dyn_sz = *(uint64_t *)(h + 32);
+    }
+  }
+  if (!dyn_sz)
+    goto out;
+  if (dyn_sz > 8192)
+    dyn_sz = 8192;
+  int64_t dr = n->ops->read(n, dyn_off, dyn_sz, (char *)dyn);
+  if (dr < 16)
+    goto out;
+  uint64_t strtab = 0, strsz = 0;
+  for (int64_t i = 0; i + 16 <= dr; i += 16) {
+    uint64_t tag = *(uint64_t *)(dyn + i), val = *(uint64_t *)(dyn + i + 8);
+    if (tag == 0)
+      break;
+    if (tag == 5)
+      strtab = val;
+    else if (tag == 10)
+      strsz = val;
+  }
+  if (!strtab || !strsz)
+    goto out;
+  if (strsz > 8191)
+    strsz = 8191;
+  uint64_t stroff = 0; // vaddr -> offset del fichero (PT_LOAD)
+  for (int i = 0; i < phn; i++) {
+    uint8_t *h = ph + i * 56;
+    uint64_t off = *(uint64_t *)(h + 8), va = *(uint64_t *)(h + 16), fsz = *(uint64_t *)(h + 32);
+    if (*(uint32_t *)h == 1 && strtab >= va && strtab < va + fsz) {
+      stroff = strtab - va + off;
+      break;
+    }
+  }
+  if (!stroff)
+    goto out;
+  int64_t sr = n->ops->read(n, stroff, strsz, (char *)str);
+  if (sr <= 0)
+    goto out;
+  str[sr] = 0;
+  for (int64_t i = 0; i + 16 <= dr; i += 16) {
+    uint64_t tag = *(uint64_t *)(dyn + i), val = *(uint64_t *)(dyn + i + 8);
+    if (tag == 0)
+      break;
+    if (tag == 1 && val < (uint64_t)sr && exec_needs_gui_lib((const char *)str + val)) {
+      res = 1;
+      break;
+    }
+  }
+out:
+  if (buf)
+    kfree(buf);
+  vfs_node_free(n);
+  return res;
+}
 
 static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
                         uint64_t a4, uint64_t a5) {
@@ -5915,6 +6120,58 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     LOG_INFO("[EXECVE] #! -> %s", path);
   }
 
+  // Apps graficas (Chrome, Chromium, VS Code, Firefox, apps GTK/Qt/SDL...): SIEMPRE
+  // pasan por aurora-run, se abran desde el Dock, un script (google-chrome), una
+  // terminal o sudo. aurora-run les pone los parametros comunes de /etc/aurora/run-
+  // defaults.conf (hoy --no-sandbox y --disable-gpu para Chromium: su sandbox no
+  // arranca aqui y muere con int3) y el entorno de escritorio. Cuando haya GPU y
+  // sandbox para todos, se vacia ese fichero. Los comandos (ls, bash...) no enlazan
+  // bibliotecas graficas y no se tocan. aurora-run pone en AURORA_RUN la carpeta del
+  // programa que lanza: lo de esa carpeta (zygote, crashpad...) no se redirige otra
+  // vez, y los hijos de Chromium (--type=) tampoco.
+  {
+    static const char runner[] = "/usr/bin/aurora-run";
+    int skip = !strcmp(path, runner);
+    for (int i = 0; !skip && i < envc; i++)
+      if (!strncmp(kenvp[i], "AURORA_RUN=", 11)) {
+        const char *d = kenvp[i] + 11;
+        const char *sl = NULL;
+        for (const char *q = path; *q; q++)
+          if (*q == '/')
+            sl = q;
+        size_t dl = sl ? (size_t)(sl - path) : 1;
+        if (strlen(d) == dl && !strncmp(d, sl ? path : ".", dl))
+          skip = 1;
+      }
+    for (int i = 0; !skip && i < argc; i++)
+      if (!strncmp(kargv[i], "--type=", 7))
+        skip = 1;
+    size_t pl = strlen(path);
+    if (!skip && pl > 1 && argc + 1 <= PROCESS_ARGV_MAX &&
+        pool_used + pl + 1 + sizeof(runner) <= PROCESS_ARGENV_POOL && exec_is_gui_app(path)) {
+      vfs_node_t *rn = vfs_lookup(runner);
+      if (rn) {
+        vfs_node_free(rn);
+        char *spath = &pool[pool_used];
+        memcpy(spath, path, pl + 1);
+        pool_used += pl + 1;
+        char *rpool = &pool[pool_used];
+        memcpy(rpool, runner, sizeof(runner));
+        pool_used += sizeof(runner);
+        if (argc == 0)
+          argc = 1;
+        for (int i = argc - 1; i >= 1; i--)
+          kargv[i + 1] = kargv[i];
+        kargv[0] = rpool;
+        kargv[1] = spath; // aurora-run PROGRAMA args...
+        argc += 1;
+        memcpy(path, runner, sizeof(runner));
+        process_set_exe_path(proc, path);
+        LOG_INFO("[EXECVE] app grafica -> %s", path);
+      }
+    }
+  }
+
   uint64_t new_entry = 0, new_rsp = 0;
   rc = process_execve_prepare(path, argc, kargv, envc, kenvp, &new_entry,
                               &new_rsp);
@@ -5989,8 +6246,8 @@ static int64_t fd_xfer(file_descriptor_t *in, uint64_t *off_in, file_descriptor_
     return -EINVAL;
   if (!in->node || !in->node->ops || !in->node->ops->read)
     return -EINVAL;
-  const size_t CHUNK = 16384;
-  uint8_t *buf = (uint8_t *)kmalloc(CHUNK);
+  const size_t CHUNK = count > 16384 ? 65536 : 16384;
+  uint8_t *buf = (uint8_t *)kmalloc_dirty(CHUNK);
   if (!buf)
     return -ENOMEM;
   uint64_t ipos = off_in ? *off_in : in->offset;
@@ -6556,9 +6813,10 @@ static int64_t k_chroot(uint64_t path_ptr, uint64_t a2, uint64_t a3,
   int rc = resolve_user_path(p, (const char *)path_ptr, np, sizeof(np));
   if (rc != 0)
     return rc;
-  vfs_node_t *node = vfs_lookup(np);
+  int lerr;
+  vfs_node_t *node = vfs_lookup_err(np, 0, &lerr);
   if (!node)
-    return -ENOENT;
+    return lerr;
   int isdir = (node->flags & VFS_DIRECTORY) != 0;
   int acc = isdir ? vfs_check_access(node, VFS_X_OK) : 0;
   vfs_node_free(node);
@@ -6934,23 +7192,27 @@ static int64_t k_getrusage(uint64_t who, uint64_t usage_ptr, uint64_t a3,
   struct k_rusage ru;
   memset(&ru, 0, sizeof(ru));
   if (who == 0 || who == 1) {
-    uint64_t ticks = proc->cpu_ticks_user;
-    ru.ru_utime.tv_sec = (int64_t)(ticks / 1000);
-    ru.ru_utime.tv_usec = (int64_t)((ticks % 1000) * 1000);
-    uint64_t st = proc->cpu_ticks_sys;
-    ru.ru_stime.tv_sec = (int64_t)(st / 1000);
-    ru.ru_stime.tv_usec = (int64_t)((st % 1000) * 1000);
+    uint64_t mine, ut, st;
+    task_t *self = sched_current();
+    sched_self_run_ns(&mine, NULL);
+    if (who == 1) // RUSAGE_THREAD
+      cputime_split(mine, self->tick_user, self->tick_sys, &ut, &st);
+    else
+      process_cpu_times(proc, &ut, &st);
+    ru.ru_utime = ns_to_tv(ut);
+    ru.ru_stime = ns_to_tv(st);
     ru.ru_minflt = (int64_t)proc->ru_minflt;
     ru.ru_majflt = (int64_t)proc->ru_majflt;
     ru.ru_nvcsw = (int64_t)proc->ru_nvcsw;
     ru.ru_nivcsw = (int64_t)proc->ru_nivcsw;
     if (who == 0 && proc->pml4_phys) { // ru_maxrss (KB): RSS actual
-      uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
-      uint64_t pages = 0;
-      for (vma_t *v = proc->vma_list; v; v = v->next)
-        pages += paging_count_present_in(pml4, v->start, v->end);
+      uint64_t pages = process_rss_pages(proc);
       ru.ru_maxrss = (int64_t)(pages * (PAGE_SIZE / 1024));
     }
+  }
+  if ((int)who == -1) { // RUSAGE_CHILDREN
+    ru.ru_utime = ns_to_tv(proc->child_utime);
+    ru.ru_stime = ns_to_tv(proc->child_stime);
   }
   if (copy_to_user((void *)usage_ptr, &ru, sizeof(ru)) < 0)
     return -EFAULT;
@@ -6977,13 +7239,17 @@ static int64_t k_times(uint64_t buf_uptr, uint64_t a2, uint64_t a3, uint64_t a4,
     if (!access_ok((void *)buf_uptr, sizeof(struct k_tms)))
       return -EFAULT;
     struct k_tms t = {0};
-    t.tms_utime = (int64_t)proc->cpu_ticks_user;
-    t.tms_stime = (int64_t)proc->cpu_ticks_sys;
+    uint64_t ut, st;
+    sched_self_run_ns(NULL, NULL);
+    process_cpu_times(proc, &ut, &st);
+    t.tms_utime = (int64_t)(ut / USER_HZ_NS);
+    t.tms_stime = (int64_t)(st / USER_HZ_NS);
+    t.tms_cutime = (int64_t)(proc->child_utime / USER_HZ_NS);
+    t.tms_cstime = (int64_t)(proc->child_stime / USER_HZ_NS);
     if (copy_to_user((void *)buf_uptr, &t, sizeof(t)) < 0)
       return -EFAULT;
   }
-  extern uint64_t sched_get_ticks(void);
-  return (int64_t)sched_get_ticks();
+  return (int64_t)(ktime_ns() / USER_HZ_NS);
 }
 
 // ---------- klogctl / syslog (103) ----------
@@ -7210,8 +7476,8 @@ static int64_t k_waitid(uint64_t idtype, uint64_t id, uint64_t infop,
   *(int32_t *)(info + 16) = (int32_t)r; // si_pid
   *(int32_t *)(info + 20) = 0;          // si_uid
   *(int32_t *)(info + 24) = si_status;
-  *(int64_t *)(info + 32) = (int64_t)ru.utime_ticks; // si_utime (ticks)
-  *(int64_t *)(info + 40) = (int64_t)ru.stime_ticks; // si_stime
+  *(int64_t *)(info + 32) = (int64_t)(ru.utime_ns / USER_HZ_NS); // si_utime
+  *(int64_t *)(info + 40) = (int64_t)(ru.stime_ns / USER_HZ_NS); // si_stime
 
   if (!access_ok((void *)infop, sizeof(info)))
     return -EFAULT;
@@ -7335,7 +7601,8 @@ static int64_t k_flock(uint64_t fd, uint64_t operation, uint64_t a3,
     }
     if (nb)
       return -EAGAIN;      // == EWOULDBLOCK
-    sched_sleep_ticks(10); // 10 ms, cede CPU
+    if (sleep_ms_interruptible(10) < 0)
+      return -EINTR;
   }
 }
 
@@ -7643,10 +7910,10 @@ static int64_t k_getsockopt(uint64_t fd, uint64_t level, uint64_t optname,
   if (level == SOL_SOCKET_) {
     switch (optname) {
     case SO_TYPE_:
-      val = 2;
-      break; // SOCK_DGRAM
+      val = (uint32_t)socket_type(inet_socket_from_fd(proc, (int)fd));
+      break;
     case SO_ERROR_:
-      val = 0;
+      val = (uint32_t)socket_take_error(inet_socket_from_fd(proc, (int)fd));
       break;
     case SO_SNDBUF_:
     case SO_RCVBUF_:
@@ -7763,17 +8030,22 @@ static int64_t do_accept(process_t *proc, int fd, uint64_t addr,
   if (!listener)
     return -ENOTSOCK;
 
-  // accept bloqueante, sin timeout. En 7e no soportamos select sobre
-  // el listener; el proceso se queda dormido hasta que llega algo.
+  // accept: sin O_NONBLOCK espera a que llegue una conexion (antes volvia
+  // con EAGAIN en el acto y un servidor bloqueante fallaba al arrancar).
+  int nonblock = proc->fds[fd] && (proc->fds[fd]->flags & LINUX_O_NONBLOCK);
   socket_t *child = socket_accept(listener, 0);
-  if (!child)
-    return -EAGAIN;
+  while (!child) {
+    if (nonblock)
+      return -EAGAIN;
+    child = socket_accept(listener, 5000);
+    // Solo para saber si una senal corta la espera.
+    if (!child && sleep_ms_interruptible(1) < 0)
+      return -EINTR;
+  }
 
   int64_t newfd = inet_socket_wrap(proc, child);
-  if (newfd < 0) {
-    socket_put(child);
-    return newfd;
-  }
+  if (newfd < 0)
+    return newfd; // ya ha soltado `child`
 
   if (addr) {
     struct k_sockaddr_in sa;
@@ -7814,6 +8086,13 @@ static int64_t k_accept4(uint64_t fd, uint64_t addr, uint64_t addrlen,
     return r;
   if (flags & 0x80000ULL) // SOCK_CLOEXEC
     fd_cloexec_set(proc, (int)r);
+  if (flags & LINUX_O_NONBLOCK) { // SOCK_NONBLOCK
+    socket_t *ns = inet_socket_from_fd(proc, (int)r);
+    if (ns) {
+      socket_set_nonblock(ns, 1);
+      proc->fds[r]->flags |= LINUX_O_NONBLOCK;
+    }
+  }
   return r;
 }
 
@@ -8284,6 +8563,11 @@ static int64_t k_futex(uint64_t uaddr, uint64_t op, uint64_t val,
   return sys_futex(uaddr, op, val, timeout, uaddr2, val3);
 }
 
+static int64_t k_futex_waitv(uint64_t waiters, uint64_t nr, uint64_t flags,
+                             uint64_t timeout, uint64_t clockid) {
+  return sys_futex_waitv(waiters, nr, flags, timeout, clockid);
+}
+
 static int64_t k_sync(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                       uint64_t a5) {
   (void)a1;
@@ -8317,11 +8601,27 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     return -EPERM;
   // data "cow": ext2 en lectura-escritura con las escrituras desviadas a RAM.
   int want_cow = 0;
+  long own_uid = -1, own_gid = -1; // vfat: uid=N,gid=N (dueño de los ficheros)
   if (data_ptr) {
-    char dat[32];
+    char dat[64];
     long dn = strncpy_from_user(dat, (const char *)data_ptr, sizeof(dat));
-    if (dn > 0 && (size_t)dn < sizeof(dat))
+    if (dn > 0 && (size_t)dn < sizeof(dat)) {
       want_cow = strcmp(dat, "cow") == 0;
+      for (const char *q = dat; *q;) {
+        long *dst = !strncmp(q, "uid=", 4) ? &own_uid : !strncmp(q, "gid=", 4) ? &own_gid : NULL;
+        if (dst) {
+          long v = 0;
+          q += 4;
+          while (*q >= '0' && *q <= '9')
+            v = v * 10 + (*q++ - '0');
+          *dst = v;
+        }
+        while (*q && *q != ',')
+          q++;
+        if (*q == ',')
+          q++;
+      }
+    }
   }
 
   char target[VFS_PATH_MAX];
@@ -8378,9 +8678,10 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     return -ENODEV;
 
   // Debe existir el punto de montaje y ser un directorio.
-  vfs_node_t *mp = vfs_lookup(target);
+  int lerr;
+  vfs_node_t *mp = vfs_lookup_err(target, 0, &lerr);
   if (!mp)
-    return -ENOENT;
+    return lerr;
   int is_dir = (mp->flags & VFS_DIRECTORY) != 0;
   vfs_node_free(mp);
   if (!is_dir)
@@ -8433,6 +8734,9 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     if (is_iso)
       keep |= VFS_MS_RDONLY;
     vfs_set_mount_flags(target, keep);
+    if (is_vfat && (own_uid >= 0 || own_gid >= 0))
+      fat32_set_owner(target, (uint32_t)(own_uid < 0 ? 0 : own_uid),
+                      (uint32_t)(own_gid < 0 ? 0 : own_gid));
   }
   return rc;
 }
@@ -8682,11 +8986,34 @@ static int64_t k_clock_nanosleep(uint64_t clockid, uint64_t flags,
                                  uint64_t req_ptr, uint64_t rem_ptr,
                                  uint64_t a5) {
   (void)a5;
-  if (clockid != 0 && clockid != 1)
+  // 0 REALTIME, 1 MONOTONIC, 7 BOOTTIME, 9 TAI(~realtime). Los relojes de CPU
+  // de proceso/hilo no admiten clock_nanosleep (Linux: ENOTSUP).
+  if (clockid == 2 || clockid == 3)
+    return -95; // EOPNOTSUPP
+  if (clockid != 0 && clockid != 1 && clockid != 7 && clockid != 11)
     return -EINVAL;
   if (flags & ~1ULL) // TIMER_ABSTIME=1
     return -EINVAL;
-  return k_nanosleep(req_ptr, rem_ptr, 0, 0, 0);
+  if (!(flags & 1ULL))
+    return k_nanosleep(req_ptr, rem_ptr, 0, 0, 0);
+
+  // TIMER_ABSTIME: req es un instante absoluto del reloj; no se toca rem.
+  uint64_t target;
+  int64_t r = read_timespec(req_ptr, &target);
+  if (r < 0)
+    return r;
+  if (clockid == 1 || clockid == 7)
+    return target ? sleep_until_interruptible(target) : 0;
+  // Reloj de pared: si alguien lo cambia mientras tanto, se vuelve a calcular
+  // al despertar (y como mucho cada segundo).
+  for (;;) {
+    int64_t left = (int64_t)target - ktime_real_ns();
+    if (left <= 0)
+      return 0;
+    uint64_t step = left > 1000000000LL ? 1000000000ULL : (uint64_t)left;
+    if (sleep_until_interruptible(ktime_after(step)) < 0)
+      return -EINTR;
+  }
 }
 
 static int64_t k_fadvise64(uint64_t fd, uint64_t offset, uint64_t len,
@@ -9267,10 +9594,12 @@ static int proclist_cb(process_t *p, void *arg) {
   else
     e->state = 'R';
   strncpy(e->name, p->name, sizeof(e->name) - 1);
-  e->cpu_ticks = p->cpu_ticks_user + p->cpu_ticks_sys;
+  e->cpu_ticks = __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED) / 1000000; // ms
   uint64_t vs = 0;
+  unsigned long vf = vma_readers_lock(p);
   for (vma_t *v = p->vma_list; v; v = v->next)
     vs += v->end - v->start;
+  vma_readers_unlock(p, vf);
   e->vsize_kb = vs / 1024;
   return 0;
 }
@@ -9374,6 +9703,21 @@ static int64_t a_dock_pin(uint64_t req, uint64_t a2, uint64_t a3, uint64_t a4,
   tar_node_t *icon = r.icon[0] ? winsrv_load_icon_node(r.icon) : NULL;
   compositor_dock_pin(r.name, r.app_id, r.symbol, r.color, r.launch_id, icon);
   return 0;
+}
+
+// Capa de iconos del escritorio: a1 = ARGB pantalla completa, a2 = (ancho<<16)|alto,
+// a3 = (x<<16)|y y a4 = (ancho<<16)|alto del rectangulo cambiado.
+static int64_t a_desktop_set(uint64_t buf, uint64_t wh, uint64_t xy, uint64_t rwh, uint64_t a5) {
+  (void)a5;
+  return compositor_desktop_update((const uint32_t *)buf, (int)(wh >> 16), (int)(wh & 0xFFFF),
+                                   (int)(xy >> 16), (int)(xy & 0xFFFF), (int)(rwh >> 16),
+                                   (int)(rwh & 0xFFFF));
+}
+
+// Siguiente clic sobre el fondo vacio (0 = ninguno): kind<<28 | x<<14 | y.
+static int64_t a_desktop_poll(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  return (int64_t)compositor_desktop_poll();
 }
 
 // Siguiente peticion de lanzamiento del Dock (0 = ninguna).
@@ -9761,8 +10105,6 @@ static int64_t k_sched_setattr(uint64_t pid, uint64_t attr, uint64_t flags,
 }
 
 // ---------- get_robust_list (274) ----------
-// set_robust_list es un no-op, asi que no hay lista que devolver: cabeza NULL
-// y longitud 24 (sizeof(struct robust_list_head)).
 static int64_t k_get_robust_list(uint64_t pid, uint64_t head_pp, uint64_t len_p,
                                  uint64_t a4, uint64_t a5) {
   (void)a4; (void)a5;
@@ -9770,6 +10112,16 @@ static int64_t k_get_robust_list(uint64_t pid, uint64_t head_pp, uint64_t len_p,
   if (r < 0)
     return r;
   uint64_t head = 0;
+  task_t *self = sched_current();
+  if (pid == 0 || (uint32_t)pid == task_tid(self)) {
+    head = self->robust_list;
+  } else {
+    task_t *t = sched_find_tid_get((uint32_t)pid);
+    if (t) {
+      head = t->robust_list;
+      task_put(t);
+    }
+  }
   uint64_t len = 24;
   if (copy_to_user((void *)head_pp, &head, sizeof(head)) < 0 ||
       copy_to_user((void *)len_p, &len, sizeof(len)) < 0)
@@ -10180,6 +10532,7 @@ static const syscall_entry_t linux_table[] = {
     [239] = {k_get_mempolicy, "get_mempolicy"},
     [322] = {k_execveat, "execveat"},
     [437] = {k_openat2, "openat2"},
+    [449] = {k_futex_waitv, "futex_waitv"},
     [SYS_FSTATFS] = {k_fstatfs, "fstatfs"},
     [SYS_STATFS] = {k_statfs, "statfs"},
     [SYS_FSYNC] = {k_fsync, "fsync"},
@@ -10443,6 +10796,8 @@ static const syscall_entry_t aurora_table[] = {
     [ASYS_LOCK_RELEASE - ASYS_BASE] = {a_lock_release, "asys_lock_release"},
     [ASYS_WIN_SET_MENU - ASYS_BASE] = {a_win_set_menu, "asys_win_set_menu"},
     [ASYS_CLIP_SET - ASYS_BASE] = {a_clip_set, "asys_clip_set"},
+    [ASYS_DESKTOP_SET - ASYS_BASE] = {a_desktop_set, "asys_desktop_set"},
+    [ASYS_DESKTOP_POLL - ASYS_BASE] = {a_desktop_poll, "asys_desktop_poll"},
     [ASYS_CLIP_GET - ASYS_BASE] = {a_clip_get, "asys_clip_get"},
     [ASYS_NOTIFY - ASYS_BASE] = {a_notify, "asys_notify"},
     [ASYS_SYSINFO - ASYS_BASE] = {a_sysinfo, "asys_sysinfo"},
@@ -10578,7 +10933,31 @@ static void strace_msg_dump(const char *what, uint64_t msg, int64_t ret) {
 // Perfil de syscalls (/proc/aurora-prof): ciclos TSC y llamadas por numero.
 // Incluye el tiempo bloqueado (read de un pipe vacio, futex...).
 #define PROF_NSYS 512
-uint64_t g_prof_sys_cyc[PROF_NSYS], g_prof_sys_cnt[PROF_NSYS];
+// Por CPU: con contadores comunes, dos CPUs en syscalls a la vez se quitaban la
+// linea de cache la una a la otra en cada llamada.
+struct prof_sys {
+  uint64_t cyc, cnt;
+};
+static struct prof_sys *g_prof_sys[MAX_CPUS];
+
+static void prof_sys_init(int cpu) {
+  if (!g_prof_sys[cpu])
+    g_prof_sys[cpu] = kzalloc(PROF_NSYS * sizeof(struct prof_sys));
+}
+
+uint64_t prof_sys_read(int n, uint64_t *cyc) {
+  uint64_t cnt = 0, c = 0;
+  for (int i = 0; i < MAX_CPUS && n >= 0 && n < PROF_NSYS; i++) {
+    if (!g_prof_sys[i])
+      continue;
+    cnt += g_prof_sys[i][n].cnt;
+    c += g_prof_sys[i][n].cyc;
+  }
+  if (cyc)
+    *cyc = c;
+  return cnt;
+}
+
 static inline uint64_t prof_rdtsc(void) {
   uint32_t lo, hi;
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -10713,8 +11092,11 @@ uint64_t syscall_handler_c(registers_t *regs) {
   if (fl)
     flight_rec("sys-ret", num, ret, 0);
   if (num < PROF_NSYS) {
-    __atomic_fetch_add(&g_prof_sys_cyc[num], prof_rdtsc() - prof_t0, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_prof_sys_cnt[num], 1, __ATOMIC_RELAXED);
+    struct prof_sys *ps = g_prof_sys[smp_processor_id()];
+    if (ps) {
+      ps[num].cyc += prof_rdtsc() - prof_t0;
+      ps[num].cnt++;
+    }
   }
   if (cur && cur->preempt_count != pc_entry) {
     // Una syscall no puede volver con la expulsion cambiada: lo corregimos y
@@ -10823,7 +11205,10 @@ uint64_t syscall_handler_c(registers_t *regs) {
         // mmap con pista alta: Wine sondea el tope del espacio de usuario.
         (num == SYS_MMAP && r == -22 && arg1 >= 0x800000000000ULL) ||
         // pread/read sobre un directorio (EISDIR): sondas de existencia.
-        ((num == SYS_PREAD64 || num == SYS_READ) && r == -21))
+        ((num == SYS_PREAD64 || num == SYS_READ) && r == -21) ||
+        // read de /dev/kmsg adelantado por el registro (EPIPE): anotarlo escribe
+        // en el propio registro y dmesg no terminaba nunca.
+        (num == SYS_READ && r == -32))
       boring_enoent = 1;
   }
   int expected_would_block = 0;

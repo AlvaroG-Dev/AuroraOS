@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Navegador web (sin GPU)
+GenericName=Navegador web
+Comment=Firefox dibujando por software, por si con la GPU algo va mal
+Exec=firefox-sw %u
+Icon=firefox
+Terminal=false
+Categories=Network;WebBrowser;
+StartupWMClass=firefox
+X-Aurora-Color=FF7139

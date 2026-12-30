@@ -18,6 +18,7 @@ extern void (*kur_unload_hook)(const char *name, uint64_t base, uint64_t size);
 #include "klog.h"    // klog_printf, klog_puts
 #include "paging.h"  // vmm_alloc_pages, vmm_free_pages, paging_map_page
 #include "pci.h"     // pci_id_match (Fase 2.1b: API para .kur)
+#include "ktime.h"
 #include "sched.h"   // sched_get_ticks, sched_current
 #include "aur_loader.h"
 #include "firmware.h"
@@ -84,6 +85,11 @@ KEXPORT_SYMBOL(panic_noctx);
 #include "wait.h"
 KEXPORT_SYMBOL(sched_yield);
 KEXPORT_SYMBOL(sched_set_blocked_deadline);
+KEXPORT_SYMBOL(sched_set_blocked_deadline_ns);
+KEXPORT_SYMBOL(sched_block);
+KEXPORT_SYMBOL(ktime_ns);
+KEXPORT_SYMBOL(ktime_real_ns);
+KEXPORT_SYMBOL(ktime_hres);
 KEXPORT_SYMBOL(sched_rcu_qs_count);
 KEXPORT_SYMBOL(preempt_count);
 KEXPORT_SYMBOL(sched_preempt_fix);
@@ -273,6 +279,20 @@ KEXPORT_SYMBOL(power_request);
 
 // Barra de menús: estado de red publicado por el módulo Wi-Fi.
 #include "gfx/sysstatus.h"
+#include "backlight.h"
+KEXPORT_SYMBOL(kbl_register);
+KEXPORT_SYMBOL(kbl_note);
+KEXPORT_SYMBOL(kbl_unregister);
+#include "dmi.h"
+KEXPORT_SYMBOL(kdmi_get);
+KEXPORT_SYMBOL(kdmi_table);
+#include "procfs_dyn.h"
+KEXPORT_SYMBOL(procfs_dyn_add_symlink);
+KEXPORT_SYMBOL(procfs_dyn_add_attr);
+KEXPORT_SYMBOL(procfs_dyn_remove_tree);
+#include "audio_ctl.h"
+KEXPORT_SYMBOL(ksnd_register);
+KEXPORT_SYMBOL(ksnd_unregister);
 KEXPORT_SYMBOL(sysstatus_wifi_publish);
 KEXPORT_SYMBOL(sysstatus_wifi_cmd_hook);
 KEXPORT_SYMBOL(power_register_notifier);
@@ -309,3 +329,11 @@ KEXPORT_SYMBOL(lkpi_usb_info_get);
 KEXPORT_SYMBOL(lkpi_usb_ctrl);
 KEXPORT_SYMBOL(lkpi_usb_ep_forget);
 KEXPORT_SYMBOL(lkpi_usb_xfer);
+extern int lkpi_usb_iso_submit(void *, uint8_t, uint16_t, uint8_t, void *, int, int, void (*)(void *, int), void *);
+KEXPORT_SYMBOL(lkpi_usb_iso_submit);
+
+// [LinuxKPI MMC] Puente de bloques (kernel/blk_lkpi.c): tarjetas MMC/SD de lkpi_mmc como disco de Aurora.
+extern void *lkpi_blk_register(const char *, uint64_t, uint32_t, int, int, int (*)(void *, int, uint64_t, uint32_t, void *), void *);
+extern void lkpi_blk_unregister(void *);
+KEXPORT_SYMBOL(lkpi_blk_register);
+KEXPORT_SYMBOL(lkpi_blk_unregister);

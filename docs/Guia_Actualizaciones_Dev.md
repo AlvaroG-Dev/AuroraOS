@@ -37,6 +37,18 @@ En el portátil: `echo url=http://IP-DEL-PC:8000 > /data/etc/aurora-update.conf`
 En `/data/etc/aurora-update.conf` (todo opcional): `auto=off` (no mirar), `auto=check` (avisar, por
 defecto) o `auto=apply` (descargar e instalar solo y pedir reinicio); `interval=6` (horas).
 
+## Qué pasa con /etc
+La actualización también lleva a `/etc` los cambios del sistema, siempre comparando tres versiones:
+la que traía tu instalación, la nueva y la tuya. No borra ninguna configuración:
+- Fichero que no has tocado: se actualiza. Fichero nuevo del sistema: se crea.
+- Fichero que has editado: tus líneas ganan siempre; solo entran las que no choquen con ellas.
+- Fichero que borraste: no vuelve. Fichero tuyo: no se toca. Contraseñas, `fstab`, `hostname` y
+  `resolv.conf`: nunca.
+- Si no se puede saber quién lo cambió, se deja el tuyo y la versión nueva queda en `/data/update/etc-new/`.
+
+`aurora-update etc` enseña qué cambiaría sin escribir nada; `sudo aurora-update etc --yes` lo aplica.
+Antes de cada cambio se guarda copia en `/data/update/etc-backup/`, y *Revertir* también deshace `/etc`.
+
 ## Qué no hace todavía
 Funciona con BIOS y con UEFI (el cargador de cada uno lleva los slots A/B; la primera vez que haces
 `Actualizar`, si el cargador es antiguo, `aurora-update` lo cambia solo y guarda copia: en BIOS

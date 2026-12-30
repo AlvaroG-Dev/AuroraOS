@@ -21,6 +21,7 @@
 #include "signal.h"
 #include "heap.h"
 #include "klog.h"
+#include "mutex.h"
 #include "process.h"
 #include "sched.h"
 #include "spinlock.h"
@@ -33,11 +34,16 @@
 #define EPIPE 32
 #endif
 
+// El buffer es un anillo con un productor y un consumidor a la vez: quien escribe
+// (con wr_lock) solo toca el hueco libre y `head`; quien lee (con rd_lock), lo
+// ocupado y `tail`. `count` los sincroniza, asi que cada lado copia directamente
+// de/a la memoria del usuario sin parar al otro ni cortar las IRQ.
 typedef struct pipe {
   uint8_t buf[PIPE_BUF_SIZE];
   size_t head;  // índice de escritura
   size_t tail;  // índice de lectura
   size_t count; // bytes en el buffer
+  mutex_t rd_lock, wr_lock;
   int readers;
   int writers;
   int refs; // extremos VFS vivos (2 al crear). Controla el kfree(pipe_t).
@@ -57,30 +63,24 @@ typedef struct {
 static bool pipe_has_data(void *arg) {
   pipe_t *p = (pipe_t *)arg;
 
-  /*
-   * wait_common() evalúa la condición mientras mantiene wq->lock.
-   * No debemos tomar p->lock aquí: además de introducir una segunda
-   * jerarquía de locks en el camino de wait/wake, la condición solo
-   * necesita una observación consistente de estos campos.
-   *
-   * Los escritores actualizan count/writers bajo p->lock. Las cargas
-   * acquire hacen explícita la publicación de esos cambios entre CPUs;
-   * el camino que realmente consume datos vuelve a comprobar count bajo
-   * p->lock antes de tocar el ring.
-   */
   size_t count = __atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
   int writers = __atomic_load_n(&p->writers, __ATOMIC_ACQUIRE);
   return count > 0 || writers == 0;
 }
 
-static bool pipe_has_space(void *arg) {
-  pipe_t *p = (pipe_t *)arg;
+// Escrituras de hasta esto son atomicas (POSIX): o cabe entera o se espera.
+#define PIPE_ATOMIC 4096
 
-  /* Esta función también se ejecuta con wq->lock cogido por
-   * wait_common(), así que nunca toma p->lock. */
-  size_t count = __atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
-  int readers = __atomic_load_n(&p->readers, __ATOMIC_ACQUIRE);
-  return count < PIPE_BUF_SIZE || readers == 0;
+typedef struct {
+  pipe_t *p;
+  size_t need;
+} pipe_space_t;
+
+static bool pipe_has_space(void *arg) {
+  pipe_space_t *w = (pipe_space_t *)arg;
+  size_t count = __atomic_load_n(&w->p->count, __ATOMIC_ACQUIRE);
+  int readers = __atomic_load_n(&w->p->readers, __ATOMIC_ACQUIRE);
+  return PIPE_BUF_SIZE - count >= w->need || readers == 0;
 }
 
 static bool pipe_readable(vfs_node_t *node) {
@@ -94,8 +94,12 @@ static int pipe_read_poll(vfs_node_t *node, short events) {
   pipe_end_t *end = node ? (pipe_end_t *)node->priv : NULL;
   if (!end || end->is_write)
     return 0;
+  // Como Linux: POLLIN solo si hay datos; sin escritores, POLLHUP.
+  pipe_t *p = end->pipe;
   int ready = 0;
-  if ((events & 1) && pipe_has_data(end->pipe))
+  if (__atomic_load_n(&p->writers, __ATOMIC_ACQUIRE) == 0)
+    ready |= 16;
+  if ((events & 1) && __atomic_load_n(&p->count, __ATOMIC_ACQUIRE) > 0)
     ready |= 1;
   return ready;
 }
@@ -109,8 +113,8 @@ static int pipe_write_poll(vfs_node_t *node, short events) {
   int readers = __atomic_load_n(&p->readers, __ATOMIC_ACQUIRE);
   size_t count = __atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
   if (readers == 0)
-    return 8 | 16; // POLLERR | POLLHUP
-  if ((events & 4) && count < PIPE_BUF_SIZE)
+    ready |= 8; // POLLERR
+  if ((events & 4) && PIPE_BUF_SIZE - count >= PIPE_ATOMIC)
     ready |= 4;
   return ready;
 }
@@ -128,87 +132,142 @@ static wait_queue_t *pipe_write_poll_wq(vfs_node_t *node) {
 // ---------------------------------------------------------------------------
 // Ops
 // ---------------------------------------------------------------------------
+static int pipe_copy(void *dst, const void *src, size_t n, int from_user,
+                     int to_user) {
+  if (from_user)
+    return copy_from_user(dst, src, n) < 0 ? -EFAULT : 0;
+  if (to_user)
+    return copy_to_user(dst, src, n) < 0 ? -EFAULT : 0;
+  memcpy(dst, src, n);
+  return 0;
+}
+
+static int64_t pipe_do_read(vfs_node_t *node, void *buf, size_t size, int user,
+                            int nonblock) {
+  pipe_end_t *end = (pipe_end_t *)node->priv;
+  if (!end || !buf || end->is_write)
+    return -EINVAL;
+  pipe_t *p = end->pipe;
+  if (size == 0)
+    return 0;
+  for (;;) {
+    if (!pipe_has_data(p)) {
+      if (nonblock)
+        return -EAGAIN;
+      int rc = wait_event_interruptible(&p->read_wq, pipe_has_data, p);
+      if (rc < 0)
+        return rc;
+    }
+    mutex_lock(&p->rd_lock);
+    int writers = __atomic_load_n(&p->writers, __ATOMIC_ACQUIRE);
+    size_t n = __atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
+    if (n == 0) {
+      mutex_unlock(&p->rd_lock);
+      if (writers == 0)
+        return 0; // EOF (writers se leyo antes que count)
+      continue;   // otro lector se llevo los datos
+    }
+    if (n > size)
+      n = size;
+    size_t first = PIPE_BUF_SIZE - p->tail;
+    if (first > n)
+      first = n;
+    int rc = pipe_copy(buf, p->buf + p->tail, first, 0, user);
+    if (rc == 0 && n > first)
+      rc = pipe_copy((uint8_t *)buf + first, p->buf, n - first, 0, user);
+    if (rc == 0) {
+      p->tail = (p->tail + n) % PIPE_BUF_SIZE;
+      __atomic_fetch_sub(&p->count, n, __ATOMIC_SEQ_CST);
+    }
+    mutex_unlock(&p->rd_lock);
+    if (rc < 0)
+      return rc;
+    wake_up_all(&p->write_wq);
+    return (int64_t)n;
+  }
+}
+
+static int64_t pipe_do_write(vfs_node_t *node, const void *buf, size_t size,
+                             int user, int nonblock) {
+  pipe_end_t *end = (pipe_end_t *)node->priv;
+  if (!end || !buf || !end->is_write)
+    return -EINVAL;
+  pipe_t *p = end->pipe;
+  size_t total = 0;
+  int64_t err = 0;
+  while (total < size) {
+    pipe_space_t w = {p, size <= PIPE_ATOMIC ? size : 1};
+    if (!pipe_has_space(&w)) {
+      if (nonblock) {
+        err = -EAGAIN;
+        break;
+      }
+      int rc = wait_event_interruptible(&p->write_wq, pipe_has_space, &w);
+      if (rc < 0) {
+        err = rc;
+        break;
+      }
+    }
+    mutex_lock(&p->wr_lock);
+    if (__atomic_load_n(&p->readers, __ATOMIC_ACQUIRE) == 0) {
+      mutex_unlock(&p->wr_lock);
+      signal_raise_sigpipe(); // write() en pipe sin lectores: SIGPIPE + EPIPE
+      err = -EPIPE;
+      break;
+    }
+    size_t n = PIPE_BUF_SIZE - __atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
+    if (n < w.need) { // otro escritor lo ocupo
+      mutex_unlock(&p->wr_lock);
+      continue;
+    }
+    if (n > size - total)
+      n = size - total;
+    const uint8_t *src = (const uint8_t *)buf + total;
+    size_t first = PIPE_BUF_SIZE - p->head;
+    if (first > n)
+      first = n;
+    int rc = pipe_copy(p->buf + p->head, src, first, user, 0);
+    if (rc == 0 && n > first)
+      rc = pipe_copy(p->buf, src + first, n - first, user, 0);
+    if (rc == 0) {
+      p->head = (p->head + n) % PIPE_BUF_SIZE;
+      __atomic_fetch_add(&p->count, n, __ATOMIC_SEQ_CST);
+      total += n;
+    }
+    mutex_unlock(&p->wr_lock);
+    if (rc < 0) {
+      err = rc;
+      break;
+    }
+    wake_up_all(&p->read_wq);
+  }
+  return total ? (int64_t)total : err;
+}
+
 static int64_t pipe_read(vfs_node_t *node, uint64_t offset, size_t size,
                          void *buf) {
   (void)offset;
-  pipe_end_t *end = (pipe_end_t *)node->priv;
-  if (!end || !buf)
-    return -EINVAL;
-  pipe_t *p = end->pipe;
-  if (end->is_write)
-    return -EINVAL;
-  if (size == 0)
-    return 0;
-
-  for (;;) {
-    int rc = wait_event_interruptible(&p->read_wq, pipe_has_data, p);
-    if (rc < 0)
-      return rc;
-
-    unsigned long flags = spin_lock_irqsave(&p->lock);
-    if (p->count > 0) {
-      size_t to_read = size;
-      if (to_read > p->count)
-        to_read = p->count;
-      for (size_t i = 0; i < to_read; i++) {
-        ((uint8_t *)buf)[i] = p->buf[p->tail];
-        p->tail = (p->tail + 1) % PIPE_BUF_SIZE;
-      }
-      __atomic_fetch_sub(&p->count, to_read, __ATOMIC_RELEASE);
-      spin_unlock_irqrestore(&p->lock, flags);
-
-      wake_up_all(&p->write_wq);
-      return (int64_t)to_read;
-    }
-    if (p->writers == 0) {
-      spin_unlock_irqrestore(&p->lock, flags);
-      return 0; // EOF
-    }
-    // Carrera: alguien se llevó los datos. Volver a dormir.
-    spin_unlock_irqrestore(&p->lock, flags);
-  }
+  return pipe_do_read(node, buf, size, 0, 0);
 }
 
 static int64_t pipe_write(vfs_node_t *node, uint64_t offset, size_t size,
                           const void *buf) {
   (void)offset;
-  pipe_end_t *end = (pipe_end_t *)node->priv;
-  if (!end || !buf)
-    return -EINVAL;
-  pipe_t *p = end->pipe;
-  if (!end->is_write)
-    return -EINVAL;
-  if (size == 0)
-    return 0;
+  return pipe_do_write(node, buf, size, 0, 0);
+}
 
-  for (;;) {
-    int rc = wait_event_interruptible(&p->write_wq, pipe_has_space, p);
-    if (rc < 0)
-      return rc;
+static int64_t pipe_read_fd(file_descriptor_t *f, void *ubuf, size_t n,
+                            uint64_t *pos) {
+  if (pos != &f->offset)
+    return -ESPIPE; // pread
+  return pipe_do_read(f->node, ubuf, n, 1, f->flags & 0x800 /* O_NONBLOCK */);
+}
 
-    unsigned long flags = spin_lock_irqsave(&p->lock);
-    if (p->readers == 0) {
-      spin_unlock_irqrestore(&p->lock, flags);
-      signal_raise_sigpipe(); // write() en pipe sin lectores: SIGPIPE + EPIPE
-      return -EPIPE;
-    }
-    size_t avail = PIPE_BUF_SIZE - p->count;
-    if (avail > 0) {
-      size_t to_write = size;
-      if (to_write > avail)
-        to_write = avail;
-      for (size_t i = 0; i < to_write; i++) {
-        p->buf[p->head] = ((const uint8_t *)buf)[i];
-        p->head = (p->head + 1) % PIPE_BUF_SIZE;
-      }
-      __atomic_fetch_add(&p->count, to_write, __ATOMIC_RELEASE);
-      spin_unlock_irqrestore(&p->lock, flags);
-
-      wake_up_all(&p->read_wq);
-      return (int64_t)to_write;
-    }
-    spin_unlock_irqrestore(&p->lock, flags);
-  }
+static int64_t pipe_write_fd(file_descriptor_t *f, const void *ubuf, size_t n,
+                             uint64_t *pos) {
+  if (pos != &f->offset)
+    return -ESPIPE;
+  return pipe_do_write(f->node, ubuf, n, 1, f->flags & 0x800);
 }
 
 static int pipe_open(vfs_node_t *node, int flags) {
@@ -253,6 +312,7 @@ static int pipe_close(vfs_node_t *node) {
 
 static vfs_ops_t pipe_read_ops = {
     .read = pipe_read,
+    .read_fd = pipe_read_fd,
     .write = NULL,
     .open = pipe_open,
     .close = pipe_close,
@@ -264,6 +324,7 @@ static vfs_ops_t pipe_read_ops = {
 static vfs_ops_t pipe_write_ops = {
     .read = NULL,
     .write = pipe_write,
+    .write_fd = pipe_write_fd,
     .open = pipe_open,
     .close = pipe_close,
     .readable = NULL,
@@ -295,6 +356,8 @@ int vfs_pipe_create(vfs_node_t **read_end, vfs_node_t **write_end) {
   wait_queue_init(&p->read_wq);
   wait_queue_init(&p->write_wq);
   spin_init(&p->lock);
+  mutex_init(&p->rd_lock);
+  mutex_init(&p->wr_lock);
   p->readers = 1;
   p->writers = 1;
   p->refs = 2; // [FIX] un ref por extremo

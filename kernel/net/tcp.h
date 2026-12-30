@@ -22,7 +22,7 @@
 // ---------------------------------------------------------------------------
 #define TCP_HDR_MIN_LEN 20
 #define TCP_HDR_MAX_LEN 60
-#define TCP_ACCEPT_MAX 8
+#define TCP_ACCEPT_MAX 128
 
 // MSS para TAP + MTU 1500. Con SLiRP usa 1300.
 #define TCP_RX_MSS 1460
@@ -122,6 +122,11 @@ struct tcp_conn {
   uint16_t remote_port;
   tcp_conn_handler_t handler;
   struct tcp_conn *next;
+  int refs;            // tabla/dueno + usos en curso
+  int orphan;          // la aplicacion la cerro; la libera el temporizador
+  int embryo;          // creada por un oyente, aun sin accept()
+  uint64_t close_tick;  // cuando se cerro
+  uint64_t orphan_tick; // entrada en FIN_WAIT_2 / TIME_WAIT
 
   // Espacio de secuencia
   uint32_t snd_isn;
@@ -133,6 +138,10 @@ struct tcp_conn {
   wait_queue_t handshake_wq;
   int handshake_ok;
   uint64_t syn_sent_tick; // para medir RTT inicial
+  // connect() sin esperar: lo termina el temporizador.
+  uint8_t async;
+  int so_error; // errno pendiente para SO_ERROR
+  uint64_t syn_rto, syn_retry_at, syn_deadline;
 
   // Cola de RX
   wait_queue_t rx_wq;
@@ -236,6 +245,14 @@ void tcp_flush(void);
 
 int tcp_connect(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
                 uint64_t timeout_ms);
+// Con el SYN ya enviado, vuelve en el acto; el resultado se ve con poll y
+// tcp_take_error(). tcp_connect_wait() espera a que termine.
+int tcp_connect_start(tcp_conn_t *c, uint32_t remote_ip, uint16_t remote_port,
+                      uint64_t timeout_ms);
+int tcp_connect_wait(tcp_conn_t *c);
+int tcp_take_error(tcp_conn_t *c);
+int tcp_is_writable(tcp_conn_t *c);
+int tcp_send_flags(tcp_conn_t *c, const void *buf, size_t len, int nonblock);
 int tcp_send(tcp_conn_t *c, const void *buf, size_t len);
 int tcp_recv(tcp_conn_t *c, void *buf, size_t len, uint64_t timeout_ms);
 int tcp_recv_flags(tcp_conn_t *c, void *buf, size_t len, uint64_t timeout_ms,
@@ -248,7 +265,8 @@ int tcp_recv_nonblock_flags(tcp_conn_t *c, void *buf, size_t len, int peek);
 int tcp_is_readable(tcp_conn_t *c);
 int tcp_peer_closed(tcp_conn_t *c);
 
-void tcp_timer_tick(void);
+void tcp_timer_tick(void); // hilo tcp-timer
+void tcp_timer_kick(void); // IRQ del reloj
 
 // Contadores globales de TCP para diagnosticar descargas lentas
 // (/proc/net/tcpstats).
@@ -266,5 +284,7 @@ typedef struct {
   uint64_t pool_low;      // datos descartados por pool de skbs bajo reserva
 } tcp_stats_t;
 extern tcp_stats_t g_tcp_stats;
+
+size_t tcp_proc_format(char *buf, size_t cap);
 
 #endif

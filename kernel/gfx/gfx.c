@@ -2,6 +2,7 @@
 #include "gfx.h"
 #include "../cpu.h"
 #include "../simd.h"
+#include "../string.h"
 #include "font_aa.h"
 #include "font_manager.h"
 #include "theme.h"
@@ -95,7 +96,7 @@ static inline uint32_t smooth_ring_alpha(int diff_fp, uint32_t base_alpha) {
  * el alpha es máximo: con desplazamiento > 0 la forma asoma por debajo de la
  * ventana y si fuera 0 quedaría una franja sin sombra pegada al borde. El
  * cuerpo de la ventana tapa el resto. */
-#define AURORA_SHADOW_RADIUS AURORA_CORNER_RADIUS
+#define AURORA_SHADOW_RADIUS 16 /* LUT fija (el radio de las ventanas puede variar) */
 #define SHADOW_AMB_D2_MAX                                                      \
   ((AURORA_SHADOW_RADIUS + AURORA_SHADOW_BLUR) *                               \
        (AURORA_SHADOW_RADIUS + AURORA_SHADOW_BLUR) +                           \
@@ -887,6 +888,7 @@ static inline uint32_t blur_pack(uint32_t r, uint32_t g, uint32_t b,
 #define BLUR_MAX_W 4096
 static uint32_t g_blur_sr[BLUR_MAX_W], g_blur_sg[BLUR_MAX_W],
     g_blur_sb[BLUR_MAX_W];
+static uint16_t g_blur_sum[BLUR_MAX_W * 4]; /* version SIMD */
 
 /* Box blur separable de radio blur_radius sobre el rectángulo r, con los
  * bordes de r replicados. Solo calcula la parte visible o = clip ∩ r: la
@@ -913,6 +915,34 @@ static void blur_core(uint32_t *dst, int dst_stride, rect_t clip, rect_t r,
   if ((size_t)ow * (size_t)(sy1 - sy0) > tmp_px)
     return;
   const uint32_t mul = 65536u / (uint32_t)(2 * br + 1);
+
+  if (simd_blur_ok(br)) { /* mismo resultado, bit a bit, que lo de abajo */
+#define TMP_ROW(yy) (&tmp[(blur_clampi((yy), sy0, sy1 - 1) - sy0) * ow])
+    for (int y = sy0; y < sy1; y++)
+      simd_blur_h(&tmp[(y - sy0) * ow], &dst[y * dst_stride], o.x, ow, xl, xr, br,
+                  mul);
+    memset(g_blur_sum, 0, (size_t)ow * 4 * sizeof(g_blur_sum[0]));
+    for (int i = -br; i <= br; i++)
+      simd_blur_acc(g_blur_sum, TMP_ROW(o.y + i), NULL, ow);
+    for (int y = o.y; y < o.y + o.h; y++) {
+      int ly = y - r.y, x0 = 0, x1 = ow;
+      /* En las bandas de esquina, solo el tramo dentro de la forma. */
+      if (corner_radius > 0 && (ly < corner_radius || ly >= r.h - corner_radius)) {
+        while (x0 < x1 &&
+               !blur_in_shape(o.x + x0 - r.x, ly, r.w, r.h, corner_radius))
+          x0++;
+        while (x1 > x0 &&
+               !blur_in_shape(o.x + x1 - 1 - r.x, ly, r.w, r.h, corner_radius))
+          x1--;
+      }
+      if (x1 > x0)
+        simd_blur_out(&dst[y * dst_stride + o.x + x0], &g_blur_sum[4 * x0], x1 - x0,
+                      mul, sat256);
+      simd_blur_acc(g_blur_sum, TMP_ROW(y + br + 1), TMP_ROW(y - br), ow);
+    }
+#undef TMP_ROW
+    return;
+  }
 
   /* Pasada horizontal: filas [sy0, sy1) de dst -> tmp (solo columnas de o) */
   for (int y = sy0; y < sy1; y++) {

@@ -37,6 +37,17 @@ void boot_splash_begin_reveal(boot_splash_render_fn_t render_below);
 /* Bombea el reveal. Devuelve 1 mientras dura, 0 cuando termina. */
 int boot_splash_tick_reveal(void);
 
+/* Continuacion en el compositor durante la cortina de arranque: el kernel deja
+ * de pintar (handoff) y el compositor dibuja el splash en su buffer hasta que
+ * sale la pantalla de bloqueo; luego boot_splash_release(). */
+int boot_splash_handoff(void);
+int boot_splash_handed_off(void);
+int boot_splash_render_full(uint32_t *buf, uint32_t w, uint32_t h,
+                            uint32_t pitch);
+int boot_splash_render_spinner(uint32_t *buf, uint32_t pitch, int32_t *x,
+                               int32_t *y, int32_t *w, int32_t *h);
+void boot_splash_release(void);
+
 /* Libera y desactiva. Llamar al terminar. */
 void boot_splash_finish(void);
 

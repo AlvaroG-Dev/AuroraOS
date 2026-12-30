@@ -449,8 +449,20 @@ static int ip_route_lookup(uint32_t dst_ip, struct route_result *out) {
   netif_t *best = NULL;
   uint32_t next_hop = dst_ip;
 
+  // 0) Una IP de la propia maquina (p. ej. 10.0.2.15 o la de la Wi-Fi) va por
+  // 'lo', como la tabla "local" de Linux: si no, un servidor local no se podia
+  // abrir con la IP de red desde el mismo equipo.
+  if (dst_ip >> 24 != 127 && loopback_netif()) {
+    for (netif_t *n = netif_first(); n; n = n->next) {
+      if (n->ip != 0 && n->ip == dst_ip && n != loopback_netif()) {
+        best = loopback_netif();
+        break;
+      }
+    }
+  }
+
   // 1) Misma red que algún netif.
-  for (netif_t *n = netif_first(); n; n = n->next) {
+  for (netif_t *n = netif_first(); n && !best; n = n->next) {
     if (n->ip == 0)
       continue;
     if ((dst_ip & n->netmask) == (n->ip & n->netmask)) {

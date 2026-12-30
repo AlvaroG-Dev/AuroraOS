@@ -1,4 +1,5 @@
 // kernel/rtc.c
+#include "ktime.h"
 #include "rtc.h"
 #include "klog.h"
 #include "serial.h"
@@ -182,7 +183,12 @@ void rtc_format_date(const rtc_datetime_t *dt, char *out, int out_len) {
 // ---------------------------------------------------------------------------
 // [4.2] Epoch UNIX actual, leído del CMOS.
 // ---------------------------------------------------------------------------
+// La hora sale del reloj del kernel, que se puso en hora con el CMOS al
+// arrancar. Leer el CMOS son ~20 accesos a puertos (y hasta 2 ms de espera si
+// se esta actualizando), y esto se llama en cada write(), create, rename...
 int64_t rtc_get_epoch(void) {
+  if (ktime_real_offset_ns() != 0)
+    return ktime_real_ns() / 1000000000LL;
   rtc_datetime_t dt;
   if (!rtc_read_datetime(&dt))
     return 0;

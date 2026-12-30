@@ -17,10 +17,12 @@
 #define FUTEX_CLOCK_REALTIME 256
 
 void futex_init(void);
-void futex_cleanup_pml4(uint64_t pml4);
-
 // [CLONE_CHILD_CLEARTID] Lo llama process.c al morir un hilo.
-void futex_wake_user(uint64_t uaddr, int nr_wake, uint64_t pml4);
+void futex_wake_user(uint64_t uaddr, int nr_wake);
+// Al morir un hilo, con su memoria aun mapeada: libera sus mutex robustos.
+void futex_exit_robust(void);
 
 int64_t sys_futex(uint64_t uaddr, uint64_t op, uint64_t val,
                   uint64_t timeout_uptr, uint64_t uaddr2, uint64_t val3);
+int64_t sys_futex_waitv(uint64_t waiters, uint64_t nr, uint64_t flags,
+                        uint64_t timeout_uptr, uint64_t clockid);

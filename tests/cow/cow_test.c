@@ -104,7 +104,9 @@ static void t_basic(void) {
   check(m != 0, "mmap 4MB");
   fillp(m, len, 7);
   int stackvar = 55;
+  // Una tuberia por sentido: con una sola, el hijo podia leer su propio byte.
   int pp[2]; sc(SYS_pipe, (i64)pp, 0, 0, 0, 0, 0);
+  int bk[2]; sc(SYS_pipe, (i64)bk, 0, 0, 0, 0, 0);
   i64 pid = xfork();
   if (pid == 0) {
     fillp(m, len / 2, 100);   // escribe la mitad
@@ -112,7 +114,7 @@ static void t_basic(void) {
     int ok = verifyp(m, len / 2, 100) && verifyp(m + len / 2, len / 2, (unsigned char)(7 + 512)) &&
              g_data == 9999 && stackvar == 66 && g_buf[0] == 42;
     char c = 'x'; sc(SYS_write, pp[1], (i64)&c, 1, 0, 0, 0);
-    sc(SYS_read, pp[0], (i64)&c, 1, 0, 0, 0); // espera al padre
+    sc(SYS_read, bk[0], (i64)&c, 1, 0, 0, 0); // espera al padre
     ok = ok && verifyp(m, len / 2, 100); // el padre escribio lo suyo, no lo mio
     xexit(ok ? 0 : 1);
   }
@@ -120,7 +122,7 @@ static void t_basic(void) {
   int ok = verifyp(m, len, 7) && g_data == 1234 && stackvar == 55 && g_buf[0] == 1;
   check(ok, "padre no ve escrituras del hijo");
   fillp(m, len, 200); g_data = 5; stackvar = 6;   // el padre escribe tras el fork
-  sc(SYS_write, pp[1], (i64)&c, 1, 0, 0, 0);
+  sc(SYS_write, bk[1], (i64)&c, 1, 0, 0, 0);
   check(waitpid_(pid) == 0, "hijo no ve escrituras del padre posteriores");
   check(verifyp(m, len, 200), "padre conserva sus escrituras");
   sc(SYS_munmap, (i64)m, len, 0, 0, 0, 0);

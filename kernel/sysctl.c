@@ -167,6 +167,24 @@ static int sysctl_osrelease_read(char *buf, size_t cap, size_t *out_len) {
   return 0;
 }
 
+// kernel/ostype y kernel/version — read-only. Igual que uname -s / uname -v:
+// AuroraOS no es Linux; la compatibilidad con Linux es una capa del kernel.
+static int sysctl_const_read(const char *v, char *buf, size_t cap,
+                             size_t *out_len) {
+  size_t n = strlen(v);
+  if (cap < n)
+    return -EINVAL;
+  memcpy(buf, v, n);
+  *out_len = n;
+  return 0;
+}
+static int sysctl_ostype_read(char *buf, size_t cap, size_t *out_len) {
+  return sysctl_const_read("Aurora\n", buf, cap, out_len);
+}
+static int sysctl_kversion_read(char *buf, size_t cap, size_t *out_len) {
+  return sysctl_const_read("AuroraOS 0.1.0\n", buf, cap, out_len);
+}
+
 // ---------------------------------------------------------------------------
 // kernel/random/boot_id — se genera una vez en el primer read.
 // ---------------------------------------------------------------------------
@@ -432,6 +450,8 @@ static const sysctl_entry_t g_entries[] = {
     {"kernel/threads-max", 0644, sysctl_threads_max_read,
      sysctl_threads_max_write},
     {"kernel/osrelease", 0444, sysctl_osrelease_read, NULL},
+    {"kernel/ostype", 0444, sysctl_ostype_read, NULL},
+    {"kernel/version", 0444, sysctl_kversion_read, NULL},
     {"kernel/random/uuid", 0444, sysctl_uuid_read, NULL},
     {"kernel/random/boot_id", 0444, sysctl_boot_id_read, NULL},
     {"vm/overcommit_memory", 0644, sysctl_overcommit_read,

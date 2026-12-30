@@ -1,0 +1,7 @@
+#!/bin/bash
+# Rehace /run/blkid/blkid.tab: el blkid de AuroraOS, como root y sin argumentos, recorre
+# los discos y deja la cache; blkid y lsblk de un usuario normal (que no puede abrir los
+# dispositivos) la leen. Lo lanza el servicio escritorio cuando cambia /proc/partitions.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$(id -u)" = 0 ] || exit 1
+exec blkid >/dev/null 2>&1

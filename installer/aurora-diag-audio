@@ -1,0 +1,78 @@
+#!/bin/bash
+# aurora-diag-audio: UN solo comando para diagnosticar sonido y brillo (Portege R30-A, PC con Z790/RTX 4060...).
+# Uso: aurora-diag-audio            (tarda ~1 min; graba 3 s de cada microfono y solo apunta el nivel; suenan varios tonos de 1 s, uno por salida; sube y baja el brillo una vez)
+# Deja todo en /data/aurora-diag-audio.txt. Manda ese fichero y di si OIAS el tono y si CAMBIO el brillo.
+# El brillo solo lo puede cambiar root.
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+OUT=/data/aurora-diag-audio.txt
+: > "$OUT" 2>/dev/null || OUT=/tmp/aurora-diag-audio.txt
+exec > "$OUT" 2>&1
+sec() { echo; echo "=== $* ==="; }
+sec sistema; uname -a; date
+for f in sys_vendor product_name product_version bios_version board_name; do [ -r /sys/class/dmi/id/$f ] && echo "$f: $(cat /sys/class/dmi/id/$f)"; done
+cat /proc/cmdline
+sec "PCI de audio y de video (clase 04xx y 03xx)"
+for d in /sys/bus/pci/devices/*; do
+  c=$(cat $d/class 2>/dev/null); case "$c" in 0x04*|0x03*) echo "$(basename $d) class=$c vendor=$(cat $d/vendor) device=$(cat $d/device) subsys=$(cat $d/subsystem_vendor 2>/dev/null):$(cat $d/subsystem_device 2>/dev/null) driver=$(basename $(readlink $d/driver 2>/dev/null) 2>/dev/null)";; esac
+done
+sec "USB de audio"
+for d in /sys/bus/usb/devices/*; do [ -r $d/idVendor ] && echo "$(basename $d) $(cat $d/idVendor):$(cat $d/idProduct) $(cat $d/product 2>/dev/null)"; done
+sec "modulos cargados (lkpi_snd*, i915, virtio)"
+grep -E "lkpi_snd|lkpi_i915|lkpi_usbcore|lkpi_virtio|^linuxkpi" /proc/modules
+sec "informe de carga de LinuxKPI"
+cat /proc/lkpi_boot 2>&1 | head -n 60
+sec "/dev/snd"
+ls -l /dev/snd 2>&1
+sec "/proc/asound"
+cat /proc/asound/version /proc/asound/cards /proc/asound/pcm 2>&1
+sed -n '1,8p;/^Node.*Pin Complex/p;/Pin Default/p' /proc/asound/card*/codec* 2>&1 | head -n 120
+cat /proc/asound/card*/eld* /proc/asound/card*/stream* 2>/dev/null | head -n 80
+sec "tarjetas y controles ALSA (snd_test list)"
+snd_test list 2>&1 | head -n 150
+sec "tono de prueba por la primera tarjeta con salida (1 s, 440 Hz)"
+snd_test 2>&1 | tail -n 12
+sec "otras tarjetas y salidas (HDMI incluido): 1 s, 660 Hz, por cada una"
+aplay -l 2>&1
+snd_test tono /tmp/aurora-tono.wav 660
+LC_ALL=C aplay -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/\1,\2/p' | while read -r d; do
+  echo "-- plughw:$d"; timeout 8 aplay -q -D "plughw:$d" /tmp/aurora-tono.wav 2>&1; echo "   resultado=$?"
+done
+sec "microfonos: 3 s por entrada (con el tono sonando a mitad); nivel en % del maximo"
+LC_ALL=C arecord -l 2>&1
+LC_ALL=C arecord -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/\1,\2/p' | while read -r d; do
+  echo "-- plughw:$d"; rm -f /tmp/aurora-mic.wav
+  (sleep 1; timeout 5 aplay -q /tmp/aurora-tono.wav) >/dev/null 2>&1 &
+  timeout 10 arecord -q -D "plughw:$d" -f S16_LE -c 2 -r 48000 -d 3 /tmp/aurora-mic.wav 2>&1; echo "   resultado=$?"
+  wait
+  snd_test nivel /tmp/aurora-mic.wav 2>&1
+done
+sec "PulseAudio (lo que usa Firefox): tono de 1 s, 660 Hz"
+# libpulse no arranca el servidor si el usuario es root (sudo aurora-diag-audio).
+[ "$(id -u)" = 0 ] && timeout 20 aurora-pulseaudio --start 2>&1
+timeout 15 paplay /tmp/aurora-tono.wav 2>&1; echo "paplay resultado=$?"
+timeout 5 pactl info 2>&1; timeout 5 pactl list sinks 2>&1 | head -n 120
+sec "mensajes del nucleo sobre sonido (dmesg)"
+{ grep -aiE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld" /data/aurora.log 2>/dev/null; timeout 10 dmesg 2>/dev/null | grep -iE "snd|hda|hdaudio|codec|alsa|\[audio\]|ac97|ens137|intel8x0|virtio_snd|hdmi|eld"; } | tail -n 150
+sec "brillo: /sys/class/backlight"
+ls -l /sys/class/backlight 2>&1
+for b in /sys/class/backlight/*; do
+  [ -d "$b" ] || continue
+  echo "-- $b: tipo=$(cat $b/type 2>&1) max=$(cat $b/max_brightness 2>&1) brillo=$(cat $b/brightness 2>&1) real=$(cat $b/actual_brightness 2>&1)"
+done
+sec "brillo: prueba (al 100 %, 3 s, 30 %, 3 s, y se deja como estaba)"
+for b in /sys/class/backlight/*; do
+  [ -d "$b" ] || continue
+  max=$(cat $b/max_brightness); old=$(cat $b/brightness)
+  echo "-- $b max=$max antes=$old"
+  echo $max > $b/brightness 2>&1; sleep 3; echo "   puesto $max -> lee $(cat $b/brightness) real $(cat $b/actual_brightness 2>&1)"
+  echo $((max * 30 / 100)) > $b/brightness 2>&1; sleep 3; echo "   puesto $((max * 30 / 100)) -> lee $(cat $b/brightness) real $(cat $b/actual_brightness 2>&1)"
+  echo $old > $b/brightness 2>&1; sleep 1; echo "   restaurado -> $(cat $b/brightness)"
+done
+sec "mensajes del nucleo sobre brillo y ACPI video (dmesg)"
+{ grep -aiE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel" /data/aurora.log 2>/dev/null; timeout 10 dmesg 2>/dev/null | grep -iE "backlight|brillo|acpi_video|_BCL|_BCM|_BQC|intel_backlight|\[bl\]|panel"; } | tail -n 80
+sec "tablas ACPI con interfaz de video/EC (nombres)"
+ls /sys/firmware/acpi/tables 2>&1 | head -n 40
+sec "audio_ctl (volumen que ve el Centro de control)"
+grep -a "\[audio\]" /data/aurora.log 2>/dev/null | tail -n 10; timeout 10 dmesg 2>/dev/null | grep "\[audio\]" | tail -n 10
+sec "listo"
+echo "Fichero: $OUT"

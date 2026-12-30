@@ -1,6 +1,6 @@
 // kernel/ptimer.c
 //
-// Temporizadores de proceso, resolucion de 1 tick (1 ms):
+// Temporizadores de proceso, resolucion de ns (los de CPU, de 1 ms):
 //   - alarm(2), setitimer(2)/getitimer(2) con ITIMER_REAL (SIGALRM),
 //     ITIMER_VIRTUAL (SIGVTALRM) e ITIMER_PROF (SIGPROF).
 //   - timer_create/settime/gettime/getoverrun/delete (POSIX) sobre
@@ -25,6 +25,7 @@
 #include "heap.h"
 #include "klog.h"
 #include "kthread.h"
+#include "ktime.h"
 #include "process.h"
 #include "sched.h"
 #include "signal.h"
@@ -49,6 +50,7 @@
 #define PTIMER_ID_REAL (-1) // la entrada de ITIMER_REAL de un proceso
 #define PTIMER_MAX_PER_PROC 1024
 #define FIRE_BATCH 32
+#define MIN_PERIOD_NS 20000ULL
 
 struct k_timeval {
   int64_t sec;
@@ -89,8 +91,9 @@ typedef struct ptimer {
   uint32_t tid; // SIGEV_THREAD_ID: hilo destino
   uint64_t value;
   bool armed;
-  uint64_t expiry;   // tick absoluto
-  uint64_t interval; // ticks, 0 = una vez
+  bool abs_real;     // instante absoluto del reloj de pared
+  uint64_t expiry;   // ktime_ns() absoluto
+  uint64_t interval; // ns, 0 = una vez
   bool queued;       // su senal esta pendiente y aun no se ha entregado
   int overrun;       // vencimientos perdidos desde que se encolo la senal
   int last_overrun;  // los de la ultima entrega (timer_getoverrun)
@@ -104,28 +107,35 @@ static uint32_t g_kick_gen;
 static int g_started;
 
 // ---------------------------------------------------------------------------
-// Conversiones (redondeo hacia arriba al tick, como hace Linux al jiffy)
+// Conversiones. Los de CPU (ITIMER_VIRTUAL/PROF) cuentan ticks: al alza.
 // ---------------------------------------------------------------------------
-static uint64_t ts_to_ticks(const struct k_ts *ts) {
+#define BAD_TIME ((uint64_t)-1)
+
+static uint64_t ts_to_ns(const struct k_ts *ts) {
   if (ts->sec < 0 || ts->nsec < 0 || ts->nsec >= 1000000000LL)
-    return (uint64_t)-1;
-  return (uint64_t)ts->sec * 1000ULL + ((uint64_t)ts->nsec + 999999) / 1000000;
+    return BAD_TIME;
+  return ktime_from_ts(ts->sec, ts->nsec);
 }
 
-static void ticks_to_ts(uint64_t t, struct k_ts *ts) {
-  ts->sec = (int64_t)(t / 1000);
-  ts->nsec = (int64_t)(t % 1000) * 1000000;
+static void ns_to_ts(uint64_t ns, struct k_ts *ts) {
+  ts->sec = (int64_t)(ns / 1000000000ULL);
+  ts->nsec = (int64_t)(ns % 1000000000ULL);
 }
 
-static uint64_t tv_to_ticks(const struct k_timeval *tv) {
+static uint64_t tv_to_ns(const struct k_timeval *tv) {
   if (tv->sec < 0 || tv->usec < 0 || tv->usec >= 1000000)
-    return (uint64_t)-1;
-  return (uint64_t)tv->sec * 1000ULL + ((uint64_t)tv->usec + 999) / 1000;
+    return BAD_TIME;
+  return ktime_from_ts(tv->sec, tv->usec * 1000);
 }
 
-static void ticks_to_tv(uint64_t t, struct k_timeval *tv) {
-  tv->sec = (int64_t)(t / 1000);
-  tv->usec = (int64_t)(t % 1000) * 1000;
+static void ns_to_tv(uint64_t ns, struct k_timeval *tv) {
+  uint64_t us = (ns + 999) / 1000; // lo que queda, nunca 0 si queda algo
+  tv->sec = (int64_t)(us / 1000000);
+  tv->usec = (int64_t)(us % 1000000);
+}
+
+static uint64_t ns_to_ticks(uint64_t ns) {
+  return ns / NSEC_PER_TICK + (ns % NSEC_PER_TICK != 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +218,7 @@ static int ptimer_thread(void *arg) {
     ka.gen = __atomic_load_n(&g_kick_gen, __ATOMIC_ACQUIRE);
     fire_t fire[FIRE_BATCH];
     int nfire = 0;
-    uint64_t now = sched_get_ticks();
+    uint64_t now = ktime_ns();
     uint64_t next = 0;
     unsigned long fl = spin_lock_irqsave(&g_lock);
     for (ptimer_t *t = g_list; t; t = t->next) {
@@ -226,14 +236,28 @@ static int ptimer_thread(void *arg) {
         (void)process_kill(fire[i].pid, fire[i].sig);
     }
 
-    uint64_t timeout = 0; // 0 = indefinido
-    if (next) {
-      now = sched_get_ticks();
-      timeout = next > now ? next - now : 1;
-    }
-    wait_event_timeout(&g_kick_wq, kick_changed, &ka, timeout);
+    // Un intervalo minusculo no puede acaparar una CPU: los vencimientos de
+    // mas cuentan como overrun.
+    if (next && next < now + MIN_PERIOD_NS)
+      next = now + MIN_PERIOD_NS;
+    wait_event_until(&g_kick_wq, kick_changed, &ka, next); // 0 = indefinido
   }
   return 0;
+}
+
+// clock_settime/settimeofday: el reloj de pared ha saltado `delta` ns.
+void ptimer_clock_was_set(int64_t delta) {
+  if (!__atomic_load_n(&g_started, __ATOMIC_ACQUIRE))
+    return;
+  unsigned long fl = spin_lock_irqsave(&g_lock);
+  for (ptimer_t *t = g_list; t; t = t->next) {
+    if (!t->armed || !t->abs_real)
+      continue;
+    int64_t e = (int64_t)t->expiry - delta;
+    t->expiry = e > 0 ? (uint64_t)e : 1;
+  }
+  spin_unlock_irqrestore(&g_lock, fl);
+  kick();
 }
 
 static void ensure_started(void) {
@@ -355,7 +379,7 @@ static int real_set(uint32_t pid, uint64_t value, uint64_t interval,
     if (!fresh)
       return -ENOMEM;
   }
-  uint64_t now = sched_get_ticks();
+  uint64_t now = ktime_ns();
   unsigned long fl = spin_lock_irqsave(&g_lock);
   ptimer_t *t = find_locked(pid, PTIMER_ID_REAL);
   uint64_t ov, oi;
@@ -371,7 +395,7 @@ static int real_set(uint32_t pid, uint64_t value, uint64_t interval,
     g_list = t;
   }
   if (t)
-    arm_locked(t, value ? now + value : 0, interval);
+    arm_locked(t, value ? ktime_after(value) : 0, interval);
   spin_unlock_irqrestore(&g_lock, fl);
   if (fresh)
     kfree(fresh);
@@ -398,14 +422,14 @@ int64_t k_alarm(uint64_t sec, uint64_t a2, uint64_t a3, uint64_t a4,
     return -EFAULT;
   uint32_t s = (uint32_t)sec; // unsigned int en Linux
   uint64_t old = 0;
-  int r = real_set(proc->pid, (uint64_t)s * 1000ULL, 0, &old, NULL);
+  int r = real_set(proc->pid, (uint64_t)s * 1000000000ULL, 0, &old, NULL);
   if (r < 0)
     return r;
   // Como alarm_setitimer() de Linux: segundos restantes redondeados, y
   // nunca 0 si quedaba algo.
-  uint64_t secs = old / 1000;
-  uint64_t ms = old % 1000;
-  if ((secs == 0 && ms) || ms >= 500)
+  uint64_t secs = old / 1000000000ULL;
+  uint64_t ns = old % 1000000000ULL;
+  if ((secs == 0 && ns) || ns >= 500000000ULL)
     secs++;
   return (int64_t)secs;
 }
@@ -425,9 +449,9 @@ int64_t k_setitimer(uint64_t which, uint64_t new_ptr, uint64_t old_ptr,
   if (new_ptr && (!access_ok((void *)new_ptr, sizeof(nw)) ||
                   copy_from_user(&nw, (void *)new_ptr, sizeof(nw)) < 0))
     return -EFAULT;
-  uint64_t val = tv_to_ticks(&nw.value);
-  uint64_t itv = tv_to_ticks(&nw.interval);
-  if (val == (uint64_t)-1 || itv == (uint64_t)-1)
+  uint64_t val = tv_to_ns(&nw.value);
+  uint64_t itv = tv_to_ns(&nw.interval);
+  if (val == BAD_TIME || itv == BAD_TIME)
     return -EINVAL;
 
   uint64_t ov = 0, oi = 0;
@@ -440,8 +464,10 @@ int64_t k_setitimer(uint64_t which, uint64_t new_ptr, uint64_t old_ptr,
                                            : &proc->itimer_prof_value;
     uint64_t *pi = which == ITIMER_VIRTUAL ? &proc->itimer_virt_interval
                                            : &proc->itimer_prof_interval;
-    ov = __atomic_load_n(pv, __ATOMIC_ACQUIRE);
-    oi = __atomic_load_n(pi, __ATOMIC_ACQUIRE);
+    val = ns_to_ticks(val);
+    itv = ns_to_ticks(itv);
+    ov = __atomic_load_n(pv, __ATOMIC_ACQUIRE) * NSEC_PER_TICK;
+    oi = __atomic_load_n(pi, __ATOMIC_ACQUIRE) * NSEC_PER_TICK;
     __atomic_store_n(pv, 0, __ATOMIC_RELEASE); // el tick no lo ve a medias
     __atomic_store_n(pi, val ? itv : 0, __ATOMIC_RELEASE);
     __atomic_store_n(pv, val, __ATOMIC_RELEASE);
@@ -449,8 +475,8 @@ int64_t k_setitimer(uint64_t which, uint64_t new_ptr, uint64_t old_ptr,
 
   if (old_ptr) {
     struct k_itimerval old;
-    ticks_to_tv(ov, &old.value);
-    ticks_to_tv(oi, &old.interval);
+    ns_to_tv(ov, &old.value);
+    ns_to_tv(oi, &old.interval);
     if (!access_ok((void *)old_ptr, sizeof(old)) ||
         copy_to_user((void *)old_ptr, &old, sizeof(old)) < 0)
       return -EFAULT;
@@ -473,20 +499,24 @@ int64_t k_getitimer(uint64_t which, uint64_t cur_ptr, uint64_t a3, uint64_t a4,
 
   uint64_t v = 0, i = 0;
   if (which == ITIMER_REAL) {
-    uint64_t now = sched_get_ticks();
+    uint64_t now = ktime_ns();
     unsigned long fl = spin_lock_irqsave(&g_lock);
     read_locked(find_locked(proc->pid, PTIMER_ID_REAL), now, &v, &i);
     spin_unlock_irqrestore(&g_lock, fl);
   } else if (which == ITIMER_VIRTUAL) {
-    v = __atomic_load_n(&proc->itimer_virt_value, __ATOMIC_ACQUIRE);
-    i = __atomic_load_n(&proc->itimer_virt_interval, __ATOMIC_ACQUIRE);
+    v = __atomic_load_n(&proc->itimer_virt_value, __ATOMIC_ACQUIRE) *
+        NSEC_PER_TICK;
+    i = __atomic_load_n(&proc->itimer_virt_interval, __ATOMIC_ACQUIRE) *
+        NSEC_PER_TICK;
   } else {
-    v = __atomic_load_n(&proc->itimer_prof_value, __ATOMIC_ACQUIRE);
-    i = __atomic_load_n(&proc->itimer_prof_interval, __ATOMIC_ACQUIRE);
+    v = __atomic_load_n(&proc->itimer_prof_value, __ATOMIC_ACQUIRE) *
+        NSEC_PER_TICK;
+    i = __atomic_load_n(&proc->itimer_prof_interval, __ATOMIC_ACQUIRE) *
+        NSEC_PER_TICK;
   }
   struct k_itimerval cur;
-  ticks_to_tv(v, &cur.value);
-  ticks_to_tv(i, &cur.interval);
+  ns_to_tv(v, &cur.value);
+  ns_to_tv(i, &cur.interval);
   if (copy_to_user((void *)cur_ptr, &cur, sizeof(cur)) < 0)
     return -EFAULT;
   return 0;
@@ -604,15 +634,14 @@ int64_t k_timer_settime(uint64_t id, uint64_t flags, uint64_t new_ptr,
   if (!new_ptr || !access_ok((void *)new_ptr, sizeof(nw)) ||
       copy_from_user(&nw, (void *)new_ptr, sizeof(nw)) < 0)
     return -EFAULT;
-  uint64_t val = ts_to_ticks(&nw.value);
-  uint64_t itv = ts_to_ticks(&nw.interval);
-  if (val == (uint64_t)-1 || itv == (uint64_t)-1)
+  uint64_t val = ts_to_ns(&nw.value);
+  uint64_t itv = ts_to_ns(&nw.interval);
+  if (val == BAD_TIME || itv == BAD_TIME)
     return -EINVAL;
-  bool arm = nw.value.sec != 0 || nw.value.nsec != 0;
-  int64_t rt_now = kernel_realtime_ms();
+  bool arm = val != 0;
 
   uint64_t ov = 0, oi = 0;
-  uint64_t now = sched_get_ticks();
+  uint64_t now = ktime_ns();
   unsigned long fl = spin_lock_irqsave(&g_lock);
   ptimer_t *t = find_locked(proc->pid, (int)(int32_t)id);
   if (!t || (int32_t)id < 0) {
@@ -622,23 +651,23 @@ int64_t k_timer_settime(uint64_t id, uint64_t flags, uint64_t new_ptr,
   read_locked(t, now, &ov, &oi);
   uint64_t expiry = 0;
   if (arm) {
-    if (flags & TIMER_ABSTIME) {
-      int64_t delta = t->clockid == 0 ? (int64_t)val - rt_now
-                                      : (int64_t)val - (int64_t)now;
-      expiry = delta > 0 ? now + (uint64_t)delta : now; // pasado: vence ya
+    if (!(flags & TIMER_ABSTIME)) {
+      expiry = ktime_after(val);
     } else {
-      expiry = now + (val ? val : 1);
+      int64_t e = (int64_t)val - (t->clockid == 0 ? ktime_real_offset_ns() : 0);
+      expiry = e > 0 ? (uint64_t)e : 1; // pasado: vence ya (0 = desarmado)
     }
   }
   arm_locked(t, expiry, itv);
+  t->abs_real = (flags & TIMER_ABSTIME) && t->clockid == 0;
   spin_unlock_irqrestore(&g_lock, fl);
   if (arm)
     kick();
 
   if (old_ptr) {
     struct k_itimerspec old;
-    ticks_to_ts(ov, &old.value);
-    ticks_to_ts(oi, &old.interval);
+    ns_to_ts(ov, &old.value);
+    ns_to_ts(oi, &old.interval);
     if (!access_ok((void *)old_ptr, sizeof(old)) ||
         copy_to_user((void *)old_ptr, &old, sizeof(old)) < 0)
       return -EFAULT;
@@ -657,7 +686,7 @@ int64_t k_timer_gettime(uint64_t id, uint64_t cur_ptr, uint64_t a3,
   if (!cur_ptr || !access_ok((void *)cur_ptr, sizeof(struct k_itimerspec)))
     return -EFAULT;
   uint64_t v = 0, i = 0;
-  uint64_t now = sched_get_ticks();
+  uint64_t now = ktime_ns();
   unsigned long fl = spin_lock_irqsave(&g_lock);
   ptimer_t *t = (int32_t)id < 0 ? NULL : find_locked(proc->pid, (int)id);
   if (t)
@@ -666,8 +695,8 @@ int64_t k_timer_gettime(uint64_t id, uint64_t cur_ptr, uint64_t a3,
   if (!t)
     return -EINVAL;
   struct k_itimerspec cur;
-  ticks_to_ts(v, &cur.value);
-  ticks_to_ts(i, &cur.interval);
+  ns_to_ts(v, &cur.value);
+  ns_to_ts(i, &cur.interval);
   if (copy_to_user((void *)cur_ptr, &cur, sizeof(cur)) < 0)
     return -EFAULT;
   return 0;

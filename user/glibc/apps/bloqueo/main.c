@@ -40,6 +40,8 @@
 #include <stdio.h>
 #include <math.h>
 extern char *crypt(const char *, const char *);
+extern int fchmod(int, unsigned);
+extern int fsync(int);
 
 #include "lock_fonts.h"
 
@@ -62,6 +64,7 @@ typedef struct {
   unsigned uid;
   char hash[256];
   int nopass;
+  int setpw; // sistema instalado y cuenta sin clave: se pide crear una
 } user_t;
 
 enum { ST_LOCK = 0, ST_LOGIN = 1, ST_WAIT = 2 };
@@ -70,6 +73,7 @@ static int W, H;
 static uint32_t *g_px;       // lo que se ve (frame)
 static uint32_t *g_bg_lock;  // fondo nitido oscurecido
 static uint32_t *g_bg_login; // fondo desenfocado oscurecido
+static uint32_t *g_bg_lock_raw; // fondo nitido sin oscurecer (para el login)
 static int g_win = -1;
 
 static int g_state = ST_LOCK;
@@ -326,29 +330,47 @@ static uint32_t *load_wallpaper(int *iw, int *ih) {
   return NULL;
 }
 
-// Escala "cover" (rellena la pantalla recortando) con muestreo bilineal.
+// Escala "cover" (rellena la pantalla recortando) con muestreo bilineal, en
+// punto fijo 16.16 (la version con float tardaba segundos a 1080p en el
+// arranque). Mismo tamano: copia directa.
 static void scale_cover(const uint32_t *src, int sw, int sh, uint32_t *dst, int dw, int dh) {
-  float sc = fmaxf((float)dw / sw, (float)dh / sh);
-  float ox = (sw - dw / sc) / 2, oy = (sh - dh / sc) / 2;
+  if (sw == dw && sh == dh) {
+    memcpy(dst, src, (size_t)dw * dh * 4);
+    return;
+  }
+  /* escala = max(dw/sw, dh/sh); paso en origen = 1/escala, en 16.16 */
+  int64_t stepx = ((int64_t)sw << 16) / dw, stepy = ((int64_t)sh << 16) / dh;
+  int64_t step = stepx < stepy ? stepx : stepy;
+  int64_t ox = (((int64_t)sw << 16) - step * dw) / 2;
+  int64_t oy = (((int64_t)sh << 16) - step * dh) / 2;
   for (int y = 0; y < dh; y++) {
-    float fy = oy + (y + 0.5f) / sc - 0.5f;
-    int y0 = (int)floorf(fy);
-    float wy = fy - y0;
+    int64_t fy = oy + step * y + step / 2 - 32768;
+    int y0 = (int)(fy >> 16);
+    uint32_t wy = (uint32_t)((fy >> 8) & 255);
+    if (fy < 0) {
+      y0 = -1;
+      wy = 255 - (uint32_t)((-fy >> 8) & 255);
+    }
     int ya = clampi(y0, 0, sh - 1), yb = clampi(y0 + 1, 0, sh - 1);
+    const uint32_t *ra = src + (size_t)ya * sw, *rb = src + (size_t)yb * sw;
+    uint32_t *drow = dst + (size_t)y * dw;
     for (int x = 0; x < dw; x++) {
-      float fx = ox + (x + 0.5f) / sc - 0.5f;
-      int x0 = (int)floorf(fx);
-      float wx = fx - x0;
-      int xa = clampi(x0, 0, sw - 1), xb = clampi(x0 + 1, 0, sw - 1);
-      uint32_t p00 = src[ya * sw + xa], p10 = src[ya * sw + xb];
-      uint32_t p01 = src[yb * sw + xa], p11 = src[yb * sw + xb];
-      uint32_t out = 0xFF000000u;
-      for (int s = 0; s <= 16; s += 8) {
-        float a = ((p00 >> s) & 255) * (1 - wx) + ((p10 >> s) & 255) * wx;
-        float b = ((p01 >> s) & 255) * (1 - wx) + ((p11 >> s) & 255) * wx;
-        out |= (uint32_t)(a * (1 - wy) + b * wy + 0.5f) << s;
+      int64_t fx = ox + step * x + step / 2 - 32768;
+      int x0 = (int)(fx >> 16);
+      uint32_t wx = (uint32_t)((fx >> 8) & 255);
+      if (fx < 0) {
+        x0 = -1;
+        wx = 255 - (uint32_t)((-fx >> 8) & 255);
       }
-      dst[y * dw + x] = out;
+      int xa = clampi(x0, 0, sw - 1), xb = clampi(x0 + 1, 0, sw - 1);
+      uint32_t p00 = ra[xa], p10 = ra[xb], p01 = rb[xa], p11 = rb[xb];
+      uint32_t out = 0xFF000000u;
+      for (int sh8 = 0; sh8 <= 16; sh8 += 8) {
+        uint32_t a = ((p00 >> sh8) & 255) * (256 - wx) + ((p10 >> sh8) & 255) * wx;
+        uint32_t b = ((p01 >> sh8) & 255) * (256 - wx) + ((p11 >> sh8) & 255) * wx;
+        out |= (((a * (256 - wy) + b * wy) + 32768) >> 16) << sh8;
+      }
+      drow[x] = out;
     }
   }
 }
@@ -404,10 +426,39 @@ static void dim(uint32_t *p, int n, int pct_black) { // oscurece pct_black %
   }
 }
 
+static int g_login_ready;
+
+// Fondo del login (desenfocado). No hace falta para el primer fotograma: se
+// prepara justo despues, o al vuelo si se pulsa una tecla antes.
+static void build_login_bg(void) {
+  if (g_login_ready)
+    return;
+  g_login_ready = 1;
+  int sw = W / 8 > 8 ? W / 8 : 8, sh = H / 8 > 8 ? H / 8 : 8;
+  uint32_t *small = (uint32_t *)malloc((size_t)sw * sh * 4);
+  uint32_t *tmp = (uint32_t *)malloc((size_t)sw * sh * 4);
+  if (small && tmp) {
+    scale_cover(g_bg_lock_raw, W, H, small, sw, sh);
+    for (int pass = 0; pass < 3; pass++) {
+      box_blur_h(small, tmp, sw, sh, 3);
+      box_blur_v(small, tmp, sw, sh, 3);
+    }
+    scale_cover(small, sw, sh, g_bg_login, W, H);
+  } else {
+    memcpy(g_bg_login, g_bg_lock_raw, (size_t)W * H * 4);
+  }
+  free(small);
+  free(tmp);
+  free(g_bg_lock_raw);
+  g_bg_lock_raw = NULL;
+  dim(g_bg_login, W * H, 46);
+}
+
 static int build_backgrounds(void) {
   g_bg_lock = (uint32_t *)malloc((size_t)W * H * 4);
   g_bg_login = (uint32_t *)malloc((size_t)W * H * 4);
-  if (!g_bg_lock || !g_bg_login)
+  g_bg_lock_raw = (uint32_t *)malloc((size_t)W * H * 4);
+  if (!g_bg_lock || !g_bg_login || !g_bg_lock_raw)
     return -1;
   int iw = 0, ih = 0;
   uint32_t *wp = load_wallpaper(&iw, &ih);
@@ -418,24 +469,8 @@ static int build_backgrounds(void) {
     for (int i = 0; i < W * H; i++)
       g_bg_lock[i] = 0xFF1B2230;
   }
-  // Desenfocado: se reduce 8x, se difumina y se vuelve a ampliar.
-  int sw = W / 8 > 8 ? W / 8 : 8, sh = H / 8 > 8 ? H / 8 : 8;
-  uint32_t *small = (uint32_t *)malloc((size_t)sw * sh * 4);
-  uint32_t *tmp = (uint32_t *)malloc((size_t)sw * sh * 4);
-  if (small && tmp) {
-    scale_cover(g_bg_lock, W, H, small, sw, sh);
-    for (int pass = 0; pass < 3; pass++) {
-      box_blur_h(small, tmp, sw, sh, 3);
-      box_blur_v(small, tmp, sw, sh, 3);
-    }
-    scale_cover(small, sw, sh, g_bg_login, W, H);
-  } else {
-    memcpy(g_bg_login, g_bg_lock, (size_t)W * H * 4);
-  }
-  free(small);
-  free(tmp);
+  memcpy(g_bg_lock_raw, g_bg_lock, (size_t)W * H * 4); /* sin oscurecer */
   dim(g_bg_lock, W * H, 28);
-  dim(g_bg_login, W * H, 46);
   return 0;
 }
 
@@ -522,6 +557,11 @@ static void load_users(void) {
     u->nopass = u->hash[0] == 0;
     if (is_root && u->nopass)
       continue; // root sin clave: es el modo "sin usuarios"
+    // Instalado (no live) y sin clave: no se deja entrar sin contrasena; se pide crear una.
+    if (u->nopass && uid >= 1000 && access("/etc/sudo-nopasswd", F_OK) != 0) {
+      u->setpw = 1;
+      u->nopass = 0;
+    }
     char gecos[96];
     snprintf(gecos, sizeof(gecos), "%s", fld[4]);
     gecos[strcspn(gecos, ",")] = 0;
@@ -534,6 +574,73 @@ static void load_users(void) {
       g_sel = i;
       break;
     }
+}
+
+static int g_set_stage;               // 0 = clave nueva, 1 = repetirla
+static char g_set_first[PASS_MAX + 1];
+
+// Guarda la clave nueva de `name` en /etc/shadow (sha512-crypt, reescritura atomica).
+static int set_shadow_hash(const char *name, const char *plain, char *hash_out, size_t cap) {
+  static const char al[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  unsigned char rnd[16];
+  FILE *r = fopen("/dev/urandom", "r");
+  if (!r || fread(rnd, 1, sizeof(rnd), r) != sizeof(rnd)) {
+    if (r)
+      fclose(r);
+    return -1;
+  }
+  fclose(r);
+  char salt[24] = "$6$";
+  for (int i = 0; i < 16; i++)
+    salt[3 + i] = al[rnd[i] & 63];
+  salt[19] = '$';
+  salt[20] = 0;
+  char *h = crypt(plain, salt);
+  if (!h || h[0] != '$')
+    return -1;
+  FILE *f = fopen("/etc/shadow", "r");
+  if (!f)
+    return -1;
+  char *out = malloc(65536);
+  if (!out) {
+    fclose(f);
+    return -1;
+  }
+  size_t n = 0, nl = strlen(name);
+  char line[1024];
+  int done = 0;
+  while (fgets(line, sizeof(line), f)) {
+    if (!done && strncmp(line, name, nl) == 0 && line[nl] == ':') {
+      char *rest = strchr(line + nl + 1, ':'); // tras el campo de la clave
+      n += (size_t)snprintf(out + n, 65536 - n, "%s:%s%s", name, h, rest ? rest : ":19000:0:99999:7:::\n");
+      done = 1;
+    } else {
+      size_t l = strlen(line);
+      if (n + l < 65535) {
+        memcpy(out + n, line, l);
+        n += l;
+      }
+    }
+  }
+  fclose(f);
+  int rc = -1;
+  if (done) {
+    FILE *w = fopen("/etc/shadow.new", "w");
+    if (w) {
+      fchmod(fileno(w), 0600);
+      if (fwrite(out, 1, n, w) == n && fflush(w) == 0 && fsync(fileno(w)) == 0) {
+        fclose(w);
+        if (rename("/etc/shadow.new", "/etc/shadow") == 0)
+          rc = 0;
+      } else {
+        fclose(w);
+      }
+    }
+  }
+  free(out);
+  if (rc == 0)
+    snprintf(hash_out, cap, "%s", h);
+  return rc;
 }
 
 static int check_password(const user_t *u, const char *pw) {
@@ -716,15 +823,23 @@ static void draw_login(int alpha, uint64_t t) {
                mul255(alpha, 54));
     round_rect(field_x + off, field_y, field_w, 1, 0, 0xFFFFFF, 0); // (reservado)
     if (g_plen == 0) {
-      text_draw(&lk_ui, field_x + 22 + off, field_y + 30, "Contrase\xC3\xB1" "a", 0xFFFFFF,
-                mul255(alpha, 150));
+      text_draw(&lk_ui, field_x + 22 + off, field_y + 30,
+                u->setpw ? (g_set_stage ? "Repite la contrase\xC3\xB1" "a" : "Crea una contrase\xC3\xB1" "a")
+                         : "Contrase\xC3\xB1" "a",
+                0xFFFFFF, mul255(alpha, 150));
     } else {
-      int shown = g_plen > 18 ? 18 : g_plen;
+      int nch = 0; /* caracteres, no bytes (ñ = 2 bytes UTF-8, 1 punto) */
+      for (int i = 0; i < g_plen; i++)
+        nch += ((unsigned char)g_pass[i] & 0xC0) != 0x80;
+      int shown = nch > 18 ? 18 : nch;
       for (int i = 0; i < shown; i++)
         circle((float)(field_x + 30 + i * 15 + off), (float)btn_cy, 4.6f, 0xFFFFFF, alpha);
     }
-    if (g_caret && g_plen < 18) {
-      int cxp = field_x + 22 + off + (g_plen ? (g_plen - 1) * 15 + 18 : 0);
+    int nchc = 0;
+    for (int i = 0; i < g_plen; i++)
+      nchc += ((unsigned char)g_pass[i] & 0xC0) != 0x80;
+    if (g_caret && nchc < 18) {
+      int cxp = field_x + 22 + off + (nchc ? (nchc - 1) * 15 + 18 : 0);
       fill_rect_a(cxp, field_y + 13, 2, field_h - 26, 0xFFFFFF, mul255(alpha, 220));
     }
     // boton de entrar
@@ -761,6 +876,8 @@ static void draw_login(int alpha, uint64_t t) {
 
 static void compose(uint64_t t) {
   // Fondo: mezcla entre el nitido y el desenfocado segun la transicion.
+  if (g_t > 0)
+    build_login_bg();
   if (g_t <= 0) {
     memcpy(g_px, g_bg_lock, (size_t)W * H * 4);
   } else if (g_t >= 256) {
@@ -832,8 +949,35 @@ static void submit(void) {
   uint64_t t = now_ms();
   if (t < g_lockout_until || g_state != ST_LOGIN || !g_nusers)
     return;
-  const user_t *u = &g_users[g_sel];
-  if (!check_password(u, g_pass)) {
+  user_t *u = &g_users[g_sel];
+  if (u->setpw) {
+    if (g_plen < 4) {
+      fail(t, "M\xC3\xADnimo 4 caracteres");
+      return;
+    }
+    if (g_set_stage == 0) {
+      memcpy(g_set_first, g_pass, sizeof(g_set_first));
+      g_set_stage = 1;
+      g_plen = 0;
+      g_pass[0] = 0;
+      g_err = NULL;
+      g_dirty = 1;
+      return;
+    }
+    int same = strcmp(g_set_first, g_pass) == 0;
+    memset(g_set_first, 0, sizeof(g_set_first));
+    g_set_stage = 0;
+    if (!same) {
+      fail(t, "No coinciden");
+      return;
+    }
+    if (set_shadow_hash(u->name, g_pass, u->hash, sizeof(u->hash)) != 0) {
+      fail(t, "No se pudo guardar la clave");
+      return;
+    }
+    u->setpw = 0;
+    audit("clave creada para", u->name);
+  } else if (!check_password(u, g_pass)) {
     audit("clave incorrecta de", u->name);
     fail(t, "Contrase\xC3\xB1" "a incorrecta");
     return;
@@ -916,7 +1060,7 @@ static void on_char(int c) {
   if (g_state == ST_LOCK) {
     if (c == '\r' || c == '\n' || c == ' ') {
       goto_login();
-    } else if (c >= 0x20 && c < 0x7F) { // la primera tecla ya es parte de la clave
+    } else if ((c >= 0x20 && c < 0x7F) || (c >= 0x80 && c <= 0xFF)) { // la primera tecla ya es parte de la clave
       goto_login();
       if (g_state == ST_LOGIN && !g_users[g_sel].nopass && g_plen < PASS_MAX) {
         g_pass[g_plen++] = (char)c;
@@ -929,6 +1073,8 @@ static void on_char(int c) {
   if (c == '\r' || c == '\n') {
     submit();
   } else if (c == 0x7F || c == 0x08) {
+    while (g_plen > 0 && ((unsigned char)g_pass[g_plen - 1] & 0xC0) == 0x80)
+      g_pass[--g_plen] = 0;
     if (g_plen > 0)
       g_pass[--g_plen] = 0;
     g_dirty = 1;
@@ -939,7 +1085,9 @@ static void on_char(int c) {
   } else if (c == '\t') {
     if (g_nusers > 1)
       select_user((g_sel + 1) % g_nusers);
-  } else if (c >= 0x20 && c < 0x7F && g_plen < PASS_MAX && !g_users[g_sel].nopass) {
+  } else if (((c >= 0x20 && c < 0x7F) || (c >= 0x80 && c <= 0xFF)) && g_plen < PASS_MAX &&
+             !g_users[g_sel].nopass) {
+    /* bytes UTF-8 (ñ, ¿, º...): la Terminal y sudo los pasan tal cual */
     g_pass[g_plen++] = (char)c;
     g_pass[g_plen] = 0;
     g_err = NULL;
@@ -976,7 +1124,16 @@ static void on_click(int x, int y) {
   }
 }
 
+/* Hitos del arranque en el log del kernel (aurora-arranque los muestra). */
+static void boot_mark(const char *what) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  fprintf(stderr, "[bloqueo] %s (%ld.%03ld s)\n", what, (long)ts.tv_sec,
+          ts.tv_nsec / 1000000);
+}
+
 int main(void) {
+  boot_mark("inicio");
   uint32_t sz = sys_screen_size();
   W = (int)(sz >> 16);
   H = (int)(sz & 0xFFFF);
@@ -991,6 +1148,16 @@ int main(void) {
   g_px = (uint32_t *)malloc((size_t)W * H * 4);
   if (!g_px)
     return 1;
+  // El fondo se prepara ANTES de pedir la ventana: mientras tanto el compositor
+  // sigue mostrando el logo de arranque; si la ventana existiera sin contenido
+  // se veria un hueco entre el logo y el reloj.
+  layout();
+  if (build_backgrounds() != 0)
+    return 1;
+  boot_mark("fondo listo");
+  load_users(); // para saber ya si habra login (y la sesion actual)
+  update_time();
+  compose(now_ms()); // primer fotograma hecho antes de tener ventana
   struct {
     uint32_t flags;
     char title[64];
@@ -1003,13 +1170,19 @@ int main(void) {
     fprintf(stderr, "bloqueo: el kernel no da la ventana de bloqueo\n");
     return 1;
   }
-  layout();
-  if (build_backgrounds() != 0)
-    return 1;
-  load_users(); // para saber ya si habra login (y la sesion actual)
+  present();
+  g_dirty = 0;
+  boot_mark("ventana creada con el primer fotograma");
+  {
+    /* init espera a esto para lanzar lo pesado (precarga, Wayland...). */
+    int fd = (int)syscall(SYS_OPEN, (uint64_t)"/run/aurora-lock-ready",
+                          (uint64_t)(O_WRONLY | O_CREAT | O_TRUNC), 0644, 0, 0);
+    if (fd >= 0)
+      syscall(SYS_CLOSE, (uint64_t)fd, 0, 0, 0, 0);
+  }
+  build_login_bg();
 
   uint64_t last_blink = 0, last_clock = 0, last_frame = 0;
-  update_time();
   for (;;) {
     uint64_t t = now_ms();
     winsrv_event_t ev;

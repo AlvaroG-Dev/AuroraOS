@@ -8,6 +8,9 @@ void heap_init(void);
 // Alocar/liberar memoria del kernel (como malloc/free)
 void *kmalloc(size_t size);
 void kfree(void *ptr);
+// Como kmalloc, pero de 4 KiB en adelante no llega a cero (kmalloc si, por los
+// drivers que lo dan por hecho). Para buffers que se van a llenar enteros.
+void *kmalloc_dirty(size_t size);
 
 // --- Wrappers estilo kernel ---
 

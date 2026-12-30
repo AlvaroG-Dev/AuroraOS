@@ -16,10 +16,12 @@
 // la hay), se pintan Dock y barra de menús encima y se vuelca a VRAM con el
 // cursor mezclado. El volcado se hace con la preempción desactivada para que
 // una ventana en movimiento nunca se quede a medio copiar en pantalla.
+#include "uiprefs.h"
 #include "compositor.h"
 #include "../bmp.h"
 #include "../drm/kms_present.h"
 #include "../boot_console.h"
+#include "../boot_splash.h"
 #include "../cmdline.h"
 #include "../completion.h"
 #include "../kthread.h"
@@ -46,6 +48,7 @@
 #include "gfx_filter.h"
 #include "menubar.h"
 #include "notify.h"
+#include "osd.h"
 #include "../evdev.h"
 #include "sysstatus.h"
 #include "taskbar.h"
@@ -70,7 +73,7 @@ extern void fb_flush_rect(const uint32_t *src, uint32_t src_pitch, uint32_t x,
 static uint32_t *backbuffer = NULL;
 /* Cristal de ventanas y barra de menús: desenfoque en vivo de lo que hay
  * debajo (dos pasadas de box blur ~ gaussiana). */
-#define GLASS_WIN_BLUR 14
+#define GLASS_WIN_BLUR (uip_glass_blur(14))
 #define GLASS_WIN_PASSES 3
 #define GLASS_WIN_SAT 330
 static uint32_t *glass_tmp = NULL;
@@ -234,6 +237,7 @@ typedef enum {
   CMD_WIN_RESIZE, /* win + value = (ancho << 16) | alto exteriores (peticion del
                      cliente) */
   CMD_WIN_CURSOR, /* win + value = cursor_shape_t sobre el area de cliente */
+  CMD_RESTYLE,    /* cambio de pre-ajuste de apariencia o de la barra */
   CMD_THEME_SET,  /* value: 1 = claro, 0 = oscuro (restaurado de /data) */
   CMD_WALLPAPER   /* node: BMP en memoria (kmalloc, lo libera el compositor) o
                      NULL = el del modo; title: ruta (para recordarla) */
@@ -400,6 +404,14 @@ static uint64_t g_curtain_deadline = 0;
 int aurora_locked(void) { return g_lock_win != NULL; }
 int aurora_lock_or_curtain(void) { return g_lock_win != NULL || g_curtain; }
 
+/* Logo de arranque durante la cortina (ver boot_splash_handoff): se pinta en
+ * g_splash_cache y se usa como fondo; el spinner se redibuja a ~30 fps. */
+static uint32_t *g_splash_cache = NULL;
+static uint32_t g_splash_w, g_splash_h;
+static uint64_t g_splash_last;
+
+int compositor_curtain_active(void) { return g_curtain && !g_lock_win; }
+
 void compositor_lock_release(void) {
   if (!g_curtain)
     return;
@@ -484,6 +496,93 @@ static void launch_request(uint32_t id) {
     lq_count++;
   }
   spin_unlock_irqrestore(&launch_lock, fl);
+}
+
+/* Capa del escritorio (iconos): la dibuja un proceso de usuario y el
+ * compositor la funde sobre el fondo, bajo las ventanas. Los clics sobre el
+ * fondo vacio se le devuelven por una cola. */
+static uint32_t *desk_px;
+static spinlock_t desk_lock;
+#define DESKQ_SIZE 16
+static uint32_t deskq[DESKQ_SIZE];
+static int dq_head, dq_count;
+
+static uint64_t desk_last_tsc;
+static int desk_last_x, desk_last_y;
+
+static void desk_event(int kind, int x, int y) {
+  if (!desk_px)
+    return;
+  if (kind == 1) { /* dos pulsaciones seguidas en el mismo sitio: kind 2 (doble clic) */
+    uint64_t now = sched_get_ticks(); /* ms de actividad */
+    uint64_t dbl = WIN_DOUBLE_CLICK_MS;
+    char dv[12];
+    if (cmdline_get("aur.dblclick", dv, sizeof(dv))) { /* p. ej. para QEMU sin KVM */
+      uint64_t v = 0;
+      for (const char *c = dv; *c >= '0' && *c <= '9'; c++)
+        v = v * 10 + (uint64_t)(*c - '0');
+      if (v)
+        dbl = v;
+    }
+    int dx = x - desk_last_x, dy = y - desk_last_y;
+    if (desk_last_tsc && now - desk_last_tsc < dbl && dx > -8 && dx < 8 && dy > -8 && dy < 8) {
+      kind = 2;
+      desk_last_tsc = 0;
+    } else {
+      desk_last_tsc = now;
+      desk_last_x = x;
+      desk_last_y = y;
+    }
+  }
+  unsigned long fl = spin_lock_irqsave(&desk_lock);
+  if (dq_count < DESKQ_SIZE) {
+    deskq[(dq_head + dq_count) % DESKQ_SIZE] =
+        ((uint32_t)kind << 28) | ((uint32_t)(x & 0x3FFF) << 14) | (uint32_t)(y & 0x3FFF);
+    dq_count++;
+  }
+  spin_unlock_irqrestore(&desk_lock, fl);
+}
+
+uint32_t compositor_desktop_poll(void) {
+  uint32_t v = 0;
+  unsigned long fl = spin_lock_irqsave(&desk_lock);
+  if (dq_count > 0) {
+    v = deskq[dq_head];
+    dq_head = (dq_head + 1) % DESKQ_SIZE;
+    dq_count--;
+  }
+  spin_unlock_irqrestore(&desk_lock, fl);
+  return v;
+}
+
+/* `src`: ARGB (alfa recto) de ancho `sw` ya en memoria del kernel; se copia el
+ * rectangulo (rx, ry, rw, rh) y se repinta. */
+int compositor_desktop_update(const uint32_t *src, int sw, int sh, int rx, int ry, int rw,
+                              int rh) {
+  /* src: puntero de usuario a la capa completa (sw x sh) */
+  if (!src || sw != (int)fb_width || sh != (int)fb_height)
+    return -1;
+  if (!desk_px) {
+    desk_px = (uint32_t *)kmalloc((size_t)fb_width * fb_height * 4);
+    if (!desk_px)
+      return -1;
+    for (size_t i = 0; i < (size_t)fb_width * fb_height; i++)
+      desk_px[i] = 0;
+  }
+  if (rx < 0) { rw += rx; rx = 0; }
+  if (ry < 0) { rh += ry; ry = 0; }
+  if (rx + rw > sw) rw = sw - rx;
+  if (ry + rh > sh) rh = sh - ry;
+  if (rw <= 0 || rh <= 0)
+    return 0;
+  for (int y = ry; y < ry + rh; y++) {
+    size_t off = (size_t)y * sw + rx;
+    if (!access_ok((const void *)(src + off), (size_t)rw * 4) ||
+        copy_from_user(&desk_px[off], (const void *)(src + off), (size_t)rw * 4) < 0)
+      return -2;
+  }
+  compositor_invalidate_rect((rect_t){rx, ry, rw, rh});
+  return 0;
 }
 
 uint32_t compositor_pop_launch(void) {
@@ -605,7 +704,7 @@ static void reload_wallpaper(void);
 #define HOSTNAME_FILE "/data/aurora-hostname"
 
 /* Escribe un fichero de ajuste pequeño en /data (lo crea o lo trunca). */
-static void setting_save(const char *path, const char *txt) {
+void compositor_setting_save(const char *path, const char *txt) {
   vfs_node_t *n = vfs_lookup(path);
   if (!n) {
     if (vfs_create(path, 0644) != 0)
@@ -624,7 +723,7 @@ static void setting_save(const char *path, const char *txt) {
 }
 
 static void theme_save(void) {
-  setting_save(THEME_FILE, theme_is_light() ? "light\n" : "dark\n");
+  compositor_setting_save(THEME_FILE, theme_is_light() ? "light\n" : "dark\n");
 }
 
 /* ---- Fondo de escritorio elegido (Configuracion / Imagenes) ------------
@@ -680,7 +779,7 @@ int compositor_set_wallpaper(const char *path) {
   /* Recordarlo (aquí, en el proceso que lo pide, no en el compositor). */
   char line[200];
   snprintf(line, sizeof(line), "%s\n", path && path[0] ? path : "");
-  setting_save(WALLPAPER_FILE, line);
+  compositor_setting_save(WALLPAPER_FILE, line);
   unsigned long f = spin_lock_irqsave(&wall_path_lock);
   strncpy(custom_wall_path, path ? path : "", sizeof(custom_wall_path) - 1);
   custom_wall_path[sizeof(custom_wall_path) - 1] = 0;
@@ -794,6 +893,12 @@ static int wifi_launch_thread(void *arg) {
   const char *argv[] = {"/usr/bin/configuracion", "Wi-Fi", "--ssid",
                         wifi_ssid_arg};
   process_load_args("/usr/bin/configuracion", 4, argv);
+  return 0;
+}
+static int sound_launch_thread(void *arg) {
+  (void)arg;
+  const char *argv[] = {"/usr/bin/configuracion", "Sonido"};
+  process_load_args("/usr/bin/configuracion", 2, argv);
   return 0;
 }
 static void launch_wifi_password(const char *ssid) {
@@ -1109,6 +1214,9 @@ static void run_menu_action(menu_action_t act) {
     break;
   case MENU_ACT_LAUNCH_NOTAS:
     launch_app("/usr/bin/notas");
+    break;
+  case MENU_ACT_SOUND_SETTINGS:
+    kthread_run(sound_launch_thread, NULL, "launch");
     break;
   case MENU_ACT_WIFI_PASSWORD:
     launch_wifi_password(menubar_wifi_ssid());
@@ -1678,6 +1786,10 @@ static void exec_cmd(const comp_cmd_t *c) {
   case CMD_DOCK_PIN:
     do_dock_pin(c);
     break;
+  case CMD_RESTYLE:
+    theme_restyle();
+    apply_theme_change();
+    break;
   case CMD_THEME_SET:
     if (!!(c->value & 1) != theme_is_light()) {
       theme_set_light(c->value & 1);
@@ -1800,6 +1912,10 @@ void compositor_dock_pin(const char *name, const char *app_id,
   strncpy(c.title, name, sizeof(c.title) - 1);
   strncpy(c.app_id, app_id, sizeof(c.app_id) - 1);
   strncpy(c.symbol, symbol, sizeof(c.symbol) - 1);
+  cmd_post(&c);
+}
+void compositor_restyle(void) {
+  comp_cmd_t c = {.type = CMD_RESTYLE};
   cmd_post(&c);
 }
 void compositor_request_theme(int light) {
@@ -1930,7 +2046,7 @@ static void update_cursor_shape(void) {
   if (resize_window) {
     s = shape_for_edges(resize_edge);
   } else if (!drag_window && !pressed_win && !menubar_is_open() &&
-             cursor_y >= MBAR_H &&
+             cursor_y >= MBAR_H && !osd_contains(cursor_x, cursor_y) &&
              !dock_hit_test(cursor_x, cursor_y)) {
     win_hit_t h;
     window_t *w = window_at_cursor(&h);
@@ -2070,7 +2186,8 @@ static void route_raw_pointer(int mouse_moved, uint8_t buttons) {
   if (grab) {
     target = raw_ptr_win;
   } else if (!buttons && !drag_window && !resize_window && !pressed_win &&
-             !menubar_is_open()) {
+             !menubar_is_open() && !osd_contains(cursor_x, cursor_y) &&
+             !notify_mouse_move(cursor_x, cursor_y)) {
     win_hit_t h;
     window_t *w = window_at_cursor(&h);
     if (w && h == WIN_HIT_CLIENT && (w->flags & WIN_FLAGS_RAW_INPUT))
@@ -2135,7 +2252,14 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   if (mouse_moved) {
     menubar_mouse_move(cursor_x, cursor_y);
     notify_mouse_move(cursor_x, cursor_y);
+    osd_mouse_move(cursor_x, cursor_y, pressed);
+    if (pressed && menubar_dragging())
+      menubar_mouse_drag(cursor_x, cursor_y);
   }
+  if (!pressed && menubar_dragging())
+    menubar_mouse_release();
+  if (!pressed)
+    osd_mouse_release();
 
   /* ---------- 0.5 Hover de los semáforos ---------- */
   for (window_t *w = window_stack; w; w = w->next) {
@@ -2156,7 +2280,9 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   /* ---------- 1. Press izquierdo ---------- */
   if (pressed && !(last_mouse_buttons & 0x01)) {
     menu_action_t act = MENU_ACT_NONE;
-    if (notify_mouse_press(cursor_x, cursor_y)) {
+    if (osd_mouse_press(cursor_x, cursor_y)) {
+      /* indicador de volumen/brillo: se arrastra o silencia */
+    } else if (notify_mouse_press(cursor_x, cursor_y)) {
       /* clic en una notificación: se cierra */
     } else if (menubar_mouse_press(cursor_x, cursor_y, &act)) {
       if (act != MENU_ACT_NONE)
@@ -2169,9 +2295,10 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
       } else {
         win_hit_t h;
         window_t *win = window_at_cursor(&h);
-        if (!win)
+        if (!win) {
           do_unfocus_all();
-        else if (win_hit_is_resize(h)) {
+          desk_event(1, cursor_x, cursor_y);
+        } else if (win_hit_is_resize(h)) {
           resize_window = win;
           resize_edge = edges_for_hit(h);
           resize_origin_x = cursor_x;
@@ -2358,6 +2485,9 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
 static void compositor_handle_wheel(int v) {
   if (!v || g_curtain)
     return;
+  if (osd_wheel(cursor_x, cursor_y, v) ||
+      (!g_lock_win && menubar_wheel(cursor_x, cursor_y, v)))
+    return;
   window_t *target = NULL;
   if (g_lock_win) {
     target = g_lock_win;
@@ -2442,6 +2572,11 @@ static rect_t glass_win_rect(const window_t *w) {
       w->anim_state != WIN_ANIM_NONE || w->anim_alpha < 255 ||
       w->anim_scale < 256)
     return (rect_t){0, 0, 0, 0};
+  if (uiprefs_preset()->glass_alpha_pct <= 0) /* pre-ajuste Solido: sin cristal */
+    return (rect_t){0, 0, 0, 0};
+  if (w->content_opaque && !(w->flags & WIN_FLAGS_OVERLAY)) /* solo la barra de titulo */
+    return rect_clip((rect_t){w->x, w->y + w->anim_dy, w->width, window_titlebar_h(w)},
+                     screen_rect());
   return rect_clip((rect_t){w->x, w->y + w->anim_dy, w->width, w->height},
                    screen_rect());
 }
@@ -2457,10 +2592,18 @@ static void glass_blur(rect_t clip, rect_t r, int radius) {
                           glass_tmp_px);
 }
 
+/* ¿Tapa `w` todo `e`? Con la cortina o el bloqueo puestos solo cuenta la
+ * ventana de bloqueo: las demas no se pintan. */
+static int scene_covered_by(const window_t *w, rect_t e) {
+  if ((g_curtain || g_lock_win) && w != g_lock_win)
+    return 0;
+  return window_covers(w, e);
+}
+
 static void compose_scene(rect_t e) {
   window_t *cover = NULL;
   for (window_t *w = window_stack; w; w = w->next) {
-    if (window_covers(w, e)) {
+    if (scene_covered_by(w, e)) {
       cover = w;
       break;
     }
@@ -2468,13 +2611,40 @@ static void compose_scene(rect_t e) {
 
   window_t *curr = cover;
   if (!curr) {
-    if (wallpaper_cache) {
+    if (g_splash_cache && g_curtain && !g_lock_win) {
+      for (int y = e.y; y < e.y + e.h; y++)
+        simd_copy_normal(&backbuffer[y * fb_width + e.x],
+                         &g_splash_cache[y * fb_width + e.x], e.w);
+    } else if (wallpaper_cache && g_curtain && !g_lock_win) {
+      /* Cortina de arranque: el fondo ya oscurecido como lo deja la pantalla de
+       * bloqueo (28 %), para que al aparecer esta solo se sumen el reloj y los
+       * textos y no haya un salto de brillo. */
+      for (int y = e.y; y < e.y + e.h; y++) {
+        const uint32_t *sp = &wallpaper_cache[y * fb_width + e.x];
+        uint32_t *dp = &backbuffer[y * fb_width + e.x];
+        for (int x = 0; x < e.w; x++) {
+          uint32_t c = sp[x];
+          uint32_t r = (((c >> 16) & 255) * 185) >> 8, g = (((c >> 8) & 255) * 185) >> 8,
+                   b = ((c & 255) * 185) >> 8;
+          dp[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+      }
+    } else if (wallpaper_cache) {
       for (int y = e.y; y < e.y + e.h; y++)
         simd_copy_normal(&backbuffer[y * fb_width + e.x],
                          &wallpaper_cache[y * fb_width + e.x], e.w);
     } else {
       for (int y = e.y; y < e.y + e.h; y++)
         simd_fill_row(&backbuffer[y * fb_width + e.x], 0xFF1E1E2E, e.w);
+    }
+    if (desk_px && !g_curtain && !g_lock_win) {
+      for (int y = e.y; y < e.y + e.h; y++) {
+        uint32_t *dst = &backbuffer[y * fb_width + e.x];
+        const uint32_t *sp = &desk_px[y * fb_width + e.x];
+        for (int x = 0; x < e.w; x++)
+          if (sp[x] >> 24)
+            dst[x] = blend_pixel_fast(sp[x], dst[x]);
+      }
     }
     curr = window_stack;
     while (curr && curr->next)
@@ -2656,11 +2826,12 @@ static void render_rect(rect_t clip) {
    * recién compuesto también en un margen del radio de desenfoque. Solo se
    * compone ese margen extra; el cristal y la UI se pintan y vuelcan solo
    * dentro del clip. */
-  glass_rect_t glass[8];
+  glass_rect_t glass[10];
   int ng = dock_glass_rects(glass, 4);
-  ng += menubar_glass_rects(glass + ng, 8 - ng);
-  ng += notify_glass_rects(glass + ng, 8 - ng);
-  ng += switcher_glass_rects(glass + ng, 8 - ng);
+  ng += menubar_glass_rects(glass + ng, 10 - ng);
+  ng += notify_glass_rects(glass + ng, 10 - ng);
+  ng += switcher_glass_rects(glass + ng, 10 - ng);
+  ng += osd_glass_rects(glass + ng, 10 - ng);
   rect_t e = clip;
   for (int i = 0; i < ng; i++) {
     rect_t s = gfx_glass_source_rect(clip, glass[i].r, glass[i].blur);
@@ -2676,6 +2847,10 @@ static void render_rect(rect_t clip) {
     if (s0.w > 0 && s0.h > 0)
       e = rect_bounding_box(e, s0);
     for (window_t *w = window_stack; w; w = w->next) {
+      /* Lo que queda debajo de una ventana que tapa todo no se ve: su cristal
+       * no debe ampliar la zona a recomponer. */
+      if (scene_covered_by(w, e))
+        break;
       rect_t s1 = gfx_glass_source_rect(clip, glass_win_rect(w),
                                         GLASS_WIN_PASSES * GLASS_WIN_BLUR);
       if (s1.w > 0 && s1.h > 0)
@@ -2697,6 +2872,7 @@ static void render_rect(rect_t clip) {
     notify_render(backbuffer, fb_width, clip);
     switcher_render(backbuffer, fb_width, clip);
   }
+  osd_render(backbuffer, fb_width, clip); /* tambien sobre la pantalla de bloqueo */
   if (resize_window)
     draw_resize_outline(backbuffer, fb_width, clip);
   draw_snap_preview(backbuffer, fb_width, clip);
@@ -2715,6 +2891,65 @@ static void render_rect(rect_t clip) {
   g_ph_cur[PH_WIN] += t2 - t1;
   g_ph_cur[PH_UI] += t3 - t2;
   g_ph_cur[PH_BLIT] += t4 - t3;
+}
+
+static void render_nonempty(int x0, int y0, int x1, int y1) {
+  if (x1 > x0 && y1 > y0)
+    render_rect((rect_t){x0, y0, x1 - x0, y1 - y0});
+}
+
+/* Quita de `a` la franja que ocupa `g` y devuelve el trozo mayor que queda. */
+static rect_t rect_cut(rect_t a, rect_t g) {
+  int ax1 = a.x + a.w, ay1 = a.y + a.h;
+  rect_t c[4] = {{a.x, a.y, a.w, g.y - a.y},
+                 {a.x, g.y + g.h, a.w, ay1 - (g.y + g.h)},
+                 {a.x, a.y, g.x - a.x, a.h},
+                 {g.x + g.w, a.y, ax1 - (g.x + g.w), a.h}};
+  rect_t best = {0, 0, 0, 0};
+  for (int i = 0; i < 4; i++)
+    if (c[i].w > 0 && c[i].h > 0 && rect_area(c[i]) > rect_area(best))
+      best = c[i];
+  return best;
+}
+
+/* Un fotograma de Firefox daña todo su contenido, esquinas y zona del Dock
+ * incluidas. Entero obligaria a recomponer fondo, ventanas de debajo y sus
+ * desenfoques; partido, la zona opaca (casi todo) es una simple copia y solo
+ * los bordes pasan por el camino completo. Cada trozo se compone por separado
+ * igual que cualquier otro rectangulo dañado. */
+static void render_damage(rect_t r) {
+  if (rect_area(r) >= 128 * 128 && !g_curtain && !g_lock_win) {
+    for (window_t *w = window_stack; w; w = w->next) {
+      if (w->flags & WIN_FLAGS_HIDDEN)
+        continue;
+      if (w->content_opaque) /* al dia: el contenido puede dejar de ser opaco */
+        window_redraw_surface(w);
+      rect_t in = rect_clip(window_opaque_rect(w), r);
+      if (in.w <= 0 || in.h <= 0)
+        continue;
+      if (!aurora_kiosk()) {
+        glass_rect_t g[10];
+        int ng = dock_glass_rects(g, 4);
+        ng += menubar_glass_rects(g + ng, 10 - ng);
+        ng += notify_glass_rects(g + ng, 10 - ng);
+        ng += switcher_glass_rects(g + ng, 10 - ng);
+        ng += osd_glass_rects(g + ng, 10 - ng);
+        for (int i = 0; i < ng; i++)
+          if (rect_intersects(in, g[i].r))
+            in = rect_cut(in, g[i].r);
+      }
+      if (rect_area(in) * 2 < rect_area(r))
+        break;
+      int x1 = r.x + r.w, y1 = r.y + r.h, ix1 = in.x + in.w, iy1 = in.y + in.h;
+      render_rect(in);
+      render_nonempty(r.x, r.y, x1, in.y);
+      render_nonempty(r.x, iy1, x1, y1);
+      render_nonempty(r.x, in.y, in.x, iy1);
+      render_nonempty(ix1, in.y, x1, iy1);
+      return;
+    }
+  }
+  render_rect(r);
 }
 
 /* Devuelve 1 si se pintó algo. */
@@ -2752,7 +2987,7 @@ static int compositor_render(void) {
   for (int i = 0; i < n; i++) {
     rect_t r = rect_clip(list[i], screen_rect());
     if (r.w > 0 && r.h > 0)
-      render_rect(r);
+      render_damage(r);
   }
   if (kms)
     kms_frame_end();
@@ -2847,10 +3082,76 @@ void compositor_notify_clock_tick(void) {
 void compositor_frame_tick(void) {
   if (!compositor_animating)
     return;
-  if (tick_count & 15) /* cada 16 ms ≈ 62 fps */
+  if (tick_count & (g_uip_power_save ? 31 : 15)) /* 62 fps (31 con ahorro de energia) */
     return;
   compositor_frame_due = 1;
   wake_up_all(&compositor_wq);
+}
+
+/* Fondo que el splash descubre al terminar (reveal): el mismo que pinta la cortina de
+ * arranque (fondo oscurecido como la pantalla de bloqueo), para que no haya un paso
+ * intermedio de color plano entre el splash y el escritorio. */
+/* Devuelve 1 mientras el logo se anima: el bucle no debe dormirse esperando
+ * eventos (sin esto el spinner se congelaba hasta mover el raton). */
+static int compositor_splash_tick(void) {
+  if (!g_curtain || g_lock_win) {
+    if (g_splash_cache) {
+      LOG_INFO("[COMP] fin del logo de arranque (%s)", g_lock_win ? "bloqueo" : "cortina bajada");
+      kfree(g_splash_cache);
+      g_splash_cache = NULL;
+    }
+    if (boot_splash_handed_off())
+      boot_splash_release();
+    return 0;
+  }
+  if (!boot_splash_handed_off())
+    return 0;
+  if (!g_splash_cache || g_splash_w != fb_width || g_splash_h != fb_height) {
+    if (g_splash_cache)
+      kfree(g_splash_cache);
+    g_splash_cache = (uint32_t *)kmalloc((size_t)fb_width * fb_height * 4);
+    if (!g_splash_cache ||
+        boot_splash_render_full(g_splash_cache, fb_width, fb_height, fb_width)) {
+      if (g_splash_cache)
+        kfree(g_splash_cache);
+      g_splash_cache = NULL;
+      boot_splash_release();
+      LOG_WARN("[COMP] sin logo de arranque en la cortina (memoria o tamano)");
+      compositor_invalidate_rect((rect_t){0, 0, (int)fb_width, (int)fb_height});
+      return 0;
+    }
+    g_splash_w = fb_width;
+    g_splash_h = fb_height;
+    LOG_INFO("[COMP] logo de arranque en la cortina (%ux%u)", (unsigned)fb_width,
+             (unsigned)fb_height);
+    compositor_invalidate_rect((rect_t){0, 0, (int)fb_width, (int)fb_height});
+    return 1;
+  }
+  uint64_t now = comp_rdtsc(), hz = klog_get_tsc_freq();
+  if (hz && now - g_splash_last < hz / 30)
+    return 1;
+  g_splash_last = now;
+  int32_t x, y, w, h;
+  if (boot_splash_render_spinner(g_splash_cache, fb_width, &x, &y, &w, &h) == 0)
+    compositor_invalidate_rect((rect_t){x, y, w, h});
+  return 1;
+}
+
+void compositor_render_boot_desktop(uint32_t *fb, uint32_t w, uint32_t h, uint32_t pitch) {
+  if (!fb || !wallpaper_cache)
+    return;
+  for (uint32_t y = 0; y < h; y++) {
+    uint32_t *dp = fb + (size_t)y * pitch;
+    for (uint32_t x = 0; x < w; x++) {
+      uint32_t c = (x < fb_width && y < fb_height) ? wallpaper_cache[y * fb_width + x] : 0xFF000000u;
+      if (g_curtain) {
+        uint32_t r = (((c >> 16) & 255) * 185) >> 8, g = (((c >> 8) & 255) * 185) >> 8,
+                 b = ((c & 255) * 185) >> 8;
+        c = 0xFF000000u | (r << 16) | (g << 8) | b;
+      }
+      dp[x] = c;
+    }
+  }
 }
 
 void compositor_init(void) {
@@ -2889,6 +3190,8 @@ void compositor_init(void) {
   dock_init((int)fb_width, (int)fb_height);
   menubar_init((int)fb_width, (int)fb_height);
   notify_init((int)fb_width, (int)fb_height);
+  osd_init((int)fb_width);
+  levels_start();
   {
     char b[8];
     /* Con la raiz en el medio (root=) init lanza el bloqueo; aur.lock=0 lo quita. */
@@ -3111,8 +3414,10 @@ void compositor_thread(void) {
     int menu_anim = menubar_tick(dt);
     if (g_curtain && sched_get_ticks() > g_curtain_deadline)
       compositor_lock_release();
+    int splash_anim = compositor_splash_tick();
     int notif_anim = notify_tick(dt);
     int sw_open = switcher_tick();
+    int osd_anim = osd_tick(dt);
 
     rect_t r;
     if (dock_take_damage(&r))
@@ -3123,7 +3428,7 @@ void compositor_thread(void) {
     /* 6. Render */
     int rendered = compositor_render();
 
-    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim || sw_open) ? 1 : 0;
+    compositor_animating = (win_anim || dock_anim || menu_anim || notif_anim || sw_open || osd_anim || splash_anim) ? 1 : 0;
 
     /* Ritmo de frames (~62 fps). Sin esto, con un ratón a 1000 Hz cada
      * evento provoca un volcado a VRAM y, si el frame tarda, el compositor

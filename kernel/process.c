@@ -13,6 +13,7 @@
 #include "futex.h"
 #include "gfx/winsrv.h"
 #include "heap.h"
+#include "ipi.h"
 #include "kthread.h"
 #include "signal.h"
 #include "klog.h"
@@ -35,15 +36,24 @@
 #include "wait.h"
 #include <stddef.h>
 
+// Paginas presentes en los VMA de `p` (cualquier proceso).
+uint64_t process_rss_pages(process_t *p) {
+  uint64_t n = 0;
+  unsigned long f = vma_readers_lock(p);
+  if (p->pml4_phys)
+    for (vma_t *v = p->vma_list; v; v = v->next)
+      n += paging_count_present_in((uint64_t *)phys_to_virt(p->pml4_phys),
+                                   v->start, v->end);
+  vma_readers_unlock(p, f);
+  return n;
+}
+
 // Diagnostico de memoria agotada: quien tiene las paginas (RSS por proceso).
 static int mem_hog_cb(process_t *p, void *arg) {
   (void)arg;
   if (!p->pml4_phys)
     return 0;
-  uint64_t *pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
-  uint64_t rss = 0;
-  for (vma_t *v = p->vma_list; v; v = v->next)
-    rss += paging_count_present_in(pml4, v->start, v->end);
+  uint64_t rss = process_rss_pages(p);
   if (rss >= 5000) // >= 20 MiB
     LOG_WARN("[MEMHOG] pid=%u '%s' rss=%lu MiB", p->pid, p->comm,
              (unsigned long)(rss / 256));
@@ -285,6 +295,21 @@ void process_account_tick(task_t *t) {
       t->proc->cpu_ticks_user++;
     ptimer_account_tick(t); // ITIMER_VIRTUAL / ITIMER_PROF
   }
+}
+
+void process_cpu_times(process_t *p, uint64_t *user, uint64_t *sys) {
+  uint64_t total = __atomic_load_n(&p->run_ns, __ATOMIC_RELAXED), u, s;
+  cputime_split(total, p->cpu_ticks_user, p->cpu_ticks_sys, &u, &s);
+  // Como Linux: al cambiar la proporcion, ninguno de los dos retrocede.
+  if (s < p->stime_max)
+    s = p->stime_max;
+  u = total > s ? total - s : 0;
+  if (u < p->utime_max) {
+    u = p->utime_max;
+    s = total - u > p->stime_max && total > u ? total - u : p->stime_max;
+  }
+  *user = p->utime_max = u;
+  *sys = p->stime_max = s;
 }
 
 bool process_signal_is_pending(uint32_t pid, int sig) {
@@ -757,6 +782,8 @@ static process_t *process_spawn_with_ppid(const char *name,
 
   proc->vma_list = NULL;
   proc->vma_cache = NULL;
+  proc->vma_root = NULL;
+  spin_init(&proc->vma_lock);
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -1084,6 +1111,8 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
 
   proc->vma_list = NULL;
   proc->vma_cache = NULL;
+  proc->vma_root = NULL;
+  spin_init(&proc->vma_lock);
   proc->stack_base = stack_base;
   proc->stack_low = stack_base - MAX_STACK_GROWTH;
   proc->stack_top = stack_top;
@@ -1538,11 +1567,14 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
     zombie_task->proc = NULL;
     task_put(zombie_task);
   }
-  if (z->pml4_phys) {
-    futex_cleanup_pml4(z->pml4_phys);
-    paging_free_user_space(z->pml4_phys);
-  }
+  // Con mm_lock: swapoff puede estar trayendo una de sus paginas.
+  mm_lock(z);
+  uint64_t z_pml4 = z->pml4_phys;
+  z->pml4_phys = 0;
+  if (z_pml4)
+    paging_free_user_space(z_pml4);
   vma_destroy_all(z);
+  mm_unlock(z);
   seccomp_release(z);
   userns_put(z->userns);
   z->userns = NULL;
@@ -1729,9 +1761,20 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
         clac();
       }
 
+      uint64_t zu, zs;
+      process_cpu_times(found_zombie, &zu, &zs);
+      {
+        process_t *me = process_current();
+        if (me) {
+          __atomic_fetch_add(&me->child_utime, zu + found_zombie->child_utime,
+                             __ATOMIC_RELAXED);
+          __atomic_fetch_add(&me->child_stime, zs + found_zombie->child_stime,
+                             __ATOMIC_RELAXED);
+        }
+      }
       if (rusage_out) {
-        rusage_out->utime_ticks = found_zombie->cpu_ticks_user;
-        rusage_out->stime_ticks = found_zombie->cpu_ticks_sys;
+        rusage_out->utime_ns = zu;
+        rusage_out->stime_ns = zs;
         rusage_out->minflt = found_zombie->ru_minflt;
         rusage_out->majflt = found_zombie->ru_majflt;
         rusage_out->nvcsw = found_zombie->ru_nvcsw;
@@ -1968,20 +2011,27 @@ __attribute__((noreturn)) void process_exit_group_current(int exit_code) {
   process_exit_current(exit_code);
 }
 
+// El hilo actual deja su memoria (muere o hace exec): suelta los mutex robustos
+// que tenga cogidos y, con CLONE_CHILD_CLEARTID, escribe 0 en *clear_child_tid y
+// despierta a quien espere (pthread_join).
+static void thread_release_mm(process_t *proc, task_t *cur) {
+  if (!cur || !proc || !proc->pml4_phys)
+    return;
+  futex_exit_robust();
+  if (cur->clear_child_tid) {
+    put_user_u32(cur->clear_child_tid, 0);
+    futex_wake_user((uint64_t)cur->clear_child_tid, 1);
+    cur->clear_child_tid = NULL;
+  }
+}
+
 __attribute__((noreturn)) void process_exit_current(int exit_code) {
   process_t *proc = process_current();
   task_t *cur = sched_current();
 
-  // [CLONE_CHILD_CLEARTID] Escribir 0 en *clear_child_tid y futex_wake
-  // a quien espere (pthread_join). Esto va ANTES de cualquier otra
-  // cosa: el joiner puede estar bloqueado en futex_wait esperando
-  // justo esta escritura.
-  if (cur && cur->clear_child_tid) {
-    put_user_u32(cur->clear_child_tid, 0);
-    if (proc && proc->pml4_phys)
-      futex_wake_user((uint64_t)cur->clear_child_tid, 1, proc->pml4_phys);
-    cur->clear_child_tid = NULL;
-  }
+  // ANTES de cualquier otra cosa: el joiner puede estar bloqueado en
+  // futex_wait esperando justo esta escritura.
+  thread_release_mm(proc, cur);
 
   if (proc) {
     // [CLONE_THREAD] ¿Somos el último thread del team?
@@ -2036,7 +2086,10 @@ void *process_sbrk(process_t *proc, int64_t increment) {
 
   if (increment > 0) {
     uint64_t new_brk = old_brk + (uint64_t)increment;
-    if (new_brk > proc->heap_max || new_brk < old_brk) {
+    uint64_t top = (old_brk + PAGE_SIZE - 1) & ~0xFFFULL;
+    vma_t *above = vma_first(proc, top);
+    if (new_brk > proc->heap_max || new_brk < old_brk ||
+        (new_brk > top && above && above->start < new_brk)) {
       mm_unlock(proc);
       return (void *)-1;
     }
@@ -2058,34 +2111,7 @@ void *process_sbrk(process_t *proc, int64_t increment) {
   uint64_t new_brk = old_brk - decr;
   uint64_t old_end_page = (old_brk + PAGE_SIZE - 1) & ~0xFFFULL;
   uint64_t new_end_page = (new_brk + PAGE_SIZE - 1) & ~0xFFFULL;
-  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
-
-  // Con varios hilos, otra CPU puede tener aun la traduccion en su TLB: se
-  // quitan las PTE de un lote, se invalida en todas y despues se liberan.
-  int multi = proc->team_size > 1;
-  uint64_t batch[64];
-  int nb = 0;
-  for (uint64_t page = new_end_page; page < old_end_page; page += PAGE_SIZE) {
-    uint64_t phys = paging_get_phys_in(pml4, page);
-    if (!phys || paging_unmap_page_in(pml4, page) != 0)
-      continue;
-    if (!multi) {
-      pmm_free_page(phys);
-      continue;
-    }
-    batch[nb++] = phys;
-    if (nb == 64 || page + PAGE_SIZE >= old_end_page) {
-      paging_invalidate_tlb_global(0);
-      for (int k = 0; k < nb; k++)
-        pmm_free_page(batch[k]);
-      nb = 0;
-    }
-  }
-  if (nb) {
-    paging_invalidate_tlb_global(0);
-    for (int k = 0; k < nb; k++)
-      pmm_free_page(batch[k]);
-  }
+  mm_zap_heap(proc, new_end_page, old_end_page);
 
   proc->heap_end = new_brk;
   mm_unlock(proc);
@@ -2097,158 +2123,129 @@ void *process_sbrk(process_t *proc, int64_t increment) {
 // del padre se comparte con el hijo (solo lectura + PTE_COW, refcount en el
 // PMM). Las paginas de swap, MMIO y objetos compartidos siguen su regla propia.
 //
-// Se hace con walk manual (no paging_get_phys_in por VA, que sería
-// 256*512*512 iteraciones): recorremos las tablas directamente y
-// saltamos ramas ausentes en un solo test.
+// Va tabla a tabla y escribe la del hijo directamente (aun no la ve nadie).
+// *degraded: algun PTE del padre ha perdido la escritura.
 // ---------------------------------------------------------------------------
-static int clone_user_space(uint64_t *parent_pml4, uint64_t *child_pml4) {
-  flight_rec("clone_user_space", (uint64_t)parent_pml4, (uint64_t)child_pml4, 0);
-  for (int i = 0; i < 256; i++) {
-    uint64_t pml4e = parent_pml4[i];
-    if (!(pml4e & PTE_PRESENT))
-      continue;
-    if (pml4e & PTE_HUGE) {
-      LOG_WARN("[FORK] huge page en PML4 (ignorada)");
-      continue;
-    }
-    uint64_t *pdpt_parent = (uint64_t *)phys_to_virt(pml4e & PTE_FRAME);
-
-    for (int j = 0; j < 512; j++) {
-      uint64_t pdpte = pdpt_parent[j];
-      if (!(pdpte & PTE_PRESENT))
-        continue;
-      if (pdpte & PTE_HUGE) {
-        LOG_WARN("[FORK] 1GB huge page en user space (ignorada)");
-        continue;
-      }
-      uint64_t *pd_parent = (uint64_t *)phys_to_virt(pdpte & PTE_FRAME);
-
-      for (int k = 0; k < 512; k++) {
-        uint64_t pde = pd_parent[k];
-        if (!(pde & PTE_PRESENT))
+static int clone_user_space(process_t *parent, uint64_t *child_pml4,
+                            int *degraded) {
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(parent->pml4_phys);
+  flight_rec("clone_user_space", (uint64_t)pml4, (uint64_t)child_pml4, 0);
+  uint64_t va = 0;
+  uint64_t *src;
+  vma_t *vma = parent->vma_list; // avanza con va
+  while ((src = paging_pt_next(pml4, &va, USER_LIMIT)) != NULL) {
+    uint64_t *dst = NULL;
+    uint32_t i = 0;
+    while (i < 512) {
+      uint64_t slow = 0; // entrada que no se puede tratar con el cerrojo cogido
+      unsigned long f = paging_pt_lock(pml4);
+      for (; i < 512; i++) {
+        uint64_t pte = src[i];
+        if (!pte)
           continue;
-        if (pde & PTE_HUGE) {
-          LOG_WARN("[FORK] 2MB huge page en user space (ignorada)");
+        uint64_t at = va + (uint64_t)i * PAGE_SIZE;
+        if (!(pte & PTE_PRESENT)) {
+          if (!pte_is_swap(pte))
+            continue;
+          slow = pte;
+          break;
+        }
+        if (pte & (PTE_SHARED_OBJ | PTE_SPECIAL | PTE_NOCACHE)) {
+          while (vma && vma->end <= at)
+            vma = vma->next;
+          // Pagina de un fichero o memfd: el hijo la recupera del propio fichero
+          // al tocarla (casi siempre hace exec y no toca ninguna).
+          if ((pte & PTE_SHARED_OBJ) && vma && vma->start <= at &&
+              vma->type == VMA_SHARED && vma->file_fd)
+            continue;
+          // MMIO, driver, vDSO: mismo fisico, ni se copia ni se libera.
+          if (!dst) {
+            slow = pte;
+            break;
+          }
+          dst[i] = pte;
           continue;
         }
-        uint64_t *pt_parent = (uint64_t *)phys_to_virt(pde & PTE_FRAME);
-
-        for (int l = 0; l < 512; l++) {
-          uint64_t pte = pt_parent[l];
-          if (pte_is_swap(pte)) {
-            uint64_t new_phys = pmm_alloc_page();
-            if (!new_phys)
-              return -1;
-            if (swap_read_page(pte_swap_type(pte), pte_swap_offset(pte),
-                               new_phys) != 0) {
-              pmm_free_page(new_phys);
-              return -1;
-            }
-            uint64_t virt = ((uint64_t)i << 39) | ((uint64_t)j << 30) |
-                            ((uint64_t)k << 21) | ((uint64_t)l << 12);
-            if (paging_map_page_in(child_pml4, virt, new_phys,
-                                   PTE_USER | PTE_WRITABLE | PTE_PRESENT |
-                                       PTE_NX) != 0) {
-              pmm_free_page(new_phys);
-              return -1;
-            }
-            continue;
-          }
-          if (!(pte & PTE_PRESENT))
-            continue;
-
-          uint64_t virt = ((uint64_t)i << 39) | ((uint64_t)j << 30) |
-                          ((uint64_t)k << 21) | ((uint64_t)l << 12);
-
-          // [FASE 4.3] PTE_NOCACHE marca los mapeos de MMIO (resourceN).
-          // NO copiar: el hijo debe apuntar al MISMO físico (el BAR),
-          // no a una copia que perdería el enlace al hardware. Además,
-          // phys_to_virt(BAR) (p.ej. 0x810a0000 del e1000e) cae FUERA
-          // de la ventana física de 512MB → #PF en el memcpy.
-          // Paginas de objetos compartidos (memfd MAP_SHARED): mismo fisico.
-          // PTE_SPECIAL (vDSO, buffers DMA de usuario): frame ajeno al proceso,
-          // tampoco se copia ni se libera en exit.
-          if (pte & (PTE_SHARED_OBJ | PTE_SPECIAL)) {
-            if (paging_map_page_in(child_pml4, virt, pte & PTE_FRAME,
-                                   pte & (0xFFF | PTE_NX)) != 0)
-              return -1;
-            continue;
-          }
-
-          if (pte & PTE_NOCACHE) {
-            uint64_t mmio_phys = pte & PTE_FRAME;
-            uint64_t mmio_flags = pte & (0xFFF | PTE_NX);
-            if (paging_map_page_in(child_pml4, virt, mmio_phys,
-                                   mmio_flags) != 0) {
-              LOG_ERR("[FORK] paging_map_page_in (MMIO) falló en %p",
-                      (void *)virt);
-              return -1;
-            }
-            continue;
-          }
-
-          uint64_t old_phys = pte & PTE_FRAME;
-
-          // [COW] Pagina privada de RAM: padre e hijo comparten el frame, de
-          // solo lectura y marcado PTE_COW. La primera escritura de cualquiera
-          // de los dos cae en pf_handle_cow(), que copia (o, si el otro ya
-          // salio, devuelve la escritura sin copiar). El refcount del frame
-          // lo lleva el PMM. Se marcan tambien las paginas no escribibles
-          // (codigo): un mprotect(PROT_WRITE) posterior no debe poder escribir
-          // en un frame compartido.
-          if (pmm_page_share(old_phys) == 0) {
-            uint64_t cow_pte = (pte & ~(uint64_t)PTE_WRITABLE) | PTE_COW;
-            if (paging_map_page_in(child_pml4, virt, old_phys, cow_pte) != 0) {
-              pmm_free_page(old_phys); // suelta la referencia recien tomada
-              LOG_ERR("[FORK] paging_map_page_in (COW) falló en %p",
-                      (void *)virt);
-              return -1;
-            }
-            if (cow_pte != pte) {
-              // Degradar el PTE del padre. El flush de TLB (todas las CPUs,
-              // por si hay hilos del padre en otras) lo hace sys_fork una
-              // sola vez al terminar el recorrido.
-              __atomic_store_n(&pt_parent[l], cow_pte, __ATOMIC_RELEASE);
-            }
-            continue;
-          }
-
-          // Sin refcount disponible (saturado o sin tabla): copia completa.
-          uint64_t new_phys = pmm_alloc_page();
-          if (!new_phys) {
-            LOG_ERR("[FORK] sin memoria clonando página");
-            return -1;
-          }
-          memcpy(phys_to_virt(new_phys), phys_to_virt(old_phys), PAGE_SIZE);
-
-          // paging_map_page_in enmascara flags con (0xFFF | PTE_NX). Le
-          // pasamos el pte entero (con el frame) y ya lo filtra.
-          if (paging_map_page_in(child_pml4, virt, new_phys, pte) != 0) {
-            pmm_free_page(new_phys);
-            LOG_ERR("[FORK] paging_map_page_in falló en %p", (void *)virt);
-            return -1;
-          }
+        if (!dst) {
+          slow = pte;
+          break;
+        }
+        // [COW] Pagina privada de RAM: los dos comparten el marco, de solo
+        // lectura y marcado PTE_COW. La primera escritura de cualquiera cae en
+        // fault_wp(), que copia (o, si el otro ya salio, devuelve la escritura).
+        // Se marcan tambien las no escribibles (codigo): un mprotect(PROT_WRITE)
+        // posterior no debe poder escribir en un marco compartido.
+        if (pmm_page_share(pte & PTE_FRAME) != 0) {
+          slow = pte; // refcount saturado: copia completa
+          break;
+        }
+        uint64_t cow = (pte & ~(uint64_t)PTE_WRITABLE) | PTE_COW;
+        dst[i] = cow;
+        if (cow != pte) {
+          __atomic_store_n(&src[i], cow, __ATOMIC_RELEASE);
+          if (pte & PTE_WRITABLE)
+            *degraded = 1;
         }
       }
+      paging_pt_unlock(pml4, f);
+      if (i >= 512)
+        break;
+
+      if (!dst) {
+        dst = paging_pte_ensure(child_pml4, va);
+        if (!dst)
+          return -1;
+        continue;
+      }
+      uint64_t np = pmm_alloc_page();
+      if (!np) {
+        LOG_ERR("[FORK] sin memoria clonando página");
+        return -1;
+      }
+      if (pte_is_swap(slow)) {
+        if (swap_read_page(pte_swap_type(slow), pte_swap_offset(slow), np) != 0) {
+          pmm_free_page(np);
+          return -1;
+        }
+        uint64_t at = va + (uint64_t)i * PAGE_SIZE;
+        vma_t *sv = vma_find(parent, at);
+        uint64_t fl = sv ? sv->flags : PTE_USER | PTE_WRITABLE | PTE_NX;
+        dst[i] = np | (fl & ~(uint64_t)PTE_FRAME) | PTE_PRESENT;
+      } else {
+        copy_page(phys_to_virt(np), phys_to_virt(slow & PTE_FRAME));
+        dst[i] = np | (slow & ~(uint64_t)PTE_FRAME);
+      }
+      i++;
     }
+    va += 0x200000ULL;
   }
   return 0;
 }
 
+// Quita del hijo (que aun no corre) las paginas del driver de [start, end).
+static void child_forget(process_t *child, uint64_t start, uint64_t end) {
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(child->pml4_phys);
+  uint64_t *pt;
+  while ((pt = paging_pt_next(pml4, &start, end)) != NULL) {
+    uint64_t stop = (start | 0x1FFFFFULL) + 1;
+    for (; start < stop && start < end; start += PAGE_SIZE)
+      *pt++ = 0;
+  }
+}
+
 // ---------------------------------------------------------------------------
-// [fork] Clonar la lista de VMAs del padre al hijo.
+// [fork] Clonar los VMAs del padre al hijo.
 // ---------------------------------------------------------------------------
 static int clone_vmas(process_t *parent, process_t *child) {
   child->vma_list = NULL;
   child->vma_cache = NULL;
-  vma_t **tail = &child->vma_list;
+  child->vma_root = NULL;
+  spin_init(&child->vma_lock);
 
   for (vma_t *v = parent->vma_list; v; v = v->next) {
     // [LinuxKPI L4] VM_DONTCOPY: el hijo no hereda el mapeo del driver.
     if (v->type == VMA_DEV && (v->dev_flags & VMA_DEV_DONTCOPY)) {
-      uint64_t *cpml4 = (uint64_t *)phys_to_virt(child->pml4_phys);
-      for (uint64_t p = v->start; p < v->end; p += PAGE_SIZE)
-        paging_unmap_page_in(cpml4, p);
+      child_forget(child, v->start, v->end);
       continue;
     }
     vma_t *nv = (vma_t *)kzalloc(sizeof(vma_t));
@@ -2261,22 +2258,17 @@ static int clone_vmas(process_t *parent, process_t *child) {
     nv->flags = v->flags;
     nv->type = v->type;
     nv->pad = v->pad;
-    nv->next = NULL;
 
     // [2.4] Hereda file_fd + file_node con refs propias.
     vma_inherit_backing(nv, v, 0);
     // [LinuxKPI L4] El driver ve el VMA nuevo (vm_ops->open). Si lo rechaza,
     // el hijo no lo hereda.
     if (v->type == VMA_DEV && vma_dev_inherit(nv, v, child) != 0) {
-      uint64_t *cpml4 = (uint64_t *)phys_to_virt(child->pml4_phys);
-      for (uint64_t p = v->start; p < v->end; p += PAGE_SIZE)
-        paging_unmap_page_in(cpml4, p);
+      child_forget(child, v->start, v->end);
       vma_free_one(nv); // dev_ops ya es NULL: sin close
       continue;
     }
-
-    *tail = nv;
-    tail = &nv->next;
+    vma_link(child, nv);
   }
   return 0;
 }
@@ -2307,6 +2299,21 @@ int64_t sys_fork(void) { return sys_fork_ex(0); }
 // de posix_spawn de glibc, emulado con fork COW: el hijo ve una copia de la
 // memoria del padre, incluida la pila que el padre preparo con fn/arg).
 int64_t sys_fork_ex(uint64_t child_rsp) {
+  return sys_clone_process(child_rsp, NULL, NULL, NULL);
+}
+
+// Lo llama user_fork_return antes de que el hijo pase a userland.
+void fork_child_start(void) {
+  task_t *self = sched_current();
+  uint32_t *p = self->set_child_tid;
+  if (p) {
+    self->set_child_tid = NULL;
+    (void)put_user_u32(p, task_tid(self));
+  }
+}
+
+int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set,
+                          uint32_t *ctid_clear) {
   process_t *parent = process_current();
   if (!parent) {
     LOG_ERR("[FORK] sin proceso actual");
@@ -2342,15 +2349,16 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
     mm_unlock(parent);
     return -ENOMEM;
   }
-  uint64_t *parent_pml4 = (uint64_t *)phys_to_virt(parent->pml4_phys);
   uint64_t *child_pml4 = (uint64_t *)phys_to_virt(child_pml4_phys);
 
   // 2. Copiar user space.
-  int cu_rc = clone_user_space(parent_pml4, child_pml4);
+  int degraded = 0;
+  int cu_rc = clone_user_space(parent, child_pml4, &degraded);
   // [COW] Los PTE del padre pasaron a solo lectura: ninguna CPU puede seguir
   // escribiendo por un TLB viejo. Un solo shootdown para todo el espacio
   // (tambien si el clon fallo a medias).
-  paging_invalidate_tlb_global(0);
+  if (degraded)
+    tlb_flush_mm(parent->pml4_phys, 0, USER_LIMIT, 0);
   if (cu_rc != 0) {
     paging_free_user_space(child_pml4_phys);
     mm_unlock(parent);
@@ -2562,6 +2570,13 @@ int64_t sys_fork_ex(uint64_t child_rsp) {
   mutex_init(&child->fd_lock);
   wait_queue_init(&child->child_wq);
   child_task->proc = child;
+  // glibc guarda asi el tid en el TCB del hijo. Sin esto se quedaba con el del
+  // padre: en el hijo, los mutex recursivos, robustos y con comprobacion de
+  // errores tomaban al padre por dueno.
+  child_task->set_child_tid = ctid_set;
+  child_task->clear_child_tid = ctid_clear;
+  if (ptid)
+    (void)put_user_u32(ptid, child->pid);
 
   unsigned long flags = spin_lock_irqsave(&process_lock);
   child->next = process_list;
@@ -2642,6 +2657,7 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
     child_task->clear_child_tid = (uint32_t *)ctid_clear_out;
   }
 
+  task_get(child_task); // para quien llama: puede morir antes de que vuelva
   sched_publish_task(child_task);
 
   LOG_INFO("[CLONE] thread tid=%u team pid=%u cpu=%d (team_size=%d)", tid,
@@ -2870,11 +2886,17 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   }
 
   // ===== COMMIT =====
+  // Con la memoria vieja aun puesta: si no, al morir se escribiria en esas
+  // direcciones de la imagen nueva.
+  thread_release_mm(proc, sched_current());
   uint64_t old_pml4_phys = proc->pml4_phys;
 
   vma_destroy_all(proc);
 
+  // Con vma_lock: /proc o swap pueden estar recorriendo las tablas viejas.
+  unsigned long vlf = vma_readers_lock(proc);
   proc->pml4_phys = new_pml4_phys;
+  vma_readers_unlock(proc, vlf);
   if (proc->task)
     proc->task->cr3 = new_pml4_phys;
 
@@ -3014,7 +3036,9 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     process_aur_dump(proc);
   }
 
-  write_cr3(new_pml4_phys);
+  __asm__ volatile("pushfq; pop %0; cli" : "=r"(vlf) : : "memory");
+  tlb_switch(new_pml4_phys, 0);
+  __asm__ volatile("push %0; popfq" : : "r"(vlf) : "memory", "cc");
 
   wrmsr(0xC0000100, 0);
   paging_free_user_space(old_pml4_phys);
@@ -3268,8 +3292,17 @@ void process_stop_current(int sig) {
   process_wake_parent(proc->ppid);
 
   while (proc->stopped) {
-    cur->state = TASK_STOPPED;
-    sched_yield();
+    // STOPPED y luego volver a mirar: un SIGCONT entre la comprobacion y el
+    // cambio de estado no encontraba a quien despertar, y se quedaba parado.
+    preempt_disable();
+    __atomic_store_n((int *)&cur->state, TASK_STOPPED, __ATOMIC_SEQ_CST);
+    int go = !__atomic_load_n(&proc->stopped, __ATOMIC_SEQ_CST);
+    if (go) // antes de permitir la expulsion: ver wait_common
+      sched_cancel_block();
+    preempt_enable();
+    if (!go)
+      sched_block();
+    sched_cancel_block();
   }
 }
 
@@ -3326,6 +3359,24 @@ process_t *process_find_by_pml4(uint64_t pml4_phys) {
   spin_unlock_irqrestore(&process_lock, flags);
   return found;
 }
+
+// Como el anterior, pero sin que su process_t se libere hasta process_unpin().
+process_t *process_pin_by_pml4(uint64_t pml4_phys) {
+  if (!pml4_phys)
+    return NULL;
+  unsigned long flags = spin_lock_irqsave(&process_lock);
+  process_t *p = process_list;
+  while (p && (p->pml4_phys != pml4_phys || p->is_zombie))
+    p = p->next;
+  if (p)
+    __atomic_fetch_add(&p->pin_count, 1, __ATOMIC_ACQ_REL);
+  spin_unlock_irqrestore(&process_lock, flags);
+  return p;
+}
+void process_unpin(process_t *p) {
+  __atomic_fetch_sub(&p->pin_count, 1, __ATOMIC_ACQ_REL);
+}
+
 // [FASE 4.7] Lanza un proceso huérfano (ppid 0) con argv; lo usa aur_bus para
 // pasar el BDF al .aur.
 process_t *process_load_args(const char *path, int argc,

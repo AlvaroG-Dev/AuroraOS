@@ -1,0 +1,55 @@
+#!/bin/sh
+# Diagnostico de IntelliSense lento (C/C++ de Microsoft = cpptools): mide en que gasta el
+# tiempo el sistema mientras VS Code escanea. Uso:
+#   1) abre VS Code y deja el archivo C CERRADO (o abre otra carpeta),
+#   2) ejecuta  aurora-diag-cpp   (con sudo mejor)  en un terminal,
+#   3) cuando lo diga, abre el archivo .c en VS Code y espera a que termine el escaneo,
+#   4) vuelve al terminal y pulsa Enter.  Resultado: /data/aurora-diag-cpp.txt
+D=/data; [ -w /data ] || D=/tmp
+OUT=$D/aurora-diag-cpp.txt
+snap_cpu() { # pid nombre utime stime
+  for d in /proc/[0-9]*; do
+    [ -r $d/stat ] || continue
+    awk '{ n=$2; gsub(/[()]/,"",n); print $1, n, $14, $15 }' $d/stat 2>/dev/null
+  done
+}
+cat /proc/aurora-prof > /tmp/cpp-prof-a 2>/dev/null
+snap_cpu > /tmp/cpp-cpu-a
+date +%s > /tmp/cpp-t-a
+dmesg_mark() { echo "$1" > /dev/kmsg 2>/dev/null; }
+dmesg_mark "diag-cpp: inicio"
+echo ">>> Ahora abre el archivo .c en VS Code y espera a que acabe el escaneo de IntelliSense."
+echo ">>> Cuando termine (o tras 2-3 minutos), pulsa Enter aqui."
+# a mitad se vuelcan las tareas del kernel para ver a que esperan
+( sleep 60; echo tasks > /dev/kmsg 2>/dev/null ) &
+read _ENTER
+cat /proc/aurora-prof > /tmp/cpp-prof-b 2>/dev/null
+snap_cpu > /tmp/cpp-cpu-b
+date +%s > /tmp/cpp-t-b
+dmesg_mark "diag-cpp: fin"
+{
+echo "=== duracion: $(( $(cat /tmp/cpp-t-b) - $(cat /tmp/cpp-t-a) )) s ==="
+echo "=== CPU por proceso durante la prueba (ticks de usuario / de sistema) ==="
+awk 'NR==FNR { u[$1]=$3; s[$1]=$4; next } { du=$3-u[$1]; ds=$4-s[$1]; if (du+ds>5) printf "%7d ticks  usuario=%d sistema=%d  pid=%s %s\n", du+ds, du, ds, $1, $2 }' /tmp/cpp-cpu-a /tmp/cpp-cpu-b | sort -rn | head -15
+echo "=== ticks del kernel (usuario/syscall/kthread/idle) ==="
+for k in ticks_usuario ticks_syscall ticks_kthread ticks_idle; do
+  a=$(awk -v k=$k '$1==k {print $3}' /tmp/cpp-prof-a); b=$(awk -v k=$k '$1==k {print $3}' /tmp/cpp-prof-b)
+  echo "$k: $(( ${b:-0} - ${a:-0} ))"
+done
+echo "=== syscalls con mas tiempo en la prueba (us acumulados, no es CPU: incluye esperas) ==="
+awk 'BEGIN{ split("0 read 1 write 2 open 3 close 4 stat 5 fstat 6 lstat 7 poll 8 lseek 9 mmap 10 mprotect 11 munmap 12 brk 16 ioctl 17 pread64 18 pwrite64 20 writev 21 access 23 select 28 madvise 35 nanosleep 39 getpid 41 socket 42 connect 56 clone 57 fork 59 execve 61 wait4 78 getdents 79 getcwd 82 rename 83 mkdir 87 unlink 89 readlink 202 futex 217 getdents64 228 clock_gettime 230 clock_nanosleep 232 epoll_wait 257 openat 262 newfstatat 270 pselect6 271 ppoll 281 epoll_pwait 293 pipe2 318 getrandom 332 statx", t, " "); for (i=1;i<=length(t);i+=2) nm[t[i]]=t[i+1] }
+  FNR==NR { if ($1 ~ /^[0-9]+$/ && NF==3) { c[$1]=$2; us[$1]=$3 } next }
+  $1 ~ /^[0-9]+$/ && NF==3 { dc=$2-c[$1]; du=$3-us[$1]; if (du>0) printf "%10d us %9d llamadas  %s (%s)\n", du, dc, $1, ($1 in nm ? nm[$1] : "?") }' /tmp/cpp-prof-a /tmp/cpp-prof-b | sort -rn | head -15
+echo "=== ticks de CPU DENTRO de syscalls (tiempo real del kernel) ==="
+awk 'FNR==NR { if ($1 ~ /^t[0-9]+$/) a[$1]=$2; next } $1 ~ /^t[0-9]+$/ { d=$2-a[$1]; if (d>0) printf "%8d ticks  syscall %s\n", d, substr($1,2) }' /tmp/cpp-prof-a /tmp/cpp-prof-b | sort -rn | head -10
+echo "=== fallos de pagina (pf*) antes y despues ==="
+grep -E "^pf" /tmp/cpp-prof-a | sed 's/^/antes:   /'; grep -E "^pf" /tmp/cpp-prof-b | sed 's/^/despues: /'
+echo "=== procesos de IntelliSense ==="
+ps 2>&1 | grep -i "cpptools\|clangd\|code" | grep -v grep | head
+echo "=== memoria ==="; free -m
+echo "=== tareas del kernel de cpptools ==="
+[ -r /data/aurora.log ] && grep -E "TASKS.*cpptools" /data/aurora.log | tail -30 | cut -c1-220
+echo "=== aurora.log (lentitud) ==="
+[ -r /data/aurora.log ] && grep -E 'PF-SLOW|MUTEX-STALL|SPIN|SYSCALL-GAP' /data/aurora.log | tail -30 | cut -c1-200
+} > "$OUT" 2>&1
+echo "Listo: $OUT ($(wc -l < $OUT) lineas)"

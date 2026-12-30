@@ -96,6 +96,7 @@ void tty_set_console_window(void *win);
 // Input del driver PS/2. Procesa canon + echo, y postea
 // WINSRV_EV_TTY_INPUT al shell. Solo se usa para el console tty.
 void tty_receive_char(tty_t *tty, char c);
+int tty_clip_shortcut(char c, int ctrl, int shift);
 
 // [PTY Fase 1] Input desde el master fd de un PTY hacia su slave.
 // Diferencias con tty_receive_char:

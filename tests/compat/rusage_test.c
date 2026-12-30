@@ -30,7 +30,7 @@ int main(void) {
   printf("self: utime=%ld.%06ld stime=%ld.%06ld minflt=%ld majflt=%ld nvcsw=%ld nivcsw=%ld maxrss=%ld KB\n",
          (long)ru.ru_utime.tv_sec, (long)ru.ru_utime.tv_usec, (long)ru.ru_stime.tv_sec,
          (long)ru.ru_stime.tv_usec, ru.ru_minflt, ru.ru_majflt, ru.ru_nvcsw, ru.ru_nivcsw, ru.ru_maxrss);
-  CHECK(ru.ru_minflt >= 2000, "minflt=%ld (esperado >= 2000: 8 MiB tocados)", ru.ru_minflt);
+  CHECK(ru.ru_minflt >= 100, "minflt=%ld (esperado >= 100: 8 MiB, hasta 16 paginas por fallo)", ru.ru_minflt);
   CHECK(ru.ru_nvcsw >= 1, "nvcsw=%ld", ru.ru_nvcsw);
   CHECK(ru.ru_stime.tv_sec * 1000000L + ru.ru_stime.tv_usec > 0, "stime = 0");
   CHECK(ru.ru_maxrss >= 8 * 1024, "maxrss=%ld KB (esperado >= 8192)", ru.ru_maxrss);
@@ -47,7 +47,7 @@ int main(void) {
   printf("hijo: stime=%ld.%06ld minflt=%ld nvcsw=%ld nivcsw=%ld maxrss=%ld KB\n",
          (long)cr.ru_stime.tv_sec, (long)cr.ru_stime.tv_usec, cr.ru_minflt, cr.ru_nvcsw,
          cr.ru_nivcsw, cr.ru_maxrss);
-  CHECK(cr.ru_minflt >= 2000, "wait4 minflt=%ld", cr.ru_minflt);
+  CHECK(cr.ru_minflt >= 100, "wait4 minflt=%ld", cr.ru_minflt);
   CHECK(cr.ru_nvcsw >= 1, "wait4 nvcsw=%ld", cr.ru_nvcsw);
   CHECK(cr.ru_stime.tv_sec * 1000000L + cr.ru_stime.tv_usec > 0, "wait4 stime = 0");
 

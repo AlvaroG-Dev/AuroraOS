@@ -917,6 +917,31 @@ static const CHAR16 *efi_status_name(EFI_STATUS st) {
  * 1.er GiB-4 GiB está lleno de MMIO/PCI y de reservas del firmware), se
  * reintenta en cualquier dirección: la ventana física del kernel
  * (PHYS_MAP_BASE, hasta 512 GiB) cubre toda la RAM, no hace falta <4 GiB. */
+static UINTN g_initrd_rereads;
+static UINTN g_initrd_posfix; // trozos cuya posicion no cuadraba
+/* Recorre las cabeceras ustar del initrd. Devuelve el offset de la primera
+ * cabecera rota (ni ustar ni bloque de ceros) o (UINTN)-1 si llega bien al
+ * final. En el Portege el final del initrd llego danado una vez y el kernel
+ * no veia el ultimo modulo (lkpi_ttm -> sin i915). */
+static UINTN initrd_tar_bad_offset(const UINT8 *p, UINTN size) {
+  UINTN off = 0;
+  while (off + 512 <= size) {
+    const UINT8 *h = p + off;
+    int zero = 1;
+    for (int i = 0; i < 512 && zero; i++)
+      zero = h[i] == 0;
+    if (zero)
+      return (UINTN)-1;
+    if (h[257] != 'u' || h[258] != 's' || h[259] != 't' || h[260] != 'a' || h[261] != 'r')
+      return off;
+    UINT64 fsz = 0;
+    for (int i = 124; i < 136 && h[i] >= '0' && h[i] <= '7'; i++)
+      fsz = fsz * 8 + (UINT64)(h[i] - '0');
+    off += 512 + (UINTN)((fsz + 511) / 512) * 512;
+  }
+  return (UINTN)-1;
+}
+
 static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
                                         EFI_PHYSICAL_ADDRESS *out_addr,
                                         UINTN *out_size) {
@@ -981,7 +1006,25 @@ static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
       to_read = chunk_size;
     UINTN read_size = to_read;
 
+    /* Posicion explicita en cada trozo y comprobacion despues: el firmware
+     * del Portege R30-A devolvio un trozo como leido entero sin avanzar la
+     * posicion lo mismo (76 KiB repetidos; todo lo de detras quedo
+     * desplazado y el kernel no veia el ultimo modulo, lkpi_ttm). */
+    file->SetPosition(file, total_read);
     st = file->Read(file, &read_size, (VOID *)(addr + total_read));
+    if (!EFI_ERROR(st) && read_size > 0 && file->GetPosition) {
+      UINT64 pos = 0;
+      if (!EFI_ERROR(((EFI_STATUS(*)(EFI_FILE *, UINT64 *))file->GetPosition)(file, &pos)) &&
+          pos != (UINT64)(total_read + read_size)) {
+        g_initrd_posfix++;
+        efi_print(L"[BOOT] initrd: posicion %lu tras leer %lu en %lu (trozo %lu KiB)\n", pos,
+                  (UINT64)read_size, (UINT64)total_read, (UINT64)(chunk_size / 1024));
+        if (chunk_size > 4 * 1024) {
+          chunk_size /= 4;
+          continue; // se repite este trozo, mas pequeno, desde total_read
+        }
+      }
+    }
     if (EFI_ERROR(st) || read_size == 0) {
       efi_print(L"[BOOT] initrd: Read fallo (%s, %r) en offset %lu/%lu "
                 L"(trozo %lu, leido %lu)\n",
@@ -1007,6 +1050,32 @@ static EFI_STATUS load_initrd_from_file(EFI_FILE *file,
 
     // Animar mientras carga
     efi_splash_tick();
+
+    /* Leido entero: comprobar que el tar llega bien al final. Si no, se
+     * vuelve a leer todo con trozos menores (hasta 2 veces): una lectura
+     * fallida del firmware no debe dejar el sistema sin modulos. */
+    if (total_read == fsize) {
+      UINTN bad = initrd_tar_bad_offset((const UINT8 *)addr, fsize);
+      if (bad != (UINTN)-1) {
+        efi_print(L"[BOOT] initrd: DANADO en offset %lu de %lu (trozos de %lu KiB)\n",
+                  (UINT64)bad, (UINT64)fsize, (UINT64)(chunk_size / 1024));
+        if (g_initrd_rereads < 1 && !EFI_ERROR(file->SetPosition(file, 0))) {
+          g_initrd_rereads++;
+          /* Trozos de un cluster (4 KiB) y luego de un sector: el firmware del
+           * Portege devolvia datos de OTRO sitio del disco (codigo del kernel,
+           * otra parte del initrd) en el trozo que cruzaba un salto de la
+           * cadena de clusters del fichero. Leyendo de cluster en cluster no
+           * hay salto dentro de una lectura. */
+          chunk_size = chunk_size > 4 * 1024 ? 4 * 1024 : 512;
+          total_read = 0;
+          efi_print(L"[BOOT] initrd: lo leo otra vez (trozos de %lu KiB)\n",
+                    (UINT64)(chunk_size / 1024));
+        }
+      } else if (g_initrd_rereads || g_initrd_posfix) {
+        efi_print(L"[BOOT] initrd: correcto tras %lu relecturas y %lu trozos corregidos\n",
+                  (UINT64)g_initrd_rereads, (UINT64)g_initrd_posfix);
+      }
+    }
   }
 
   file->Close(file);
@@ -1403,6 +1472,22 @@ static EFI_STATUS build_page_tables(EFI_PHYSICAL_ADDRESS *pml4_out) {
  */
 static BOOLEAN guid_equals(const EFI_GUID *a, const EFI_GUID *b) {
   return (BOOLEAN)(compare_mem(a, b, sizeof(EFI_GUID)) == 0);
+}
+
+/* Punto de entrada SMBIOS (el de 64 bits si esta), 0 si no hay. */
+static UINT64 find_smbios(EFI_SYSTEM_TABLE *st) {
+  static const EFI_GUID guids[2] = {
+      {0xf2fd1544, 0x9794, 0x4a2c,
+       {0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94}},
+      {0xeb9d2d31, 0x2d88, 0x11d3,
+       {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}}};
+  for (int g = 0; g < 2; g++)
+    for (UINTN i = 0; i < st->NumberOfTableEntries; i++) {
+      EFI_CONFIGURATION_TABLE *ct = &st->ConfigurationTable[i];
+      if (guid_equals(&ct->VendorGuid, &guids[g]) && ct->VendorTable)
+        return (UINT64)(UINTN)ct->VendorTable;
+    }
+  return 0;
 }
 
 static void find_acpi_rsdp(EFI_SYSTEM_TABLE *st, uint8_t *out_rsdp) {
@@ -2190,6 +2275,17 @@ EFI_STATUS efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *system_table) {
     if (n + 13 < sizeof(kinfo.cmdline))
       for (UINTN i = 0; fw[i]; i++)
         kinfo.cmdline[n++] = fw[i];
+    /* Tabla SMBIOS (kernel/dmi.c). Va por la linea de comandos y no en
+     * kernel_boot_info para que kernels y cargadores de distinta version
+     * sigan entendiendose. */
+    UINT64 sm = find_smbios(system_table);
+    const char *k = " aur.smbios=0x";
+    if (sm && n + 14 + 16 + 1 < sizeof(kinfo.cmdline)) {
+      for (UINTN i = 0; k[i]; i++)
+        kinfo.cmdline[n++] = k[i];
+      for (int sh = 60; sh >= 0; sh -= 4)
+        kinfo.cmdline[n++] = "0123456789abcdef"[(sm >> sh) & 15];
+    }
     kinfo.cmdline[n] = 0;
   }
 

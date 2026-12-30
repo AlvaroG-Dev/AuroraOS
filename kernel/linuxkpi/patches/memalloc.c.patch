@@ -1,0 +1,13 @@
+--- memalloc.c	2026-12-28 17:42:34.863177825 +0000
++++ memalloc.c	2026-12-28 17:42:34.907488403 +0000
+@@ -894,6 +894,10 @@
+ #ifdef CONFIG_SND_DMA_SGBUF
+ 	[SNDRV_DMA_TYPE_DEV_SG] = &snd_dma_sg_ops,
+ 	[SNDRV_DMA_TYPE_DEV_WC_SG] = &snd_dma_sg_ops,
++#else
++	/* Aurora: sin buffers dispersos; HDA pide DEV_SG/WC_SG y se le da memoria coherente contigua. */
++	[SNDRV_DMA_TYPE_DEV_SG] = &snd_dma_dev_ops,
++	[SNDRV_DMA_TYPE_DEV_WC_SG] = &snd_dma_dev_ops,
+ #endif
+ #ifdef CONFIG_GENERIC_ALLOCATOR
+ 	[SNDRV_DMA_TYPE_DEV_IRAM] = &snd_dma_iram_ops,

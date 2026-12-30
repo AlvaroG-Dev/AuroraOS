@@ -284,6 +284,23 @@ static int lkpi_dmabuf_resv_import(void *priv, u32 flags, struct aurora_fence *a
 	return rc;
 }
 
+/*
+ * Pide al driver que avise (interrupcion) cuando se cumplan los fences
+ * pendientes, como dma_buf_poll() en Linux con dma_fence_add_callback(). Sin
+ * esto i915 no activa la interrupcion de breadcrumbs, nadie llama a
+ * dma_fence_signal() y el poll() solo se enteraba sondeando.
+ */
+static void lkpi_dmabuf_resv_arm(struct dma_buf *dmabuf, enum dma_resv_usage usage)
+{
+	struct dma_resv_iter cursor;
+	struct dma_fence *fence;
+
+	dma_resv_iter_begin(&cursor, dmabuf->resv, usage);
+	dma_resv_for_each_fence_unlocked(&cursor, fence)
+		dma_fence_enable_sw_signaling(fence);
+	dma_resv_iter_end(&cursor);
+}
+
 /* poll: POLLIN espera a los escritores; POLLOUT, a lectores y escritores */
 static int lkpi_dmabuf_resv_poll(void *priv, short events)
 {
@@ -294,6 +311,9 @@ static int lkpi_dmabuf_resv_poll(void *priv, short events)
 		ready |= 1;
 	if ((events & 4) && dma_resv_test_signaled(dmabuf->resv, DMA_RESV_USAGE_READ))
 		ready |= 4;
+	if (!ready && (events & 5))
+		lkpi_dmabuf_resv_arm(dmabuf, (events & 4) ? DMA_RESV_USAGE_READ :
+							    DMA_RESV_USAGE_WRITE);
 	return ready;
 }
 

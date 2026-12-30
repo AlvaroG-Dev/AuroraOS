@@ -1,3 +1,4 @@
+#include "uiprefs.h"
 #include "taskbar.h"
 #include "../heap.h"
 #include "../string.h"
@@ -9,9 +10,9 @@
 // Variables estáticas internas de la taskbar
 static taskbar_item_t *taskbar_items = NULL;
 static uint32_t next_item_id = 1;
-static char clock_time_buffer[6];  // HH:MM + nullo
+static char clock_time_buffer[20]; // "HH:MM:SS" o "3:05:09 p. m."
 static char clock_date_buffer[11]; // DD/MM/YYYY + nullo
-static char clock_menubar_buffer[24]; // "vie 24 oct" (UTF-8)
+static char clock_menubar_buffer[40]; // "vie 24 oct 2026" (UTF-8)
 
 typedef struct {
   int advance_w;
@@ -54,14 +55,52 @@ static int taskbar_clock_area_width(taskbar_fonts_t fonts);
 static taskbar_item_layout_t taskbar_measure_item(taskbar_item_t *item,
                                                   taskbar_fonts_t fonts);
 
+static size_t clk_put(char *o, size_t n, size_t cap, const char *s) {
+  while (s && *s && n < cap - 1)
+    o[n++] = *s++;
+  o[n] = 0;
+  return n;
+}
+static size_t clk_num(char *o, size_t n, size_t cap, int v, int two) {
+  char t[8];
+  int k = 0;
+  if (v >= 1000) {
+    t[k++] = (char)('0' + v / 1000 % 10);
+    t[k++] = (char)('0' + v / 100 % 10);
+  }
+  if (two || v >= 10)
+    t[k++] = (char)('0' + v / 10 % 10);
+  t[k++] = (char)('0' + v % 10);
+  t[k] = 0;
+  return clk_put(o, n, cap, t);
+}
+
+/* Hora y fecha locales (zona horaria de Configuracion) con lo que pida la
+ * barra superior: segundos, 12/24 h, dia de la semana, fecha y año. */
 void taskbar_refresh_clock(void) {
   rtc_datetime_t now;
-  if (!rtc_read_datetime(&now)) {
-    // Si falla, dejamos los buffers como estaban o ponemos algo por defecto.
+  if (!local_read_datetime(&now))
     return;
-  }
-  rtc_format_time(&now, clock_time_buffer, sizeof(clock_time_buffer));
   rtc_format_date(&now, clock_date_buffer, sizeof(clock_date_buffer));
+  uint32_t fl = g_uip_bar;
+
+  char *o = clock_time_buffer;
+  size_t n = 0, cap = sizeof(clock_time_buffer);
+  int h = now.hour;
+  if (fl & UIP_BAR_12H) {
+    int h12 = h % 12 ? h % 12 : 12;
+    n = clk_num(o, n, cap, h12, 0);
+  } else {
+    n = clk_num(o, n, cap, h, 1);
+  }
+  n = clk_put(o, n, cap, ":");
+  n = clk_num(o, n, cap, now.minute, 1);
+  if (fl & UIP_BAR_SECONDS) {
+    n = clk_put(o, n, cap, ":");
+    n = clk_num(o, n, cap, now.second, 1);
+  }
+  if (fl & UIP_BAR_12H)
+    n = clk_put(o, n, cap, h < 12 ? " a. m." : " p. m.");
 
   /* Formato de la barra de menús de macOS en español: "vie 24 oct". */
   static const char *const k_wday[] = {"dom", "lun", "mar", "mié",
@@ -76,21 +115,22 @@ void taskbar_refresh_clock(void) {
   static const int k_t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
   int y = now.year - (now.month < 3);
   int wd = (y + y / 4 - y / 100 + y / 400 + k_t[now.month - 1] + now.day) % 7;
-  char *o = clock_menubar_buffer;
-  size_t n = 0, cap = sizeof(clock_menubar_buffer);
-  for (const char *s = k_wday[wd]; *s && n < cap - 1; s++)
-    o[n++] = *s;
-  if (n < cap - 1)
-    o[n++] = ' ';
-  if (now.day >= 10 && n < cap - 1)
-    o[n++] = (char)('0' + now.day / 10);
-  if (n < cap - 1)
-    o[n++] = (char)('0' + now.day % 10);
-  if (n < cap - 1)
-    o[n++] = ' ';
-  for (const char *s = k_mon[now.month - 1]; *s && n < cap - 1; s++)
-    o[n++] = *s;
-  o[n] = '\0';
+  o = clock_menubar_buffer;
+  n = 0;
+  cap = sizeof(clock_menubar_buffer);
+  if (fl & UIP_BAR_WEEKDAY)
+    n = clk_put(o, n, cap, k_wday[wd]);
+  if (fl & UIP_BAR_DATE) {
+    if (n)
+      n = clk_put(o, n, cap, " ");
+    n = clk_num(o, n, cap, now.day, 0);
+    n = clk_put(o, n, cap, " ");
+    n = clk_put(o, n, cap, k_mon[now.month - 1]);
+    if (fl & UIP_BAR_YEAR) {
+      n = clk_put(o, n, cap, " ");
+      n = clk_num(o, n, cap, now.year, 0);
+    }
+  }
 }
 
 const char *taskbar_clock_time_str(void) { return clock_time_buffer; }

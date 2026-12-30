@@ -8,6 +8,9 @@
 // Memoria
 void *memset(void *dest, int c, size_t n);
 void *memcpy(void *dest, const void *src, size_t n);
+// Una pagina entera (alineada).
+void clear_page(void *p);
+void copy_page(void *d, const void *s);
 void *memmove(void *dest, const void *src, size_t n);
 int memcmp(const void *a, const void *b, size_t n);
 void *memchr(const void *s, int c, size_t n);

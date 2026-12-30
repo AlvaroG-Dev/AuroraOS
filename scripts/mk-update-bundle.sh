@@ -21,6 +21,11 @@ set -eu
 cd "$(dirname "$0")/.."
 KEY=${AURORA_UPDATE_KEY:-$HOME/.aurora-update/dev.key}
 SYSROOT=sysroot; OUT=build/update; VERSION=; KERNEL=; INITRD=; LOADER=; LOADER_BIOS=; GEN=0; EMBED=0; ARCHIVE=0; PREV_MAN=; PREV_VER=
+# Los ficheros del sistema instalado son de root. Quien construye (p. ej. el runner de GitHub,
+# uid 1001) no lo es: el manifiesto y los tar llevarian 1001:1001 y al aplicar la actualizacion
+# sudo/su dejarian de ser setuid-root. Si no se construye como root, todo se declara 0:0.
+own() { if [ "$(id -u)" = 0 ]; then stat -c %u:%g "$1"; else echo 0:0; fi; }
+TAROWN=; [ "$(id -u)" = 0 ] || TAROWN="--owner=0 --group=0 --numeric-owner"
 while [ $# -gt 0 ]; do
   case $1 in
     --genkey) GEN=1; shift ;;
@@ -64,13 +69,23 @@ rm -rf "$OUT"; mkdir -p "$OUT/files"
 echo "[bundle] manifiesto de $SYSROOT ..."
 ( cd "$SYSROOT"
   find . "${PRUNE[@]}" \( -type f -o -type l -o -type d \) ! -path . -print0 | sort -z |
-  while IFS= read -r -d '' f; do
-    r=${f#./}
-    if [ -L "$f" ]; then printf 'l\t%s\t%s\t%s\t%s\n' "$(readlink "$f")" 120777 "$(stat -c %u:%g "$f")" "$r"
-    elif [ -d "$f" ]; then printf 'd\t-\t%s\t%s\t%s\n' "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
-    else printf 'f\t%s\t%s\t%s\t%s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
-    fi
-  done ) > "$OUT/MANIFEST"
+  python3 -I -c '
+# Una sola pasada con los sha256 en paralelo: con un sha256sum, cut y stat por
+# fichero esto tardaba varios minutos.
+import hashlib, os, stat, sys
+from concurrent.futures import ThreadPoolExecutor
+root = os.geteuid() == 0  # ver own(): sin ser root todo se declara 0:0
+def line(f):
+    st = os.lstat(f); own = b"%d:%d" % (st.st_uid, st.st_gid) if root else b"0:0"
+    r = f[2:] if f.startswith(b"./") else f
+    if stat.S_ISLNK(st.st_mode): return b"l\t%s\t120777\t%s\t%s\n" % (os.readlink(f), own, r)
+    mode = b"%o" % stat.S_IMODE(st.st_mode)
+    if stat.S_ISDIR(st.st_mode): return b"d\t-\t%s\t%s\t%s\n" % (mode, own, r)
+    with open(f, "rb") as fh: h = hashlib.file_digest(fh, "sha256") if hasattr(hashlib, "file_digest") else hashlib.sha256(fh.read())
+    return b"f\t%s\t%s\t%s\t%s\n" % (h.hexdigest().encode(), mode, own, r)
+with ThreadPoolExecutor(os.cpu_count()) as ex:
+    sys.stdout.buffer.writelines(ex.map(line, sys.stdin.buffer.read().split(b"\0")[:-1], chunksize=64))
+' ) > "$OUT/MANIFEST"
 if [ "$EMBED" = 1 ]; then
   mkdir -p "$SYSROOT/usr/share/aurora-update"
   # El propio directorio aurora-update esta en el manifiesto: se excluye su contenido variable.
@@ -81,7 +96,7 @@ fi
 if [ "$ARCHIVE" = 0 ]; then
 echo "[bundle] espejo de ficheros ..."
 awk -F'\t' '$1=="f"||$1=="l"||$1=="d"{print $5}' "$OUT/MANIFEST" > "$OUT/.list"
-tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.list" | tar -C "$OUT/files" -xpf -
+tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.list" | tar -C "$OUT/files" -xpf -
 rm -f "$OUT/.list"
 else
 rmdir "$OUT/files"
@@ -92,16 +107,16 @@ n=0; acc=0; : > "$OUT/.chunk"
 while IFS= read -r r; do
   sz=$(stat -c %s "$SYSROOT/$r")
   if [ $((acc + sz)) -gt 1610612736 ] && [ "$acc" -gt 0 ]; then
-    tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); acc=0; : > "$OUT/.chunk"
+    tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); acc=0; : > "$OUT/.chunk"
   fi
   echo "$r" >> "$OUT/.chunk"; acc=$((acc + sz))
 done < "$OUT/.files"
-[ "$acc" -eq 0 ] || { tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); }
+[ "$acc" -eq 0 ] || { tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); }
 FULLS=$(cd "$OUT" && ls full-*.tar.xz | sed 's/.*/"&"/' | paste -sd,)
 DELTA_JSON=
 if [ -n "$PREV_MAN" ] && [ -f "$PREV_MAN" ]; then
   awk -F'\t' 'NR==FNR{a[$5]=$0; next} $1=="f" && a[$5]!=$0 {print $5}' "$PREV_MAN" "$OUT/MANIFEST" > "$OUT/.delta"
-  tar -C "$SYSROOT" --no-recursion -cf - -T "$OUT/.delta" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/delta.tar.xz"
+  tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.delta" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/delta.tar.xz"
   DELTA_JSON=",\"delta_from\":\"$PREV_VER\",\"delta\":\"delta.tar.xz\""
   echo "[bundle] delta: $(wc -l < "$OUT/.delta") ficheros"
 fi

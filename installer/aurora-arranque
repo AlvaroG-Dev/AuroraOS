@@ -1,0 +1,42 @@
+#!/bin/sh
+# aurora-arranque: linea de tiempo del ultimo arranque, para ver que lo frena.
+# Lee /data/aurora.log (o el .anterior) y saca, en una pantalla:
+#  - el instante de los hitos (init, aurora-boot, bloqueo, escritorio...)
+#  - los 10 huecos mas largos antes de que salga el bloqueo, con la linea previa
+# Sin argumentos compara este arranque con el anterior (uno rapido y otro lento
+# en la misma foto); con un fichero, solo ese y con mas detalle.
+if [ -n "$1" ]; then LOGS=$1; NG=10; else LOGS="/data/aurora.log /data/aurora.log.anterior"; NG=6; fi
+n=0
+for LOG in $LOGS; do
+[ -s "$LOG" ] || continue
+n=$((n+1))
+echo "== $LOG"
+awk -v NG="$NG" '
+function ts(l,   a) { if (match(l, /^\[ *[0-9]+\.[0-9]+\]/)) { a = substr(l, RSTART+1, RLENGTH-2); gsub(/ /, "", a); return a + 0 } return -1 }
+{
+  t = ts($0); if (t < 0) next
+  if (!done && $0 ~ /\[EXECVE\] pid=[0-9]+ path=/) {
+    p = $0; sub(/.*path=/, "", p); sub(/ .*/, "", p)
+    if (p ~ /(\/init$|aurora-boot|\/usr\/bin\/init|bloqueo|escritorio|aurora-wayland|aurora-wifi|fsck|mount|pivot)/ && !(p in seen)) {
+      seen[p] = 1; printf "%8.2f s  %s\n", t, p
+    }
+    if (p ~ /bloqueo/) { lock = t }
+  }
+  if (!done && $0 ~ /lkpi_i915|\[KLOG\] log en vivo|DHCP.*(ACK|lease|IP)|\[bloqueo\]|ventana 0 creada/ && !(substr($0,1,40) in hit)) {
+    m = $0; sub(/^\[[^]]*\] */, "", m); printf "%8.2f s  %s\n", t, substr(m, 1, 70); hit[substr($0,1,40)] = 1
+  }
+  if (!done && last >= 0 && t - last > 0.4) { gap[++ng] = t - last; gl[ng] = prev; gt[ng] = last }
+  if (!win && $0 ~ /ventana [0-9]+ creada.*Pantalla de bloqueo/) win = t
+  if ((win && t > win + 1) || t > 180) done = 1
+  last = t; prev = $0
+}
+END {
+  if (lock) printf "\nbloqueo lanzado a los %.1f s, visible a los %.1f s\n", lock, win; else print "\n(bloqueo no encontrado)"
+  print "\nhuecos mas largos antes del bloqueo (segundos, instante, linea anterior):"
+  for (k = 0; k < NG; k++) { b = 0; for (i = 1; i <= ng; i++) if (gap[i] > gap[b]) b = i
+    if (!b || gap[b] <= 0) break
+    m = gl[b]; sub(/^\[[^]]*\] */, "", m); printf "%5.1f  @%6.1f  %s\n", gap[b], gt[b], substr(m, 1, 75); gap[b] = 0 }
+}' "$LOG"
+echo
+done
+[ "$n" -gt 0 ] || { echo "sin /data/aurora.log"; exit 1; }

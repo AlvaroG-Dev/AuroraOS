@@ -77,7 +77,7 @@ static int g_step = S_WELCOME;
 static int g_confirm; // hoja "borrar el disco e instalar"
 static int g_user_touched;
 static int g_repair;              // reparar el arranque en vez de instalar
-static int g_autologin = 1;       // iniciar sesion sin pedir la contrasena
+static int g_autologin = 0;       // iniciar sesion sin pedir la contrasena
 static int g_show_pass;           // mostrar las contrasenas al escribirlas
 static char g_host[40] = "aurora"; // nombre del equipo
 // Reparto del disco (lo calcula el motor: aurora-install --plan). Tamanos en MiB.
@@ -1093,8 +1093,15 @@ static void on_char(int c) {
     }
     b = field_buf(g_field, &cap);
     int n = slen(b);
-    if (c == 8 || c == 127) { if (n) b[n - 1] = 0; }
-    else if (c >= 32 && c < 127 && n < cap - 1) {
+    if (c == 8 || c == 127) {
+      /* borra un caracter entero (UTF-8: tambien sus bytes de continuacion) */
+      while (n > 0 && ((unsigned char)b[n - 1] & 0xC0) == 0x80) b[--n] = 0;
+      if (n) b[n - 1] = 0;
+    }
+    else if (((c >= 32 && c < 127) || (c >= 0x80 && c <= 0xFF && g_field != 1)) && n < cap - 1) {
+      /* ñ, ¿, ¡, º, € llegan como bytes UTF-8 (igual que en la Terminal, donde
+         luego se escribe la clave para sudo): antes se descartaban y la clave
+         guardada no coincidia con la tecleada. */
       if (g_field == 1 && c >= 'A' && c <= 'Z') c += 32;
       b[n] = (char)c; b[n + 1] = 0;
     }

@@ -153,6 +153,46 @@ syscall_entry:
 .fpu_restored:
     lea rsp, [r12 + 8]               ; quitar area FPU y slot
 
+    ; ¿Se puede volver con SYSRET? Es la salida normal y cuesta varias veces
+    ; menos que IRETQ. Solo si la tarea vuelve justo donde estaba: rcx = rip y
+    ; r11 = rflags (una señal, exec o sigreturn los cambian), con los selectores
+    ; de 64 bits, rip canonico (si no, #GP ya con la pila del usuario) y sin
+    ; TF/RF/IOPL/VM en rflags.
+    mov rcx, [rsp + 0x88]
+    cmp rcx, [rsp + 0x68]
+    jne .iret_path
+    mov rax, rcx
+    shr rax, 47
+    jnz .iret_path
+    cmp qword [rsp + 0x90], 0x33
+    jne .iret_path
+    cmp qword [rsp + 0xA8], 0x2B
+    jne .iret_path
+    mov r11, [rsp + 0x98]
+    cmp r11, [rsp + 0x20]
+    jne .iret_path
+    test r11d, 0x37100
+    jnz .iret_path
+
+    mov r15, [rsp + 0x00]
+    mov r14, [rsp + 0x08]
+    mov r13, [rsp + 0x10]
+    mov r12, [rsp + 0x18]
+    mov r10, [rsp + 0x28]
+    mov r9,  [rsp + 0x30]
+    mov r8,  [rsp + 0x38]
+    mov rdi, [rsp + 0x40]
+    mov rsi, [rsp + 0x48]
+    mov rbp, [rsp + 0x50]
+    mov rbx, [rsp + 0x58]
+    mov rdx, [rsp + 0x60]
+    mov rax, [rsp + 0x70]
+    or  r11, 0x200                   ; IF=1
+    mov rsp, [rsp + 0xA0]
+    swapgs
+    o64 sysret
+
+.iret_path:
     ; ------------------------------------------------------------------
     ; Restaurar el contexto GPR del userland.
     ;

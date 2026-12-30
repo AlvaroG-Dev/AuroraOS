@@ -45,4 +45,10 @@ void tmpfs_refresh_node(struct vfs_node *vn);
 // table inicializada) y ANTES de cargar init.
 void tmpfs_init(void);
 
+// Fault-around: paginas [pgoff, pgoff+n) del fichero (0 = fuera). -ENODEV si no es
+// de tmpfs.
+struct vfs_node;
+int tmpfs_get_pages(struct vfs_node *vn, uint64_t pgoff, uint32_t n,
+                    uint64_t *phys);
+
 #endif

@@ -17,6 +17,7 @@ extern uint32_t fb_height;
 
 #define HID_KIND_KEYBOARD 1
 #define HID_KIND_MOUSE 2
+#define HID_KIND_CONSUMER 3 // solo teclas multimedia (pagina 0x0C)
 #define MAX_HID 8
 
 #define REPEAT_DELAY_MS 600
@@ -34,6 +35,7 @@ typedef struct usb_hid_dev {
   hid_report_t report;
   uint8_t prev_data[64];
   uint8_t evd_prev[32]; // teclas HID pulsadas (evdev)
+  uint32_t media_prev;  // teclas multimedia pulsadas (indice en g_media)
 
   // Última posición escalada de informes HID con coordenadas absolutas.
   int32_t mouse_abs_x;
@@ -198,6 +200,58 @@ static int32_t hid_absolute_to_screen(const hid_field_t *f, uint32_t value,
   return (int32_t)(((v - minv) * (int64_t)(extent - 1)) / (maxv - minv));
 }
 
+// Teclas multimedia (pagina Consumer, 0x0C). Un informe puede traerlas como
+// bits sueltos o como un hueco con el numero de la tecla.
+static const struct {
+  uint16_t usage, key;
+} g_media[] = {{0xE2, LKEY_MUTE},      {0xE9, LKEY_VOLUMEUP},
+               {0xEA, LKEY_VOLUMEDOWN}, {0x6F, LKEY_BRIGHTNESSUP},
+               {0x70, LKEY_BRIGHTNESSDOWN}, {0xCD, 164 /* PLAYPAUSE */},
+               {0xB5, 163 /* NEXTSONG */}, {0xB6, 165 /* PREVIOUSSONG */},
+               {0xB7, 166 /* STOPCD */}};
+#define N_MEDIA (sizeof(g_media) / sizeof(g_media[0]))
+
+static int hid_is_media_field(const hid_field_t *f) {
+  return !f->is_constant && f->usage_page == 0x0C &&
+         (f->is_variable ? f->report_size == 1
+                         : f->report_size >= 8 && f->report_size <= 16);
+}
+
+static int hid_has_media(const hid_report_t *report) {
+  for (int i = 0; i < report->num_fields; i++)
+    if (hid_is_media_field(&report->fields[i]))
+      return 1;
+  return 0;
+}
+
+static void usb_hid_process_media(usb_hid_dev_t *h, const uint8_t *data,
+                                  int len) {
+  uint32_t cur = 0;
+  int seen = 0;
+  for (int i = 0; i < h->report.num_fields; i++) {
+    const hid_field_t *f = &h->report.fields[i];
+    if (!hid_is_media_field(f) || !hid_field_matches_report(h, data, f))
+      continue;
+    uint32_t end = f->bit_offset + f->report_size +
+                   (h->report.has_report_id ? 8u : 0u);
+    if (end > (uint32_t)len * 8)
+      continue;
+    seen = 1;
+    uint32_t v = hid_field_bits(h, data, f);
+    uint32_t usage = f->is_variable ? (v ? f->usage & 0xFFFF : 0) : v;
+    for (unsigned k = 0; usage && k < N_MEDIA; k++)
+      if (g_media[k].usage == usage)
+        cur |= 1u << k;
+  }
+  if (!seen)
+    return; // informe de otro ID: no dice nada de estas teclas
+  uint32_t diff = cur ^ h->media_prev;
+  h->media_prev = cur;
+  for (unsigned k = 0; k < N_MEDIA; k++)
+    if (diff & (1u << k))
+      evdev_kbd_key(g_media[k].key, (cur >> k) & 1);
+}
+
 /* Los HID no Boot (p. ej. VirtualBox USB Tablet) se clasifican por las
  * usages de entrada del Report Descriptor, no por bInterfaceProtocol. */
 static int hid_infer_kind(const hid_report_t *report) {
@@ -221,7 +275,7 @@ static int hid_infer_kind(const hid_report_t *report) {
     return HID_KIND_KEYBOARD;
   if (has_x && has_y)
     return HID_KIND_MOUSE;
-  return 0;
+  return hid_has_media(report) ? HID_KIND_CONSUMER : 0;
 }
 
 static void usb_hid_emit(usb_hid_dev_t *h, uint8_t code, int value,
@@ -278,6 +332,9 @@ static void usb_hid_kbd_emit_key(usb_hid_dev_t *h, uint32_t usage) {
   char c =
       hid_mods_shift(h) ? hid_kbd_ascii_shift[usage] : hid_kbd_ascii[usage];
   if (c == 0)
+    return;
+
+  if (tty_clip_shortcut(c, hid_mods_ctrl(h), hid_mods_shift(h)))
     return;
 
   if (hid_mods_ctrl(h)) {
@@ -712,6 +769,8 @@ static void usb_hid_device_kthread(void) {
           if (!nz)
             diag_zero++;
         }
+        if (d->use_report_protocol)
+          usb_hid_process_media(d, rp, n);
         if (d->kind == HID_KIND_KEYBOARD) {
           if (d->use_report_protocol)
             usb_hid_process_kbd_full(d, rp, n);
@@ -806,7 +865,8 @@ int usb_hid_probe(usb_device_t *dev) {
     if (h->report_len > 8)
       h->report_len = 8;
     snprintf(h->name, sizeof(h->name), "usbhid-%s-%u",
-             kind == HID_KIND_KEYBOARD ? "kbd" : "mouse", itf->number);
+             kind == HID_KIND_KEYBOARD ? "kbd"
+             : kind == HID_KIND_CONSUMER ? "media" : "mouse", itf->number);
 
     uint8_t *raw_desc = kmalloc(1024);
     if (raw_desc) {
@@ -833,7 +893,8 @@ int usb_hid_probe(usb_device_t *dev) {
       kind = hid_infer_kind(&h->report);
     h->kind = kind;
     snprintf(h->name, sizeof(h->name), "usbhid-%s-%u",
-             kind == HID_KIND_KEYBOARD ? "kbd" : "mouse", itf->number);
+             kind == HID_KIND_KEYBOARD ? "kbd"
+             : kind == HID_KIND_CONSUMER ? "media" : "mouse", itf->number);
 
     /* Un dispositivo HID que no es Boot ya usa Report Protocol de forma
      * predeterminada. No enviarle SET_PROTOCOL/SET_IDLE: tablets genéricas

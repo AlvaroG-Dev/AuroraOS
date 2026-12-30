@@ -49,6 +49,7 @@ static size_t node_capacity = 0;
 // Forward declaration. tarfs_build_dir_index (más arriba en el fichero)
 // llama a find_by_name, pero la definición está más abajo.
 static tar_node_t *find_by_name(const char *name);
+static uint32_t tar_ent_type(const tar_node_t *t);
 
 // Nodo sintético para la raíz de tarfs. Lo usan tar_vfs_readdir y
 // tarfs_make_vfs_node. Definición completa, aquí arriba, para que
@@ -342,6 +343,8 @@ static tar_node_t *find_by_name(const char *name) {
 // ===========================================================================
 // Init y utilidades públicas
 // ===========================================================================
+char g_tarfs_status[192]; // vacio = initrd integro (/proc/lkpi_boot lo muestra)
+
 void tarfs_init(const void *tar_addr, size_t tar_size) {
   if (dir_child_offsets) {
     kfree(dir_child_offsets);
@@ -369,13 +372,27 @@ void tarfs_init(const void *tar_addr, size_t tar_size) {
   LOG_INFO("[TARFS] Analizando Initramfs en %p (%lu bytes)...", tar_addr,
            (unsigned long)tar_size);
 
+  g_tarfs_status[0] = '\0';
   while (ptr + 512 <= end) {
     ustar_header_t *hdr = (ustar_header_t *)ptr;
 
-    if (hdr->filename[0] == '\0')
+    if (hdr->filename[0] == '\0' || strncmp(hdr->magic, "ustar", 5) != 0) {
+      // Fin normal: bloque de ceros. Otra cosa = initrd danado o cortado (al
+      // leerlo el cargador o pisado en memoria): lo que haya detras no existe.
+      size_t off = (size_t)(ptr - (uint8_t *)tar_addr), nz = 0;
+      for (int i = 0; i < 512; i++)
+        nz += ptr[i] != 0;
+      if (nz && !(hdr->filename[0] == '\0' && strncmp(hdr->magic, "ustar", 5) == 0)) {
+        const uint8_t *b = ptr;
+        snprintf(g_tarfs_status, sizeof(g_tarfs_status),
+                 "initrd DANADO en offset %lu de %lu (%lu bytes no nulos en la cabecera: "
+                 "%02x %02x %02x %02x %02x %02x %02x %02x); lo que hay detras no se ve\n",
+                 (unsigned long)off, (unsigned long)tar_size, (unsigned long)nz, b[0], b[1],
+                 b[2], b[3], b[4], b[5], b[6], b[7]);
+        LOG_ERR("[TARFS] %s", g_tarfs_status);
+      }
       break;
-    if (strncmp(hdr->magic, "ustar", 5) != 0)
-      break;
+    }
 
     size_t file_size = parse_octal(hdr->size, sizeof(hdr->size));
     int is_dir = (hdr->typeflag == '5');
@@ -732,7 +749,7 @@ static int tar_vfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
           rlen = sizeof(out->name) - 1;
         memcpy(out->name, name, rlen);
         out->name[rlen] = '\0';
-        out->type = child->is_dir ? VFS_DIRECTORY : VFS_FILE;
+        out->type = tar_ent_type(child);
         out->size = child->is_dir ? 0 : child->size;
         return 0;
       }
@@ -772,7 +789,7 @@ readdir_slow:;
       for (size_t k = 0; k < rlen; k++)
         out->name[k] = name[k];
       out->name[rlen] = '\0';
-      out->type = child->is_dir ? VFS_DIRECTORY : VFS_FILE;
+      out->type = tar_ent_type(child);
       out->size = child->is_dir ? 0 : child->size;
       return 0;
     }
@@ -813,22 +830,11 @@ static vfs_ops_t tar_dir_ops = {
 // Construye un vfs_node_t desde un tar_node_t. Reutilizado por el
 // lookup normal y por el caso raíz.
 static vfs_node_t *tarfs_make_vfs_node(tar_node_t *tn) {
-  vfs_node_t *node = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+  vfs_node_t *node = vfs_node_new();
   if (!node)
     return NULL;
 
-  if (tn == &g_tarfs_root) {
-    node->name[0] = '/';
-    node->name[1] = '\0';
-    node->inode = 0;
-  } else {
-    size_t nlen = strlen(tn->name);
-    if (nlen >= sizeof(node->name))
-      nlen = sizeof(node->name) - 1;
-    memcpy(node->name, tn->name, nlen);
-    node->name[nlen] = '\0';
-    node->inode = (uint32_t)(tn - nodes) + 1;
-  }
+  node->inode = tn == &g_tarfs_root ? 0 : (uint32_t)(tn - nodes) + 1;
 
   node->flags = tn->is_dir ? VFS_DIRECTORY : VFS_FILE;
   node->size = tn->size;
@@ -858,160 +864,94 @@ static vfs_node_t *tarfs_make_vfs_node(tar_node_t *tn) {
 // ===========================================================================
 // fs lookup (vfs_fs_ops_t)
 //
-// Path RELATIVO al mount (empieza por '/'). Camina componente a
-// componente resolviendo symlinks MID-PATH internamente. Si el
-// symlink es el ÚLTIMO componente, lo devuelve con is_symlink=1 para
-// que el VFS decida según el flag no_follow.
-//
-// Sin esto, un path como ".../perl/5.38/Data/Dumper.pm" donde 5.38 es
-// un symlink a 5.38.2 fallaba: find_by_name() no encontraba el path
-// completo porque el árbol solo tiene entradas reales bajo 5.38.2.
-//
-// [FIX] Al reconstruir `work` tras resolver un symlink mid-path, el
-// resto del path (`p`) apunta DENTRO de `work`. Si copiáramos
-// `resolved` sobre `work` directamente, corromperíamos los bytes que
-// `rest` todavía no ha leído (solapamiento). Por eso copiamos el resto
-// a un buffer temporal antes de tocar `work`.
+// Path RELATIVO al mount (empieza por '/'). El indice tiene las rutas completas,
+// asi que lo que existe sale con una sola busqueda. Si no esta, se sube por los
+// directorios: el primero que exista dice si falta de verdad o si la ruta pasa
+// por un symlink, y en ese caso lo sigue el VFS (*pos y `link`). El ultimo
+// componente, si es un symlink, se devuelve tal cual.
 // ===========================================================================
-static vfs_node_t *tarfs_fs_lookup(void *fs_priv, const char *path) {
+static vfs_node_t *tarfs_lookup_ex(void *fs_priv, const char *path, char *link,
+                                   size_t *pos) {
   (void)fs_priv;
-
+  *pos = 0;
   if (!path)
     return NULL;
-
-  // Raíz.
-  if (path[0] == '\0' || (path[0] == '/' && path[1] == '\0'))
+  const char *rel = path;
+  while (*rel == '/')
+    rel++;
+  if (!*rel)
     return tarfs_make_vfs_node(&g_tarfs_root);
-
-  // Copia mutable del path sin '/' iniciales.
-  char work[512];
-  size_t wlen = 0;
-  while (*path == '/')
-    path++;
-  while (*path && wlen < sizeof(work) - 1)
-    work[wlen++] = *path++;
-  work[wlen] = '\0';
-
-  // Bucle de resolución: cada iteración intenta caminar `work`
-  // entero. Si encuentra un symlink mid-path, lo resuelve, reescribe
-  // `work` y vuelve a empezar. Si no, devuelve el nodo final.
-  for (int depth = 0; depth < 16; depth++) {
-    char current[256] = "";
-    size_t cur_len = 0;
-    int resolved_something = 0;
-    const char *p = work;
-
-    while (*p) {
-      const char *seg = p;
-      while (*p && *p != '/')
-        p++;
-      size_t seg_len = (size_t)(p - seg);
-      int is_last = (*p == '\0');
-      if (!is_last)
-        p++; // consumir '/'
-
-      if (seg_len == 0)
-        continue;
-
-      // candidate = current + "/" + seg
-      char candidate[256];
-      size_t clen = cur_len;
-      if (clen > 0) {
-        if (clen + 1 + seg_len >= sizeof(candidate))
-          return NULL;
-        memcpy(candidate, current, clen);
-        candidate[clen++] = '/';
-        memcpy(candidate + clen, seg, seg_len);
-        clen += seg_len;
-      } else {
-        if (seg_len >= sizeof(candidate))
-          return NULL;
-        memcpy(candidate, seg, seg_len);
-        clen = seg_len;
-      }
-      candidate[clen] = '\0';
-
-      tar_node_t *tn = find_by_name(candidate);
-      if (!tn)
-        return NULL;
-
-      if (tn->is_symlink) {
-        if (is_last) {
-          // Último componente: devolvemos el symlink tal cual para
-          // que el VFS decida según su flag no_follow.
-          return tarfs_make_vfs_node(tn);
-        }
-
-        // Mid-path: resolver internamente.
-        const char *target = tn->linkname;
-        char resolved[256];
-
-        if (target[0] == '/') {
-          collapse_path(target, resolved, sizeof(resolved));
-        } else {
-          char tmp[512];
-          size_t tlen = strlen(target);
-          if (cur_len > 0) {
-            if (cur_len + 1 + tlen >= sizeof(tmp))
-              return NULL;
-            memcpy(tmp, current, cur_len);
-            tmp[cur_len] = '/';
-            memcpy(tmp + cur_len + 1, target, tlen + 1);
-          } else {
-            if (tlen >= sizeof(tmp))
-              return NULL;
-            memcpy(tmp, target, tlen + 1);
-          }
-          collapse_path(tmp, resolved, sizeof(resolved));
-        }
-
-        // Reconstruir work: resolved + "/" + resto (p).
-        //
-        // IMPORTANTE: `p` apunta DENTRO de `work`. Copiamos el resto
-        // a un buffer temporal ANTES de sobreescribir `work` con
-        // `resolved`, porque los rangos [0, rlen) y
-        // [p_offset, p_offset+restlen) pueden solaparse (típicamente
-        // cuando el symlink está cerca del final del path). Sin esto,
-        // `memcpy(work, resolved, rlen)` corrompe los bytes que
-        // `rest` todavía no ha leído, y la segunda copia mete basura
-        // en `work`.
-        char rest_buf[512];
-        size_t restlen = strlen(p);
-        if (restlen >= sizeof(rest_buf))
-          return NULL;
-        memcpy(rest_buf, p, restlen + 1);
-
-        size_t rlen = strlen(resolved);
-        if (rlen + 1 + restlen >= sizeof(work))
-          return NULL;
-        memcpy(work, resolved, rlen);
-        if (restlen > 0) {
-          work[rlen] = '/';
-          memcpy(work + rlen + 1, rest_buf, restlen + 1);
-        } else {
-          work[rlen] = '\0';
-        }
-        resolved_something = 1;
-        break;
-      }
-
-      // Componente regular: avanzar `current`.
-      memcpy(current, candidate, clen + 1);
-      cur_len = clen;
-    }
-
-    if (resolved_something)
-      continue;
-
-    // No hubo symlinks mid-path: `current` es el path final.
-    tar_node_t *tn = find_by_name(current);
-    if (!tn)
-      return NULL;
-    return tarfs_make_vfs_node(tn);
+  char work[256];
+  size_t n = strlen(rel);
+  while (n && rel[n - 1] == '/')
+    n--;
+  if (n >= VFS_PATH_MAX)
+    return NULL;
+  if (n < sizeof(work)) {
+    memcpy(work, rel, n);
+    work[n] = '\0';
+    tar_node_t *tn = find_by_name(work);
+    if (tn)
+      return tarfs_make_vfs_node(tn);
   }
+  for (;;) {
+    while (n && rel[n - 1] != '/')
+      n--;
+    if (n < 2)
+      return NULL;
+    n--;
+    if (n >= sizeof(work))
+      continue;
+    memcpy(work, rel, n);
+    work[n] = '\0';
+    tar_node_t *tn = find_by_name(work);
+    if (!tn)
+      continue;
+    if (tn->is_symlink && link) {
+      strcpy(link, tn->linkname);
+      *pos = (size_t)(rel - path) + n;
+    } else if (!tn->is_symlink && !tn->is_dir) {
+      *pos = VFS_LK_ERR(ENOTDIR);
+    }
+    return NULL;
+  }
+}
 
-  LOG_WARN("[TARFS] Symlink loop en '%s'", path);
-  return NULL;
+static vfs_node_t *tarfs_fs_lookup(void *fs_priv, const char *path) {
+  size_t pos;
+  return tarfs_lookup_ex(fs_priv, path, NULL, &pos);
+}
+
+static uint32_t tar_ent_type(const tar_node_t *t) {
+  return t->is_dir ? VFS_DIRECTORY : t->is_symlink ? VFS_SYMLINK_ENT : VFS_FILE;
+}
+
+static int tar_vfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out);
+
+static int tarfs_iterate(vfs_node_t *dir, vfs_dirctx_t *x) {
+  tar_node_t *tn = (tar_node_t *)dir->priv;
+  if (!tn)
+    return -EINVAL;
+  if (dir_child_offsets && dir_child_indices) {
+    size_t di = tn == &g_tarfs_root ? node_count : (size_t)(tn - nodes);
+    size_t start = dir_child_offsets[di], end = dir_child_offsets[di + 1];
+    size_t skip = tn == &g_tarfs_root ? 0 : strlen(tn->name) + 1;
+    for (; x->pos < end - start; x->pos++) {
+      size_t ci = dir_child_indices[start + x->pos];
+      const char *nm = nodes[ci].name + skip;
+      if (x->emit(x, nm, strlen(nm), ci + 1, tar_ent_type(&nodes[ci]), x->pos + 1))
+        break;
+    }
+    return 0;
+  }
+  vfs_dirent_t e;
+  for (;; x->pos++) {
+    int rc = tar_vfs_readdir(dir, x->pos, &e);
+    if (rc || !e.name[0])
+      return rc;
+    if (x->emit(x, e.name, strlen(e.name), x->pos + 1, e.type, x->pos + 1))
+      return 0;
+  }
 }
 
 // [4.1] tarfs es in-memory. Reportamos bloques = 0 (nada contable) y
@@ -1038,5 +978,7 @@ static vfs_fs_ops_t tarfs_fs_ops = {
 };
 
 struct vfs_fs_ops *tarfs_get_vfs_ops(void) {
+  vfs_register_iterate(&tar_dir_ops, tarfs_iterate);
+  vfs_register_lookup_ex(&tarfs_fs_ops, tarfs_lookup_ex);
   return (struct vfs_fs_ops *)&tarfs_fs_ops;
 }

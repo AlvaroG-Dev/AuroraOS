@@ -17,7 +17,20 @@ int cpu_smap_enabled = 0;
 // y la modificación de PTEs en paging_unmap_page_in. Orden de adquisición:
 //   paging_lock -> pmm_lock
 // (nunca al revés; pmm.c no llama a paging).
-static spinlock_t paging_lock;
+//
+// Uno para la mitad del kernel (compartida) y, para la de usuario, uno por
+// espacio (repartidos por hash): antes habia uno solo para toda la maquina y dos
+// procesos fallando paginas a la vez se esperaban.
+#define PT_LOCKS 64
+static struct {
+  spinlock_t l;
+} __attribute__((aligned(64))) pt_locks[PT_LOCKS + 1];
+
+static inline spinlock_t *pt_lock_of(const uint64_t *pml4, uint64_t virt) {
+  if (PML4_INDEX(virt) >= 256 || pml4 == kernel_pml4)
+    return &pt_locks[PT_LOCKS].l;
+  return &pt_locks[(((uint64_t)pml4 >> 12) * 0x9E3779B97F4A7C15ULL) >> 58].l;
+}
 
 /* Test-only allocation fault injection. -1 disables it; 0 fails now. */
 static int paging_test_fail_alloc_after = -1;
@@ -402,7 +415,8 @@ static void map_phys_window(uint64_t max_phys_addr) {
 }
 
 void paging_init(uint64_t *boot_pml4, uint64_t max_phys_addr) {
-  spin_init(&paging_lock); // <-- NUEVO (antes de cualquier paging_map_page_in)
+  for (int i = 0; i <= PT_LOCKS; i++)
+    spin_init(&pt_locks[i].l);
   kernel_pml4 = boot_pml4;
   uint64_t boot_pml4_phys = (uint64_t)boot_pml4;
 
@@ -673,7 +687,8 @@ int paging_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys,
   if ((flags & PTE_USER) && pml4_idx >= 256)
     return -1;
 
-  unsigned long lock_flags = spin_lock_irqsave(&paging_lock);
+  spinlock_t *ptl = pt_lock_of(pml4, virt);
+  unsigned long lock_flags = spin_lock_irqsave(ptl);
   int ret = -1;
 
   uint64_t pdpt_idx = PDPT_INDEX(virt);
@@ -685,6 +700,7 @@ int paging_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys,
     intermediate_flags |= PTE_USER;
 
   uint64_t old_pml4 = pml4[pml4_idx];
+  int was_present = 1;
   uint64_t old_pdpt = 0;
   int created_pml4 = 0;
   int created_pdpt = 0;
@@ -764,6 +780,7 @@ int paging_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys,
   // página física. Silencioso si es el mismo phys (idempotente) o si
   // la PTE estaba vacía.
   uint64_t old_entry = pt[pt_idx];
+  was_present = old_entry & PTE_PRESENT;
   if ((old_entry & PTE_PRESENT) &&
       ((old_entry & PTE_FRAME) != (phys & PTE_FRAME))) {
     LOG_TRACE("[PAGING] remap: virt=%p old_phys=%p new_phys=%p", (void *)virt,
@@ -774,8 +791,9 @@ int paging_map_page_in(uint64_t *pml4, uint64_t virt, uint64_t phys,
   ret = 0;
 
 out:
-  spin_unlock_irqrestore(&paging_lock, lock_flags);
-  if (ret == 0)
+  spin_unlock_irqrestore(ptl, lock_flags);
+  // La CPU no guarda en el TLB las entradas no presentes.
+  if (ret == 0 && was_present)
     paging_invalidate_tlb(virt);
   return ret;
 }
@@ -784,7 +802,8 @@ int paging_unmap_page_in(uint64_t *pml4, uint64_t virt) {
   if (!pml4 || !paging_is_canonical(virt))
     return -1;
 
-  unsigned long lock_flags = spin_lock_irqsave(&paging_lock);
+  spinlock_t *ptl = pt_lock_of(pml4, virt);
+  unsigned long lock_flags = spin_lock_irqsave(ptl);
   int ret = -1;
 
   uint64_t pml4_idx = PML4_INDEX(virt);
@@ -810,7 +829,7 @@ int paging_unmap_page_in(uint64_t *pml4, uint64_t virt) {
   ret = 0;
 
 out:
-  spin_unlock_irqrestore(&paging_lock, lock_flags);
+  spin_unlock_irqrestore(ptl, lock_flags);
   if (ret == 0)
     paging_invalidate_tlb(virt);
   return ret;
@@ -825,47 +844,15 @@ uint64_t paging_count_present_in(uint64_t *pml4, uint64_t start,
   if (!pml4)
     return 0;
   uint64_t va = start & ~0xFFFULL;
-  while (va < end) {
-    if (!paging_is_canonical(va))
-      break;
-    uint64_t e4 = pml4[PML4_INDEX(va)];
-    if (!(e4 & PTE_PRESENT)) {
-      uint64_t nx = (va & ~((1ULL << 39) - 1)) + (1ULL << 39);
-      if (nx <= va)
-        break;
-      va = nx;
-      continue;
-    }
-    uint64_t *pdpt = (uint64_t *)phys_to_virt(e4 & PTE_FRAME);
-    uint64_t e3 = pdpt[PDPT_INDEX(va)];
-    if (!(e3 & PTE_PRESENT)) {
-      va = (va & ~((1ULL << 30) - 1)) + (1ULL << 30);
-      continue;
-    }
-    if (e3 & PTE_HUGE) {
-      uint64_t nx = (va & ~((1ULL << 30) - 1)) + (1ULL << 30);
-      uint64_t hi = nx < end ? nx : end;
-      n += (hi - va) >> 12;
-      va = nx;
-      continue;
-    }
-    uint64_t *pd = (uint64_t *)phys_to_virt(e3 & PTE_FRAME);
-    uint64_t e2 = pd[PD_INDEX(va)];
-    uint64_t nx2 = (va & ~((1ULL << 21) - 1)) + (1ULL << 21);
-    if (!(e2 & PTE_PRESENT)) {
-      va = nx2;
-      continue;
-    }
-    if (e2 & PTE_HUGE) {
-      uint64_t hi = nx2 < end ? nx2 : end;
-      n += (hi - va) >> 12;
-      va = nx2;
-      continue;
-    }
-    uint64_t *pt = (uint64_t *)phys_to_virt(e2 & PTE_FRAME);
-    for (; va < nx2 && va < end; va += 4096)
-      if (pt[PT_INDEX(va)] & PTE_PRESENT)
-        n++;
+  if (end > 0x0000800000000000ULL)
+    end = 0x0000800000000000ULL;
+  uint64_t *pte;
+  while ((pte = paging_pt_next(pml4, &va, end)) != NULL) {
+    uint64_t stop = (va | 0x1FFFFF) + 1;
+    if (stop > end)
+      stop = end;
+    for (; va < stop; va += PAGE_SIZE)
+      n += *pte++ & PTE_PRESENT;
   }
   return n;
 }
@@ -902,34 +889,21 @@ uint64_t paging_get_phys_in(uint64_t *pml4, uint64_t virt) {
 // paging_free_user_space: libera todas las páginas de usuario y las
 // tablas intermedias del PML4 dado, y el propio PML4.
 //
-// [SMP-FIX] Antes se ejecutaba SIN paging_lock. Con dos execve
-// concurrentes en CPUs distintas (uno por cada hijo del pipe), las
-// siguientes operaciones se entrelazaban:
-//
-//   CPU A: pmm_free_page(P)   ← P va al free-list
-//   CPU B: pmm_alloc_page()   ← devuelve P
-//   CPU B: paging_map_page_in(...)  ← escribe PTE en su PML4
-//   CPU A: pmm_free_page(Q)   ← pero Q apunta a datos que B ya tocó
-//
-// El sintoma: ambos procesos terminan execve (rc=0) pero nunca
-// ejecutan una instrucción en userland. El iretq aterriza bien pero
-// el código mapeado ya no es el esperado. Con -smp 1 desaparece.
-//
-// El lock serializa el free con cualquier paging_map_page_in
-// concurrente. NO hace falta TLB shootdown: write_cr3() ya invalidó
-// las entradas no-globales del TLB de la CPU que hizo el execve, y
-// las globales (kernel) son compartidas y no se liberan aquí.
+// Nadie puede estar usandolo: el proceso ha muerto o ya cargo otro CR3.
 // ---------------------------------------------------------------------------
 void paging_free_user_space(uint64_t pml4_phys) {
   if (!pml4_phys)
     return;
 
-  // [SMP-FIX] Tomar el lock ANTES del walk. Orden de locks:
-  // paging_lock -> pmm_lock (consistente con paging_map_page_in).
-  unsigned long lock_flags = spin_lock_irqsave(&paging_lock);
+  // Una CPU ociosa puede conservar cargado este espacio (tlb_switch).
+  tlb_release_mm(pml4_phys);
 
   uint64_t *pml4 = (uint64_t *)phys_to_virt(pml4_phys);
+  spinlock_t *ptl = pt_lock_of(pml4, 0);
 
+  // El cerrojo solo se coge para descolgar cada tabla; vaciarla ya no necesita
+  // proteccion. Antes se tenia, con las IRQ cortadas, durante toda la salida del
+  // proceso, y paraba los fallos de pagina de todos los demas.
   for (int i = 0; i < 256; i++) {
     if (!(pml4[i] & PTE_PRESENT))
       continue;
@@ -943,38 +917,158 @@ void paging_free_user_space(uint64_t pml4_phys) {
       for (int k = 0; k < 512; k++) {
         if (!(pd[k] & PTE_PRESENT))
           continue;
-
-        if (pd[k] & PTE_HUGE) {
-          pd[k] = 0;
+        unsigned long lf = spin_lock_irqsave(ptl);
+        uint64_t e = pd[k];
+        pd[k] = 0;
+        spin_unlock_irqrestore(ptl, lf);
+        if (!(e & PTE_PRESENT) || (e & PTE_HUGE))
           continue;
-        }
 
-        uint64_t *pt = (uint64_t *)phys_to_virt(pd[k] & PTE_FRAME);
+        uint64_t *pt = (uint64_t *)phys_to_virt(e & PTE_FRAME);
         for (int l = 0; l < 512; l++) {
           uint64_t raw = pt[l];
           if (raw & PTE_PRESENT) {
             if (!(raw & PTE_SPECIAL))
               pmm_free_page(raw & PTE_FRAME);
-            pt[l] = 0;
-          } else if (pte_is_swap(raw)) {
+          } else if (raw && pte_is_swap(raw)) {
             // [FIX] Página en swap. Liberar el slot; si no, queda
             // huérfano hasta el siguiente reboot.
             swap_free_slot(pte_swap_type(raw), pte_swap_offset(raw));
-            pt[l] = 0;
           }
         }
-        pmm_free_page(pd[k] & PTE_FRAME);
-        pd[k] = 0;
+        pmm_free_page(e & PTE_FRAME);
       }
-      pmm_free_page(pdpt[j] & PTE_FRAME);
+      uint64_t e3 = pdpt[j];
       pdpt[j] = 0;
+      pmm_free_page(e3 & PTE_FRAME);
     }
-    pmm_free_page(pml4[i] & PTE_FRAME);
+    uint64_t e4 = pml4[i];
     pml4[i] = 0;
+    pmm_free_page(e4 & PTE_FRAME);
   }
   pmm_free_page(pml4_phys);
+}
 
-  spin_unlock_irqrestore(&paging_lock, lock_flags);
+// ---------------------------------------------------------------------------
+// Recorrido de rangos de usuario (pf.c, fork, swap). Con mm_lock del proceso (o,
+// para leer el de otro, su vma_lock: ver pf.h): solo asi las tablas no se liberan.
+// ---------------------------------------------------------------------------
+uint64_t *paging_pt_next(uint64_t *pml4, uint64_t *vap, uint64_t end) {
+  uint64_t va = *vap;
+  while (va < end) {
+    uint64_t e = pml4[PML4_INDEX(va)];
+    if (!(e & PTE_PRESENT)) {
+      va = (va & ~((1ULL << 39) - 1)) + (1ULL << 39);
+      continue;
+    }
+    e = ((uint64_t *)phys_to_virt(e & PTE_FRAME))[PDPT_INDEX(va)];
+    if (!(e & PTE_PRESENT) || (e & PTE_HUGE)) {
+      va = (va & ~((1ULL << 30) - 1)) + (1ULL << 30);
+      continue;
+    }
+    // Entradas vacias seguidas de un mismo directorio, sin volver a bajar.
+    uint64_t *pd = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+    uint64_t i = PD_INDEX(va);
+    while (i < 512) {
+      e = __atomic_load_n(&pd[i], __ATOMIC_ACQUIRE);
+      if ((e & PTE_PRESENT) && !(e & PTE_HUGE)) {
+        *vap = va;
+        return (uint64_t *)phys_to_virt(e & PTE_FRAME) + PT_INDEX(va);
+      }
+      va = (va & ~((1ULL << 21) - 1)) + (1ULL << 21);
+      if (va >= end)
+        return NULL;
+      i++;
+    }
+  }
+  return NULL;
+}
+
+// Tabla que contiene la entrada de `va` en el nivel `last` (12 = PTE, 21 = PDE).
+static uint64_t *table_ensure(uint64_t *pml4, uint64_t va, int last) {
+  spinlock_t *ptl = pt_lock_of(pml4, va);
+  const uint64_t fl = PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+  uint64_t *t = pml4;
+  for (int shift = 39; shift > last; shift -= 9) {
+    uint64_t *slot = &t[(va >> shift) & 511];
+    if (!(__atomic_load_n(slot, __ATOMIC_ACQUIRE) & PTE_PRESENT)) {
+      uint64_t *n = alloc_page_table();
+      if (!n)
+        return NULL;
+      unsigned long f = spin_lock_irqsave(ptl);
+      if (!(*slot & PTE_PRESENT)) {
+        __atomic_store_n(slot, virt_to_phys(n) | fl, __ATOMIC_RELEASE);
+        n = NULL;
+      }
+      spin_unlock_irqrestore(ptl, f);
+      if (n)
+        pmm_free_page(virt_to_phys(n));
+    }
+    if (*slot & PTE_HUGE)
+      return NULL;
+    // Los permisos los decide la PTE, no las tablas intermedias.
+    if ((*slot & fl) != fl)
+      __atomic_fetch_or(slot, fl, __ATOMIC_RELAXED);
+    t = (uint64_t *)phys_to_virt(*slot & PTE_FRAME);
+  }
+  return t;
+}
+
+uint64_t *paging_pte_ensure(uint64_t *pml4, uint64_t va) {
+  uint64_t probe = va;
+  uint64_t *p = paging_pt_next(pml4, &probe, va + 1);
+  if (p)
+    return p;
+  p = table_ensure(pml4, va, 12);
+  return p ? &p[PT_INDEX(va)] : NULL;
+}
+
+int paging_pt_move(uint64_t *pml4, uint64_t from, uint64_t to, int prepare) {
+  uint64_t *d = table_ensure(pml4, to, 21);
+  uint64_t *s = d ? table_ensure(pml4, from, 21) : NULL;
+  if (!s)
+    return -1;
+  if (prepare)
+    return 0;
+  // `to` puede conservar una tabla vacia de un mapeo anterior: se intercambian.
+  unsigned long f = paging_pt_lock(pml4);
+  uint64_t e = s[PD_INDEX(from)];
+  __atomic_store_n(&s[PD_INDEX(from)], d[PD_INDEX(to)], __ATOMIC_RELEASE);
+  __atomic_store_n(&d[PD_INDEX(to)], e, __ATOMIC_RELEASE);
+  paging_pt_unlock(pml4, f);
+  return 0;
+}
+
+unsigned long paging_pt_lock(uint64_t *pml4) {
+  return spin_lock_irqsave(pt_lock_of(pml4, 0));
+}
+void paging_pt_unlock(uint64_t *pml4, unsigned long flags) {
+  spin_unlock_irqrestore(pt_lock_of(pml4, 0), flags);
+}
+
+uint64_t paging_pt_detach(uint64_t *pml4, uint64_t va) {
+  uint64_t e = pml4[PML4_INDEX(va)];
+  if (!(e & PTE_PRESENT))
+    return 0;
+  e = ((uint64_t *)phys_to_virt(e & PTE_FRAME))[PDPT_INDEX(va)];
+  if (!(e & PTE_PRESENT) || (e & PTE_HUGE))
+    return 0;
+  uint64_t *pde = (uint64_t *)phys_to_virt(e & PTE_FRAME) + PD_INDEX(va);
+  uint64_t phys = 0;
+  unsigned long f = paging_pt_lock(pml4);
+  e = *pde;
+  if ((e & PTE_PRESENT) && !(e & PTE_HUGE)) {
+    uint64_t *pt = (uint64_t *)phys_to_virt(e & PTE_FRAME);
+    uint64_t any = 0;
+    for (int i = 0; i < 512; i++)
+      any |= pt[i];
+    if (!any) {
+      __atomic_store_n(pde, 0, __ATOMIC_RELEASE);
+      phys = e & PTE_FRAME;
+    }
+  }
+  paging_pt_unlock(pml4, f);
+  return phys;
 }
 
 void *mmio_map(uint64_t phys, uint64_t size, uint64_t flags) {
@@ -1087,7 +1181,8 @@ int paging_set_pte_in(uint64_t *pml4, uint64_t virt, uint64_t raw_pte) {
   uint64_t pd_idx = PD_INDEX(virt);
   uint64_t pt_idx = PT_INDEX(virt);
 
-  unsigned long flags = spin_lock_irqsave(&paging_lock);
+  spinlock_t *ptl = pt_lock_of(pml4, virt);
+  unsigned long flags = spin_lock_irqsave(ptl);
   int ret = -1;
 
   if (!(pml4[pml4_idx] & PTE_PRESENT))
@@ -1106,7 +1201,7 @@ int paging_set_pte_in(uint64_t *pml4, uint64_t virt, uint64_t raw_pte) {
   ret = 0;
 
 out:
-  spin_unlock_irqrestore(&paging_lock, flags);
+  spin_unlock_irqrestore(ptl, flags);
   if (ret == 0)
     paging_invalidate_tlb(virt);
   return ret;

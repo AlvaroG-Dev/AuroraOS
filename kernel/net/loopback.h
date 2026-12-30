@@ -17,4 +17,9 @@ void loopback_init(void);
 // a loopback_init().
 netif_t *loopback_netif(void);
 
+// Mientras se tiene un cerrojo que la entrada de red tambien coge (el global
+// de TCP), lo enviado por 'lo' desde esta CPU se entrega desde un hilo.
+void loopback_defer_begin(void);
+void loopback_defer_end(void);
+
 #endif

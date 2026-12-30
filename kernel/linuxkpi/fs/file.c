@@ -311,10 +311,25 @@ static s64 lkpi_vop_read_fd(struct aurora_fd *afd, void *ubuf, size_t count, u64
 		return -EBADF;
 	if (!(f->f_mode & FMODE_READ))
 		return -EBADF;
-	if (!f->f_op->read)
-		return -EINVAL;
 	p = (loff_t)*pos;
 	f->f_pos = p;
+	if (!f->f_op->read) {
+		struct kiocb kio;
+		struct iov_iter it;
+
+		if (!f->f_op->read_iter)
+			return -EINVAL;
+		init_sync_kiocb(&kio, f);
+		kio.ki_pos = p;
+		if (f->f_flags & O_NONBLOCK)
+			kio.ki_flags |= IOCB_NOWAIT;
+		iov_iter_ubuf(&it, ITER_DEST, ubuf, count);
+		r = f->f_op->read_iter(&kio, &it);
+		p = kio.ki_pos;
+		if (r >= 0)
+			*pos = (u64)p;
+		return r < 0 ? lkpi_errno_user(r) : r;
+	}
 	r = f->f_op->read(f, ubuf, count, &p);
 	if (r >= 0)
 		*pos = (u64)p;
@@ -331,10 +346,25 @@ static s64 lkpi_vop_write_fd(struct aurora_fd *afd, const void *ubuf, size_t cou
 		return -EBADF;
 	if (!(f->f_mode & FMODE_WRITE))
 		return -EBADF;
-	if (!f->f_op->write)
-		return -EINVAL;
 	p = (loff_t)*pos;
 	f->f_pos = p;
+	if (!f->f_op->write) {
+		struct kiocb kio;
+		struct iov_iter it;
+
+		if (!f->f_op->write_iter)
+			return -EINVAL;
+		init_sync_kiocb(&kio, f);
+		kio.ki_pos = p;
+		if (f->f_flags & O_NONBLOCK)
+			kio.ki_flags |= IOCB_NOWAIT;
+		iov_iter_ubuf(&it, ITER_SOURCE, (void __user *)ubuf, count);
+		r = f->f_op->write_iter(&kio, &it);
+		p = kio.ki_pos;
+		if (r >= 0)
+			*pos = (u64)p;
+		return r < 0 ? lkpi_errno_user(r) : r;
+	}
 	r = f->f_op->write(f, ubuf, count, &p);
 	if (r >= 0)
 		*pos = (u64)p;

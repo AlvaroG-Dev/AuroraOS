@@ -22,6 +22,11 @@
 #include "usb/usb_core.h"
 #include "kur_loader.h"
 #include "string.h"
+#include "heap.h"
+#include "completion.h"
+#include "kthread.h"
+#include "vfs.h"
+#include "acpi_crs.h"
 
 #include "lkpi_nic_ids.h" // PCI ID de NIC -> modulo (scripts/gen-lkpi-nic-ids.py)
 #include "lkpi_usb_ids.h" // USB vendor:product -> modulos (scripts/gen-lkpi-usb-ids.py)
@@ -177,7 +182,7 @@ static int lkpi_autodetect_nics(char *list, size_t cap) {
                func, dev.vendor_id, dev.device_id, lkpi_nic_ids[i].module);
       if (!list_has_module(list, "linuxkpi")) {
         // la capa va siempre la primera
-        char tmp[320];
+        char tmp[512];
         snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
         snprintf(list, cap, "%s", tmp);
       }
@@ -185,6 +190,69 @@ static int lkpi_autodetect_nics(char *list, size_t cap) {
       found++;
       break;
     }
+  }
+  return found;
+}
+
+// Intel MEI (HECI) y lectores de tarjetas Realtek PCIe (rtsx). Se desactivan con mei.auto=off /
+// mmc.auto=off (o lkpi.auto=off) si alguno diera problemas en un equipo concreto.
+static int lkpi_cmd_off(const char *key) {
+  char v[16];
+  return (cmdline_get(key, v, sizeof(v)) && !strcmp(v, "off")) ||
+         (cmdline_get("lkpi.auto", v, sizeof(v)) && !strcmp(v, "off"));
+}
+
+static void lkpi_need_base(char *list, size_t cap) {
+  if (list_has_module(list, "linuxkpi"))
+    return;
+  char tmp[512];
+  snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list); // la capa va siempre la primera
+  snprintf(list, cap, "%s", tmp);
+}
+
+static int lkpi_misc_dev(char *list, size_t cap, const pci_device_t *dev, int want_mei, int want_mmc) {
+  static const uint16_t rtsx_ids[] = {0x5209, 0x5229, 0x5289, 0x5227, 0x522a, 0x5249, 0x5287,
+                                      0x5286, 0x524a, 0x525a, 0x5260, 0x5261, 0x5228, 0x5264};
+  if (want_mmc && dev->vendor_id == 0x10ec) {
+    for (unsigned i = 0; i < sizeof(rtsx_ids) / sizeof(rtsx_ids[0]); i++)
+      if (rtsx_ids[i] == dev->device_id) {
+        LOG_INFO("[LKPI] lector de tarjetas Realtek %02x:%02x.%x %04x:%04x: driver de Linux",
+                 dev->bus, dev->slot, dev->func, dev->vendor_id, dev->device_id);
+        lkpi_need_base(list, cap);
+        list_add_module(list, cap, "lkpi_mmc,lkpi_rtsx_pci,lkpi_rtsx_sdmmc");
+        return 1;
+      }
+  }
+  if (want_mmc && dev->class_id == 0x08 && dev->subclass_id == 0x05) { // SD Host (SDHCI)
+    LOG_INFO("[LKPI] controlador SD %02x:%02x.%x %04x:%04x: driver de Linux (sdhci)", dev->bus,
+             dev->slot, dev->func, dev->vendor_id, dev->device_id);
+    lkpi_need_base(list, cap);
+    list_add_module(list, cap, "lkpi_mmc,lkpi_sdhci");
+    return 1;
+  }
+  if (want_mei && dev->vendor_id == 0x8086 && dev->class_id == 0x07 && dev->subclass_id == 0x80) {
+    LOG_INFO("[LKPI] Intel MEI %02x:%02x.%x %04x:%04x: driver de Linux", dev->bus, dev->slot,
+             dev->func, dev->vendor_id, dev->device_id);
+    lkpi_need_base(list, cap);
+    list_add_module(list, cap, "lkpi_mei");
+    return 1;
+  }
+  return 0;
+}
+
+static int lkpi_autodetect_misc(char *list, size_t cap) {
+  int want_mei = !lkpi_cmd_off("mei.auto"), want_mmc = !lkpi_cmd_off("mmc.auto");
+  if (!want_mei && !want_mmc)
+    return 0;
+  // pci_find_next_device exige la clase: se barre cada una (otros dispositivos 0xFF: rtsx;
+  // 0x08/0x05: SDHCI; 0x07/0x80: MEI). Empieza en 00:00.-1 para no saltarse la funcion 0.
+  static const uint8_t classes[][2] = {{0xFF, 0xFF}, {0x08, 0x05}, {0x07, 0x80}};
+  int found = 0;
+  for (unsigned c = 0; c < sizeof(classes) / sizeof(classes[0]); c++) {
+    uint8_t bus = 0, slot = 0, func = 0;
+    pci_device_t dev;
+    while (pci_find_next_device(classes[c][0], classes[c][1], &bus, &slot, &func, &dev) == 0)
+      found += lkpi_misc_dev(list, cap, &dev, want_mei, want_mmc);
   }
   return found;
 }
@@ -229,7 +297,7 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
     LOG_INFO("[LKPI] %s USB %04x:%04x: driver de Linux", nic ? "NIC" : "dispositivo",
              u->vendor_id, u->product_id);
     if (!list_has_module(list, "linuxkpi")) {
-      char tmp[320];
+      char tmp[512];
       snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
       snprintf(list, cap, "%s", tmp);
     }
@@ -252,12 +320,216 @@ static int lkpi_autodetect_usb(char *list, size_t cap) {
   return found;
 }
 
+// Audio: tarjetas PCI de sonido (clase 0x04) y dispositivos USB Audio Class. Cada familia trae su
+// modulo de ALSA (lkpi_snd = nucleo; HDA = Intel/AMD/NVIDIA HDMI y Realtek/otros codecs;
+// pci = AC97/ICH y ES1370 de QEMU; virtio = virtio-sound; usb = UAC1/UAC2). `snd.auto=off` lo apaga.
+static void lkpi_snd_add(char *list, size_t cap, const char *a, const char *b, const char *c) {
+  if (!list_has_module(list, "linuxkpi")) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "linuxkpi%s%s", list[0] ? "," : "", list);
+    snprintf(list, cap, "%s", tmp);
+  }
+  list_add_module(list, cap, "lkpi_snd");
+  if (a)
+    list_add_module(list, cap, a);
+  if (b)
+    list_add_module(list, cap, b);
+  if (c)
+    list_add_module(list, cap, c);
+}
+
+// Amplificadores de altavoces en I2C/SPI: la BIOS los declara por ACPI. Debe coincidir con la tabla
+// de kernel/linuxkpi/drivers/lkpi_snd_amps/amps_bus.c.
+static int lkpi_have_amps(void) {
+  static const char *const hids[] = {"CSC3551", "CLSA0100", "CLSA0101", "CSC3554",
+                                     "CSC3556", "CSC3557",  "TXNW2781", "TIAS2781",
+                                     "INT8866", "TXNW2770", "TXNW5825"};
+  char path[96];
+  for (size_t i = 0; i < sizeof(hids) / sizeof(hids[0]); i++)
+    if (!acpi_dev_find(hids[i], 0, path, sizeof(path))) {
+      LOG_INFO("[LKPI] amplificador %s en %s: driver de Linux", hids[i], path);
+      return 1;
+    }
+  return 0;
+}
+
+static int lkpi_autodetect_audio(char *list, size_t cap) {
+  char v[16];
+  if ((cmdline_get("snd.auto", v, sizeof(v)) && !strcmp(v, "off")) ||
+      (cmdline_get("lkpi.auto", v, sizeof(v)) && !strcmp(v, "off")))
+    return 0;
+  uint8_t bus = 0, slot = 0, func = 0;
+  pci_device_t dev;
+  int found = 0;
+  while (pci_find_next_device(0x04, 0xFF, &bus, &slot, &func, &dev) == 0) {
+    if (dev.subclass_id == 0x03) { // HDA (Intel, AMD, NVIDIA HDMI...)
+      LOG_INFO("[LKPI] audio HDA %02x:%02x.%x %04x:%04x: driver de Linux", bus, slot, func,
+               dev.vendor_id, dev.device_id);
+      lkpi_snd_add(list, cap, "lkpi_snd_hda", NULL, NULL);
+      found++;
+    } else if (dev.subclass_id == 0x01 || dev.subclass_id == 0x00) { // AC97/ICH, ES137x
+      if (dev.vendor_id == 0x1af4) { // virtio-sound
+        LOG_INFO("[LKPI] audio virtio %02x:%02x.%x: driver de Linux", bus, slot, func);
+        lkpi_snd_add(list, cap, "lkpi_virtio", "lkpi_snd_virtio", NULL);
+      } else {
+        LOG_INFO("[LKPI] audio PCI %02x:%02x.%x %04x:%04x: driver de Linux", bus, slot, func,
+                 dev.vendor_id, dev.device_id);
+        lkpi_snd_add(list, cap, "lkpi_snd_pci", NULL, NULL);
+      }
+      found++;
+    } else if (dev.vendor_id == 0x1af4 && dev.device_id >= 0x1059) {
+      lkpi_snd_add(list, cap, "lkpi_virtio", "lkpi_snd_virtio", NULL);
+      found++;
+    }
+  }
+  if (list_has_module(list, "lkpi_snd_hda") && lkpi_have_amps())
+    lkpi_snd_add(list, cap, "lkpi_snd_amps", NULL, NULL);
+  // virtio-sound moderno (1af4:1059) lo anuncia como clase 0x04/0x01; por si no, se busca por id.
+  bus = slot = func = 0;
+  while (pci_find_next_device(0xFF, 0xFF, &bus, &slot, &func, &dev) == 0) {
+    if (dev.vendor_id == 0x1af4 && dev.device_id == 0x1059 &&
+        !list_has_module(list, "lkpi_snd_virtio")) {
+      lkpi_snd_add(list, cap, "lkpi_virtio", "lkpi_snd_virtio", NULL);
+      found++;
+    }
+  }
+  // USB Audio: con xHCI se carga siempre, aunque no haya nada enchufado: el bus enlaza el driver
+  // cuando se conecten unos auriculares, y no hay udev que cargue modulos entonces.
+  bus = slot = func = 0;
+  while (pci_find_next_device(0x0C, 0x03, &bus, &slot, &func, &dev) == 0) {
+    if (dev.prog_if != 0x30)
+      continue;
+    lkpi_snd_add(list, cap, "lkpi_usbcore", "lkpi_snd_usb", NULL);
+    found++;
+    break;
+  }
+  return found;
+}
+
 static int boot_loaded;
+
+#define LKPI_REPORT_CAP 8192
+static char g_report[LKPI_REPORT_CAP];
+static size_t g_report_len;
+static void report_add(const char *fmt, const char *a, int rc) {
+  if (g_report_len + 200 >= LKPI_REPORT_CAP)
+    return;
+  g_report_len += snprintf(g_report + g_report_len, LKPI_REPORT_CAP - g_report_len, fmt, a, rc);
+}
+
+static int has_sub(const char *s, const char *sub) {
+  size_t n = strlen(sub);
+  for (; *s; s++)
+    if (!strncmp(s, sub, n))
+      return 1;
+  return 0;
+}
+
+// Copia las ultimas lineas [KUR] del registro (las del fallo que acaba de pasar).
+static void report_kur_tail(void) {
+  char *snap = kmalloc(16384 + 1);
+  if (!snap)
+    return;
+  size_t n = klog_snapshot(snap, 16384 + 1);
+  // Desde el final hacia atras, hasta 6 lineas que contengan "[KUR]".
+  const char *lines[6];
+  int nl = 0;
+  size_t end = n;
+  while (end > 0 && nl < 6) {
+    size_t st = end;
+    while (st > 0 && snap[st - 1] != '\n')
+      st--;
+    snap[end] = 0;
+    const char *ln = snap + st;
+    for (const char *q = ln; *q; q++)
+      if (q[0] == '[' && !strncmp(q, "[KUR]", 5) && (has_sub(ln, "ERROR") || has_sub(ln, "WARN"))) {
+        lines[nl++] = ln;
+        break;
+      }
+    if (st == 0)
+      break;
+    end = st - 1;
+    if (n - end > 6000) // solo lo reciente
+      break;
+  }
+  for (int i = nl - 1; i >= 0; i--)
+    report_add("    %s\n", lines[i], 0);
+  kfree(snap);
+}
+
+char *lkpi_boot_proc_text(size_t *len) {
+  char *b = kmalloc(g_report_len + 64);
+  if (!b) {
+    *len = 0;
+    return NULL;
+  }
+  if (!g_report_len)
+    *len = snprintf(b, 64, "lkpi: no se cargo nada al arrancar\n");
+  else {
+    memcpy(b, g_report, g_report_len);
+    *len = g_report_len;
+  }
+  return b;
+}
 
 int lkpi_boot_loaded(void) { return boot_loaded; }
 
+// Modulos que no cargaron al arrancar (p. ej. initrd danado al leerlo el
+// firmware: Portege R30-A). Se reintentan, en el mismo orden, en cuanto el
+// primero se puede abrir (tras montar la raiz), hasta 3 minutos.
+static char g_retry[512];
+static size_t g_retry_len;
+
+static int lkpi_retry_thread(void *arg) {
+  (void)arg;
+  completion_t never;
+  completion_init(&never);
+  char first[64], path[128];
+  size_t n = 0;
+  while (g_retry[n] && g_retry[n] != ',' && n < sizeof(first) - 1) {
+    first[n] = g_retry[n];
+    n++;
+  }
+  first[n] = 0;
+  snprintf(path, sizeof(path), LKPI_BOOT_DIR "%s.kur", first);
+  for (int t = 0; t < 180; t++) {
+    wait_for_completion_timeout(&never, 1000);
+    vfs_node_t *nd = vfs_lookup(path);
+    if (!nd)
+      continue;
+    vfs_node_free(nd);
+    LOG_INFO("[LKPI] reintento tras %d s: %s", t + 1, g_retry);
+    char list[512];
+    snprintf(list, sizeof(list), "%s", g_retry);
+    for (char *p = list; *p;) {
+      char *e = p;
+      while (*e && *e != ',')
+        e++;
+      char sep = *e;
+      *e = '\0';
+      char mp[128];
+      snprintf(mp, sizeof(mp), LKPI_BOOT_DIR "%s.kur", p);
+      struct kur_module *m = NULL;
+      int rc = kur_loader_load_file(mp, &m);
+      if (rc == 0) {
+        m->boot = 1;
+        LOG_INFO("[LKPI] %s cargado (reintento, desde la raiz)", p);
+        report_add("%s: cargado en el reintento (desde la raiz)\n", p, 0);
+      } else {
+        LOG_ERR("[LKPI] %s no carga en el reintento (rc=%d)", p, rc);
+        report_add("%s: NO CARGA en el reintento rc=%d\n", p, rc);
+        report_kur_tail();
+      }
+      p = sep ? e + 1 : e;
+    }
+    return 0;
+  }
+  report_add("reintento: %s sigue sin aparecer tras 3 min\n", first, 0);
+  return 0;
+}
+
 int lkpi_boot_load(void) {
-  char list[320];
+  char list[512];
   if (!cmdline_get("lkpi.load", list, sizeof(list)) || !list[0]) {
     const char *auto_list = drm_native_only() ? NULL : lkpi_autodetect();
     list[0] = '\0';
@@ -270,8 +542,26 @@ int lkpi_boot_load(void) {
   }
   lkpi_autodetect_nics(list, sizeof(list));
   lkpi_autodetect_usb(list, sizeof(list));
+  lkpi_autodetect_audio(list, sizeof(list));
+  lkpi_autodetect_misc(list, sizeof(list));
+  // Las tarjetas Wi-Fi de Intel llevan el Bluetooth en un puerto USB interno
+  // que a veces aparece despues de este escaneo (Portege R30-A, AC 3160): se
+  // carga btusb igualmente y se engancha al dispositivo cuando aparezca.
+  if (list_has_module(list, "lkpi_iwlwifi") && !list_has_module(list, "lkpi_btusb")) {
+    list_add_module(list, sizeof(list), "lkpi_usbcore");
+    list_add_module(list, sizeof(list), "lkpi_bt");
+    list_add_module(list, sizeof(list), "lkpi_btusb");
+  }
   if (!list[0])
     return 0;
+  {
+    extern char g_tarfs_status[], g_loader_initrd[];
+    if (g_loader_initrd[0])
+      report_add("%s", g_loader_initrd, 0);
+    if (g_tarfs_status[0])
+      report_add("%s", g_tarfs_status, 0);
+  }
+  report_add("lista: %s\n", list, 0);
 
   int loaded = 0;
   for (char *p = list; *p;) {
@@ -290,13 +580,27 @@ int lkpi_boot_load(void) {
       if (rc == 0) {
         m->boot = 1; // /proc/modules lo marca (B): lkpi_test no lo descarga
         LOG_INFO("[LKPI] %s cargado", p);
+        report_add("%s: cargado\n", p, 0);
         loaded++;
       } else {
         LOG_ERR("[LKPI] %s no carga (rc=%d)", p, rc);
+        report_add("%s: NO CARGA rc=%d\n", p, rc);
+        report_kur_tail();
+        // Se reintenta cuando este montada la raiz (que tambien trae
+        // /lib/modules/linuxkpi): el initrd puede llegar sin su final.
+        if (g_retry_len + strlen(p) + 2 < sizeof(g_retry)) {
+          if (g_retry_len)
+            g_retry[g_retry_len++] = ',';
+          memcpy(g_retry + g_retry_len, p, strlen(p));
+          g_retry_len += strlen(p);
+          g_retry[g_retry_len] = 0;
+        }
       }
     }
     p = sep ? e + 1 : e;
   }
   boot_loaded = loaded > 0;
+  if (g_retry_len && !kthread_run(lkpi_retry_thread, NULL, "lkpi-retry"))
+    LOG_WARN("[LKPI] no se pudo lanzar el reintento de modulos");
   return loaded;
 }

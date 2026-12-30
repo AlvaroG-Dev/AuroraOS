@@ -19,5 +19,6 @@ static inline struct device *dev_pm_domain_attach_by_name(struct device *dev, co
 	return NULL;
 }
 static inline void dev_pm_domain_detach(struct device *dev, bool power_off) { }
+static inline void dev_pm_domain_set(struct device *dev, struct dev_pm_domain *pd) { dev->pm_domain = pd; }
 
 #endif

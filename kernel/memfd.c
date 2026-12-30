@@ -525,3 +525,18 @@ file_descriptor_t *memfd_new_kernel(const char *name, uint64_t size) {
   }
   return fd;
 }
+
+int memfd_get_pages(vfs_node_t *node, uint64_t pgoff, uint32_t n,
+                    uint64_t *phys, uint32_t from, uint32_t to) {
+  if (!memfd_is_node(node) || !node->priv)
+    return -ENODEV;
+  memfd_ctx_t *ctx = (memfd_ctx_t *)node->priv;
+  unsigned long flags = spin_lock_irqsave(&ctx->lock);
+  uint64_t end = (ctx->size + PAGE_SIZE - 1) / PAGE_SIZE;
+  for (uint32_t i = 0; i < n; i++)
+    phys[i] = pgoff + i < end
+                  ? memfd_page_locked(ctx, (size_t)(pgoff + i), i >= from && i < to)
+                  : 0;
+  spin_unlock_irqrestore(&ctx->lock, flags);
+  return 0;
+}

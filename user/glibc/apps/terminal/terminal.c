@@ -1624,6 +1624,98 @@ static const cell_t *virtual_row(const terminal_t *t, int y,
   return &s->cells[(live_y + s->y_top) * s->alloc_cols];
 }
 
+static void sel_order(const terminal_t *t, int *sx, int *sy, int *ex, int *ey) {
+  int ax = t->sel_ax, ay = t->sel_ay, bx = t->sel_bx, by = t->sel_by;
+  if (by < ay || (by == ay && bx < ax)) {
+    int tx = ax, ty = ay;
+    ax = bx; ay = by; bx = tx; by = ty;
+  }
+  *sx = ax; *sy = ay; *ex = bx; *ey = by;
+}
+
+static int sel_has(const terminal_t *t, int x, int y) {
+  if (!t->sel_on)
+    return 0;
+  int sx, sy, ex, ey;
+  sel_order(t, &sx, &sy, &ex, &ey);
+  if (y < sy || y > ey)
+    return 0;
+  if (y == sy && x < sx)
+    return 0;
+  if (y == ey && x > ex)
+    return 0;
+  return 1;
+}
+
+static void sel_dirty_all(terminal_t *t) {
+  t->any_dirty = 1;
+  t->dirty_min_x = 0;
+  t->dirty_min_y = 0;
+  t->dirty_max_x = t->primary.cols - 1;
+  t->dirty_max_y = t->primary.rows - 1;
+}
+
+void terminal_sel_set(terminal_t *t, int ax, int ay, int bx, int by) {
+  t->sel_on = 1;
+  t->sel_ax = ax; t->sel_ay = ay; t->sel_bx = bx; t->sel_by = by;
+  sel_dirty_all(t);
+}
+
+void terminal_sel_clear(terminal_t *t) {
+  if (!t->sel_on)
+    return;
+  t->sel_on = 0;
+  sel_dirty_all(t);
+}
+
+// Copia el texto seleccionado (UTF-8, sin espacios finales por fila).
+int terminal_sel_text(terminal_t *t, char *out, int cap) {
+  if (!t->sel_on || cap < 2)
+    return 0;
+  int sx, sy, ex, ey, n = 0;
+  sel_order(t, &sx, &sy, &ex, &ey);
+  int cols = t->primary.cols;
+  for (int y = sy; y <= ey; y++) {
+    int is_h = 0;
+    const cell_t *row = virtual_row(t, y, &is_h);
+    int x0 = (y == sy) ? sx : 0;
+    int x1 = (y == ey) ? ex : cols - 1;
+    if (x1 >= cols)
+      x1 = cols - 1;
+    int last = x1;
+    if (row)
+      while (last >= x0 && (row[last].codepoint == ' ' || row[last].codepoint == 0))
+        last--;
+    else
+      last = x0 - 1;
+    for (int x = x0; x <= last; x++) {
+      uint32_t cp = row[x].codepoint ? row[x].codepoint : ' ';
+      if (n + 5 >= cap)
+        goto done;
+      if (cp < 0x80)
+        out[n++] = (char)cp;
+      else if (cp < 0x800) {
+        out[n++] = (char)(0xC0 | (cp >> 6));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+      } else if (cp < 0x10000) {
+        out[n++] = (char)(0xE0 | (cp >> 12));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+      } else {
+        out[n++] = (char)(0xF0 | (cp >> 18));
+        out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[n++] = (char)(0x80 | (cp & 0x3F));
+      }
+    }
+    if (y < ey && n + 1 < cap)
+      out[n++] = '\n';
+  }
+done:
+  out[n] = 0;
+  return n;
+}
+
 term_rect_t terminal_render(terminal_t *t, uint32_t *pixels, int stride,
                             int pad_x, int pad_y, int cell_w, int cell_h,
                             const void *font_p) {
@@ -1673,6 +1765,8 @@ term_rect_t terminal_render(terminal_t *t, uint32_t *pixels, int stride,
         c.bg = DEF_BG;
         c.attrs = 0;
       }
+      if (t->sel_on && sel_has(t, x, y))
+        c.attrs ^= CELL_REVERSE;
       draw_glyph(pixels, stride, pad_x + x * cell_w, pad_y + y * cell_h, cell_w,
                  cell_h, c.codepoint, c.fg, c.bg, c.attrs, font, font_h,
                  total_h_px);

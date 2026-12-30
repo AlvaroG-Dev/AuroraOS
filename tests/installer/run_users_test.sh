@@ -35,6 +35,10 @@ grep -E "^(aurora|alvaro|prueba)" /etc/passwd | sed 's/^/USRT: passwd: /'
 grep "^wheel" /etc/group | sed 's/^/USRT: /'
 grep -E " / | /usr " /proc/mounts | sed 's/^/USRT: mount: /'
 su prueba -c 'id; sudo id; echo rc=$?; sudo su -c id; echo rc=$?; sudo -u root /bin/sh -c "id; echo en-root"; echo rc=$?' 2>&1 | sed 's/^/USRT: /'
+echo "USRT: nopasswd=$(ls /etc/sudo-nopasswd 2>&1)"
+stat -c 'USRT: home %n %U:%G %a' /home/prueba /data/home/prueba 2>&1
+grep prueba /etc/passwd | sed 's/^/USRT: passwd: /'
+grep -E ' /home ' /proc/mounts | sed 's/^/USRT: mount: /'
 echo USRT_DONE
 EOT
 echo "sh /system/t.sh" > $W/boot-tests

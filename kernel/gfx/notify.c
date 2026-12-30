@@ -5,6 +5,7 @@
 // en notify_tick(). Entran deslizándose desde la derecha, se quedan 5 s (el
 // tiempo se para mientras el ratón está encima) y salen por la derecha. Un
 // clic la cierra. Con "No molestar" activo no se muestran.
+#include "uiprefs.h"
 #include "notify.h"
 #include "../bmp.h"
 #include "../heap.h"
@@ -169,7 +170,7 @@ void notify_post(const char *app, const char *title, const char *body,
     copy_str(h.title, sizeof(h.title), n.title);
     copy_str(h.body, sizeof(h.body), n.body);
     rtc_datetime_t now;
-    if (rtc_read_datetime(&now)) {
+    if (local_read_datetime(&now)) {
       h.hour = now.hour;
       h.min = now.minute;
     } else {

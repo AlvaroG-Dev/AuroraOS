@@ -25,6 +25,13 @@
  * mezclan encima), aparece y desaparece con un fundido y no es una ventana
  * normal (sin sombra ni genie). El Dock y la barra siguen visibles. */
 #define WIN_FLAGS_OVERLAY (1 << 9)
+/* Popup con transparencia (menus de Firefox/GTK): el contenido lleva alfa y se
+ * mezcla con lo de debajo en vez de darse por opaco. Solo con NODECORATION. */
+#define WIN_FLAGS_ALPHA (1 << 10)
+/* Popup que ya trae su propia sombra dentro del contenido: sin la de Aurora. */
+#define WIN_FLAGS_NOSHADOW (1 << 11)
+/* Aparece sin animacion: sustituye a otra ventana (popup que cambia de tamano). */
+#define WIN_FLAGS_NOANIM (1 << 12)
 
 #define ALIGN_LEFT (1 << 0)
 #define ALIGN_RIGHT (1 << 1)
@@ -92,6 +99,7 @@ typedef struct window {
   uint32_t *surface; // Buffer offscreen precacheado
   int dirty;         // 1 = hay que redibujar TODO (sombra, chrome, contenido)
   int content_dirty; // 1 = solo cambió el contenido (camino barato)
+  int content_opaque; // 1 = el contenido es opaco (Firefox, Wine...): el cristal solo en la barra de título
 
   uint32_t flags;
   uint32_t menu_caps; /* MENU_CAP_* que declara la app (ASYS_WIN_SET_MENU) */
@@ -173,6 +181,8 @@ rect_t window_visual_rect(const window_t *win);
 // 1 si la ventana es opaca en todo `r` (coordenadas de pantalla): lo que haya
 // debajo no se ve y el compositor puede no pintarlo.
 int window_covers(const window_t *win, rect_t r);
+/* Zona de pantalla donde el contenido opaco tapa todo lo de debajo (o vacia). */
+rect_t window_opaque_rect(const window_t *win);
 
 // Marca como cambiada la zona `r` del contenido (coordenadas del
 // content_buffer). Llamar con content_lock cogido.

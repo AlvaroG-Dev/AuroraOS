@@ -1,0 +1,3 @@
+#!/bin/sh
+# Igual que `firefox`, que ya usa la iGPU por omision (se conserva por compatibilidad).
+exec /usr/bin/firefox --aurora-gpu "$@"

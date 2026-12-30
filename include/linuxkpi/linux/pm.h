@@ -22,11 +22,15 @@ typedef struct pm_message {
 #define PM_EVENT_HIBERNATE 0x0004
 #define PM_EVENT_QUIESCE 0x0008
 #define PM_EVENT_RESUME 0x0010
+#define PM_EVENT_THAW 0x0020
+#define PM_EVENT_RESTORE 0x0040
 #define PMSG_IS_AUTO(msg) (((msg).event & 0x0400) != 0)
 #define PMSG_ON ((struct pm_message){ .event = PM_EVENT_ON })
 #define PMSG_FREEZE ((struct pm_message){ .event = PM_EVENT_FREEZE })
 #define PMSG_SUSPEND ((struct pm_message){ .event = PM_EVENT_SUSPEND })
 #define PMSG_RESUME ((struct pm_message){ .event = PM_EVENT_RESUME })
+#define PMSG_THAW ((struct pm_message){ .event = PM_EVENT_RESUME })
+#define PMSG_RESTORE ((struct pm_message){ .event = PM_EVENT_RESUME })
 
 struct dev_pm_ops {
 	int (*prepare)(struct device *dev);
@@ -75,6 +79,7 @@ struct dev_pm_info {
 	unsigned long last_busy;		/* jiffies */
 	unsigned int rpm_suspends, rpm_resumes;
 	void *rpm;				/* struct lkpi_rpm (perezoso) */
+	void (*set_latency_tolerance)(struct device *dev, s32 val);
 };
 #define RPM_ACTIVE 0
 #define RPM_RESUMING 1

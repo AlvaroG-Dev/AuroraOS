@@ -1,4 +1,5 @@
 // kernel/klog.c
+#include "ktime.h"
 #include "klog.h"
 #include "serial.h"
 #include "time.h"
@@ -481,8 +482,26 @@ static int klog_budget_ok(klog_level_t level) {
   return 1;
 }
 
+// Descarte rapido SIN tomar el cerrojo de serial: con el presupuesto agotado y
+// sin tiempo para reponerlo, la linea se pierde igual. Antes cada linea
+// descartada (millones por minuto con un bucle de logs) seguia peleando por el
+// cerrojo y formateando: serial_lock_release era el 1.o del kernel.
+static int klog_fast_drop(klog_level_t level) {
+  if (!g_klog_throttle_on || level <= KLOG_PANIC || level == KLOG_ERR)
+    return 0;
+  if (__atomic_load_n(&g_klog_tokens, __ATOMIC_RELAXED) != 0)
+    return 0;
+  uint64_t now = rdtsc();
+  if (now - g_klog_tok_tsc >= tsc_freq_hz / 300 + 1)
+    return 0; // toca reponer: que lo decida el camino normal
+  __atomic_fetch_add(&g_klog_dropped_total, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
 void klog_vprintf(klog_level_t level, const char *fmt, va_list ap) {
   if (!klog_ready || level > min_level)
+    return;
+  if (klog_fast_drop(level))
     return;
 
   unsigned long flags;
@@ -502,6 +521,8 @@ void klog_vprintf(klog_level_t level, const char *fmt, va_list ap) {
 
 void klog_printf(klog_level_t level, const char *fmt, ...) {
   if (!klog_ready || level > min_level)
+    return;
+  if (klog_fast_drop(level))
     return;
 
   va_list ap;
@@ -607,6 +628,15 @@ void klog_dec(klog_level_t level, uint64_t val) {
 static uint64_t tsc_freq_from_cpuid(void) {
   uint32_t a, b, c, d;
 
+  /* Por encima de la hoja maxima la CPU devuelve los datos de otra (Haswell
+   * llega a 0xD): basura que podria parecer una frecuencia. */
+  __asm__ volatile("cpuid"
+                   : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                   : "a"(0), "c"(0));
+  uint32_t max_leaf = a;
+  if (max_leaf < 0x15)
+    return 0;
+
   /* CPUID.0x15: ratio TSC / crystal clock.
    * Sólo lo aceptamos si la frecuencia resultante es plausible. */
   __asm__ volatile("cpuid"
@@ -622,6 +652,8 @@ static uint64_t tsc_freq_from_cpuid(void) {
       return freq;
   }
 
+  if (max_leaf < 0x16)
+    return 0;
   /* CPUID.0x16: frecuencia base en MHz. EAX = base. */
   __asm__ volatile("cpuid"
                    : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
@@ -659,12 +691,23 @@ void klog_calibrate_tsc(uint32_t ticks_to_wait, uint32_t pit_hz) {
       __asm__ volatile("hlt");
     }
 
+    // Se cuenta desde este flanco (antes desde el anterior: un tick de mas, un
+    // 2 % de error con 50).
+    uint64_t pm_tsc_a = 0, pm_a = 0, pm_tsc_b = 0, pm_b = 0;
+    int have_pm = ktime_pm_sample(&pm_tsc_a, &pm_a);
     uint64_t tsc_start = rdtsc();
-    uint64_t target_tick = tick_count + ticks_to_wait;
+    start_tick = tick_count;
+    uint64_t target_tick = start_tick + ticks_to_wait;
     while (tick_count < target_tick) {
       __asm__ volatile("hlt");
     }
     uint64_t tsc_end = rdtsc();
+    // El PM timer se lee, no cuenta interrupciones: no le afectan las IRQ
+    // perdidas ni repetidas. En QEMU el PIT llegaba al doble de su frecuencia
+    // y todo el reloj iba el doble de rapido.
+    uint64_t freq_pm = 0;
+    if (have_pm && ktime_pm_sample(&pm_tsc_b, &pm_b))
+      freq_pm = ktime_pm_tsc_hz(pm_tsc_a, pm_a, pm_tsc_b, pm_b);
 
     uint64_t cycles = tsc_end - tsc_start;
     uint64_t real_ticks = tick_count - start_tick;
@@ -674,7 +717,17 @@ void klog_calibrate_tsc(uint32_t ticks_to_wait, uint32_t pit_hz) {
              (unsigned long)cycles);
 
     if (real_ticks > 0) {
-      freq_pit = (cycles * pit_hz) / real_ticks;
+      // El PIT divide 1193182 Hz por un entero: la frecuencia real no es
+      // exactamente pit_hz.
+      uint64_t div = 1193182 / pit_hz;
+      freq_pit = (cycles * 1193182) / (real_ticks * div);
+    }
+    if (freq_pm >= 100000000ULL && freq_pm <= 15000000000ULL) {
+      klog_set_tsc_freq(freq_pm);
+      LOG_INFO("[TSC] Calibrado con el PM timer: %lu MHz (PIT: %lu MHz)",
+               (unsigned long)(freq_pm / 1000000),
+               (unsigned long)(freq_pit / 1000000));
+      return;
     }
   }
 

@@ -52,6 +52,10 @@ typedef struct uproxy_req {
   const void *data_out; // payload OUT (buffer del llamante)
   void *data_in;        // destino de los datos IN (buffer del llamante)
   completion_t done;
+  // Petición asíncrona (isócronas): en vez de despertar a nadie se llama a
+  // cb(ctx, status) y se libera.
+  void (*cb)(void *ctx, int status);
+  void *cb_ctx;
   int status;
   uint32_t actual, out0, out1;
 } uproxy_req_t;
@@ -140,12 +144,27 @@ static uproxy_req_t *inflight_remove(uint64_t tag) {
 // Completa una petición. Tras complete() el llamante puede liberar `r`.
 static void uproxy_finish(uproxy_req_t *r, int status) {
   r->status = status;
+  if (r->cb) {
+    r->cb(r->cb_ctx, status);
+    kfree(r);
+    return;
+  }
   complete(&r->done);
+}
+
+// Bytes que FETCH entrega al .aur.
+static uint32_t req_out_len(const uproxy_req_t *r) {
+  if (!r->data_out)
+    return 0;
+  if (r->req.op == AUR_USB_OP_ISOC && r->req.is_in)
+    return r->req.iso_pkts * (uint32_t)sizeof(struct aur_usb_iso_pkt);
+  return r->req.is_in ? 0 : r->req.len;
 }
 
 // Plazo de una petición a partir de `now`. Se renueva al entregarla al .aur.
 static uint64_t req_deadline(const struct aur_usb_req *q, uint64_t now) {
-  if (q->op == AUR_USB_OP_CONTROL || q->op == AUR_USB_OP_XFER) {
+  if (q->op == AUR_USB_OP_CONTROL || q->op == AUR_USB_OP_XFER ||
+      q->op == AUR_USB_OP_ISOC) {
     if (q->timeout_ms == 0)
       return UPROXY_NO_DEADLINE;
     return now + q->timeout_ms + UPROXY_GRACE_MS;
@@ -240,7 +259,7 @@ static int uproxy_watchdog(void *arg) {
 // ---------------------------------------------------------------------------
 // Envío de una petición y espera
 // ---------------------------------------------------------------------------
-static int uproxy_call(uproxy_req_t *r) {
+static int uproxy_queue(uproxy_req_t *r) {
   completion_init(&r->done);
   r->status = 0;
   r->actual = r->out0 = r->out1 = 0;
@@ -257,6 +276,13 @@ static int uproxy_call(uproxy_req_t *r) {
   spin_unlock_irqrestore(&g_lock, fl);
 
   wake_up_all(&g_wq);
+  return 0;
+}
+
+static int uproxy_call(uproxy_req_t *r) {
+  int rc = uproxy_queue(r);
+  if (rc != 0)
+    return rc;
   wait_for_completion_uninterruptible(&r->done);
   return r->status;
 }
@@ -469,6 +495,38 @@ static int uproxy_hcd_bulk_xfer(usb_device_t *dev, usb_endpoint_t *ep,
   return rc == 0 ? actual : rc;
 }
 
+static int uproxy_hcd_iso_submit(usb_device_t *dev, usb_endpoint_t *ep,
+                                 void *buf, int len, int npkts,
+                                 void (*done)(void *ctx, int status),
+                                 void *ctx) {
+  uint8_t slot = dev_slot(dev);
+  if (!slot || !ep || !buf || !done || npkts <= 0 || npkts > 0xFFFF ||
+      len < npkts * (int)sizeof(struct aur_usb_iso_pkt))
+    return -EINVAL;
+  if ((uint32_t)len > AUR_USB_MAX_XFER)
+    return -EMSGSIZE;
+  uproxy_req_t *r = kzalloc(sizeof(*r));
+  if (!r)
+    return -ENOMEM;
+  r->req.op = AUR_USB_OP_ISOC;
+  r->req.slot = slot;
+  r->req.ep_addr = ep->addr;
+  r->req.ep_type = ep->type;
+  r->req.max_packet = ep->max_packet;
+  r->req.is_in = (ep->addr & 0x80) ? 1 : 0;
+  r->req.len = (uint32_t)len;
+  r->req.iso_pkts = (uint16_t)npkts;
+  r->req.timeout_ms = 1000;
+  r->data_out = buf;
+  r->data_in = buf;
+  r->cb = done;
+  r->cb_ctx = ctx;
+  int rc = uproxy_queue(r);
+  if (rc != 0)
+    kfree(r); // no llegó a la cola: cb no se llama
+  return rc;
+}
+
 // bulk_submit / bulk_xfer_phys (UAS con streams) quedan a NULL: usb_uas.c
 // exige ambos y simplemente no se activa con el xHCI de usuario.
 usb_hcd_t g_uproxy_hcd = {
@@ -476,6 +534,7 @@ usb_hcd_t g_uproxy_hcd = {
     .control_xfer = uproxy_hcd_control_xfer,
     .bulk_xfer = uproxy_hcd_bulk_xfer,
     .interrupt_xfer = uproxy_hcd_interrupt_xfer,
+    .iso_submit = uproxy_hcd_iso_submit,
     .configure_ep = uproxy_hcd_configure_ep,
     .new_device = uproxy_hcd_new_device,
     .set_hub_info = uproxy_hcd_set_hub_info,
@@ -672,11 +731,7 @@ static int64_t uproxy_fetch(uint64_t arg) {
     unsigned long fl = spin_lock_irqsave(&g_lock);
     r = g_pend_head;
     if (r) {
-      uint32_t need = 0;
-      if ((r->req.op == AUR_USB_OP_CONTROL || r->req.op == AUR_USB_OP_XFER) &&
-          !r->req.is_in && r->data_out)
-        need = r->req.len;
-      if (need > f.buf_size) {
+      if (req_out_len(r) > f.buf_size) {
         spin_unlock_irqrestore(&g_lock, fl);
         return -EMSGSIZE; // sin sacarla de la cola
       }
@@ -701,8 +756,8 @@ static int64_t uproxy_fetch(uint64_t arg) {
 
   f.req = r->req;
   int err = 0;
-  if (r->data_out && !r->req.is_in && r->req.len > 0 &&
-      copy_to_user((void *)f.buf, r->data_out, r->req.len) < 0)
+  uint32_t out_len = req_out_len(r);
+  if (out_len > 0 && copy_to_user((void *)f.buf, r->data_out, out_len) < 0)
     err = -EFAULT;
   if (!err && copy_to_user((void *)arg, &f, sizeof(f)) < 0)
     err = -EFAULT;
@@ -942,5 +997,29 @@ static void test_uproxy_reap_expired(void) {
   pend_pop();
   spin_unlock_irqrestore(&g_lock, fl);
 }
+// Isócronas: qué viaja en FETCH y que terminar una petición asíncrona llama a
+// su cb con el estado (y la libera).
+static void test_iso_cb(void *ctx, int status) { *(int *)ctx = status; }
+
+static void test_uproxy_iso(void) {
+  uint8_t dummy[64];
+  uproxy_req_t *r = kzalloc(sizeof(*r));
+  TEST_ASSERT(r != NULL, "kzalloc");
+  if (!r)
+    return;
+  r->req.op = AUR_USB_OP_ISOC;
+  r->req.len = 64;
+  r->req.iso_pkts = 3;
+  r->data_out = dummy;
+  TEST_ASSERT_EQ(req_out_len(r), 64);
+  r->req.is_in = 1;
+  TEST_ASSERT_EQ(req_out_len(r), 24);
+  int st = 1;
+  r->cb = test_iso_cb;
+  r->cb_ctx = &st;
+  uproxy_finish(r, -EIO);
+  TEST_ASSERT_EQ(st, -EIO);
+}
+REGISTER_TEST("usbproxy: peticiones isócronas", test_uproxy_iso);
 REGISTER_TEST("usbproxy: plazos por operación", test_uproxy_deadlines);
 REGISTER_TEST("usbproxy: watchdog expira peticiones", test_uproxy_reap_expired);

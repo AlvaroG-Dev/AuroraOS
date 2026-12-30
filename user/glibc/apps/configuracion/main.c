@@ -46,6 +46,7 @@
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_icons.h"
+#include "../../../lib/aurora_uiprefs.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -78,12 +79,15 @@ static int g_dirty = 1;
 static uint32_t g_theme_seen;
 static char g_msg[128];
 
-enum { S_APARIENCIA, S_FONDO, S_PANTALLA, S_RED, S_WIFI, S_BT, S_FW, S_DISP, S_ALMAC, S_ACTUAL, S_ACERCA, S_COUNT };
-static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Pantalla", "Red", "Wi-Fi",
-                                          "Bluetooth", "Cortafuegos", "Dispositivos", "Almacenamiento", "Actualizaciones", "Acerca de"};
+enum { S_APARIENCIA, S_FONDO, S_BARRA, S_PANTALLA, S_SONIDO, S_RED, S_WIFI, S_BT, S_FW, S_DISP, S_BATERIA, S_HORA,
+       S_ALMAC, S_ACTUAL, S_ACERCA, S_COUNT };
+static const char *k_sections[S_COUNT] = {"Apariencia", "Fondo", "Barra superior", "Pantalla", "Sonido", "Red", "Wi-Fi",
+                                          "Bluetooth", "Cortafuegos", "Dispositivos", "Batería", "Fecha y hora",
+                                          "Almacenamiento", "Actualizaciones", "Acerca de"};
 // Cada sección con su color (el verde aurora es solo de la identidad).
-static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF6366F1, 0xFF0EA5E9, 0xFF3B82F6,
-                                            0xFF2563EB, 0xFFEF4444, 0xFFF59E0B, 0xFF64748B, 0xFF14B8A6, 0xFF475569};
+static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF0891B2, 0xFF6366F1, 0xFFEC4899, 0xFF0EA5E9, 0xFF3B82F6,
+                                            0xFF2563EB, 0xFFEF4444, 0xFFF59E0B, 0xFF22C55E, 0xFFE11D48,
+                                            0xFF64748B, 0xFF14B8A6, 0xFF475569};
 #define G_ETH S_COUNT
 #define G_LO (S_COUNT + 1)
 #define HEAD_Y 22 // título de la sección
@@ -160,7 +164,7 @@ static void load_static_info(void) {
       *nl = 0;
     char *par = strstr(g_version, " (");
     if (par)
-      *par = 0; // "Aurora OS version 0.1.0"
+      *par = 0; // "AuroraOS version 0.1.0"
   }
 }
 
@@ -591,6 +595,7 @@ typedef struct {
   uint8_t bus, slot, func, cls, sub;
   uint16_t ven, dev;
   char drv[32];
+  uint8_t pif;
 } pci_row_t;
 static pci_row_t g_pci[PCI_MAXR];
 static int g_npci, g_nlkpi;
@@ -613,6 +618,25 @@ static int pci_bucket(const pci_row_t *d) { // 1 red, 2 gráficos, 3 almacenamie
   if (d->cls == 1)
     return 3;
   return 4;
+}
+
+// Dispositivos sin driver que no lo necesitan (o que no es un fallo): texto
+// para la etiqueta, o NULL si de verdad falta un driver.
+static const char *pci_nodrv_note(const pci_row_t *d) {
+  if (d->cls == 6)
+    return NULL; // puentes: sin etiqueta
+  if (d->cls == 0x0c && d->sub == 0x03 && d->pif == 0x20)
+    return "EHCI: por xHCI"; // los puertos USB2 los lleva el xHCI
+  if (d->ven == 0x8086 && d->cls == 0x07 && d->sub == 0x80)
+    return "No necesario"; // Intel MEI/HECI
+  return NULL;
+}
+
+// Lector de tarjetas Realtek (rtsx): hoy no hay driver de verdad.
+static int pci_is_rtsx(const pci_row_t *d) {
+  return d->ven == 0x10ec && (d->dev == 0x5209 || d->dev == 0x5227 || d->dev == 0x5229 || d->dev == 0x522a ||
+                              d->dev == 0x5249 || d->dev == 0x524a || d->dev == 0x525a || d->dev == 0x5260 ||
+                              d->dev == 0x5261 || d->dev == 0x5228 || d->dev == 0x5287 || d->dev == 0x5286);
 }
 
 static int pci_rank(const pci_row_t *d) {
@@ -645,6 +669,7 @@ static void load_pci(void) {
           uint8_t c[16];
           long n = syscall(SYS_READ, (uint64_t)fd, (uint64_t)c, 16, 0, 0);
           if (n >= 12) {
+            d->pif = c[0x09];
             d->sub = c[0x0A];
             d->cls = c[0x0B];
           }
@@ -762,6 +787,9 @@ static void upd_request(const char *cmd) {
   }
 }
 
+static void load_bat(void);
+static void load_sync_info(void);
+static int load_levels(void);
 static void refresh_live(void) {
   memset(&g_si, 0, sizeof(g_si));
   sys_sysinfo(&g_si);
@@ -776,6 +804,8 @@ static void refresh_live(void) {
     if (!g_wf_dev)
       load_pci();
   }
+  if (g_sec == S_SONIDO || g_sec == S_PANTALLA)
+    load_levels();
   if (g_sec == S_DISP)
     load_pci();
   if (g_sec == S_BT)
@@ -784,6 +814,10 @@ static void refresh_live(void) {
     load_fw();
   if (g_sec == S_ALMAC)
     load_mounts();
+  if (g_sec == S_BATERIA)
+    load_bat();
+  if (g_sec == S_HORA)
+    load_sync_info();
   if (g_sec == S_ACTUAL)
     load_upd();
   if (g_sec == S_FONDO && g_walls_loaded) { // lo puede cambiar Imágenes
@@ -1085,6 +1119,9 @@ static int row_kv(int x, int y, int w, const char *k, const char *v) {
 }
 
 static void card(int x, int y, int w, int h) { fill_round(x, y, w, h, 10, P->card); }
+static void draw_brillo_card(int y, int w);
+static void draw_speaker(int x, int y, int s, int waves, uint32_t c);
+#define BRI_CARD_H 92
 static void card_sep(int x, int y, int w) { fill(x + 16, y, w - 32, 1, P->line); }
 
 // Miniatura de escritorio para el selector de modo.
@@ -1109,6 +1146,7 @@ static void mini_desktop(int x, int y, int w, int h, int light) {
 #define MODE_H 124
 #define HOST_Y 80 // fila del nombre del equipo (Acerca de)
 
+static void draw_presets(void);
 static void draw_apariencia(void) {
   int fh = g_font->height;
   text(CX, HEAD_Y, "Modo", P->text);
@@ -1127,6 +1165,7 @@ static void draw_apariencia(void) {
   text_fit(CX, y, "El modo se aplica a todo el escritorio y a las apps, y se recuerda",
            WIN_W - CX - 24, P->dim);
   text_fit(CX, y + fh + 6, "al reiniciar. También en el menú Aurora.", WIN_W - CX - 24, P->dim);
+  draw_presets();
 }
 
 static void blit_thumb(const uint32_t *t, int x, int y, int x0, int x1) {
@@ -1214,8 +1253,10 @@ static void draw_pantalla(void) {
   if (!strcmp(ratio, "8:5"))
     snprintf(ratio, sizeof(ratio), "16:10");
   text(CX, HEAD_Y, "Pantalla", P->text);
-  card(CX, BODY_Y, w, 36 * 3);
-  int y = row_kv(CX, BODY_Y, w, "Resolución", res);
+  draw_brillo_card(BODY_Y, w);
+  int y0 = BODY_Y + BRI_CARD_H + 14;
+  card(CX, y0, w, 36 * 3);
+  int y = row_kv(CX, y0, w, "Resolución", res);
   card_sep(CX, y, w);
   y = row_kv(CX, y, w, "Proporción", ratio);
   card_sep(CX, y, w);
@@ -1224,7 +1265,7 @@ static void draw_pantalla(void) {
   int pw = 220, ph = sw > 0 ? pw * sh / sw : 120;
   if (ph > 150)
     ph = 150;
-  int px = CX + (w - pw) / 2, py = BODY_Y + 36 * 3 + 30;
+  int px = CX + (w - pw) / 2, py = y0 + 36 * 3 + 30;
   fill_round(px - 6, py - 6, pw + 12, ph + 12, 8, P->line);
   fill_round(px, py, pw, ph, 4, P->sel);
   fill(px + pw / 2 - 18, py + ph + 6, 36, 10, P->line);
@@ -1236,7 +1277,9 @@ static void draw_pantalla(void) {
 
 // ---- Zonas pulsables (se rellenan al dibujar cada página) ----
 enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE,
-       H_GOTO, H_DISP_FILT, H_DISP_PAGE, H_UPD_CHECK, H_UPD_APPLY, H_UPD_ROLLBACK, H_FW_TOGGLE, H_FW_PROFILE, H_FW_SAVE, H_FW_DEL, H_FW_PORT };
+       H_GOTO, H_DISP_FILT, H_DISP_PAGE, H_UPD_CHECK, H_UPD_APPLY, H_UPD_ROLLBACK, H_FW_TOGGLE, H_FW_PROFILE, H_FW_SAVE, H_FW_DEL, H_FW_PORT,
+       H_PRESET, H_BAR_OPT, H_BAR_BIT, H_POWER_SAVE, H_AUTO_TIME, H_SYNC_NOW, H_TZ, H_SET_INC, H_SET_DEC,
+       H_SET_APPLY, H_SL_VOL, H_SL_BRI, H_SND_MUTE, H_SND_TEST };
 typedef struct {
   int x, y, w, h, id, arg;
 } hit_t;
@@ -1361,11 +1404,32 @@ static void glyph(int kind, int x, int y, int s, uint32_t bg) {
 // Icono de la sección o del dispositivo: PNG simbólico del initrd, monocromo.
 static void tile(int kind, int x, int y, int s, uint32_t col) {
   static const char *const n[S_COUNT + 2] = {
-      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-video-display",
+      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "", "sim-video-display", "",
       "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
-      "sim-emblem-system", "sim-computer", "sim-drive-harddisk", "sim-view-refresh", "sim-help-about", "sim-network-wired", "sim-network-workgroup"};
+      "sim-emblem-system", "sim-computer", "", "", "sim-drive-harddisk", "sim-view-refresh", "sim-help-about",
+      "sim-network-wired", "sim-network-workgroup"};
   (void)col;
   int is = s * 5 / 8;
+  if (kind == S_BARRA || kind == S_BATERIA || kind == S_HORA || kind == S_SONIDO) { // dibujados a mano
+    uint32_t c = kind == g_sec && s <= 26 ? P->sel_text : P->dim;
+    uint32_t bg = kind == g_sec && s <= 26 ? P->sel : P->side;
+    int ix = x + (s - is) / 2, iy = y + (s - is) / 2;
+    if (kind == S_BARRA) { // ventana con la barra de arriba marcada
+      stroke_round(ix, iy + 1, is, is - 2, 3, 2, c, bg);
+      fill(ix, iy + 1, is, 4, c);
+    } else if (kind == S_BATERIA) { // pila con carga
+      stroke_round(ix, iy + is / 4, is - 3, is / 2, 2, 2, c, bg);
+      fill(ix + is - 3, iy + is / 2 - 2, 2, 4, c);
+      fill(ix + 3, iy + is / 4 + 3, (is - 9) * 2 / 3, is / 2 - 6, c);
+    } else if (kind == S_SONIDO) {
+      draw_speaker(ix, iy, is, 3, c);
+    } else { // reloj
+      stroke_round(ix, iy, is, is, is / 2, 2, c, bg);
+      fill(ix + is / 2 - 1, iy + 3, 2, is / 2 - 2, c);
+      fill(ix + is / 2 - 1, iy + is / 2 - 1, is / 3, 2, c);
+    }
+    return;
+  }
   if (kind == S_FW) { // escudo (no hay icono de tema para el cortafuegos)
     uint32_t c = kind == g_sec && s <= 26 ? P->sel_text : P->dim;
     int sw = is * 3 / 4, sx = x + (s - sw) / 2, sy = y + (s - is) / 2;
@@ -1718,13 +1782,13 @@ static void draw_disp(void) {
     int b = pci_bucket(&g_pci[i]);
     if (g_pci[i].drv[0])
       bound++;
-    else if (b <= 3 && g_pci[i].cls != 6)
+    else if ((b <= 3 && g_pci[i].cls != 6 && !pci_nodrv_note(&g_pci[i])) || pci_is_rtsx(&g_pci[i]))
       nodrv++;
   }
   card(CX, BODY_Y, w, 56);
   char s1[128], s2[128];
   snprintf(s1, sizeof(s1), "%d dispositivos PCI  -  %d con driver", g_npci, bound);
-  snprintf(s2, sizeof(s2), "%d drivers LinuxKPI cargados  -  %d sin driver (red, gráficos o disco)", g_nlkpi, nodrv);
+  snprintf(s2, sizeof(s2), "%d drivers LinuxKPI cargados  -  %d sin driver", g_nlkpi, nodrv);
   text(CX + 16, BODY_Y + 9, s1, P->text);
   text_fit(CX + 16, BODY_Y + 9 + fh + 3, s2, w - 32, nodrv ? P->warn : P->dim);
   // Filtros
@@ -1779,10 +1843,11 @@ static void draw_disp(void) {
     if (d->drv[0]) {
       cw = ui_text_width(g_font, d->drv) + 22;
       chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, d->drv, mix(P->card, C, 70), P->text, NULL);
-    } else if (b <= 3 && d->cls != 6) {
-      const char *l = "Sin driver";
+    } else if ((b <= 3 && d->cls != 6) || pci_nodrv_note(d) || pci_is_rtsx(d)) {
+      const char *nt = pci_nodrv_note(d);
+      const char *l = nt ? nt : "Sin driver";
       cw = ui_text_width(g_font, l) + 22;
-      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, l, mix(P->card, P->warn, 70), P->text, NULL);
+      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, l, nt ? P->card : mix(P->card, P->warn, 70), P->text, NULL);
     }
     y += rh + gap;
   }
@@ -1968,7 +2033,7 @@ static void draw_acerca(void) {
   fill_round(CX + 12, 30, 20, 20, 10, 0xFF0F3D2A);
   fill_round(CX + 17, 35, 10, 10, 5, 0xFF3EE89B);
   text(CX + 58, 22, "Aurora OS", P->text);
-  text(CX + 58, 22 + fh + 4, g_version[0] ? g_version : "Aurora OS", P->dim);
+  text(CX + 58, 22 + fh + 4, g_version[0] ? g_version : "AuroraOS", P->dim);
 
   int y = HOST_Y;
   card(CX, y, w, 36);
@@ -2283,9 +2348,778 @@ static void draw_fw(void) {
   }
 }
 
+// ---- Preferencias del escritorio (aurora-ui.conf) ----
+// Configuracion corre como el usuario de la sesion: los cambios se piden al
+// servicio escritorio (root), que comprueba que seas administrador (wheel).
+static uip_conf_t g_uip;
+static uint64_t g_uir_wait; // esperando respuesta hasta este instante
+static char g_sync_info[96];
+
+static void uir_send(const char *extra) {
+  FILE *f = fopen("/run/aurora-ui/request.tmp", "w");
+  if (!f) {
+    snprintf(g_msg, sizeof(g_msg), "No se pudo pedir el cambio (¿está el servicio escritorio?)");
+    return;
+  }
+  fprintf(f, "tz=%s\nmenubar=0x%x\npreset=%d\npower_save=%d\nbat_limit=%d\nauto_time=%d\n", g_uip.tz,
+          g_uip.menubar, g_uip.preset, g_uip.power_save, g_uip.bat_limit, g_uip.auto_time);
+  if (extra)
+    fputs(extra, f);
+  fclose(f);
+  unlink("/run/aurora-ui/result");
+  rename("/run/aurora-ui/request.tmp", "/run/aurora-ui/request");
+  g_uir_wait = now_ms() + 5000;
+  g_msg[0] = 0;
+}
+
+// Respuesta del servicio; 1 si hay que repintar.
+static int uir_check(void) {
+  if (!g_uir_wait)
+    return 0;
+  char b[200];
+  if (read_small("/run/aurora-ui/result", b, sizeof(b)) > 0) {
+    g_uir_wait = 0;
+    char *nl = strchr(b, '\n');
+    if (nl)
+      *nl = 0;
+    if (strncmp(b, "ok", 2)) {
+      snprintf(g_msg, sizeof(g_msg), "%s", b[0] == 'e' && b[1] == 'r' ? b + 7 : b);
+      uip_load(&g_uip); // vuelve a lo guardado
+    }
+    return 1;
+  }
+  if (now_ms() > g_uir_wait) {
+    g_uir_wait = 0;
+    snprintf(g_msg, sizeof(g_msg), "El servicio del escritorio no respondió: el cambio no se aplicó");
+    uip_load(&g_uip);
+    return 1;
+  }
+  return 0;
+}
+
+static void draw_switch(int x, int y, int on, uint32_t col) {
+  fill_round(x, y, 38, 22, 11, on ? col : P->line);
+  fill_round(x + (on ? 18 : 2), y + 2, 18, 18, 9, 0xFFFFFFFF);
+}
+
+static int text_b(int x, int y, const char *s, uint32_t col) {
+  const font_aa_t *b = font_system_ui_bold();
+  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(b), s, col & 0xFFFFFF, b);
+}
+
+// ---- Sonido y brillo (/sys/kernel/aurora/{volume,mute,brightness,audio_device}) ----
+static struct {
+  int vol, mute, bri; // -1 = no hay control
+  uint32_t col;       // color de las barras, el mismo que en la barra superior
+  char dev[96];
+} g_lv = {-1, 0, -1, 0xFF57B88D, ""};
+static int g_sl_drag; // H_SL_* que se está arrastrando
+static int g_snd_pid;
+
+static int lv_int(const char *name) {
+  char p[64], b[16];
+  snprintf(p, sizeof(p), UIP_SYS "%s", name);
+  return read_small(p, b, sizeof(b)) > 0 ? atoi(b) : -1;
+}
+
+// 1 si algo ha cambiado (teclas, Centro de control) y hay que repintar.
+static int load_levels(void) {
+  __typeof__(g_lv) n;
+  memset(&n, 0, sizeof(n));
+  n.vol = lv_int("volume");
+  n.mute = lv_int("mute") > 0;
+  n.bri = lv_int("brightness");
+  char cb[16];
+  n.col = read_small(UIP_SYS "level_color", cb, sizeof(cb)) > 0 ? (uint32_t)strtoul(cb, NULL, 16) : 0xFF57B88D;
+  if (read_small(UIP_SYS "audio_device", n.dev, sizeof(n.dev)) > 0)
+    n.dev[strcspn(n.dev, "\n")] = 0;
+  if (g_sl_drag == H_SL_VOL)
+    n.vol = g_lv.vol;
+  if (g_sl_drag == H_SL_BRI)
+    n.bri = g_lv.bri;
+  int ch = memcmp(&n, &g_lv, sizeof(n)) != 0, st;
+  g_lv = n;
+  if (g_snd_pid > 0 && waitpid(g_snd_pid, &st, 1) == g_snd_pid) {
+    g_snd_pid = 0;
+    if (st)
+      snprintf(g_msg, sizeof(g_msg), "No se pudo reproducir la prueba de sonido.");
+    ch = 1;
+  }
+  return ch;
+}
+
+// Mezcla c sobre el píxel con cobertura cov (0..255).
+static void px_cov(int x, int y, uint32_t c, int cov) {
+  if (x < 0 || y < 0 || x >= WIN_W || y >= WIN_H || cov <= 0)
+    return;
+  uint32_t *d = &g_px[y * WIN_W + x];
+  *d = cov >= 255 ? c : mix(*d, c, cov);
+}
+
+// Altavoz con 0..3 ondas en un cuadro de s px; -1 = tachado. Suavizado 4x4.
+static void draw_speaker(int x, int y, int s, int waves, uint32_t c) {
+  for (int j = 0; j < s; j++)
+    for (int i = 0; i < s; i++) {
+      int n = 0;
+      for (int k = 0; k < 16; k++) {
+        // coordenadas en 1/64 del lado, centro vertical en 0
+        float u = ((float)i + ((float)(k & 3) + .5f) / 4) * 64 / (float)s;
+        float v = ((float)j + ((float)(k >> 2) + .5f) / 4) * 64 / (float)s - 32;
+        float av = v < 0 ? -v : v;
+        int in = (u >= 4 && u < 14 && av < 9) || (u >= 14 && u < 29 && av < 9 + (u - 14) * .9f);
+        float dx = u - 27, d2 = dx * dx + v * v;
+        for (int w = 0; w < waves && !in; w++) {
+          float r1 = 10 + (float)w * 10, r2 = r1 + 5;
+          in = dx > 0 && av < dx * 1.15f && d2 >= r1 * r1 && d2 < r2 * r2;
+        }
+        if (waves < 0 && !in && u >= 38 && u <= 60 && av < 11) { // aspa
+          float a = u - 49 - v, b = u - 49 + v;
+          in = (a > -3.6f && a < 3.6f) || (b > -3.6f && b < 3.6f);
+        }
+        n += in;
+      }
+      px_cov(x + i, y + j, c, n * 255 / 16);
+    }
+}
+
+static void draw_disc(int cx, int cy, int r, uint32_t c) { // centro en la esquina del píxel (cx,cy)
+  for (int j = -r - 1; j <= r; j++)
+    for (int i = -r - 1; i <= r; i++) {
+      int n = 0;
+      for (int k = 0; k < 16; k++) {
+        int u = i * 8 + (k & 3) * 2 + 1, v = j * 8 + (k >> 2) * 2 + 1;
+        n += u * u + v * v <= r * r * 64;
+      }
+      px_cov(cx + i, cy + j, c, n * 255 / 16);
+    }
+}
+
+static void draw_sun(int x, int y, int s, uint32_t c) {
+  static const int8_t dir[8][2] = {{8, 0}, {6, 6}, {0, 8}, {-6, 6}, {-8, 0}, {-6, -6}, {0, -8}, {6, -6}};
+  int cx = x + s / 2, cy = y + s / 2;
+  draw_disc(cx, cy, s / 4, c);
+  for (int i = 0; i < 8; i++)
+    draw_disc(cx + dir[i][0] * s / 18, cy + dir[i][1] * s / 18, 1, c);
+}
+
+#define SL_R 9
+// Deslizador de una fila: barra de alto 6 con tirador; val 0..100.
+static void draw_slider(int x, int cy, int w, int val, int on, uint32_t col, int id) {
+  int cx = x + SL_R + (w - 2 * SL_R) * val / 100;
+  fill_round(x, cy - 3, w, 6, 3, P->line);
+  if (cx - x > 6)
+    fill_round(x, cy - 3, cx - x, 6, 3, on ? col : P->dim);
+  draw_disc(cx, cy, SL_R, on ? col : P->dim);
+  draw_disc(cx, cy, SL_R - 3, 0xFFFFFFFF);
+  hit(x, cy - 16, w, 32, id, 0);
+}
+
+static void slider_to(int id, int x) {
+  for (int i = 0; i < g_nhit; i++) {
+    const hit_t *h = &g_hit[i];
+    if (h->id != id)
+      continue;
+    int v = ((x - h->x - SL_R) * 100 + (h->w - 2 * SL_R) / 2) / (h->w - 2 * SL_R);
+    v = v < 0 ? 0 : v > 100 ? 100 : v;
+    char b[8];
+    if (id == H_SL_BRI) {
+      v = v < 1 ? 1 : v;
+      if (v == g_lv.bri)
+        return;
+      g_lv.bri = v;
+    } else {
+      if (v == g_lv.vol && !g_lv.mute)
+        return;
+      g_lv.vol = v;
+      if (g_lv.mute) { // mover la barra devuelve el sonido
+        g_lv.mute = 0;
+        uip_sys_write("mute", "0");
+      }
+    }
+    snprintf(b, sizeof(b), "%d", v);
+    if (uip_sys_write(id == H_SL_BRI ? "brightness" : "volume", b) != 0)
+      snprintf(g_msg, sizeof(g_msg), "No se pudo cambiar %s.", id == H_SL_BRI ? "el brillo" : "el volumen");
+    g_dirty = 1;
+    return;
+  }
+}
+
+static void pct_right(int xr, int y, int v) {
+  char b[12];
+  snprintf(b, sizeof(b), "%d %%", v);
+  text(xr - ui_text_width(g_font, b), y, b, P->dim);
+}
+
+static void draw_brillo_card(int y, int w) {
+  int fh = g_font->height;
+  card(CX, y, w, BRI_CARD_H);
+  text(CX + 16, y + 14, "Brillo", P->text);
+  if (g_lv.bri < 0) {
+    text_fit(CX + 16, y + 22 + fh, "Esta pantalla no deja cambiar el brillo desde el sistema.", w - 32, P->dim);
+    text_fit(CX + 16, y + 26 + 2 * fh, "En un monitor de sobremesa se ajusta con sus propios botones.", w - 32, P->dim);
+    return;
+  }
+  pct_right(CX + w - 16, y + 14, g_lv.bri);
+  int cy = y + 62;
+  draw_sun(CX + 16, cy - 7, 14, P->dim);
+  draw_sun(CX + w - 16 - 20, cy - 10, 20, P->dim);
+  draw_slider(CX + 44, cy, w - 44 - 52, g_lv.bri, 1, g_lv.col, H_SL_BRI);
+}
+
+static void draw_sonido(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  uint32_t C = g_lv.col;
+  page_title("Sonido", NULL);
+  if (g_lv.vol < 0) {
+    card(CX, BODY_Y, w, 64);
+    text(CX + 16, BODY_Y + 14, "No hay ningún dispositivo de sonido.", P->text);
+    text_fit(CX + 16, BODY_Y + 18 + fh, "Si conectas unos auriculares o un altavoz USB aparecerán aquí solos.", w - 32, P->dim);
+    return;
+  }
+  // Volumen
+  card(CX, BODY_Y, w, 92);
+  text(CX + 16, BODY_Y + 14, "Volumen", P->text);
+  if (g_lv.mute)
+    text(CX + w - 16 - ui_text_width(g_font, "Silencio"), BODY_Y + 14, "Silencio", P->dim);
+  else
+    pct_right(CX + w - 16, BODY_Y + 14, g_lv.vol);
+  int cy = BODY_Y + 62;
+  draw_speaker(CX + 14, cy - 10, 20, g_lv.mute ? -1 : 0, P->dim);
+  hit(CX + 8, cy - 16, 32, 32, H_SND_MUTE, 0);
+  draw_speaker(CX + w - 16 - 20, cy - 10, 20, 3, P->dim);
+  draw_slider(CX + 44, cy, w - 44 - 52, g_lv.vol, !g_lv.mute, C, H_SL_VOL);
+  // Opciones
+  int y = BODY_Y + 92 + 14, rh = 40;
+  card(CX, y, w, rh * 3);
+  text(CX + 16, y + (rh - fh) / 2, "Silenciar", P->text);
+  draw_switch(CX + w - 16 - 38, y + (rh - 22) / 2, g_lv.mute, C);
+  hit(CX, y, w, rh, H_SND_MUTE, 0);
+  card_sep(CX, y + rh, w);
+  text(CX + 16, y + rh + (rh - fh) / 2, "Mostrar el volumen en la barra superior", P->text);
+  draw_switch(CX + w - 16 - 38, y + rh + (rh - 22) / 2, (g_uip.menubar & UIP_BAR_VOL) != 0, C);
+  hit(CX, y + rh, w, rh, H_BAR_BIT, UIP_BAR_VOL);
+  card_sep(CX, y + 2 * rh, w);
+  text(CX + 16, y + 2 * rh + (rh - fh) / 2, "Salida", P->text);
+  const char *dn = g_lv.dev[0] ? g_lv.dev : "Predeterminada";
+  int dw = ui_text_width(g_font, dn), mw = w - 32 - 120;
+  text_fit(CX + w - 16 - (dw < mw ? dw : mw), y + 2 * rh + (rh - fh) / 2, dn, mw, P->dim);
+  y += rh * 3 + 14;
+  btn(CX, y, 170, 34, g_snd_pid > 0 ? "Sonando..." : "Probar sonido", g_snd_pid > 0 ? P->line : C,
+      g_snd_pid > 0 ? P->text : 0xFF04261A);
+  hit(CX, y, 170, 34, H_SND_TEST, 0);
+  y += 34 + 18;
+  text_fit(CX, y, "Con las teclas de volumen subes o bajas de 5 en 5; con Mayús, de 1 en 1.", w, P->dim);
+  text_fit(CX, y + fh + 6, "También puedes girar la rueda sobre el altavoz de la barra superior.", w, P->dim);
+}
+
+static int sound_hit(int id) {
+  if (id == H_SND_MUTE) {
+    g_lv.mute = !g_lv.mute;
+    uip_sys_write("mute", g_lv.mute ? "1" : "0");
+    return 1;
+  }
+  if (id == H_SND_TEST && g_snd_pid <= 0) {
+    // Por PulseAudio si está (comparte la tarjeta con las demás apps); si no, directo.
+    static const char cmd[] =
+        "f=$(mktemp /tmp/aurora-prueba.XXXXXX) || exit 1; snd_test tono \"$f\" 660 >/dev/null 2>&1;"
+        "timeout 8 paplay \"$f\" 2>/dev/null || timeout 8 aplay -q \"$f\" 2>/dev/null; r=$?; rm -f \"$f\"; exit $r";
+    char *argv[4] = {"bash", "-c", (char *)cmd, NULL};
+    g_msg[0] = 0;
+    g_snd_pid = spawn_args("/bin/bash", argv, 3);
+    return 1;
+  }
+  return 0;
+}
+
+// ---- Pre-ajustes de apariencia (kernel/gfx/uiprefs.c) ----
+#define PRESET_N 5
+static const char *const k_preset_name[PRESET_N] = {"Aurora", "Cristal", "Sólido", "Compacto", "Grafito"};
+static const char *const k_preset_desc[PRESET_N] = {
+    "El de siempre: cristal desenfocado y esquinas suaves.",
+    "Más transparente y más desenfoque, acento azul hielo.",
+    "Sin transparencias: ventanas, Dock y barra opacos (más rápido).",
+    "Esquinas pequeñas, Dock más bajo: más espacio para las ventanas.",
+    "Tonos grafito neutros y menos transparencia, acento gris azulado."};
+// alfa de las ventanas (0..255), radio, ancho relativo del Dock, acento
+static const int k_preset_alpha[PRESET_N] = {170, 120, 255, 170, 215};
+static const int k_preset_rad[PRESET_N] = {7, 9, 5, 3, 6};
+static const int k_preset_dock[PRESET_N] = {100, 100, 100, 82, 92};
+static const uint32_t k_preset_acc[PRESET_N] = {0xFF3EE89B, 0xFF5AC8FA, 0xFF3EE89B, 0xFF3EE89B, 0xFF8E9AAF};
+#define PRE_Y 316
+#define PRE_H 78
+
+static void preset_rect(int i, int *x, int *w) {
+  int tw = WIN_W - CX - 28, gap = 12;
+  *w = (tw - gap * (PRESET_N - 1)) / PRESET_N;
+  *x = CX + i * (*w + gap);
+}
+
+static void draw_presets(void) {
+  int fh = g_font->height, light = (int)(g_theme_seen & 1);
+  text(CX, PRE_Y - 28, "Estilo", P->text);
+  for (int i = 0; i < PRESET_N; i++) {
+    int x, w;
+    preset_rect(i, &x, &w);
+    int on = g_uip.preset == i, y = PRE_Y;
+    if (on)
+      stroke_round(x - 4, y - 4, w + 8, PRE_H + 8, 12, 3, P->accent, P->bg);
+    uint32_t desk = light ? 0xFFCFD8E3 : 0xFF0F2A2E;
+    uint32_t deco = light ? 0xFFF2B8A0 : 0xFF2E6B5E;
+    fill_round(x, y, w, PRE_H, 8, desk);
+    fill_round(x + w / 2, y + 8, w / 2 - 6, PRE_H / 2, 20, deco); // "paisaje" del fondo
+    uint32_t base = i == 4 ? (light ? 0xFFDADDE2 : 0xFF262A31) : (light ? 0xFFFFFFFF : 0xFF1E1E1E);
+    uint32_t winc = mix(desk, base, k_preset_alpha[i]);
+    uint32_t barc = mix(desk, base, k_preset_alpha[i] - 40 > 0 ? k_preset_alpha[i] - 40 : 0);
+    fill(x, y, w, 7, barc);
+    int ww = w - 34, wh = PRE_H - 34;
+    fill_round(x + 10, y + 13, ww, wh, k_preset_rad[i], winc);
+    fill_round(x + 16, y + 19, 4, 4, 2, 0xFFFF6A3D);
+    fill_round(x + 22, y + 19, 4, 4, 2, 0xFF4DA3FF);
+    fill_round(x + 28, y + 19, 4, 4, 2, k_preset_acc[i]);
+    int dw = (w - 40) * k_preset_dock[i] / 100, dh = 9 * k_preset_dock[i] / 100;
+    fill_round(x + (w - dw) / 2, y + PRE_H - dh - 4, dw, dh, dh / 2, barc);
+    int tw2 = ui_text_width(g_font, k_preset_name[i]);
+    text(x + (w - tw2) / 2, y + PRE_H + 10, k_preset_name[i], on ? P->text : P->dim);
+    hit(x, y, w, PRE_H + 10 + fh, H_PRESET, i);
+  }
+  int p = g_uip.preset >= 0 && g_uip.preset < PRESET_N ? g_uip.preset : 0;
+  text_fit(CX, PRE_Y + PRE_H + 18 + fh + 12, k_preset_desc[p], WIN_W - CX - 28, P->dim);
+}
+
+// ---- Barra superior ----
+typedef struct {
+  unsigned bit;
+  const char *name, *sub;
+} bar_opt_t;
+static const bar_opt_t k_bar_opts[] = {
+    {UIP_BAR_SECONDS, "Mostrar los segundos", NULL},
+    {UIP_BAR_12H, "Formato de 12 horas", "3:05 p. m. en vez de 15:05"},
+    {UIP_BAR_WEEKDAY, "Día de la semana", NULL},
+    {UIP_BAR_DATE, "Fecha", NULL},
+    {UIP_BAR_YEAR, "Año en la fecha", NULL},
+    {UIP_BAR_BAT, "Batería", NULL},
+    {UIP_BAR_BATPCT, "Porcentaje de la batería", NULL},
+    {UIP_BAR_NET, "Red (Wi-Fi / Ethernet)", NULL},
+    {UIP_BAR_VOL, "Volumen", NULL},
+    {UIP_BAR_CPU, "Uso del procesador", "CPU 12%"},
+    {UIP_BAR_RAM, "Memoria en uso", "RAM 2,8 GB"},
+};
+#define BAR_NOPT ((int)(sizeof(k_bar_opts) / sizeof(k_bar_opts[0])))
+
+static void bar_preview(char *o, size_t cap) {
+  static const char *const wd[] = {"dom", "lun", "mar", "mié", "jue", "vie", "sáb"};
+  static const char *const mo[] = {"ene", "feb", "mar", "abr", "may", "jun",
+                                   "jul", "ago", "sept", "oct", "nov", "dic"};
+  time_t now = time(NULL);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  unsigned f = g_uip.menubar;
+  char d[48] = "", t[24];
+  size_t n = 0;
+  if (f & UIP_BAR_WEEKDAY)
+    n += (size_t)snprintf(d + n, sizeof(d) - n, "%s", wd[tm.tm_wday]);
+  if ((f & UIP_BAR_DATE) && n < sizeof(d)) {
+    n += (size_t)snprintf(d + n, sizeof(d) - n, "%s%d %s", n ? " " : "", tm.tm_mday, mo[tm.tm_mon]);
+    if ((f & UIP_BAR_YEAR) && n < sizeof(d))
+      n += (size_t)snprintf(d + n, sizeof(d) - n, " %d", tm.tm_year + 1900);
+  }
+  int h = tm.tm_hour;
+  if (f & UIP_BAR_12H)
+    h = h % 12 ? h % 12 : 12;
+  if (f & UIP_BAR_SECONDS)
+    snprintf(t, sizeof(t), (f & UIP_BAR_12H) ? "%d:%02d:%02d" : "%02d:%02d:%02d", h, tm.tm_min, tm.tm_sec);
+  else
+    snprintf(t, sizeof(t), (f & UIP_BAR_12H) ? "%d:%02d" : "%02d:%02d", h, tm.tm_min);
+  if (f & UIP_BAR_12H)
+    snprintf(t + strlen(t), sizeof(t) - strlen(t), "%s", tm.tm_hour < 12 ? " a. m." : " p. m.");
+  snprintf(o, cap, "%s%s%s", d, d[0] ? "  " : "", t);
+}
+
+static void draw_barra(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  page_title("Barra superior", NULL);
+  // Vista previa de la zona derecha de la barra
+  fill_round(CX, BODY_Y, w, 34, 10, P->card);
+  char pv[96];
+  bar_preview(pv, sizeof(pv));
+  char extra[64] = "";
+  if (g_uip.menubar & UIP_BAR_CPU)
+    snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "CPU 12%%   ");
+  if (g_uip.menubar & UIP_BAR_RAM)
+    snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "RAM 2,8 GB   ");
+  if ((g_uip.menubar & UIP_BAR_BAT) && (g_uip.menubar & UIP_BAR_BATPCT))
+    snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), "87 %%");
+  int pw = ui_text_width(g_font, pv);
+  text(CX + w - 16 - pw, BODY_Y + (34 - fh) / 2, pv, P->text);
+  if (extra[0])
+    text(CX + w - 16 - pw - 24 - ui_text_width(g_font, extra), BODY_Y + (34 - fh) / 2, extra, P->dim);
+  int y = BODY_Y + 46, rh = 36;
+  card(CX, y, w, rh * BAR_NOPT);
+  for (int i = 0; i < BAR_NOPT; i++) {
+    const bar_opt_t *o = &k_bar_opts[i];
+    int ry = y + i * rh;
+    if (i)
+      card_sep(CX, ry, w);
+    text(CX + 16, ry + (rh - fh) / 2, o->name, P->text);
+    if (o->sub)
+      text(CX + 30 + ui_text_width(g_font, o->name), ry + (rh - fh) / 2, o->sub, P->dim);
+    draw_switch(CX + w - 16 - 38, ry + (rh - 22) / 2, (g_uip.menubar & o->bit) != 0, k_sec_col[S_BARRA]);
+    hit(CX, ry, w, rh, H_BAR_OPT, i);
+  }
+}
+
+// ---- Batería (/sys/class/power_supply/BAT0) ----
+static struct {
+  int have, cap;
+  char status[24];
+  long long en_now, en_full, en_design, power, volt, cycles;
+} g_bat;
+
+static long long sys_ll(const char *f) {
+  char p[96], b[48];
+  snprintf(p, sizeof(p), "/sys/class/power_supply/BAT0/%s", f);
+  if (read_small(p, b, sizeof(b)) <= 0)
+    return -1;
+  return strtoll(b, NULL, 10);
+}
+
+static void load_bat(void) {
+  char b[48];
+  g_bat.have = read_small("/sys/class/power_supply/BAT0/status", b, sizeof(b)) > 0;
+  if (!g_bat.have)
+    return;
+  char *nl = strchr(b, '\n');
+  if (nl)
+    *nl = 0;
+  snprintf(g_bat.status, sizeof(g_bat.status), "%s", b);
+  g_bat.cap = (int)sys_ll("capacity");
+  g_bat.en_now = sys_ll("energy_now");
+  g_bat.en_full = sys_ll("energy_full");
+  g_bat.en_design = sys_ll("energy_full_design");
+  g_bat.power = sys_ll("power_now");
+  g_bat.volt = sys_ll("voltage_now");
+  g_bat.cycles = sys_ll("cycle_count");
+}
+
+static void draw_bateria(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  uint32_t C = k_sec_col[S_BATERIA];
+  page_title("Batería", NULL);
+  if (!g_bat.have) {
+    card(CX, BODY_Y, w, 64);
+    text(CX + 16, BODY_Y + 14, "No se ha encontrado ninguna batería.", P->text);
+    text_fit(CX + 16, BODY_Y + 18 + fh, "Es un equipo de sobremesa o el firmware (ACPI) no la describe.", w - 32, P->dim);
+  } else {
+    int charging = !strcmp(g_bat.status, "Charging"), full = !strcmp(g_bat.status, "Full");
+    int disch = !strcmp(g_bat.status, "Discharging");
+    card(CX, BODY_Y, w, 104);
+    char pc[16];
+    snprintf(pc, sizeof(pc), "%d %%", g_bat.cap < 0 ? 0 : g_bat.cap);
+    text_b(CX + 16, BODY_Y + 14, pc, P->text);
+    const char *st = charging ? "Cargando" : full ? "Carga completa" : disch ? "Usando la batería" : "Enchufado, sin cargar";
+    text(CX + 30 + ui_text_width(font_system_ui_bold(), pc), BODY_Y + 14, st, P->dim);
+    // barra de carga
+    int bw = w - 32, bx = CX + 16, by = BODY_Y + 24 + fh;
+    fill_round(bx, by, bw, 14, 7, P->line);
+    int cap = g_bat.cap < 0 ? 0 : g_bat.cap > 100 ? 100 : g_bat.cap;
+    uint32_t fc = cap <= 15 && !charging ? 0xFFEF4444 : cap <= 30 && !charging ? 0xFFF59E0B : C;
+    if (cap)
+      fill_round(bx, by, bw * cap / 100 < 14 ? 14 : bw * cap / 100, 14, 7, fc);
+    char est[96] = "";
+    if (g_bat.power > 0 && disch && g_bat.en_now > 0) {
+      long long mins = g_bat.en_now * 60 / g_bat.power;
+      snprintf(est, sizeof(est), "Quedan unas %lld h %02lld min al ritmo actual", mins / 60, mins % 60);
+    } else if (g_bat.power > 0 && charging && g_bat.en_full > g_bat.en_now) {
+      long long mins = (g_bat.en_full - g_bat.en_now) * 60 / g_bat.power;
+      snprintf(est, sizeof(est), "Carga completa en unas %lld h %02lld min", mins / 60, mins % 60);
+    } else if (disch) {
+      snprintf(est, sizeof(est), "Calculando el tiempo que queda...");
+    }
+    if (est[0])
+      text(CX + 16, by + 26, est, P->dim);
+    // Estado
+    int y = BODY_Y + 116;
+    card(CX, y, w, 36 * 4);
+    char v[64];
+    if (g_bat.en_full > 0 && g_bat.en_design > 0) {
+      int health = (int)(g_bat.en_full * 100 / g_bat.en_design);
+      snprintf(v, sizeof(v), "%d %% (%.1f de %.1f Wh)", health > 100 ? 100 : health, g_bat.en_full / 1e6,
+               g_bat.en_design / 1e6);
+    } else
+      snprintf(v, sizeof(v), "sin datos");
+    y = row_kv(CX, y, w, "Salud (capacidad máxima)", v);
+    card_sep(CX, y, w);
+    if (g_bat.power >= 0)
+      snprintf(v, sizeof(v), "%.1f W", g_bat.power / 1e6);
+    else
+      snprintf(v, sizeof(v), "sin datos");
+    y = row_kv(CX, y, w, charging ? "Potencia de carga" : "Consumo actual", v);
+    card_sep(CX, y, w);
+    if (g_bat.volt > 0)
+      snprintf(v, sizeof(v), "%.2f V", g_bat.volt / 1e6);
+    else
+      snprintf(v, sizeof(v), "sin datos");
+    y = row_kv(CX, y, w, "Voltaje", v);
+    card_sep(CX, y, w);
+    if (g_bat.cycles > 0)
+      snprintf(v, sizeof(v), "%lld", g_bat.cycles);
+    else
+      snprintf(v, sizeof(v), "no lo indica el firmware");
+    y = row_kv(CX, y, w, "Ciclos de carga", v);
+  }
+  // Opciones (valen también sin batería)
+  int y = g_bat.have ? BODY_Y + 116 + 36 * 4 + 12 : BODY_Y + 76;
+  card(CX, y, w, 36 * 2 + 8);
+  text(CX + 16, y + 8 + (36 - fh) / 2, "Ahorro de energía", P->text);
+  text(CX + 30 + ui_text_width(g_font, "Ahorro de energía"), y + 8 + (36 - fh) / 2,
+       "animaciones a 30 fps, menos consultas de estado", P->dim);
+  draw_switch(CX + w - 16 - 38, y + 8 + 7, g_uip.power_save, C);
+  hit(CX, y, w, 44, H_POWER_SAVE, 0);
+  card_sep(CX, y + 44, w);
+  text(CX + 16, y + 44 + (36 - fh) / 2, "Porcentaje en la barra superior", P->text);
+  draw_switch(CX + w - 16 - 38, y + 44 + 7, (g_uip.menubar & UIP_BAR_BATPCT) != 0, C);
+  hit(CX, y + 44, w, 36, H_BAR_BIT, UIP_BAR_BATPCT);
+}
+
+// ---- Fecha y hora ----
+typedef struct {
+  const char *zone, *name;
+} tz_opt_t;
+static const tz_opt_t k_zones[] = {
+    {"Europe/Madrid", "Madrid"},       {"Atlantic/Canary", "Canarias"},   {"Europe/Lisbon", "Lisboa"},
+    {"Europe/London", "Londres"},      {"Europe/Paris", "París"},         {"Europe/Berlin", "Berlín"},
+    {"Europe/Rome", "Roma"},           {"Europe/Athens", "Atenas"},       {"Europe/Moscow", "Moscú"},
+    {"Africa/Casablanca", "Casablanca"}, {"America/Mexico_City", "Ciudad de México"},
+    {"America/Bogota", "Bogotá"},      {"America/Lima", "Lima"},          {"America/Caracas", "Caracas"},
+    {"America/Santiago", "Santiago"},  {"America/Argentina/Buenos_Aires", "Buenos Aires"},
+    {"America/Sao_Paulo", "Sao Paulo"}, {"America/New_York", "Nueva York"}, {"America/Chicago", "Chicago"},
+    {"America/Los_Angeles", "Los Ángeles"}, {"Asia/Tokyo", "Tokio"},      {"Asia/Shanghai", "Shanghái"},
+    {"Asia/Kolkata", "India"},         {"Australia/Sydney", "Sídney"},    {"", "UTC"},
+};
+#define TZ_N ((int)(sizeof(k_zones) / sizeof(k_zones[0])))
+static int g_set_on; // editando la hora a mano
+static int g_set[5]; // dia, mes, año, hora, minuto (locales)
+
+static int days_in_month(int m, int y) {
+  static const int d[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0))
+    return 29;
+  return d[(m - 1) % 12];
+}
+
+static void set_from_now(void) {
+  time_t now = time(NULL);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  g_set[0] = tm.tm_mday;
+  g_set[1] = tm.tm_mon + 1;
+  g_set[2] = tm.tm_year + 1900;
+  g_set[3] = tm.tm_hour;
+  g_set[4] = tm.tm_min;
+}
+
+static void tz_env(void) {
+  char tz[96];
+  snprintf(tz, sizeof(tz), ":%s", g_uip.tz[0] ? g_uip.tz : "UTC");
+  setenv("TZ", tz, 1);
+  tzset();
+}
+
+static void draw_hora(void) {
+  int fh = g_font->height, w = WIN_W - CX - 28;
+  uint32_t C = k_sec_col[S_HORA];
+  page_title("Fecha y hora", NULL);
+  tz_env();
+  time_t now = time(NULL);
+  struct tm tm;
+  localtime_r(&now, &tm);
+  static const char *const wdl[] = {"domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"};
+  static const char *const mol[] = {"enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+                                    "agosto", "septiembre", "octubre", "noviembre", "diciembre"};
+  card(CX, BODY_Y, w, 62);
+  char b[96];
+  snprintf(b, sizeof(b), "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+  text_b(CX + 16, BODY_Y + 12, b, P->text);
+  snprintf(b, sizeof(b), "%s, %d de %s de %d", wdl[tm.tm_wday], tm.tm_mday, mol[tm.tm_mon], tm.tm_year + 1900);
+  text(CX + 16, BODY_Y + 16 + fh, b, P->dim);
+  long off = tm.tm_gmtoff;
+  snprintf(b, sizeof(b), "%s  (UTC%c%ld:%02ld)", g_uip.tz[0] ? g_uip.tz : "UTC", off < 0 ? '-' : '+',
+           (off < 0 ? -off : off) / 3600, ((off < 0 ? -off : off) % 3600) / 60);
+  int bw = ui_text_width(g_font, b);
+  text(CX + w - 16 - bw, BODY_Y + 12, b, P->dim);
+
+  // Automático
+  int y = BODY_Y + 72;
+  card(CX, y, w, 44);
+  text(CX + 16, y + (44 - fh) / 2, "Poner en hora por internet", P->text);
+  if (g_sync_info[0])
+    text(CX + 30 + ui_text_width(g_font, "Poner en hora por internet"), y + (44 - fh) / 2, g_sync_info, P->dim);
+  draw_switch(CX + w - 16 - 38, y + 11, g_uip.auto_time, C);
+  hit(CX + w - 70, y, 70, 44, H_AUTO_TIME, 0);
+  btn(CX + w - 16 - 38 - 14 - 120, y + 8, 120, 28, "Sincronizar", P->line, P->text);
+  hit(CX + w - 16 - 38 - 14 - 120, y + 8, 120, 28, H_SYNC_NOW, 0);
+
+  // Manual: dia / mes / año  hora : minuto
+  y += 54;
+  card(CX, y, w, 56);
+  text(CX + 16, y + (56 - fh) / 2, "Ajustar a mano", P->text);
+  if (!g_set_on)
+    set_from_now();
+  static const char *const lab[5] = {"día", "mes", "año", "hora", "min"};
+  int x = CX + 150;
+  for (int i = 0; i < 5; i++) {
+    char v[8];
+    snprintf(v, sizeof(v), i == 2 ? "%04d" : "%02d", g_set[i]);
+    int cw = i == 2 ? 46 : 28;
+    fill_round(x, y + 14, 22, 28, 6, P->line);
+    text(x + 7, y + 14 + (28 - fh) / 2, "-", P->text);
+    hit(x, y + 14, 22, 28, H_SET_DEC, i);
+    text(x + 26, y + 4, lab[i], P->dim);
+    text(x + 26, y + 18 + (28 - fh) / 2 - 4, v, g_set_on ? P->text : P->dim);
+    fill_round(x + 26 + cw, y + 14, 22, 28, 6, P->line);
+    text(x + 26 + cw + 6, y + 14 + (28 - fh) / 2, "+", P->text);
+    hit(x + 26 + cw, y + 14, 22, 28, H_SET_INC, i);
+    x += 26 + cw + 22 + 12;
+  }
+  btn(CX + w - 16 - 90, y + 14, 90, 28, "Aplicar", g_set_on ? C : P->line, g_set_on ? 0xFFFFFFFF : P->dim);
+  hit(CX + w - 16 - 90, y + 14, 90, 28, H_SET_APPLY, 0);
+
+  // Zona horaria
+  y += 68;
+  text(CX, y, "Zona horaria", P->text);
+  y += fh + 10;
+  int cols = 4, gap = 8, cw = (w - gap * (cols - 1)) / cols, ch = 28;
+  for (int i = 0; i < TZ_N; i++) {
+    int cx = CX + (i % cols) * (cw + gap), cy = y + (i / cols) * (ch + 6);
+    int on = !strcmp(g_uip.tz, k_zones[i].zone);
+    fill_round(cx, cy, cw, ch, 8, on ? C : P->card);
+    text_fit(cx + 10, cy + (ch - fh) / 2, k_zones[i].name, cw - 16, on ? 0xFFFFFFFF : P->text);
+    hit(cx, cy, cw, ch, H_TZ, i);
+  }
+}
+
+static void load_sync_info(void) {
+  char b[64];
+  g_sync_info[0] = 0;
+  if (read_small("/run/aurora-ui/sync-ok", b, sizeof(b)) > 0) {
+    time_t t = (time_t)strtoll(b, NULL, 10);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    snprintf(g_sync_info, sizeof(g_sync_info), "puesta en hora a las %02d:%02d", tm.tm_hour, tm.tm_min);
+  } else if (read_small("/run/aurora-ui/sync-fail", b, sizeof(b)) > 0) {
+    snprintf(g_sync_info, sizeof(g_sync_info), "sin conexión la última vez");
+  }
+}
+
+// configuracion --hora-internet: lo lanza el servicio escritorio (root).
+static int hora_internet(void) {
+  long long t = uip_net_time();
+  if (t <= 0) {
+    FILE *f = fopen("/run/aurora-ui/sync-fail", "w");
+    if (f) {
+      fprintf(f, "%lld\n", (long long)time(NULL));
+      fclose(f);
+    }
+    fprintf(stderr, "configuracion: sin hora de internet\n");
+    return 1;
+  }
+  struct {
+    int64_t s, us;
+  } tv = {t, 0};
+  long r = syscall(164 /* settimeofday */, (uint64_t)&tv, 0, 0, 0, 0);
+  if (r != 0) {
+    fprintf(stderr, "configuracion: settimeofday rechazado (%ld)\n", r);
+    return 1;
+  }
+  unlink("/run/aurora-ui/sync-fail");
+  FILE *f = fopen("/run/aurora-ui/sync-ok", "w");
+  if (f) {
+    fprintf(f, "%lld\n", t);
+    fclose(f);
+  }
+  fprintf(stderr, "configuracion: hora de internet aplicada (%lld)\n", t);
+  return 0;
+}
+
+static long long days_civil(int y, int m, int d) { return uip_days_from_civil(y, m, d); }
+
+static int prefs_hit(int id, int arg) {
+  switch (id) {
+  case H_PRESET:
+    if (arg >= 0 && arg < PRESET_N && g_uip.preset != arg) {
+      g_uip.preset = arg;
+      uir_send(NULL);
+    }
+    return 1;
+  case H_BAR_OPT:
+    g_uip.menubar ^= k_bar_opts[arg].bit;
+    uir_send(NULL);
+    return 1;
+  case H_BAR_BIT:
+    g_uip.menubar ^= (unsigned)arg;
+    uir_send(NULL);
+    return 1;
+  case H_POWER_SAVE:
+    g_uip.power_save = !g_uip.power_save;
+    uir_send(NULL);
+    return 1;
+  case H_AUTO_TIME:
+    g_uip.auto_time = !g_uip.auto_time;
+    uir_send(g_uip.auto_time ? "sync=1\n" : NULL);
+    return 1;
+  case H_SYNC_NOW:
+    uir_send("sync=1\n");
+    snprintf(g_sync_info, sizeof(g_sync_info), "conectando...");
+    return 1;
+  case H_TZ:
+    snprintf(g_uip.tz, sizeof(g_uip.tz), "%s", k_zones[arg].zone);
+    uir_send(NULL);
+    g_set_on = 0;
+    return 1;
+  case H_SET_INC:
+  case H_SET_DEC: {
+    if (!g_set_on)
+      set_from_now();
+    g_set_on = 1;
+    int d = id == H_SET_INC ? 1 : -1;
+    static const int lo[5] = {1, 1, 2000, 0, 0}, hi[5] = {31, 12, 2099, 23, 59};
+    int v = g_set[arg] + d;
+    int top = arg == 0 ? days_in_month(g_set[1], g_set[2]) : hi[arg];
+    if (v > top)
+      v = lo[arg];
+    if (v < lo[arg])
+      v = top;
+    g_set[arg] = v;
+    if (g_set[0] > days_in_month(g_set[1], g_set[2]))
+      g_set[0] = days_in_month(g_set[1], g_set[2]);
+    return 1;
+  }
+  case H_SET_APPLY: {
+    if (!g_set_on)
+      return 1;
+    tz_env();
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    long long local = days_civil(g_set[2], g_set[1], g_set[0]) * 86400LL + g_set[3] * 3600 + g_set[4] * 60;
+    long long utc = local - tm.tm_gmtoff;
+    char ex[64];
+    snprintf(ex, sizeof(ex), "settime=%lld\n", utc);
+    if (g_uip.auto_time) { // si no, la sincronizacion lo desharia
+      g_uip.auto_time = 0;
+      snprintf(g_msg, sizeof(g_msg), "Puesta en hora automática desactivada");
+    }
+    uir_send(ex);
+    g_set_on = 0;
+    return 1;
+  }
+  }
+  return 0;
+}
+
 static int side_y(int i) {
   int g = i >= S_DISP ? 3 : i >= S_RED ? 2 : 1;
-  return 14 + g * 30 + i * 36;
+  return 10 + g * 28 + i * 31;
 }
 
 static void redraw(void) {
@@ -2301,14 +3135,15 @@ static void redraw(void) {
     if (i == 0 || i == S_RED || i == S_DISP)
       text(22, y - 26 + (i == 0 ? 2 : 0), grp[i == 0 ? 0 : i == S_RED ? 1 : 2], P->dim);
     if (on)
-      fill_round(10, y - 2, SIDE_W - 20, 32, 8, P->sel);
-    tile(i, 14, y + 1, 26, k_sec_col[i]);
-    text(50, y - 2 + (32 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
+      fill_round(10, y - 2, SIDE_W - 20, 30, 8, P->sel);
+    tile(i, 14, y, 26, k_sec_col[i]);
+    text(50, y - 2 + (30 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
   }
   switch (g_sec) {
   case S_APARIENCIA: draw_apariencia(); break;
   case S_FONDO: draw_fondo(); break;
   case S_PANTALLA: draw_pantalla(); break;
+  case S_SONIDO: draw_sonido(); break;
   case S_RED: draw_red(); break;
   case S_WIFI: draw_wifi(); break;
   case S_DISP: draw_disp(); break;
@@ -2317,6 +3152,9 @@ static void redraw(void) {
   case S_ALMAC: draw_almac(); break;
   case S_ACTUAL: draw_actual(); break;
   case S_ACERCA: draw_acerca(); break;
+  case S_BARRA: draw_barra(); break;
+  case S_BATERIA: draw_bateria(); break;
+  case S_HORA: draw_hora(); break;
   }
   if (g_msg[0])
     text_fit(CX, WIN_H - 26, g_msg, WIN_W - CX - 20, P->dim);
@@ -2352,6 +3190,8 @@ static void wifi_connect_to(const char *ssid, const char *pass, int known) {
 }
 
 static int on_hit(int id, int arg) {
+  if (id == H_SND_MUTE || id == H_SND_TEST)
+    return sound_hit(id);
   switch (id) {
   case H_GOTO:
     set_section(arg);
@@ -2447,6 +3287,8 @@ static int on_hit(int id, int arg) {
   case H_DISP_PAGE:
     g_disp_page = g_disp_page + arg < 0 ? 0 : g_disp_page + arg;
     return 1;
+  default:
+    return prefs_hit(id, arg);
   }
   return 0;
 }
@@ -2455,7 +3297,7 @@ static void on_click(int x, int y) {
   if (x < SIDE_W) {
     for (int i = 0; i < S_COUNT; i++) {
       int ry = side_y(i) - 2;
-      if (y >= ry && y < ry + 32)
+      if (y >= ry && y < ry + 31)
         set_section(i);
     }
     return;
@@ -2463,6 +3305,11 @@ static void on_click(int x, int y) {
   for (int i = g_nhit - 1; i >= 0; i--) {
     const hit_t *h = &g_hit[i];
     if (x >= h->x && x < h->x + h->w && y >= h->y && y < h->y + h->h) {
+      if (h->id == H_SL_VOL || h->id == H_SL_BRI) {
+        g_sl_drag = h->id;
+        slider_to(g_sl_drag, x);
+        return;
+      }
       if (on_hit(h->id, h->arg))
         g_dirty = 1;
       return;
@@ -2589,6 +3436,9 @@ int main(int argc, char **argv) {
   // configuracion --claro | --oscuro: cambia el modo sin abrir ventana.
   if (argc > 1 && (!strcmp(argv[1], "--claro") || !strcmp(argv[1], "--oscuro")))
     return sys_theme_set(!strcmp(argv[1], "--claro")) == 0 ? 0 : 1;
+  // configuracion --hora-internet: pone el reloj en hora (lo lanza el servicio escritorio).
+  if (argc > 1 && !strcmp(argv[1], "--hora-internet"))
+    return hora_internet();
   // configuracion --fondo [RUTA.bmp]: pone ese fondo (sin ruta: el del modo).
   if (argc > 1 && !strcmp(argv[1], "--fondo"))
     return sys_wallpaper_set(argc > 2 ? argv[2] : "") == 0 ? 0 : 1;
@@ -2606,6 +3456,7 @@ int main(int argc, char **argv) {
     }
   load_static_info();
   load_hostname();
+  uip_load(&g_uip);
   if (g_sec == S_FONDO)
     load_walls();
   refresh_live();
@@ -2617,7 +3468,7 @@ int main(int argc, char **argv) {
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
 
-  uint64_t last_refresh = now_ms();
+  uint64_t last_refresh = now_ms(), last_levels = 0;
   int blink = 0;
   for (;;) {
     winsrv_event_t ev;
@@ -2633,6 +3484,10 @@ int main(int argc, char **argv) {
         int motion = (int)((ev.data >> 9) & 1);
         if (btn == 0 && !released && !motion)
           on_click(ev.x, ev.y);
+        else if (g_sl_drag && motion)
+          slider_to(g_sl_drag, ev.x);
+        else if (g_sl_drag && released)
+          g_sl_drag = 0;
       } else if (ev.type == WINSRV_EV_FOCUS || ev.type == WINSRV_EV_BLUR) {
         g_dirty = 1;
       }
@@ -2644,7 +3499,15 @@ int main(int argc, char **argv) {
       g_dirty = 1;
     }
     uint64_t t = now_ms();
-    if (t - last_refresh >= (g_sec == S_WIFI && wf_busy() ? 700 : 2000) && (g_sec >= S_RED || g_sec == S_FONDO)) {
+    if (uir_check())
+      g_dirty = 1;
+    if ((g_sec == S_SONIDO || g_sec == S_PANTALLA) && t - last_levels >= 150) {
+      last_levels = t; // al día con las teclas y el Centro de control
+      if (load_levels())
+        g_dirty = 1;
+    }
+    int period = g_sec == S_HORA ? 1000 : (g_sec == S_WIFI && wf_busy() ? 700 : 2000);
+    if (t - last_refresh >= (uint64_t)period && (g_sec >= S_RED || g_sec == S_FONDO || g_sec == S_BARRA)) {
       last_refresh = t;
       refresh_live();
       g_dirty = 1;

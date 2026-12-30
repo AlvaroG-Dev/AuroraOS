@@ -91,6 +91,17 @@ typedef unsigned short __kernel_sa_family_t;
 typedef unsigned long __kernel_size_t;
 typedef long __kernel_ssize_t;
 typedef long __kernel_ptrdiff_t;
+typedef __kernel_long_t __kernel_off_t;
+typedef int __kernel_pid_t;
+/* linux/time_types.h y linux/time32.h: los usa la UAPI de ALSA (sound/asound.h) */
+struct __kernel_timespec {
+	long long tv_sec;
+	long long tv_nsec;
+};
+struct timespec {
+	__kernel_long_t tv_sec;
+	long tv_nsec;
+};
 
 typedef struct {
 	int counter;

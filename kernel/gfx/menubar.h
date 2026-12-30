@@ -28,6 +28,7 @@ typedef enum {
   MENU_ACT_ZOOM,
   MENU_ACT_CLOSE,
   MENU_ACT_WIFI_PASSWORD, /* abrir Configuración > Wi-Fi para la clave de menubar_wifi_ssid() */
+  MENU_ACT_SOUND_SETTINGS, /* abrir Configuración > Sonido */
   MENU_ACT_HIDE_OTHERS,
   MENU_ACT_QUIT,       /* cierra todas las ventanas de la app activa */
   MENU_ACT_NEW_WINDOW, /* vuelve a lanzar la app activa */
@@ -112,3 +113,18 @@ int menubar_mouse_move(int x, int y);
 // Pulsación izquierda. Devuelve 1 si la barra/menú la consumió (el clic no
 // debe llegar a las ventanas); *act recibe la acción elegida, si la hay.
 int menubar_mouse_press(int x, int y, menu_action_t *act);
+
+// Arrastre de los deslizadores del Centro de control (brillo/volumen): el compositor
+// llama a drag mientras el botón izquierdo sigue pulsado y a release al soltar.
+// menubar_dragging() = 1 mientras hay un arrastre, para que el clic no llegue a otras ventanas.
+void menubar_mouse_drag(int x, int y);
+void menubar_mouse_release(void);
+int menubar_dragging(void);
+// Rueda sobre el icono de volumen o los deslizadores. 1 si la consumió.
+int menubar_wheel(int x, int y, int v);
+// ¿Hay un panel abierto que ya enseña ese nivel (OSD_*)?
+int menubar_shows_level(int kind);
+
+// Iconos compartidos con el indicador (osd.c).
+void menubar_draw_speaker(uint32_t *d, int st, rect_t c, float x, float y, float k, int pct, int muted, uint32_t col);
+void menubar_draw_sun(uint32_t *d, int st, rect_t c, float cx, float cy, float k, uint32_t col);

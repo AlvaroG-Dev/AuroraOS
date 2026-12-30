@@ -31,6 +31,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -229,7 +230,9 @@ static enum kind rules_lookup(const char *path) {
 }
 
 // ---- Entorno del escritorio (el que pone el Dock) ----
+static void load_defaults(void);
 static void desktop_env(void) {
+  load_defaults();
   setenv("XDG_RUNTIME_DIR", "/run/user/0", 0);
   setenv("WAYLAND_DISPLAY", "wayland-0", 0);
   setenv("DISPLAY", ":0", 0);
@@ -242,7 +245,8 @@ static void desktop_env(void) {
       {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},
       {"QT_QPA_PLATFORMTHEME", "aurora"}, {"SDL_VIDEODRIVER", "wayland"},
       {"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0"}, {"MOZ_ENABLE_WAYLAND", "1"},
-      {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"GTK_MODULES", "aurora-theme"},
+      {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"DOTNET_EnableDiagnostics", "0"},
+      {"GTK_MODULES", "aurora-theme"},
       {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"GSETTINGS_BACKEND", "memory"},
       {"GSETTINGS_SCHEMA_DIR", "/usr/share/glib-2.0/schemas"},
       {"GDK_PIXBUF_MODULE_FILE", "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"},
@@ -406,6 +410,74 @@ static void fwd_term(int sig) {
     kill(-g_child_pg, sig);
 }
 
+// Marca para el kernel: AURORA_RUN = carpeta del programa que se lanza. execve no
+// vuelve a redirigir lo que este en esa carpeta (el propio programa, sus ayudantes),
+// pero SI las apps de otras carpetas: la marca la heredan el terminal, los scripts, etc.
+static void mark_launched(const char *prog) {
+  char dir[1024];
+  snprintf(dir, sizeof(dir), "%s", prog);
+  char *sl = strrchr(dir, '/');
+  if (sl)
+    *sl = 0;
+  setenv("AURORA_RUN", sl ? dir : ".", 1);
+}
+
+// ---- Parametros comunes (/etc/aurora/run-defaults.conf) ----
+// "env NOMBRE=VALOR": variable para toda app grafica (sin pisar la que ya exista).
+// "args chromium FLAG...": flags para Chromium/Electron (si el usuario no puso ya el
+// mismo flag). Son muletas temporales: cuando haya GPU y sandbox para todos, se vacia.
+#define RUN_DEFAULTS "/etc/aurora/run-defaults.conf"
+#define MAX_DEF_ARGS 16
+static char g_def_args[MAX_DEF_ARGS][96];
+static int g_def_nargs;
+static char g_def_root[MAX_DEF_ARGS][96]; // solo como root (Chromium se niega sin --no-sandbox)
+static int g_def_nroot;
+static void load_defaults(void) {
+  static int done;
+  if (done)
+    return;
+  done = 1;
+  FILE *f = fopen(RUN_DEFAULTS, "r");
+  if (!f) { // sin fichero: los valores de siempre
+    snprintf(g_def_args[0], sizeof(g_def_args[0]), "--disable-gpu");
+    g_def_nargs = 1;
+    snprintf(g_def_root[0], sizeof(g_def_root[0]), "--no-sandbox");
+    g_def_nroot = 1;
+    return;
+  }
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    char *nlp = strchr(line, '\n');
+    if (nlp)
+      *nlp = 0;
+    char *p = line;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (!strncmp(p, "env ", 4)) {
+      p += 4;
+      while (*p == ' ')
+        p++;
+      char *eq = strchr(p, '=');
+      if (eq) {
+        *eq = 0;
+        setenv(p, eq + 1, 0);
+      }
+    } else if (!strncmp(p, "args chromium", 13)) {
+      char *sv = NULL;
+      strtok_r(p, " \t", &sv); // args
+      char *fam = strtok_r(NULL, " \t", &sv); // chromium | chromium-root
+      int root = fam && !strcmp(fam, "chromium-root");
+      for (char *t = strtok_r(NULL, " \t", &sv); t; t = strtok_r(NULL, " \t", &sv)) {
+        if (root && g_def_nroot < MAX_DEF_ARGS)
+          snprintf(g_def_root[g_def_nroot++], sizeof(g_def_root[0]), "%s", t);
+        else if (!root && g_def_nargs < MAX_DEF_ARGS)
+          snprintf(g_def_args[g_def_nargs++], sizeof(g_def_args[0]), "%s", t);
+      }
+    }
+  }
+  fclose(f);
+}
+
 // Electron/Chromium: junto al binario hay resources.pak / icudtl.dat.
 static int is_electron(const char *path) {
   char dir[1024], f[1100];
@@ -419,6 +491,185 @@ static int is_electron(const char *path) {
     return 1;
   snprintf(f, sizeof(f), "%s/resources.pak", dir);
   return is_file(f);
+}
+
+// ---- Identidad: AuroraOS, no "Linux" (installer/aurora-identidad) ----
+// Firefox/Thunderbird (Gecko) y Chrome/Electron llevan "Linux" fijo de fabrica en el
+// user agent. aurora-identidad lo cambia (prefs por omision en Gecko, la cadena del
+// binario en Chromium). El envoltorio de dpkg lo hace al instalar; aqui se cubre lo que
+// no pasa por dpkg (tarballs en el home, autoactualizaciones) antes de abrirlo.
+#ifndef IDENT_TOOL
+#define IDENT_TOOL "/usr/bin/aurora-identidad"
+#endif
+#define IDENT_STAMP ".aurora-identidad"
+enum ident_kind { ID_NONE, ID_GECKO, ID_CHROMIUM };
+
+static int path_in(const char *dir, const char *name, struct stat *st) {
+  char f[4400];
+  struct stat tmp;
+  snprintf(f, sizeof(f), "%s/%s", dir, name);
+  return stat(f, st ? st : &tmp) == 0;
+}
+
+static enum ident_kind ident_kind_of(const char *dir) {
+  if (path_in(dir, "application.ini", NULL) && path_in(dir, "omni.ja", NULL))
+    return ID_GECKO;
+  if (path_in(dir, "icudtl.dat", NULL) &&
+      (path_in(dir, "v8_context_snapshot.bin", NULL) || path_in(dir, "snapshot_blob.bin", NULL)))
+    return ID_CHROMIUM;
+  return ID_NONE;
+}
+
+// Hace falta (re)aplicar? Gecko: las prefs son mas viejas que application.ini.
+// Chromium: algun binario grande se escribio despues del estado (ctime: el rename del
+// parche lo pone antes de escribir el estado; una actualizacion, despues).
+static int ident_stale(const char *dir, enum ident_kind k) {
+  struct stat a, b;
+  if (k == ID_GECKO) {
+    if (!path_in(dir, "defaults/pref/aurora-identidad.js", &a) || !path_in(dir, "application.ini", &b))
+      return 1;
+    return a.st_mtime < b.st_mtime;
+  }
+  if (!path_in(dir, IDENT_STAMP, &a))
+    return 1;
+  DIR *d = opendir(dir);
+  if (!d)
+    return 0;
+  struct dirent *e;
+  int stale = 0;
+  while (!stale && (e = readdir(d))) {
+    if (strstr(e->d_name, ".so") || e->d_name[0] == '.')
+      continue;
+    char f[4400];
+    snprintf(f, sizeof(f), "%s/%s", dir, e->d_name);
+    if (lstat(f, &b) == 0 && S_ISREG(b.st_mode) && (b.st_mode & 0111) && b.st_size >= (20 << 20) &&
+        b.st_ctime > a.st_mtime)
+      stale = 1;
+  }
+  closedir(d);
+  return stale;
+}
+
+static void ident_fix(const char *dir) {
+  if (access(IDENT_TOOL, X_OK) != 0 || access(dir, W_OK) != 0)
+    return;
+  pid_t c = fork();
+  if (c == 0) {
+    int nul = open("/dev/null", O_WRONLY);
+    if (nul >= 0)
+      dup2(nul, STDOUT_FILENO);
+    execl(IDENT_TOOL, IDENT_TOOL, "arreglar", dir, (char *)NULL);
+    _exit(127);
+  }
+  if (c > 0)
+    while (waitpid(c, NULL, 0) < 0 && errno == EINTR) {
+    }
+}
+
+// Navegador Chromium: user agent completo guardado por aurora-identidad ("ua=...").
+static int ident_browser_ua(const char *dir, char *ua, size_t n) {
+  if (path_in(dir, "resources/app.asar", NULL) || path_in(dir, "resources/app", NULL))
+    return 0; // Electron (VS Code...): basta con el binario, sin flags de navegador
+  char f[4400];
+  snprintf(f, sizeof(f), "%s/%s", dir, IDENT_STAMP);
+  FILE *fp = fopen(f, "r");
+  if (!fp)
+    return 0;
+  char line[1024];
+  int ok = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    if (!strncmp(line, "ua=", 3)) {
+      line[strcspn(line, "\n")] = 0;
+      snprintf(ua, n, "%s", line + 3);
+      ok = ua[0] != 0;
+    }
+  }
+  fclose(fp);
+  return ok;
+}
+
+// Quien prefiera el de serie: AURORA_UA=linux o ~/.config/aurora/ua-linux.
+static int ident_optout(void) {
+  const char *e = getenv("AURORA_UA");
+  if (e && !strcmp(e, "linux"))
+    return 1;
+  const char *h = getenv("HOME");
+  char f[1024];
+  snprintf(f, sizeof(f), "%s/.config/aurora/ua-linux", h ? h : "/root");
+  return access(f, F_OK) == 0;
+}
+
+// ---- GPU por app ----
+// /usr/share/aurora/gpu-apps: una app por linea (nombre del ejecutable). "nombre"
+// = con GPU, "!nombre" = forzar software. AURORA_GPU=1/0 manda sobre la lista.
+// Sin entrada, como siempre (las apps GL eligen solas; Electron sin GPU).
+#define GPU_LIST "/usr/share/aurora/gpu-apps"
+#define GPU_LOG "/data/aurora-gpu.log"
+static int gpu_pref(const char *path) {
+  const char *e = getenv("AURORA_GPU");
+  if (e && *e)
+    return atoi(e) ? 1 : 0;
+  FILE *f = fopen(GPU_LIST, "r");
+  if (!f)
+    return -1;
+  const char *b = base_name(path);
+  char l[256];
+  int r = -1;
+  while (fgets(l, sizeof(l), f)) {
+    char *p = l;
+    while (*p == ' ' || *p == '\t')
+      p++;
+    p[strcspn(p, " \t\r\n#")] = 0;
+    if (!*p)
+      continue;
+    if (*p == '!' && !strcmp(p + 1, b))
+      r = 0;
+    else if (!strcmp(p, b))
+      r = 1;
+  }
+  fclose(f);
+  return r;
+}
+static int gpu_hw_present(void) {
+  FILE *f = fopen("/sys/class/drm/card0/device/uevent", "r");
+  char l[128];
+  int ok = 0;
+  while (f && fgets(l, sizeof(l), f))
+    if (!strncmp(l, "DRIVER=", 7))
+      ok = strstr(l, "i915") || strstr(l, "xe") || strstr(l, "amdgpu") || strstr(l, "radeon") ||
+           strstr(l, "nouveau") || strstr(l, "nvidia");
+  if (f)
+    fclose(f);
+  return ok;
+}
+static void gpu_env(int on) {
+  if (on) {
+    unsetenv("LIBGL_ALWAYS_SOFTWARE");
+    unsetenv("GSK_RENDERER");
+    unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+    unsetenv("QT_QUICK_BACKEND");
+    setenv("AURORA_FIREFOX_GPU", "1", 1);
+  } else {
+    setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+    setenv("GSK_RENDERER", "cairo", 1);
+    setenv("QT_QUICK_BACKEND", "software", 1);
+    setenv("AURORA_FIREFOX_GPU", "0", 1);
+  }
+}
+static void gpu_log(const char *path, int st, long secs) {
+  FILE *f = fopen(GPU_LOG, "a");
+  if (!f)
+    return;
+  time_t now = time(NULL);
+  char ts[32];
+  strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", localtime(&now));
+  if (WIFSIGNALED(st))
+    fprintf(f, "%s %s: murio con GPU (senal %d, %ld s); relanzada por software\n", ts, path,
+            WTERMSIG(st), secs);
+  else
+    fprintf(f, "%s %s: salio con GPU (codigo %d, %ld s); relanzada por software\n", ts, path,
+            WEXITSTATUS(st), secs);
+  fclose(f);
 }
 
 int main(int argc, char **argv) {
@@ -519,6 +770,32 @@ int main(int argc, char **argv) {
       return k == K_NONE ? 1 : 0;
   }
 
+  // GPU por app (lista blanca). Con GPU y sin terminal se vigila el arranque: si la app
+  // cae en los primeros 10 s, se anota y se relanza por software.
+  int gpu = (k == K_LINUX) ? gpu_pref(path) : -1;
+  if (gpu == 1 && !gpu_hw_present())
+    gpu = -1;
+  if (gpu == 1 && !terminal) {
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    gpu_env(1);
+    pid_t c = fork();
+    if (c > 0) {
+      int st = 0;
+      while (waitpid(c, &st, 0) < 0 && errno == EINTR) {
+      }
+      clock_gettime(CLOCK_MONOTONIC, &b);
+      long secs = (long)(b.tv_sec - a.tv_sec);
+      int bad = WIFSIGNALED(st) || (WIFEXITED(st) && WEXITSTATUS(st) != 0);
+      if (!bad || secs >= 10)
+        return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+      gpu_log(path, st, secs);
+      gpu = 0;
+    }
+  }
+  if (gpu >= 0)
+    gpu_env(gpu);
+
   static char *nargv[MAX_ARGS + 8];
   int nc = 0;
   if (terminal) {
@@ -562,23 +839,79 @@ int main(int argc, char **argv) {
   // int3 ("Running as root without --no-sandbox is not supported"), que es lo
   // que pasaba al reabrir VS Code desde el lanzador. Aurora corre todo como
   // root y no tiene sandbox de usuario: se anaden los flags que necesita.
-  if (k == K_LINUX && getuid() == 0 && is_electron(path)) {
-    int has_sb = 0, has_ud = 0, has_gpu = 0;
-    for (int j = i + 1; j < argc; j++) {
-      if (!strcmp(argv[j], "--no-sandbox"))
-        has_sb = 1;
-      else if (!strncmp(argv[j], "--user-data-dir", 15))
-        has_ud = 1;
-      else if (!strncmp(argv[j], "--disable-gpu", 13))
-        has_gpu = 1;
+  if (k == K_LINUX && is_electron(path)) { // root y usuarios: el sandbox de Chromium no funciona aun (sin userns/seccomp completos)
+    int has_ud = 0;
+    load_defaults();
+    for (int d = 0; d < g_def_nargs + (getuid() == 0 ? g_def_nroot : 0); d++) {
+      const char *fl_s = d < g_def_nargs ? g_def_args[d] : g_def_root[d - g_def_nargs];
+      size_t fl = strcspn(fl_s, "=");
+      int has = 0;
+      for (int j = i + 1; j < argc; j++)
+        if (!strncmp(argv[j], fl_s, fl))
+          has = 1;
+      if (!strcmp(fl_s, "--disable-gpu") && gpu == 1)
+        has = 1; // app con GPU (lista gpu-apps)
+      if (!has && nc < MAX_ARGS + 4)
+        nargv[nc++] = (char *)fl_s;
     }
-    if (!has_sb && nc < MAX_ARGS + 4)
-      nargv[nc++] = "--no-sandbox";
-    if (!has_gpu && nc < MAX_ARGS + 4)
-      nargv[nc++] = "--disable-gpu";
-    if (!has_ud && nc < MAX_ARGS + 4 && access("/data", W_OK) == 0 &&
+    // Perfil de Chrome/Chromium: XDG_CONFIG_HOME=/tmp/.config lo comparten root y el
+    // usuario, y lo que crea uno (ej. sudo google-chrome) el otro no puede escribirlo:
+    // Chrome moria con int3 al no poder crear su carpeta. Cada uno usa la suya, y el
+    // usuario la de su casa (persistente: el perfil sobrevive al reinicio).
+    {
+      const char *xc = getenv("XDG_CONFIG_HOME");
+      if (!xc || !*xc || !strcmp(xc, "/tmp/.config")) {
+        char cfg[512];
+        const char *hm = getenv("HOME");
+        if (getuid() == 0)
+          snprintf(cfg, sizeof(cfg), "%s", access("/data", W_OK) == 0 ? "/data/.config-root" : "/tmp/.config-root");
+        else if (hm && *hm && strncmp(hm, "/tmp", 4) && access(hm, W_OK) == 0)
+          snprintf(cfg, sizeof(cfg), "%s/.config", hm);
+        else
+          snprintf(cfg, sizeof(cfg), "/tmp/.config-u%u", (unsigned)getuid());
+        mkdir(cfg, 0700);
+        setenv("XDG_CONFIG_HOME", cfg, 1);
+      }
+    }
+    for (int j = i + 1; j < argc; j++)
+      if (!strncmp(argv[j], "--user-data-dir", 15))
+        has_ud = 1;
+    if (!has_ud && nc < MAX_ARGS + 4 && getuid() == 0 && access("/data", W_OK) == 0 &&
         strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
       nargv[nc++] = "--user-data-dir=/data/vsc";
+  }
+  if (k == K_LINUX) {
+    static char real[4096]; // realpath exige PATH_MAX
+    if (realpath(path, real)) {
+      char *sl = strrchr(real, '/');
+      if (sl && sl != real) {
+        *sl = 0;
+        enum ident_kind ik = ident_kind_of(real);
+        char *up = strrchr(real, '/');
+        if (ik == ID_NONE && up && up != real && !strcmp(up, "/bin")) { // VS Code: <app>/bin/code
+          *up = 0;
+          ik = ident_kind_of(real);
+          if (ik == ID_NONE)
+            *up = '/';
+        }
+        if (ik != ID_NONE && ident_stale(real, ik))
+          ident_fix(real);
+        static char ua_arg[1100];
+        char ua[1024];
+        int has_ua = 0;
+        for (int j = i + 1; j < argc; j++)
+          if (!strncmp(argv[j], "--user-agent", 12) || !strncmp(argv[j], "--enable-features", 17))
+            has_ua = 1;
+        if (ik == ID_CHROMIUM && !has_ua && !ident_optout() && ident_browser_ua(real, ua, sizeof(ua)) &&
+            nc < MAX_ARGS + 3) {
+          // El user agent ya va sin "Linux" (binario); las client hints (Sec-CH-UA-Platform)
+          // solo se pueden dejar en blanco, y Chromium lo permite con un user agent propio.
+          snprintf(ua_arg, sizeof(ua_arg), "--user-agent=%s", ua);
+          nargv[nc++] = ua_arg;
+          nargv[nc++] = "--enable-features=UACHOverrideBlank";
+        }
+      }
+    }
   }
   for (int j = i + 1; j < argc && nc < MAX_ARGS + 6; j++)
     nargv[nc++] = argv[j];
@@ -591,6 +924,7 @@ int main(int argc, char **argv) {
   // los vigila: arranca la app en su propio grupo y, cuando sale el principal,
   // da unos segundos de cortesia y termina lo que quede del grupo.
   if (k == K_LINUX && !terminal && !isatty(STDIN_FILENO) && is_electron(path)) {
+    mark_launched(prog);
     pid_t child = fork();
     if (child == 0) {
       setpgid(0, 0);
@@ -630,6 +964,7 @@ int main(int argc, char **argv) {
       return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     }
   }
+  mark_launched(prog);
   execv(prog, nargv);
   fprintf(stderr, "aurora-run: %s: %s\n", prog, strerror(errno));
   return errno == ENOENT ? 127 : 126;

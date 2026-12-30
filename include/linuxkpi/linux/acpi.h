@@ -16,6 +16,7 @@
 #include <linux/uuid.h>
 #include <linux/device.h>
 #include <linux/property.h>
+#include <linux/slab.h>
 
 typedef void *acpi_handle;
 typedef char *acpi_string;
@@ -61,9 +62,15 @@ union acpi_object {
 	struct { acpi_object_type type; u32 actual_type; acpi_handle handle; } reference;
 };
 
+struct acpi_gpio_mapping;
 struct acpi_device {
-	acpi_handle handle;
-	struct device dev;
+	acpi_handle handle;		/* el propio acpi_device */
+	struct device dev;		/* hace tambien de "physical node" */
+	struct fwnode_handle fwnode;
+	const struct acpi_gpio_mapping *driver_gpios;
+	char path[96];			/* ruta en el espacio de nombres */
+	char hid[16];
+	struct acpi_device *next;
 };
 
 struct acpi_bus_event {
@@ -81,15 +88,103 @@ struct acpi_resource_i2c_serialbus {
 	u32 connection_speed;
 	struct acpi_resource_source resource_source;
 };
-struct acpi_resource { u32 type; u32 length; };
+struct acpi_resource {
+	u32 type;
+	u32 length;
+	union { struct acpi_resource_i2c_serialbus i2c_serial_bus; } data;
+};
+#define ACPI_RESOURCE_TYPE_SERIAL_BUS	19
 
 #define ACPI_FREE(p)		kfree(p)
+
+typedef void (*acpi_notify_handler)(acpi_handle handle, u32 event, void *data);
+#define ACPI_SYSTEM_NOTIFY	1
+#define ACPI_DEVICE_NOTIFY	2
+
+#ifdef LKPI_ACPI_DEV
+/*
+ * Dispositivos ACPI de verdad (kernel/linuxkpi/misc/acpi-dev.c), para los drivers que compilan con
+ * -DLKPI_ACPI_DEV: amplificadores de sonido. El resto (i915...) sigue sin companero ACPI.
+ */
+struct acpi_device *lkpi_acpi_companion(const struct device *dev);
+struct acpi_device *lkpi_acpi_dev_get(const char *hid, int nth);
+struct acpi_device *lkpi_acpi_dev_path(const char *path);	/* cualquier dispositivo, por su ruta */
+char *lkpi_acpi_subsystem_id(acpi_handle handle);
+int lkpi_acpi_count_serial(struct acpi_device *adev, bool spi);
+u64 lkpi_acpi_dsm(acpi_handle handle, const guid_t *guid, u64 rev, u64 func, int *type);
+int lkpi_acpi_notify(acpi_handle handle, acpi_notify_handler fn, void *data, bool on);
+/* Solo objetos que son un paquete de enteros (los tiempos SSCN/FMCN de un bus I2C). */
+acpi_status lkpi_acpi_evaluate(acpi_handle handle, const char *name, void *args, struct acpi_buffer *ret);
+#define acpi_evaluate_object(h, n, a, r) lkpi_acpi_evaluate(h, n, a, r)
+bool lkpi_acpi_has_props(const struct acpi_device *adev);
+
+#define ACPI_COMPANION(dev)	lkpi_acpi_companion(dev)
+#define ACPI_HANDLE(dev)	acpi_device_handle(ACPI_COMPANION(dev))
+#define ACPI_COMPANION_SET(d, adev) \
+	((d)->fwnode = (adev) ? &((struct acpi_device *)(adev))->fwnode : NULL)
+#define has_acpi_companion(dev)	(ACPI_COMPANION(dev) != NULL)
+
+static inline acpi_handle acpi_device_handle(struct acpi_device *adev) { return adev ? adev->handle : NULL; }
+static inline struct fwnode_handle *acpi_fwnode_handle(struct acpi_device *adev)
+{
+	return adev ? &adev->fwnode : NULL;
+}
+static inline struct acpi_device *acpi_dev_get_first_match_dev(const char *hid, const char *uid, s64 hrv)
+{
+	return lkpi_acpi_dev_get(hid, 0);
+}
+static inline void acpi_dev_put(struct acpi_device *adev) {}
+static inline struct device *acpi_get_first_physical_node(struct acpi_device *adev) { return &adev->dev; }
+static inline const char *acpi_get_subsystem_id(acpi_handle handle) { return lkpi_acpi_subsystem_id(handle); }
+static inline const char *acpi_dev_name(struct acpi_device *adev) { return dev_name(&adev->dev); }
+static inline bool acpi_dev_has_props(const struct acpi_device *adev) { return lkpi_acpi_has_props(adev); }
+static inline int i2c_acpi_client_count(struct acpi_device *adev) { return lkpi_acpi_count_serial(adev, false); }
+static inline bool acpi_check_dsm(acpi_handle handle, const guid_t *guid, u64 rev, u64 funcs)
+{
+	int type;
+	u64 mask = lkpi_acpi_dsm(handle, guid, rev, 0, &type);
+
+	/* bit 0: hay alguna funcion ademas de la 0 */
+	return type && funcs && (mask & 1) && (mask & funcs) == funcs;
+}
+static inline union acpi_object *acpi_evaluate_dsm_typed(acpi_handle handle, const guid_t *guid, u64 rev, u64 func,
+							 union acpi_object *argv4, acpi_object_type type)
+{
+	int t;
+	u64 v = lkpi_acpi_dsm(handle, guid, rev, func, &t);
+	union acpi_object *o;
+
+	if (type != ACPI_TYPE_INTEGER || t != ACPI_TYPE_INTEGER)
+		return NULL;
+	o = kzalloc(sizeof(*o), GFP_KERNEL);
+	if (o) {
+		o->type = ACPI_TYPE_INTEGER;
+		o->integer.value = v;
+	}
+	return o;
+}
+static inline acpi_status acpi_install_notify_handler(acpi_handle handle, u32 type, acpi_notify_handler fn, void *data)
+{
+	return lkpi_acpi_notify(handle, fn, data, true) ? AE_ERROR : AE_OK;
+}
+static inline acpi_status acpi_remove_notify_handler(acpi_handle handle, u32 type, acpi_notify_handler fn)
+{
+	return lkpi_acpi_notify(handle, fn, NULL, false) ? AE_ERROR : AE_OK;
+}
+#else
 #define ACPI_HANDLE(dev)	((acpi_handle)NULL)
 #define ACPI_COMPANION(dev)	((struct acpi_device *)NULL)
 #define has_acpi_companion(dev)	(false)
 
 static inline acpi_handle acpi_device_handle(struct acpi_device *adev) { return adev ? adev->handle : NULL; }
 static inline struct fwnode_handle *acpi_fwnode_handle(struct acpi_device *adev) { return NULL; }
+static inline union acpi_object *acpi_evaluate_dsm_typed(acpi_handle handle, const guid_t *guid, u64 rev, u64 func,
+							 union acpi_object *argv4, acpi_object_type type)
+{
+	return NULL;
+}
+static inline bool acpi_check_dsm(acpi_handle handle, const guid_t *guid, u64 rev, u64 funcs) { return false; }
+#endif /* LKPI_ACPI_DEV */
 static inline struct acpi_device *acpi_find_child_device(struct acpi_device *parent, u64 address, bool check_children)
 {
 	return NULL;
@@ -98,10 +193,12 @@ static inline acpi_status acpi_get_handle(acpi_handle parent, const char *pathna
 {
 	return AE_NOT_FOUND;
 }
+#ifndef LKPI_ACPI_DEV
 static inline acpi_status acpi_evaluate_object(acpi_handle handle, const char *pathname, void *args, struct acpi_buffer *ret)
 {
 	return AE_NOT_FOUND;
 }
+#endif
 static inline acpi_status acpi_get_name(acpi_handle handle, u32 name_type, struct acpi_buffer *buffer)
 {
 	return AE_NOT_FOUND;
@@ -111,17 +208,18 @@ static inline union acpi_object *acpi_evaluate_dsm(acpi_handle handle, const gui
 {
 	return NULL;
 }
-static inline union acpi_object *acpi_evaluate_dsm_typed(acpi_handle handle, const guid_t *guid, u64 rev, u64 func,
-							 union acpi_object *argv4, acpi_object_type type)
-{
-	return NULL;
-}
-static inline bool acpi_check_dsm(acpi_handle handle, const guid_t *guid, u64 rev, u64 funcs) { return false; }
+#ifdef LKPI_ACPI_DEV
+/* Solo los recursos I2C, que es lo que miran los amplificadores. */
+int lkpi_acpi_dev_get_resources(struct acpi_device *adev, struct list_head *list,
+					 int (*preproc)(struct acpi_resource *, void *), void *preproc_data);
+#define acpi_dev_get_resources(a, l, p, d) lkpi_acpi_dev_get_resources(a, l, p, d)
+#else
 static inline int acpi_dev_get_resources(struct acpi_device *adev, struct list_head *list,
 					 int (*preproc)(struct acpi_resource *, void *), void *preproc_data)
 {
 	return 0;
 }
+#endif
 static inline void acpi_dev_free_resource_list(struct list_head *list) {}
 static inline int register_acpi_notifier(struct notifier_block *nb) { return 0; }
 static inline int unregister_acpi_notifier(struct notifier_block *nb) { return 0; }

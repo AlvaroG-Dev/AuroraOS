@@ -5,11 +5,13 @@
 // AHCI, ni FAT32. Vive enteramente en kmalloc.
 //
 // Modelo de datos:
-//   - Cada nodo tiene un buffer `data` con `capacity` bytes reservados
-//     y `size` bytes visibles. Crece con krealloc. Cota global por FS.
-//   - Los directorios tienen lista enlazada simple de hijos. readdir
-//     es O(index) — aceptable para directorios pequenos.
-//   - Un solo mutex por instancia serializa todas las operaciones.
+//   - Los datos de un fichero son paginas sueltas que se piden al escribirlas;
+//     los huecos no ocupan. Cota global de paginas por FS.
+//   - Los hijos de cada directorio van en una lista doble (los mas nuevos
+//     delante) y en una tabla hash por instancia con clave (padre, nombre):
+//     buscar, crear y borrar no dependen de cuantos haya.
+//   - fs->lock protege el arbol; n->dlock, los datos y tamano de un fichero.
+//     Orden: fs->lock y despues dlock.
 //
 // Refcounts:
 //   nlink:     1 mientras el nodo esta enlazado en un directorio.
@@ -44,36 +46,55 @@ typedef struct tmpfs_node {
   uint64_t size; // solo files/symlinks
   int64_t mtime;
   uint32_t inode;
+  uint32_t hash; // de (parent, name)
+  uint16_t name_len;
 
-  int nlink;
+  int nlink; // nombres que tiene
   int vfs_refs;
+  mutex_t dlock;
 
   // symlinks: data = target sin NUL (kmalloc contiguo), capacity = su longitud.
   // ficheros: data = tabla de punteros a paginas de 4 KB (uint8_t **) tomadas
-  //           del PMM (sin limite del heap del kernel), capacity = bytes en
-  //           paginas (multiplo de 4096), tab_cap = entradas de la tabla.
+  //           del PMM (NULL = hueco, se lee a cero), tab_cap = entradas,
+  //           npages = paginas reales. Lo que hay en una pagina mas alla de
+  //           size esta siempre a cero.
   uint8_t *data;
   size_t capacity;
   size_t tab_cap;
+  size_t npages;
   int mapped; // alguna pagina se ha entregado a un mmap(MAP_SHARED): no liberarlas al truncar
 
   struct tmpfs_fs *fs;
   struct tmpfs_node *parent;
   struct tmpfs_node *children_head;
   // readdir por indice: ultimo hijo devuelto, para no recorrer la lista
-  // desde el principio en cada entrada (getdents de un directorio de N
-  // entradas era O(N^2); system32 de Wine tiene cientos).
+  // desde el principio en cada entrada.
   struct tmpfs_node *rd_node;
   uint64_t rd_index;
-  struct tmpfs_node *sibling_next;
+  // getdents: `cookie` es la posicion de cada hijo (la lista va de mayor a
+  // menor); en it_pos se quedo la ultima lectura y le toca a it_node.
+  uint64_t cookie, next_cookie;
+  struct tmpfs_node *it_node;
+  uint64_t it_pos;
+  struct tmpfs_node *sibling_next, *sibling_prev;
+  struct tmpfs_node *hnext;
+  // Enlace duro: este nodo es solo otro nombre de `real`, que es quien tiene
+  // los datos. El primer nombre de un fichero y el fichero son el mismo nodo.
+  struct tmpfs_node *real;
 } tmpfs_node_t;
+static inline tmpfs_node_t *node_of(tmpfs_node_t *c) {
+  return c->real ? c->real : c;
+}
 
 typedef struct tmpfs_fs {
   mutex_t lock;
   tmpfs_node_t *root;
   size_t max_bytes;
-  size_t used_bytes;
+  size_t used_bytes; // atomico
   uint32_t next_inode;
+  tmpfs_node_t **ht;
+  size_t ht_size; // potencia de 2
+  size_t ht_count;
 } tmpfs_fs_t;
 
 // Forward declarations: wrap_locked() (mas arriba) referencia estas
@@ -84,68 +105,143 @@ static vfs_ops_t tmpfs_dir_ops;
 // ---------------------------------------------------------------------------
 // Helpers (requieren fs->lock cogido)
 // ---------------------------------------------------------------------------
-static tmpfs_node_t *lookup_child_locked(tmpfs_node_t *dir, const char *name) {
-  for (tmpfs_node_t *c = dir->children_head; c; c = c->sibling_next) {
-    if (strcmp(c->name, name) == 0)
-      return c;
+static uint32_t name_hash(const tmpfs_node_t *dir, const char *s, size_t n) {
+  uint64_t h = (uint64_t)(uintptr_t)dir * 0x9E3779B97F4A7C15ULL;
+  while (n >= 8) {
+    h = (h ^ *(const uint64_t *)(const void *)s) * 0x9E3779B97F4A7C15ULL;
+    h ^= h >> 29;
+    s += 8;
+    n -= 8;
   }
+  while (n--)
+    h = (h ^ (uint8_t)*s++) * 0x100000001B3ULL;
+  return (uint32_t)(h ^ (h >> 32));
+}
+
+static tmpfs_node_t *lookup_child_n(tmpfs_node_t *dir, const char *name,
+                                    size_t n) {
+  tmpfs_fs_t *fs = dir->fs;
+  if (!dir->children_head)
+    return NULL;
+  uint32_t h = name_hash(dir, name, n);
+  for (tmpfs_node_t *c = fs->ht[h & (fs->ht_size - 1)]; c; c = c->hnext)
+    if (c->hash == h && c->parent == dir && c->name_len == n &&
+        memcmp(c->name, name, n) == 0)
+      return c;
   return NULL;
+}
+static tmpfs_node_t *lookup_child_locked(tmpfs_node_t *dir, const char *name) {
+  return lookup_child_n(dir, name, strlen(name));
+}
+
+// Con mas nodos que cubos, el doble de cubos (si no hay memoria, se queda).
+static void ht_grow(tmpfs_fs_t *fs) {
+  size_t ns = fs->ht_size * 2;
+  tmpfs_node_t **nt = (tmpfs_node_t **)kzalloc(ns * sizeof(*nt));
+  if (!nt)
+    return;
+  for (size_t i = 0; i < fs->ht_size; i++)
+    for (tmpfs_node_t *c = fs->ht[i], *nx; c; c = nx) {
+      nx = c->hnext;
+      c->hnext = nt[c->hash & (ns - 1)];
+      nt[c->hash & (ns - 1)] = c;
+    }
+  kfree(fs->ht);
+  fs->ht = nt;
+  fs->ht_size = ns;
 }
 
 static void link_child_locked(tmpfs_node_t *dir, tmpfs_node_t *child) {
+  tmpfs_fs_t *fs = dir->fs;
+  child->sibling_prev = NULL;
   child->sibling_next = dir->children_head;
+  if (dir->children_head)
+    dir->children_head->sibling_prev = child;
   dir->children_head = child;
   dir->rd_node = NULL;
+  child->cookie = ++dir->next_cookie;
   child->parent = dir;
+  child->name_len = (uint16_t)strlen(child->name);
+  child->hash = name_hash(dir, child->name, child->name_len);
+  if (++fs->ht_count > fs->ht_size)
+    ht_grow(fs);
+  tmpfs_node_t **b = &fs->ht[child->hash & (fs->ht_size - 1)];
+  child->hnext = *b;
+  *b = child;
 }
 
 static void unlink_child_locked(tmpfs_node_t *dir, tmpfs_node_t *child) {
-  tmpfs_node_t **pp = &dir->children_head;
+  tmpfs_fs_t *fs = dir->fs;
   dir->rd_node = NULL;
-  while (*pp) {
-    if (*pp == child) {
-      *pp = child->sibling_next;
-      child->sibling_next = NULL;
-      child->parent = NULL;
-      return;
-    }
-    pp = &(*pp)->sibling_next;
+  if (dir->it_node == child)
+    dir->it_node = child->sibling_next;
+  if (child->sibling_prev)
+    child->sibling_prev->sibling_next = child->sibling_next;
+  else
+    dir->children_head = child->sibling_next;
+  if (child->sibling_next)
+    child->sibling_next->sibling_prev = child->sibling_prev;
+  child->sibling_next = child->sibling_prev = NULL;
+  child->parent = NULL;
+  tmpfs_node_t **pp = &fs->ht[child->hash & (fs->ht_size - 1)];
+  while (*pp && *pp != child)
+    pp = &(*pp)->hnext;
+  if (*pp) {
+    *pp = child->hnext;
+    fs->ht_count--;
   }
+  child->hnext = NULL;
 }
 
 // ---------------------------------------------------------------------------
-// Almacenamiento paginado de ficheros (permite /tmp de GBs; antes un unico
-// krealloc contiguo limitado por el heap de 256 MB / 64 MB por bloque).
+// Almacenamiento paginado de ficheros (con n->dlock, o nadie mas lo ve).
 // ---------------------------------------------------------------------------
 #define TMPFS_PG 4096UL
+#define ALIGN_PG(x) (((size_t)(x) + TMPFS_PG - 1) & ~(TMPFS_PG - 1))
 
 static inline int node_paged(const tmpfs_node_t *n) {
   return (n->mode & S_IFMT) != S_IFLNK;
+}
+static inline void fs_uncharge(tmpfs_fs_t *fs, size_t b) {
+  __atomic_fetch_sub(&fs->used_bytes, b, __ATOMIC_RELAXED);
+}
+static inline int fs_charge(tmpfs_fs_t *fs, size_t b) {
+  if (__atomic_add_fetch(&fs->used_bytes, b, __ATOMIC_RELAXED) <= fs->max_bytes)
+    return 0;
+  fs_uncharge(fs, b);
+  return -ENOSPC;
+}
+
+// Suelta las paginas desde la `from`.
+static void file_drop_pages(tmpfs_node_t *n, size_t from) {
+  uint8_t **tab = (uint8_t **)n->data;
+  size_t k = 0;
+  for (size_t i = from; n->npages && i < n->tab_cap; i++)
+    if (tab[i]) {
+      pmm_free_page(virt_to_phys(tab[i]));
+      tab[i] = NULL;
+      n->npages--;
+      k++;
+    }
+  if (k)
+    fs_uncharge(n->fs, k * TMPFS_PG);
 }
 
 static void file_free_pages(tmpfs_node_t *n) {
   if (!n->data)
     return;
-  uint8_t **tab = (uint8_t **)n->data;
-  size_t np = n->capacity / TMPFS_PG;
-  for (size_t i = 0; i < np; i++)
-    if (tab[i])
-      pmm_free_page(virt_to_phys(tab[i]));
+  file_drop_pages(n, 0);
   kfree(n->data);
   n->data = NULL;
-  n->capacity = 0;
   n->tab_cap = 0;
 }
 
-// Garantiza paginas (a cero) hasta cubrir `end` bytes. No toca used_bytes.
-static int file_reserve(tmpfs_node_t *n, size_t end) {
-  size_t want = (end + TMPFS_PG - 1) / TMPFS_PG;
-  size_t have = n->capacity / TMPFS_PG;
-  if (want <= have)
-    return 0;
-  if (want > n->tab_cap) {
+// La pagina `idx`, pidiendola si es un hueco. `dirty`: se va a escribir entera y
+// no hace falta ponerla a cero.
+static int file_page(tmpfs_node_t *n, size_t idx, int dirty, uint8_t **out) {
+  if (idx >= n->tab_cap) {
     size_t nc = n->tab_cap ? n->tab_cap : 16;
-    while (nc < want)
+    while (nc <= idx)
       nc *= 2;
     uint8_t **nt = (uint8_t **)krealloc(n->data, nc * sizeof(uint8_t *));
     if (!nt)
@@ -154,23 +250,23 @@ static int file_reserve(tmpfs_node_t *n, size_t end) {
     n->data = (uint8_t *)nt;
     n->tab_cap = nc;
   }
-  uint8_t **tab = (uint8_t **)n->data;
-  size_t i;
-  for (i = have; i < want; i++) {
+  uint8_t **e = (uint8_t **)n->data + idx;
+  if (!*e) {
+    int rc = fs_charge(n->fs, TMPFS_PG);
+    if (rc)
+      return rc;
     uint64_t ph = pmm_alloc_page();
-    if (!ph)
-      break;
-    tab[i] = (uint8_t *)phys_to_virt(ph);
-    memset(tab[i], 0, TMPFS_PG);
-  }
-  if (i < want) {
-    for (size_t j = have; j < i; j++) {
-      pmm_free_page(virt_to_phys(tab[j]));
-      tab[j] = NULL;
+    if (!ph) {
+      fs_uncharge(n->fs, TMPFS_PG);
+      return -ENOMEM;
     }
-    return -ENOMEM;
+    uint8_t *v = (uint8_t *)phys_to_virt(ph);
+    if (!dirty)
+      memset(v, 0, TMPFS_PG);
+    *e = v;
+    n->npages++;
   }
-  n->capacity = want * TMPFS_PG;
+  *out = *e;
   return 0;
 }
 
@@ -179,54 +275,78 @@ static void file_copy_out(const tmpfs_node_t *n, size_t off, void *buf,
   uint8_t **tab = (uint8_t **)n->data;
   uint8_t *d = (uint8_t *)buf;
   while (len) {
-    size_t po = off % TMPFS_PG, c = TMPFS_PG - po;
+    size_t i = off / TMPFS_PG, po = off % TMPFS_PG, c = TMPFS_PG - po;
     if (c > len)
       c = len;
-    memcpy(d, tab[off / TMPFS_PG] + po, c);
+    if (i < n->tab_cap && tab[i])
+      memcpy(d, tab[i] + po, c);
+    else
+      memset(d, 0, c);
     d += c; off += c; len -= c;
   }
 }
 
-static void file_copy_in(tmpfs_node_t *n, size_t off, const void *buf,
-                         size_t len) {
-  uint8_t **tab = (uint8_t **)n->data;
+// Bytes escritos, o error si no ha cabido ninguno.
+static int64_t file_copy_in(tmpfs_node_t *n, size_t off, const void *buf,
+                            size_t len) {
   const uint8_t *sp = (const uint8_t *)buf;
-  while (len) {
+  size_t done = 0;
+  while (done < len) {
     size_t po = off % TMPFS_PG, c = TMPFS_PG - po;
-    if (c > len)
-      c = len;
-    memcpy(tab[off / TMPFS_PG] + po, sp, c);
-    sp += c; off += c; len -= c;
+    if (c > len - done)
+      c = len - done;
+    uint8_t *pg;
+    int rc = file_page(n, off / TMPFS_PG, c == TMPFS_PG, &pg);
+    if (rc)
+      return done ? (int64_t)done : rc;
+    memcpy(pg + po, sp + done, c);
+    off += c; done += c;
   }
+  return (int64_t)done;
 }
 
+// Pone a cero lo que haya en [from, to) sin llenar huecos.
 static void file_zero(tmpfs_node_t *n, size_t from, size_t to) {
   uint8_t **tab = (uint8_t **)n->data;
+  if (to > n->tab_cap * TMPFS_PG)
+    to = n->tab_cap * TMPFS_PG;
   while (from < to) {
     size_t po = from % TMPFS_PG, c = TMPFS_PG - po;
     if (c > to - from)
       c = to - from;
-    memset(tab[from / TMPFS_PG] + po, 0, c);
+    if (tab[from / TMPFS_PG])
+      memset(tab[from / TMPFS_PG] + po, 0, c);
     from += c;
   }
 }
 
+static void free_node_data(tmpfs_node_t *n) {
+  if (!n->data)
+    return;
+  if (node_paged(n)) {
+    file_free_pages(n);
+  } else {
+    fs_uncharge(n->fs, n->capacity);
+    kfree(n->data);
+    n->data = NULL;
+  }
+}
+
 static void free_node_locked(tmpfs_fs_t *fs, tmpfs_node_t *n) {
+  (void)fs;
   if (!n)
     return;
-  if (n->data) {
-    if (fs->used_bytes >= n->capacity)
-      fs->used_bytes -= n->capacity;
-    else
-      fs->used_bytes = 0;
-    if (node_paged(n))
-      file_free_pages(n);
-    else {
-      kfree(n->data);
-      n->data = NULL;
-    }
-  }
+  free_node_data(n);
   kfree(n);
+}
+
+static tmpfs_node_t *node_new(tmpfs_fs_t *fs) {
+  tmpfs_node_t *n = (tmpfs_node_t *)kzalloc(sizeof(*n));
+  if (n) {
+    mutex_init(&n->dlock);
+    n->fs = fs;
+  }
+  return n;
 }
 
 // [U1] Propietario de lo que crea el proceso actual: fsuid/fsgid (Linux).
@@ -240,15 +360,9 @@ static inline uint32_t creator_gid(void) {
 }
 
 static vfs_node_t *wrap_locked(tmpfs_node_t *n) {
-  vfs_node_t *vn = (vfs_node_t *)kzalloc(sizeof(*vn));
+  vfs_node_t *vn = vfs_node_new();
   if (!vn)
     return NULL;
-
-  size_t nl = strlen(n->name);
-  if (nl >= sizeof(vn->name))
-    nl = sizeof(vn->name) - 1;
-  memcpy(vn->name, n->name, nl);
-  vn->name[nl] = '\0';
 
   int is_dir = ((n->mode & S_IFMT) == S_IFDIR);
   vn->flags = is_dir ? VFS_DIRECTORY : VFS_FILE;
@@ -271,6 +385,8 @@ static vfs_node_t *wrap_locked(tmpfs_node_t *n) {
     vn->link_target[tl] = '\0';
   }
 
+  vn->nlink = is_dir ? 0 : n->nlink > 0 ? (uint32_t)n->nlink : VFS_NLINK_NONE;
+  vn->blocks = n->npages ? n->npages * 8 : VFS_BLOCKS_NONE;
   n->vfs_refs++;
   return vn;
 }
@@ -288,27 +404,18 @@ static int64_t tmpfs_read_op(vfs_node_t *vn, uint64_t off, size_t sz,
   if (sz == 0)
     return 0;
 
-  tmpfs_fs_t *fs = n->fs;
-  mutex_lock(&fs->lock);
+  mutex_lock(&n->dlock);
   if (off >= n->size) {
-    mutex_unlock(&fs->lock);
+    mutex_unlock(&n->dlock);
     return 0;
   }
   size_t avail = (size_t)(n->size - off);
   size_t n_copy = (sz < avail) ? sz : avail;
-  if (n_copy > 0 && n->data) {
-    if (node_paged(n)) {
-      size_t cap_end = n->capacity;
-      size_t c1 = (off < cap_end) ? ((cap_end - off) < n_copy ? (cap_end - off) : n_copy) : 0;
-      if (c1)
-        file_copy_out(n, (size_t)off, buf, c1);
-      if (c1 < n_copy)
-        memset((uint8_t *)buf + c1, 0, n_copy - c1);
-    } else {
-      memcpy(buf, n->data + off, n_copy);
-    }
-  }
-  mutex_unlock(&fs->lock);
+  if (node_paged(n))
+    file_copy_out(n, (size_t)off, buf, n_copy);
+  else
+    memcpy(buf, n->data + off, n_copy);
+  mutex_unlock(&n->dlock);
   return (int64_t)n_copy;
 }
 
@@ -325,45 +432,29 @@ static int64_t tmpfs_write_op(vfs_node_t *vn, uint64_t off, size_t sz,
   if (sz == 0)
     return 0;
 
-  tmpfs_fs_t *fs = n->fs;
-  mutex_lock(&fs->lock);
+  mutex_lock(&n->dlock);
 
   // O_APPEND (el VFS pasa -1, como a ext2): al final real, que puede haber
   // crecido por otro fd (cada fd tiene su vfs_node con su copia de size).
   if (off == (uint64_t)-1)
     off = n->size;
   if (off > SIZE_MAX - sz) {
-    mutex_unlock(&fs->lock);
+    mutex_unlock(&n->dlock);
     return -EINVAL;
   }
-  size_t end = (size_t)off + sz;
+  if (off > n->size) // restos escritos por un mmap mas alla del final
+    file_zero(n, (size_t)n->size, ALIGN_PG(n->size));
 
-  if (end > n->capacity) {
-    size_t new_cap = (end + TMPFS_PG - 1) & ~(TMPFS_PG - 1);
-    size_t delta = new_cap - n->capacity;
-    if (fs->used_bytes + delta > fs->max_bytes) {
-      mutex_unlock(&fs->lock);
-      return -ENOSPC;
-    }
-    if (file_reserve(n, end) != 0) {
-      mutex_unlock(&fs->lock);
-      return -ENOMEM;
-    }
-    fs->used_bytes += delta;
+  int64_t done = file_copy_in(n, (size_t)off, buf, sz);
+  if (done > 0) {
+    if (off + (uint64_t)done > n->size)
+      n->size = off + (uint64_t)done;
+    n->mtime = rtc_get_epoch();
+    vn->size = n->size;
+    vn->mtime_sec = n->mtime;
   }
-
-  if (off > n->size)
-    file_zero(n, (size_t)n->size, (size_t)off);
-
-  file_copy_in(n, (size_t)off, buf, sz);
-  if (end > n->size)
-    n->size = end;
-  n->mtime = rtc_get_epoch();
-  vn->size = n->size;
-  vn->mtime_sec = n->mtime;
-
-  mutex_unlock(&fs->lock);
-  return (int64_t)sz;
+  mutex_unlock(&n->dlock);
+  return done;
 }
 
 // mmap(MAP_SHARED) por demanda (glibc sem_open/shm_open sobre /dev/shm, Python
@@ -376,17 +467,17 @@ static int tmpfs_get_page_op(vfs_node_t *vn, uint64_t pgoff,
     return -EINVAL;
   if ((n->mode & S_IFMT) != S_IFREG)
     return -ENODEV;
-  tmpfs_fs_t *fs = n->fs;
-  mutex_lock(&fs->lock);
-  int rc = 0;
-  if (pgoff * TMPFS_PG >= n->size || !n->data || pgoff >= n->capacity / TMPFS_PG) {
-    rc = -EFAULT;
-  } else {
-    uint8_t **tab = (uint8_t **)n->data;
-    *phys_out = virt_to_phys(tab[pgoff]);
-    n->mapped = 1;
+  mutex_lock(&n->dlock);
+  int rc = -EFAULT;
+  if (pgoff < SIZE_MAX / TMPFS_PG && pgoff * TMPFS_PG < n->size) {
+    uint8_t *pg;
+    rc = file_page(n, (size_t)pgoff, 0, &pg);
+    if (rc == 0) {
+      *phys_out = virt_to_phys(pg);
+      n->mapped = 1;
+    }
   }
-  mutex_unlock(&fs->lock);
+  mutex_unlock(&n->dlock);
   return rc;
 }
 
@@ -405,7 +496,7 @@ static int tmpfs_close_op(vfs_node_t *vn) {
   mutex_lock(&fs->lock);
   if (n->vfs_refs > 0)
     n->vfs_refs--;
-  if (n->nlink == 0 && n->vfs_refs == 0 && n != fs->root)
+  if (n->nlink <= 0 && n->vfs_refs == 0 && n != fs->root)
     free_node_locked(fs, n);
   mutex_unlock(&fs->lock);
   return 0;
@@ -420,39 +511,29 @@ static int tmpfs_truncate_op(vfs_node_t *vn, uint64_t new_size) {
   if (new_size > SIZE_MAX)
     return -EINVAL;
 
-  tmpfs_fs_t *fs = n->fs;
-  mutex_lock(&fs->lock);
+  if (new_size > n->fs->max_bytes) // como antes: ENOSPC ya, no al escribir
+    return -ENOSPC;
 
-  if (new_size == 0) {
-    if (n->data && n->mapped) {
-      // Hay mapeos compartidos vivos: se conservan las paginas (a cero).
-      file_zero(n, 0, n->capacity);
-    } else if (n->data) {
-      fs->used_bytes -= n->capacity;
-      file_free_pages(n);
+  mutex_lock(&n->dlock);
+  if (new_size < n->size) {
+    if (n->mapped) // hay mapeos compartidos: se conservan las paginas, a cero
+      file_zero(n, (size_t)new_size, ALIGN_PG(n->size));
+    else {
+      file_zero(n, (size_t)new_size, ALIGN_PG(new_size));
+      if (new_size)
+        file_drop_pages(n, ALIGN_PG(new_size) / TMPFS_PG);
+      else
+        file_free_pages(n);
     }
-  } else if (new_size > n->capacity) {
-    size_t new_cap = (new_size + TMPFS_PG - 1) & ~(TMPFS_PG - 1);
-    size_t delta = new_cap - n->capacity;
-    if (fs->used_bytes + delta > fs->max_bytes) {
-      mutex_unlock(&fs->lock);
-      return -ENOSPC;
-    }
-    if (file_reserve(n, new_size) != 0) {
-      mutex_unlock(&fs->lock);
-      return -ENOMEM;
-    }
-    fs->used_bytes += delta;
-    file_zero(n, (size_t)n->size, (size_t)new_size);
   } else if (new_size > n->size) {
-    file_zero(n, (size_t)n->size, (size_t)new_size);
+    file_zero(n, (size_t)n->size, ALIGN_PG(n->size));
   }
 
   n->size = new_size;
   n->mtime = rtc_get_epoch();
   vn->size = n->size;
   vn->mtime_sec = n->mtime;
-  mutex_unlock(&fs->lock);
+  mutex_unlock(&n->dlock);
   return 0;
 }
 
@@ -466,8 +547,10 @@ static int tmpfs_create_op(vfs_node_t *dir_vn, const char *name,
     return -EINVAL;
   if ((dir->mode & S_IFMT) != S_IFDIR)
     return -ENOTDIR;
-  if (!name || !name[0] || strlen(name) >= VFS_NAME_MAX)
+  if (!name || !name[0])
     return -EINVAL;
+  if (strlen(name) >= VFS_NAME_MAX)
+    return -ENAMETOOLONG;
 
   tmpfs_fs_t *fs = dir->fs;
   mutex_lock(&fs->lock);
@@ -477,7 +560,7 @@ static int tmpfs_create_op(vfs_node_t *dir_vn, const char *name,
     return -EEXIST;
   }
 
-  tmpfs_node_t *n = (tmpfs_node_t *)kzalloc(sizeof(*n));
+  tmpfs_node_t *n = node_new(fs);
   if (!n) {
     mutex_unlock(&fs->lock);
     return -ENOMEM;
@@ -491,11 +574,7 @@ static int tmpfs_create_op(vfs_node_t *dir_vn, const char *name,
   n->mtime = rtc_get_epoch();
   n->inode = fs->next_inode++;
   n->nlink = 1;
-  n->vfs_refs = 0;
   n->fs = fs;
-  n->data = NULL;
-  n->capacity = 0;
-  n->size = 0;
 
   link_child_locked(dir, n);
   dir->mtime = n->mtime;
@@ -529,8 +608,10 @@ static int tmpfs_mkdir_op(vfs_node_t *dir_vn, const char *name, uint32_t mode) {
     return -EINVAL;
   if ((dir->mode & S_IFMT) != S_IFDIR)
     return -ENOTDIR;
-  if (!name || !name[0] || strlen(name) >= VFS_NAME_MAX)
+  if (!name || !name[0])
     return -EINVAL;
+  if (strlen(name) >= VFS_NAME_MAX)
+    return -ENAMETOOLONG;
 
   tmpfs_fs_t *fs = dir->fs;
   mutex_lock(&fs->lock);
@@ -540,7 +621,7 @@ static int tmpfs_mkdir_op(vfs_node_t *dir_vn, const char *name, uint32_t mode) {
     return -EEXIST;
   }
 
-  tmpfs_node_t *n = (tmpfs_node_t *)kzalloc(sizeof(*n));
+  tmpfs_node_t *n = node_new(fs);
   if (!n) {
     mutex_unlock(&fs->lock);
     return -ENOMEM;
@@ -564,68 +645,53 @@ static int tmpfs_mkdir_op(vfs_node_t *dir_vn, const char *name, uint32_t mode) {
   return 0;
 }
 
-// link(2): tmpfs no comparte nodos entre nombres, asi que el enlace duro de un
-// fichero regular se emula con una COPIA (nlink=1, sin identidad compartida).
-// Basta para el patron habitual link(tmp, lock) + unlink(tmp) (locks de X11).
+// link(2): un nodo mas en el directorio que apunta al del fichero.
 static int tmpfs_link_op(vfs_node_t *dir_vn, const char *name,
                          vfs_node_t *target) {
   tmpfs_node_t *dir = (tmpfs_node_t *)dir_vn->priv;
-  tmpfs_node_t *src = target ? (tmpfs_node_t *)target->priv : NULL;
-  if (!dir || !dir->fs || !src || src->fs != dir->fs)
+  if (!dir || !dir->fs || !target || target->fs != dir_vn->fs)
+    return -EXDEV;
+  tmpfs_node_t *src = (tmpfs_node_t *)target->priv;
+  if (!src || src->fs != dir->fs)
     return -EXDEV;
   if ((dir->mode & S_IFMT) != S_IFDIR)
     return -ENOTDIR;
-  if ((src->mode & S_IFMT) != S_IFREG)
+  if ((src->mode & S_IFMT) == S_IFDIR)
     return -EPERM;
-  if (!name || !name[0] || strlen(name) >= VFS_PATH_MAX)
+  if (!name || !name[0])
     return -EINVAL;
+  if (strlen(name) >= VFS_NAME_MAX)
+    return -ENAMETOOLONG;
   tmpfs_fs_t *fs = dir->fs;
   mutex_lock(&fs->lock);
-  if (lookup_child_locked(dir, name)) {
-    mutex_unlock(&fs->lock);
-    return -EEXIST;
+  int rc = 0;
+  tmpfs_node_t *n = NULL;
+  if (lookup_child_locked(dir, name))
+    rc = -EEXIST;
+  else if (src->nlink <= 0)
+    rc = -ENOENT; // borrado mientras tanto
+  else if (!(n = node_new(fs)))
+    rc = -ENOMEM;
+  if (rc == 0) {
+    memcpy(n->name, name, strlen(name) + 1);
+    n->mode = src->mode & S_IFMT;
+    n->real = src;
+    src->nlink++;
+    link_child_locked(dir, n);
+    dir->mtime = rtc_get_epoch();
   }
-  if (src->capacity && fs->used_bytes + src->capacity > fs->max_bytes) {
-    mutex_unlock(&fs->lock);
-    return -ENOSPC;
-  }
-  tmpfs_node_t *n = (tmpfs_node_t *)kzalloc(sizeof(*n));
-  if (!n) {
-    mutex_unlock(&fs->lock);
-    return -ENOMEM;
-  }
-  if (src->capacity) {
-    n->mode = S_IFREG;
-    if (file_reserve(n, src->capacity) != 0) {
-      file_free_pages(n);
-      kfree(n);
-      mutex_unlock(&fs->lock);
-      return -ENOMEM;
-    }
-    for (size_t o = 0; o < src->size;) {
-      size_t c = TMPFS_PG - (o % TMPFS_PG);
-      if (c > src->size - o)
-        c = src->size - o;
-      file_copy_in(n, o, ((uint8_t **)src->data)[o / TMPFS_PG] + (o % TMPFS_PG), c);
-      o += c;
-    }
-    fs->used_bytes += src->capacity;
-  }
-  size_t l = strlen(name);
-  memcpy(n->name, name, l);
-  n->name[l] = '\0';
-  n->mode = src->mode;
-  n->uid = src->uid;
-  n->gid = src->gid;
-  n->size = src->size;
-  n->mtime = rtc_get_epoch();
-  n->inode = fs->next_inode++;
-  n->nlink = 1;
-  n->fs = fs;
-  link_child_locked(dir, n);
-  dir->mtime = n->mtime;
   mutex_unlock(&fs->lock);
-  return 0;
+  return rc;
+}
+
+// Quita del directorio el nombre `c`; el fichero se libera con el ultimo.
+static void drop_name_locked(tmpfs_node_t *dir, tmpfs_node_t *c) {
+  tmpfs_node_t *r = node_of(c);
+  unlink_child_locked(dir, c);
+  if (r != c)
+    kfree(c);
+  if (--r->nlink <= 0 && r->vfs_refs == 0)
+    free_node_locked(r->fs, r);
 }
 
 static int tmpfs_unlink_op(vfs_node_t *dir_vn, const char *name) {
@@ -652,12 +718,8 @@ static int tmpfs_unlink_op(vfs_node_t *dir_vn, const char *name) {
     return -ENOTEMPTY;
   }
 
-  unlink_child_locked(dir, child);
-  child->nlink = 0;
+  drop_name_locked(dir, child);
   dir->mtime = rtc_get_epoch();
-
-  if (child->vfs_refs == 0)
-    free_node_locked(fs, child);
 
   mutex_unlock(&fs->lock);
   return 0;
@@ -671,6 +733,8 @@ static int tmpfs_rename_op(vfs_node_t *src_vn, const char *src_name,
     return -EXDEV;
   if (!src_name || !dst_name)
     return -EINVAL;
+  if (strlen(dst_name) >= VFS_NAME_MAX)
+    return -ENAMETOOLONG;
 
   tmpfs_fs_t *fs = sp->fs;
   mutex_lock(&fs->lock);
@@ -692,9 +756,16 @@ static int tmpfs_rename_op(vfs_node_t *src_vn, const char *src_name,
     return 0;
   }
 
+  // Un directorio no puede acabar dentro de si mismo.
+  for (tmpfs_node_t *a = dp; a; a = a->parent)
+    if (a == src) {
+      mutex_unlock(&fs->lock);
+      return -EINVAL;
+    }
+
   tmpfs_node_t *dst = lookup_child_locked(dp, dst_name);
   if (dst) {
-    if (dst == src) {
+    if (node_of(dst) == node_of(src)) { // dos nombres del mismo fichero: nada
       mutex_unlock(&fs->lock);
       return 0;
     }
@@ -712,10 +783,7 @@ static int tmpfs_rename_op(vfs_node_t *src_vn, const char *src_name,
       mutex_unlock(&fs->lock);
       return -ENOTEMPTY;
     }
-    unlink_child_locked(dp, dst);
-    dst->nlink = 0;
-    if (dst->vfs_refs == 0)
-      free_node_locked(fs, dst);
+    drop_name_locked(dp, dst);
   }
 
   unlink_child_locked(sp, src);
@@ -726,8 +794,7 @@ static int tmpfs_rename_op(vfs_node_t *src_vn, const char *src_name,
   src->name[nl] = '\0';
   link_child_locked(dp, src);
 
-  int64_t now = rtc_get_epoch();
-  src->mtime = now;
+  int64_t now = rtc_get_epoch(); // el mtime del fichero no cambia
   sp->mtime = now;
   dp->mtime = now;
 
@@ -743,7 +810,7 @@ static int tmpfs_symlink_op(vfs_node_t *dir_vn, const char *name,
   if ((dir->mode & S_IFMT) != S_IFDIR)
     return -ENOTDIR;
   size_t tlen = strlen(target);
-  if (tlen == 0 || tlen >= VFS_PATH_MAX)
+  if (tlen == 0 || tlen >= VFS_PATH_MAX || strlen(name) >= VFS_NAME_MAX)
     return -EINVAL;
 
   tmpfs_fs_t *fs = dir->fs;
@@ -753,12 +820,8 @@ static int tmpfs_symlink_op(vfs_node_t *dir_vn, const char *name,
     mutex_unlock(&fs->lock);
     return -EEXIST;
   }
-  if (fs->used_bytes + tlen > fs->max_bytes) {
-    mutex_unlock(&fs->lock);
-    return -ENOSPC;
-  }
 
-  tmpfs_node_t *n = (tmpfs_node_t *)kzalloc(sizeof(*n));
+  tmpfs_node_t *n = node_new(fs);
   if (!n) {
     mutex_unlock(&fs->lock);
     return -ENOMEM;
@@ -783,11 +846,47 @@ static int tmpfs_symlink_op(vfs_node_t *dir_vn, const char *name,
   memcpy(n->data, target, tlen);
   n->size = tlen;
   n->capacity = tlen;
-  fs->used_bytes += tlen;
+  __atomic_fetch_add(&fs->used_bytes, tlen, __ATOMIC_RELAXED);
 
   link_child_locked(dir, n);
   dir->mtime = n->mtime;
 
+  mutex_unlock(&fs->lock);
+  return 0;
+}
+
+static uint32_t ent_type(uint32_t mode) {
+  switch (mode & S_IFMT) {
+  case S_IFDIR: return VFS_DIRECTORY;
+  case S_IFLNK: return VFS_SYMLINK_ENT;
+  case S_IFIFO: return VFS_FIFO_ENT;
+  case S_IFSOCK: return VFS_SOCK_ENT;
+  default: return VFS_FILE;
+  }
+}
+
+static int tmpfs_iterate(vfs_node_t *dir_vn, vfs_dirctx_t *x) {
+  tmpfs_node_t *dir = (tmpfs_node_t *)dir_vn->priv;
+  if (!dir || !dir->fs)
+    return -EINVAL;
+  tmpfs_fs_t *fs = dir->fs;
+  mutex_lock(&fs->lock);
+  tmpfs_node_t *c = dir->children_head;
+  if (x->pos) {
+    if (dir->it_pos == x->pos)
+      c = dir->it_node;
+    else
+      while (c && c->cookie >= x->pos)
+        c = c->sibling_next;
+  }
+  for (; c; c = c->sibling_next) {
+    if (x->emit(x, c->name, c->name_len, node_of(c)->inode, ent_type(c->mode),
+                c->cookie))
+      break;
+    x->pos = c->cookie;
+  }
+  dir->it_node = c;
+  dir->it_pos = x->pos;
   mutex_unlock(&fs->lock);
   return 0;
 }
@@ -827,8 +926,8 @@ static int tmpfs_readdir_op(vfs_node_t *dir_vn, uint64_t index,
     nl = sizeof(out->name) - 1;
   memcpy(out->name, c->name, nl);
   out->name[nl] = '\0';
-  out->type = ((c->mode & S_IFMT) == S_IFDIR) ? VFS_DIRECTORY : VFS_FILE;
-  out->size = (out->type == VFS_FILE) ? c->size : 0;
+  out->type = ent_type(c->mode);
+  out->size = (out->type == VFS_FILE) ? node_of(c)->size : 0;
 
   mutex_unlock(&fs->lock);
   return 0;
@@ -909,51 +1008,56 @@ static vfs_ops_t tmpfs_dir_ops = {
 // ---------------------------------------------------------------------------
 // fs lookup
 // ---------------------------------------------------------------------------
-static vfs_node_t *tmpfs_lookup_impl(void *fs_priv, const char *path) {
+static vfs_node_t *tmpfs_lookup_ex(void *fs_priv, const char *path, char *link,
+                                   size_t *pos) {
   tmpfs_fs_t *fs = (tmpfs_fs_t *)fs_priv;
+  *pos = 0;
   if (!fs || !path)
     return NULL;
 
   mutex_lock(&fs->lock);
-
   tmpfs_node_t *cur = fs->root;
+  vfs_node_t *vn = NULL;
   const char *p = path;
-  while (*p == '/')
-    p++;
-
-  while (*p) {
+  for (;;) {
+    while (*p == '/')
+      p++;
+    if (!*p) {
+      vn = wrap_locked(cur);
+      break;
+    }
+    if ((cur->mode & S_IFMT) != S_IFDIR) {
+      if ((cur->mode & S_IFMT) == S_IFLNK && link && cur->size < VFS_PATH_MAX) {
+        size_t e = (size_t)(p - path);
+        while (e && path[e - 1] == '/')
+          e--;
+        memcpy(link, cur->data, (size_t)cur->size);
+        link[cur->size] = '\0';
+        *pos = e;
+      } else if ((cur->mode & S_IFMT) != S_IFLNK) {
+        *pos = VFS_LK_ERR(ENOTDIR);
+      }
+      break;
+    }
     const char *seg = p;
     while (*p && *p != '/')
       p++;
-    size_t seg_len = (size_t)(p - seg);
-    while (*p == '/')
-      p++;
-
-    if (seg_len == 0)
-      continue;
-    if (seg_len >= VFS_NAME_MAX) {
-      mutex_unlock(&fs->lock);
-      return NULL;
+    if ((size_t)(p - seg) >= VFS_NAME_MAX) {
+      *pos = VFS_LK_ERR(ENAMETOOLONG);
+      break;
     }
-    if ((cur->mode & S_IFMT) != S_IFDIR) {
-      mutex_unlock(&fs->lock);
-      return NULL;
-    }
-    char name[VFS_NAME_MAX];
-    memcpy(name, seg, seg_len);
-    name[seg_len] = '\0';
-
-    tmpfs_node_t *child = lookup_child_locked(cur, name);
-    if (!child) {
-      mutex_unlock(&fs->lock);
-      return NULL;
-    }
-    cur = child;
+    cur = lookup_child_n(cur, seg, (size_t)(p - seg));
+    if (!cur)
+      break;
+    cur = node_of(cur);
   }
-
-  vfs_node_t *vn = wrap_locked(cur);
   mutex_unlock(&fs->lock);
   return vn;
+}
+
+static vfs_node_t *tmpfs_lookup_impl(void *fs_priv, const char *path) {
+  size_t pos;
+  return tmpfs_lookup_ex(fs_priv, path, NULL, &pos);
 }
 
 static int tmpfs_statfs_impl(void *fs_priv, struct vfs_statfs *out) {
@@ -999,12 +1103,21 @@ void *tmpfs_new(size_t max_bytes) {
   if (!fs)
     return NULL;
   mutex_init(&fs->lock);
+  fs->ht_size = 64;
+  fs->ht = (tmpfs_node_t **)kzalloc(fs->ht_size * sizeof(*fs->ht));
+  if (!fs->ht) {
+    kfree(fs);
+    return NULL;
+  }
+  vfs_register_iterate(&tmpfs_dir_ops, tmpfs_iterate);
+  vfs_register_lookup_ex(&tmpfs_fs_ops, tmpfs_lookup_ex);
   fs->max_bytes = max_bytes;
   fs->used_bytes = 0;
   fs->next_inode = 2;
 
-  tmpfs_node_t *root = (tmpfs_node_t *)kzalloc(sizeof(*root));
+  tmpfs_node_t *root = node_new(fs);
   if (!root) {
+    kfree(fs->ht);
     kfree(fs);
     return NULL;
   }
@@ -1032,13 +1145,13 @@ static void free_tree_recursive(tmpfs_fs_t *fs, tmpfs_node_t *n) {
       c = next;
     }
   }
-  if (n->data) {
-    if (node_paged(n))
-      file_free_pages(n);
-    else
-      kfree(n->data);
-  }
-  kfree(n);
+  tmpfs_node_t *r = node_of(n);
+  if (r != n)
+    kfree(n);
+  if (--r->nlink > 0)
+    return; // le quedan otros nombres
+  n = r;
+  free_node_locked(fs, n);
 }
 
 void tmpfs_destroy(void *priv) {
@@ -1046,6 +1159,7 @@ void tmpfs_destroy(void *priv) {
   if (!fs)
     return;
   free_tree_recursive(fs, fs->root);
+  kfree(fs->ht);
   kfree(fs);
 }
 
@@ -1161,6 +1275,10 @@ static tmpfs_seed_t g_etc_seeds[] = {
     {"/etc/fstab", NULL, NULL, 0},
     {"/etc/mke2fs.conf", NULL, NULL, 0},
     {"/etc/ssl/certs/ca-certificates.crt", NULL, NULL, 0},
+    // Identidad del sistema (Qt, GTK, Electron, Python platform, neofetch...).
+    // AuroraOS no es una distro Linux: la compatibilidad es una capa del kernel.
+    {"/etc/os-release", "NAME=\"AuroraOS\"\nPRETTY_NAME=\"AuroraOS 0.1\"\nID=aurora\nVERSION=\"0.1.0\"\nVERSION_ID=\"0.1\"\nHOME_URL=\"https://github.com/AlvaroG-Dev/AuroraOS\"\nLOGO=aurora\nANSI_COLOR=\"38;2;62;232;155\"\n", NULL, 0},
+    {"/etc/lsb-release", "DISTRIB_ID=AuroraOS\nDISTRIB_RELEASE=0.1\nDISTRIB_DESCRIPTION=\"AuroraOS 0.1\"\n", NULL, 0},
 };
 #define N_ETC_SEEDS (sizeof(g_etc_seeds) / sizeof(g_etc_seeds[0]))
 
@@ -1202,6 +1320,44 @@ static int etc_write_file(const char *path, const char *data, size_t len,
 
 static uint32_t etc_acct_mode(int i) { return i == 2 ? 0600 : 0644; }
 
+// Los sistemas instalados antes de tener sonido guardaron un /data/etc/group sin
+// el grupo "audio", y sin el libasound no abre el dispositivo "default" (dmix).
+// Se anade con los mismos miembros que "video"; el proximo sync lo guarda.
+static void etc_add_audio_group(const char *path, const char *d, size_t n) {
+  const char *mem = NULL;
+  size_t ml = 0;
+  for (size_t i = 0; i < n;) {
+    size_t e = i;
+    while (e < n && d[e] != '\n')
+      e++;
+    if (e - i >= 6 && !memcmp(d + i, "audio:", 6))
+      return;
+    if (e - i >= 6 && !memcmp(d + i, "video:", 6)) {
+      size_t c = e;
+      while (c > i && d[c - 1] != ':')
+        c--;
+      mem = d + c;
+      ml = e - c;
+    }
+    i = e + 1;
+  }
+  char *b = kmalloc(n + ml + 16);
+  if (!b)
+    return;
+  size_t k = n;
+  memcpy(b, d, n);
+  if (k && b[k - 1] != '\n')
+    b[k++] = '\n';
+  memcpy(b + k, "audio:x:29:", 11);
+  k += 11;
+  if (ml)
+    memcpy(b + k, mem, ml);
+  k += ml;
+  b[k++] = '\n';
+  etc_write_file(path, b, k, 0644);
+  kfree(b);
+}
+
 // Ejecuta con fsuid/fsgid = 0 (el que llama a sync() puede no ser root).
 static void etc_persist_run(int on_mount) {
   vfs_node_t *dd = vfs_lookup("/data");
@@ -1232,6 +1388,8 @@ static void etc_persist_run(int on_mount) {
       if (on_mount && bd) {
         // /data manda: cargar en /etc.
         etc_write_file(pe, bd, nd, etc_acct_mode(i));
+        if (i == 1)
+          etc_add_audio_group(pe, bd, nd);
       } else if (be && (!bd || nd != ne || memcmp(bd, be, ne) != 0)) {
         // /etc cambió (o primera vez): guardar en /data.
         int wr = etc_write_file(pd, be, ne, etc_acct_mode(i));
@@ -1432,8 +1590,33 @@ void tmpfs_refresh_node(vfs_node_t *vn) {
   tmpfs_node_t *n = (tmpfs_node_t *)vn->priv;
   if (!n || !n->fs)
     return;
-  mutex_lock(&n->fs->lock);
+  mutex_lock(&n->dlock);
   vn->size = n->size;
   vn->mtime_sec = n->mtime;
-  mutex_unlock(&n->fs->lock);
+  vn->mode = n->mode;
+  vn->uid = n->uid;
+  vn->gid = n->gid;
+  vn->nlink = n->nlink > 0 ? (uint32_t)n->nlink : VFS_NLINK_NONE;
+  vn->blocks = n->npages ? n->npages * 8 : VFS_BLOCKS_NONE;
+  mutex_unlock(&n->dlock);
+}
+
+int tmpfs_get_pages(vfs_node_t *vn, uint64_t pgoff, uint32_t cnt,
+                    uint64_t *phys) {
+  if (!vn || !vn->ops || vn->ops->get_page != tmpfs_get_page_op)
+    return -ENODEV;
+  tmpfs_node_t *n = (tmpfs_node_t *)vn->priv;
+  if (!n || !n->fs || (n->mode & S_IFMT) != S_IFREG)
+    return -ENODEV;
+  mutex_lock(&n->dlock);
+  uint8_t **tab = (uint8_t **)n->data;
+  for (uint32_t i = 0; i < cnt; i++) {
+    uint64_t po = pgoff + i;
+    phys[i] = tab && po * TMPFS_PG < n->size && po < n->tab_cap && tab[po]
+                  ? virt_to_phys(tab[po])
+                  : 0;
+  }
+  n->mapped = 1;
+  mutex_unlock(&n->dlock);
+  return 0;
 }

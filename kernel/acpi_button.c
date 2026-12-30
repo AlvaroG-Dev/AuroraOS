@@ -6,12 +6,14 @@
 // SCI es una linea compartida y de nivel que tambien dispara con GPEs que aun
 // no atendemos, y sin manejador completo provocaria una tormenta. El sondeo
 // cada 200 ms basta para un boton. Los botones por metodo de control (EC,
-// PNP0C0C) quedan para cuando haya GPE/EC.
+// PNP0C0C) van por el EC, mas abajo; el resto de consultas del EC ejecuta su
+// _Qxx en acpi_hotkeys.c.
 //
 // acpi.button=0 en la cmdline lo desactiva.
 #include "acpi_button.h"
 #include "acpi.h"
 #include "acpi_aml.h"
+#include "acpi_hotkeys.h"
 #include "acpi_pm.h"
 #include "cmdline.h"
 #include "io.h"
@@ -137,11 +139,12 @@ static int ec_is_button_q(int q) {
 
 static int ec_button_thread(void *arg) {
   (void)arg;
-  int logged = 0;
+  int logged = 0, empty = 0;
+  uint64_t idle = 100;
   for (;;) {
     wait_queue_t wq;
     wait_queue_init(&wq);
-    wait_event_timeout(&wq, never_true, NULL, 200);
+    wait_event_timeout(&wq, never_true, NULL, idle);
     uint8_t st = inb(g_ec.cmd_port);
     if (st == 0xFF)
       continue; // sin EC / bus flotante
@@ -153,8 +156,14 @@ static int ec_button_thread(void *arg) {
           LOG_WARN("[ACPI] EC: fallo al leer la consulta (estado=0x%x)", st);
         break;
       }
-      if (q == 0)
+      if (q == 0) {
+        // SCI_EVT fijo sin consultas: EC que no contesta, no insistir tanto.
+        if (++empty > 20)
+          idle = 1000;
         break;
+      }
+      empty = 0;
+      idle = 100;
       if (logged++ < 40)
         LOG_INFO("[ACPI] EC: consulta _Q%02X%s", q,
                  ec_is_button_q(q) ? " (boton de encendido)" : "");
@@ -162,6 +171,8 @@ static int ec_button_thread(void *arg) {
         g_pressed = 1;
         LOG_INFO("[ACPI] boton de encendido (EC)");
         power_request(POWER_ACTION_OFF, "boton de encendido");
+      } else if (!ec_is_button_q(q)) {
+        acpi_hotkeys_query(q); // ejecuta _Qxx: teclas Fn, bateria, tapa
       }
       st = inb(g_ec.cmd_port);
     }
@@ -203,6 +214,7 @@ static int ec_button_init(void) {
     LOG_WARN("[ACPI] EC: ningun _Qxx notifica al boton; pulsa el boton y "
              "mira el log (acpi.ecbutton=0xNN lo fuerza)");
   }
+  acpi_hotkeys_set_ec(g_ec.path);
   if (inb(g_ec.cmd_port) == 0xFF) {
     LOG_WARN("[ACPI] EC: el puerto de comandos 0x%x lee 0xFF; sin EC",
              g_ec.cmd_port);
@@ -248,5 +260,6 @@ int acpi_button_init(void) {
     return -1;
   LOG_INFO("[ACPI] boton de encendido fijo (PM1_STS=0x%x, PM1_EN=0x%x)",
            g_sts_port, g_en_port);
+  ec_button_init(); // el EC tambien da las teclas Fn aunque el boton sea fijo
   return 0;
 }

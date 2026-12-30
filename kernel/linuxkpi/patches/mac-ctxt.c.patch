@@ -1,0 +1,22 @@
+--- a/mac-ctxt.c	2026-12-26 20:16:04.552664167 +0000
++++ b/mac-ctxt.c	2026-12-26 20:16:13.377644799 +0000
+@@ -1579,6 +1579,8 @@
+ 	}
+ }
+ 
++void iwl_mvm_aur_ps_link_trouble(struct iwl_mvm *mvm, const char *why);
++
+ static void
+ iwl_mvm_handle_missed_beacons_notif(struct iwl_mvm *mvm,
+ 				    const struct iwl_missed_beacons_notif *mb,
+@@ -1629,6 +1631,10 @@
+ 	rx_missed_bcon = le32_to_cpu(mb->consec_missed_beacons);
+ 	rx_missed_bcon_since_rx =
+ 		le32_to_cpu(mb->consec_missed_beacons_since_last_rx);
++	/* AuroraOS: cualquier aviso de beacons perdidos apaga el ahorro un rato. */
++	iwl_mvm_aur_ps_link_trouble(mvm, rx_missed_bcon_since_rx ?
++				    "beacons perdidos sin datos" :
++				    "beacons perdidos");
+ 	/*
+ 	 * TODO: the threshold should be adjusted based on latency conditions,
+ 	 * and/or in case of a CS flow on one of the other AP vifs.

@@ -4,6 +4,8 @@
 # kernel de Linux real), con el propio conftest.sh de NVIDIA. Salida:
 # build/nvidia-kpi/out/conftest/{headers,functions,generic,macros,symbols,types,patches}.h
 # Uso: scripts/nvidia-conftest.sh [--clean]
+# (make nvidia lo rehace si este fichero es mas nuevo que su salida. 2026-12-28: las cabeceras de
+# sonido y component.h pasan a ser las reales de Linux: hay que repetir las pruebas.)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

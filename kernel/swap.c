@@ -3,6 +3,7 @@
 #include "bcache.h"
 #include "block.h"
 #include "heap.h"
+#include "ipi.h"
 #include "klog.h"
 #include "blkcow.h"
 #include "mutex.h"
@@ -381,78 +382,61 @@ static int swapoff_collect_cb(process_t *p, void *arg) {
   if (!p || p->is_zombie || !p->pml4_phys)
     return 0;
 
+  unsigned long rf = vma_readers_lock(p);
   uint64_t *pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
-
-  for (vma_t *v = p->vma_list; v; v = v->next) {
-    for (uint64_t pg = v->start; pg < v->end; pg += PAGE_SIZE) {
-      uint64_t pte;
-      if (!paging_get_pte_in(pml4, pg, &pte))
+  uint64_t pg = 0;
+  uint64_t *pt;
+  while (ctx->count < ctx->capacity &&
+         (pt = paging_pt_next(pml4, &pg, USER_LIMIT)) != NULL) {
+    uint64_t stop = (pg | 0x1FFFFFULL) + 1;
+    for (; pg < stop && ctx->count < ctx->capacity; pg += PAGE_SIZE, pt++) {
+      uint64_t pte = *pt;
+      if (!pte || !pte_is_swap(pte) || pte_swap_type(pte) != ctx->target_type)
         continue;
-      if (!pte_is_swap(pte))
-        continue;
-      if (pte_swap_type(pte) != ctx->target_type)
-        continue;
-
       ctx->batch[ctx->count].pml4_phys = p->pml4_phys;
       ctx->batch[ctx->count].vaddr = pg;
       ctx->batch[ctx->count].type = ctx->target_type;
       ctx->batch[ctx->count].slot = pte_swap_offset(pte);
       ctx->count++;
-      if (ctx->count >= ctx->capacity)
-        return 1;
     }
   }
-  return 0;
+  vma_readers_unlock(p, rf);
+  return ctx->count >= ctx->capacity;
 }
 
 static int swapoff_do_one(struct swapoff_entry *e) {
+  // Con mm_lock del proceso: ni desaparece el VMA ni otro hilo la trae a la vez.
+  process_t *proc = process_pin_by_pml4(e->pml4_phys);
+  if (!proc)
+    return 0; // murio entre medias: el slot ya se libero
+  int rc = 0;
+  mm_lock(proc);
   uint64_t *pml4 = (uint64_t *)phys_to_virt(e->pml4_phys);
-
-  // Re-verificar el PTE. Si cambió (por ejemplo, #PF concurrente ya la
-  // trajo), saltamos. Al device estar frozen, no debería pasar, pero
-  // es una salvaguarda barata.
-  uint64_t pte;
-  if (!paging_get_pte_in(pml4, e->vaddr, &pte))
-    return 0;
-  if (!pte_is_swap(pte))
-    return 0;
-  if (pte_swap_type(pte) != e->type)
-    return 0;
-  if (pte_swap_offset(pte) != e->slot)
-    return 0;
-
-  uint64_t new_phys = pmm_alloc_page();
-  if (!new_phys)
-    return -ENOMEM;
-
-  if (swap_read_page(e->type, e->slot, new_phys) != 0) {
-    pmm_free_page(new_phys);
-    return -EIO;
-  }
-
-  // Recuperar la VMA para aplicar los flags correctos. Si el proceso
-  // murió entre el collect y el do, saltamos: el slot ya se liberó al
-  // morir el proceso.
-  process_t *proc = process_find_by_pml4(e->pml4_phys);
-  if (!proc) {
-    pmm_free_page(new_phys);
-    return 0;
-  }
-
+  uint64_t pte, new_phys = 0;
+  if (proc->pml4_phys != e->pml4_phys ||
+      !paging_get_pte_in(pml4, e->vaddr, &pte) || !pte_is_swap(pte) ||
+      pte_swap_type(pte) != e->type || pte_swap_offset(pte) != e->slot)
+    goto out;
   vma_t *vma = vma_find(proc, e->vaddr);
-  if (!vma) {
-    pmm_free_page(new_phys);
-    return 0;
-  }
+  uint64_t flags = vma ? vma->flags : PTE_USER | PTE_WRITABLE | PTE_NX;
 
-  uint64_t map_flags = vma->flags | PTE_PRESENT;
-  if (paging_map_page_in(pml4, e->vaddr, new_phys, map_flags) != 0) {
-    pmm_free_page(new_phys);
-    return -EIO;
+  new_phys = pmm_alloc_page();
+  if (!new_phys) {
+    rc = -ENOMEM;
+    goto out;
   }
-
+  if (swap_read_page(e->type, e->slot, new_phys) != 0 ||
+      paging_map_page_in(pml4, e->vaddr, new_phys, flags | PTE_PRESENT) != 0) {
+    pmm_free_page(new_phys);
+    rc = -EIO;
+    goto out;
+  }
   swap_free_slot(e->type, e->slot);
-  return 1;
+  rc = 1;
+out:
+  mm_unlock(proc);
+  process_unpin(proc);
+  return rc;
 }
 
 int swap_off(const char *path) {
@@ -579,55 +563,96 @@ void swap_for_each(swap_iter_cb_t cb, void *arg) {
 struct reclaim_ctx {
   uint64_t pml4_phys;
   uint64_t vaddr;
+  uint64_t pte;    // el valor que se dejo puesto (sin escritura)
+  uint64_t to;     // fase 3: entrada de swap (0 = no hubo suerte: restaurar)
+  int done;
+  int resume;      // seguir por donde iba la busqueda anterior
 };
+// Ultima pagina expulsada: la busqueda sigue desde ahi en vez de volver a pasar
+// por todo lo ya expulsado.
+static uint64_t g_reclaim_pml4, g_reclaim_va;
 
 static int find_reclaim_candidate_cb(process_t *p, void *arg) {
   struct reclaim_ctx *c = (struct reclaim_ctx *)arg;
-  if (c->pml4_phys)
-    return 1;
   if (!p || p->is_zombie || !p->pml4_phys)
     return 0;
+  if (c->resume && p->pml4_phys != g_reclaim_pml4)
+    return 0;
 
+  unsigned long rf = vma_readers_lock(p);
   uint64_t *pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
 
   // [FIX] Dos pasadas: primero VMA_ANON (mmap anónimo, la memoria
   // "fría" real). Solo si no hay ninguna, miramos ELF/stack. Esto
   // evita thrashear las pocas páginas del ELF mientras hay GBs
   // de mmap anónimo disponibles.
-  for (int pass = 0; pass < 2; pass++) {
-    for (vma_t *v = p->vma_list; v; v = v->next) {
+  for (int pass = 0; pass < 2 && !c->pml4_phys; pass++) {
+    vma_t *v = c->resume ? vma_first(p, g_reclaim_va) : p->vma_list;
+    for (; v && !c->pml4_phys; v = v->next) {
       if (v->type == VMA_FILE || v->type == VMA_SHARED || v->type == VMA_MMIO ||
           v->type == VMA_DEV)
         continue;
-      int is_anon = (v->type == VMA_ANON);
-      if (pass == 0 && !is_anon)
-        continue;
-      if (pass == 1 && is_anon)
+      if ((v->type == VMA_ANON) != (pass == 0))
         continue;
 
-      for (uint64_t pg = v->start; pg < v->end; pg += PAGE_SIZE) {
-        uint64_t pte;
-        if (!paging_get_pte_in(pml4, pg, &pte))
-          continue;
-        if (!(pte & PTE_PRESENT))
-          continue;
-        if (!(pte & PTE_WRITABLE))
-          continue;
-        if (pte_is_swap(pte))
-          continue;
-        c->pml4_phys = p->pml4_phys;
-        c->vaddr = pg;
-        return 1;
+      uint64_t pg = v->start;
+      if (c->resume && pg < g_reclaim_va)
+        pg = g_reclaim_va;
+      uint64_t *pt;
+      while (!c->pml4_phys && (pt = paging_pt_next(pml4, &pg, v->end)) != NULL) {
+        uint64_t stop = (pg | 0x1FFFFFULL) + 1;
+        if (stop > v->end)
+          stop = v->end;
+        unsigned long f = paging_pt_lock(pml4);
+        for (; pg < stop; pg += PAGE_SIZE, pt++) {
+          uint64_t e = *pt;
+          if (!(e & PTE_PRESENT) || !(e & PTE_WRITABLE) ||
+              (e & (PTE_SPECIAL | PTE_SHARED_OBJ | PTE_COW)))
+            continue;
+          // [CRÍTICO] Quitar la escritura ANTES de copiarla al disco: si el
+          // proceso escribe entre medias, falla, la recupera (fault_wp) y la fase
+          // 3 lo nota. La referencia extra evita que el marco se reutilice
+          // mientras se escribe, aunque el proceso la desmapee.
+          if (pmm_page_is_shared(e & PTE_FRAME) || pmm_page_share(e & PTE_FRAME))
+            continue;
+          c->pte = e & ~(uint64_t)PTE_WRITABLE;
+          __atomic_store_n(pt, c->pte, __ATOMIC_RELEASE);
+          c->pml4_phys = p->pml4_phys;
+          c->vaddr = pg;
+          break;
+        }
+        paging_pt_unlock(pml4, f);
       }
     }
   }
-  return 0;
+  vma_readers_unlock(p, rf);
+  return c->pml4_phys != 0;
+}
+
+// Fase 3: si nadie la ha tocado, la entrada pasa a ser la de swap.
+static int finish_reclaim_cb(process_t *p, void *arg) {
+  struct reclaim_ctx *c = (struct reclaim_ctx *)arg;
+  if (p->pml4_phys != c->pml4_phys)
+    return 0;
+  unsigned long rf = vma_readers_lock(p);
+  if (p->pml4_phys == c->pml4_phys) {
+    uint64_t *pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
+    uint64_t va = c->vaddr;
+    uint64_t *pt = paging_pt_next(pml4, &va, va + 1);
+    if (pt) {
+      unsigned long f = paging_pt_lock(pml4);
+      uint64_t was = c->pte;
+      c->done = __atomic_compare_exchange_n(
+          pt, &was, c->to ? c->to : c->pte | PTE_WRITABLE, false,
+          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+      paging_pt_unlock(pml4, f);
+    }
+  }
+  vma_readers_unlock(p, rf);
+  return 1;
 }
 
 int swap_reclaim_one(void) {
-  if (swap_device_count() == 0)
-    return 0;
-
   int type = -1;
   for (int i = 0; i < SWAP_MAX_DEVICES; i++)
     if (g_swap_devs[i] && g_swap_devs[i]->in_use && !g_swap_devs[i]->frozen) {
@@ -637,76 +662,34 @@ int swap_reclaim_one(void) {
   if (type < 0)
     return 0;
 
-  struct reclaim_ctx c = {0, 0};
+  struct reclaim_ctx c = {.resume = g_reclaim_pml4 != 0};
   process_for_each(find_reclaim_candidate_cb, &c);
+  if (!c.pml4_phys && c.resume) {
+    c.resume = 0;
+    process_for_each(find_reclaim_candidate_cb, &c);
+  }
   if (c.pml4_phys == 0)
     return 0;
+  g_reclaim_pml4 = c.pml4_phys;
+  g_reclaim_va = c.vaddr;
 
-  uint64_t *pml4 = (uint64_t *)phys_to_virt(c.pml4_phys);
+  uint64_t phys = c.pte & PTE_FRAME;
+  // Ninguna CPU puede seguir escribiendo con la traduccion vieja.
+  tlb_flush_mm(c.pml4_phys, c.vaddr, c.vaddr + PAGE_SIZE, 0);
 
-  // Paso 1: leer PTE
-  uint64_t pte;
-  if (!paging_get_pte_in(pml4, c.vaddr, &pte))
-    return 0;
-  if (!(pte & PTE_PRESENT) || !(pte & PTE_WRITABLE) || pte_is_swap(pte))
-    return 0;
-  uint64_t phys = pte & PTE_FRAME;
-
-  // Paso 2: [CRÍTICO] Quitar WRITABLE antes del I/O. Si el proceso
-  // escribe durante el I/O, el CPU dispara #PF(present+write) y el
-  // handler re-marca RW + abortamos el reclaim. Así no perdemos
-  // escrituras concurrentes.
-  uint64_t ro_pte = pte & ~(uint64_t)PTE_WRITABLE;
-  if (paging_set_pte_in(pml4, c.vaddr, ro_pte) != 0)
-    return 0;
-  // La CPU donde corre el proceso (u otro de sus hilos) puede conservar la
-  // traduccion escribible en su TLB: sin invalidarla seguiria escribiendo sin
-  // pasar por el #PF, y luego en un frame ya liberado (paso 6).
-  paging_invalidate_tlb_global(c.vaddr);
-
-  // Paso 3: re-verificar que el PTE es el mismo RO (nadie lo tocó)
-  uint64_t check;
-  if (!paging_get_pte_in(pml4, c.vaddr, &check) ||
-      (check & PTE_FRAME) != phys) {
-    return 0;
-  }
-
-  // Paso 4: alloc slot y escribir a swap
   uint32_t slot = swap_alloc_slot((uint32_t)type);
-  if (slot == 0xFFFFFFFFu) {
-    paging_set_pte_in(pml4, c.vaddr, pte); // restaurar RW
-    return 0;
-  }
-
-  if (swap_write_page((uint32_t)type, slot, phys) != 0) {
+  if (slot != 0xFFFFFFFFu && swap_write_page((uint32_t)type, slot, phys) == 0)
+    c.to = pte_encode_swap((uint32_t)type, slot);
+  process_for_each(finish_reclaim_cb, &c);
+  int ok = c.to && c.done;
+  if (ok) {
+    tlb_flush_mm(c.pml4_phys, c.vaddr, c.vaddr + PAGE_SIZE, 0);
+    pmm_free_page(phys); // la del proceso
+  } else if (slot != 0xFFFFFFFFu) {
     swap_free_slot((uint32_t)type, slot);
-    paging_set_pte_in(pml4, c.vaddr, pte); // restaurar RW
-    return 0;
   }
-
-  // Paso 5: [CRÍTICO] Re-verificar. Si durante el I/O el proceso
-  // escribió, el PF handler ya marcó el PTE como RW. Abortamos el
-  // reclaim (el slot se libera, la página se queda donde estaba).
-  if (!paging_get_pte_in(pml4, c.vaddr, &check) ||
-      (check & PTE_FRAME) != phys || (check & PTE_WRITABLE) ||
-      (check & PTE_COW) || pmm_page_is_shared(phys)) {
-    // [COW] Si un fork compartio el frame mientras escribiamos, no se
-    // intercambia (el PTE ya lo gestiona el COW).
-    swap_free_slot((uint32_t)type, slot);
-    return 0;
-  }
-
-  // Paso 6: promover a swap marker y liberar el frame
-  uint64_t spte = pte_encode_swap((uint32_t)type, slot);
-  if (paging_set_pte_in(pml4, c.vaddr, spte) != 0) {
-    swap_free_slot((uint32_t)type, slot);
-    paging_set_pte_in(pml4, c.vaddr, pte); // restaurar RW
-    return 0;
-  }
-
-  paging_invalidate_tlb_global(c.vaddr);
-  pmm_free_page(phys);
-  return 1;
+  pmm_free_page(phys); // la nuestra
+  return ok;
 }
 
 // ---------------------------------------------------------------------------

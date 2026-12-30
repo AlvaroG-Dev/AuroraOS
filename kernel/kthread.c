@@ -29,6 +29,9 @@ static __attribute__((noreturn)) void kthread_do_exit(int code) {
   task_t *cur = sched_current();
   struct kthread *kt = cur ? cur->kthread : NULL;
 
+  // Con las IRQ cortadas: expulsada ya DEAD no volveria a correr, y quien espera su
+  // final (kthread_stop) no se enteraria.
+  __asm__ volatile("cli" ::: "memory");
   if (kt) {
     kt->exit_code = code;
     __atomic_store_n((int *)&cur->state, TASK_DEAD, __ATOMIC_RELEASE);
@@ -166,8 +169,7 @@ int kthread_stop(struct kthread *kt) {
 
   // 2) Despertar si está bloqueado en alguna wait queue (típicamente
   //    worker_wq, pero podría ser cualquier otra).
-  if (t->waiting_on)
-    wait_queue_wake_task(t);
+  wait_queue_wake_task(t);
 
   // 3) Esperar a state==DEAD && on_cpu==0. Usamos timeout corto porque
   //    el kthread hace sched_yield() y la CPU tarda hasta un tick en

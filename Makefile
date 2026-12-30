@@ -93,8 +93,10 @@ WITH_DEVTOOLS ?= 1
 WITH_APT ?= 1
 # Wine 11 (WoW64) para aplicaciones Windows: scripts/fetch-wine.sh (+680 MB).
 WITH_WINE ?= 1
+# WITH_PULSE=1 (por defecto) instala PulseAudio y alsa-utils: scripts/fetch-pulseaudio.sh. =0 lo omite.
 # WITH_FIREFOX=1 (por defecto) instala Firefox (navegador): scripts/fetch-firefox.sh. =0 lo omite.
 WITH_FIREFOX ?= 1
+WITH_PULSE ?= 1
 export WITH_NVIDIA
 export WITH_MESA
 
@@ -116,6 +118,7 @@ sysroot:
 		echo "[Makefile] Sincronizando etc/ -> sysroot/etc/..."; \
 		cp -auf etc/. sysroot/etc/; \
 	fi
+	@mkdir -p sysroot/usr/lib && cp -f etc/os-release sysroot/usr/lib/os-release
 
 # Comprueba que lo imprescindible esta en sysroot/ antes de empaquetar el
 # initrd: avisa (o falla con STRICT=1) si algo no llego a la ISO.
@@ -302,6 +305,11 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@if [ -f /usr/share/zoneinfo/UTC ]; then \
 		cp -f /usr/share/zoneinfo/UTC sysroot/etc/localtime; \
 	fi
+	@# Zonas horarias (Configuracion > Fecha y hora): toda la base tzdata (~2 MB).
+	@if [ -d /usr/share/zoneinfo ]; then \
+		mkdir -p sysroot/usr/share/zoneinfo; \
+		cp -rL --preserve=mode,timestamps /usr/share/zoneinfo/. sysroot/usr/share/zoneinfo/ 2>/dev/null || true; \
+	else echo "[Makefile]   AVISO: el host no tiene /usr/share/zoneinfo (instala tzdata): Fecha y hora solo tendra UTC"; fi
 
 	@echo "[Makefile] Generando /etc/resolv.conf..."
 	@printf '%b' "$(RESOLV_CONF)" > sysroot/etc/resolv.conf
@@ -569,6 +577,18 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		sed -n 's/^Package: //p' build/apt/status.gen > $$A/fake-packages; \
 		install -m 755 installer/apt/aurora-pkg sysroot/usr/bin/aurora-pkg; \
 		install -m 755 installer/apt/aurora-diag-code sysroot/usr/bin/aurora-diag-code; \
+		install -m 755 installer/aurora-diag-pc sysroot/usr/bin/aurora-diag-pc; \
+		install -m 755 installer/aurora-diag-firefox sysroot/usr/bin/aurora-diag-firefox; \
+		install -m 755 installer/aurora-diag-chrome sysroot/usr/bin/aurora-diag-chrome; \
+		install -m 755 installer/aurora-arranque sysroot/usr/bin/aurora-arranque; \
+		install -m 755 installer/aurora-diag-lag sysroot/usr/bin/aurora-diag-lag; \
+		install -m 755 installer/aurora-diag-red sysroot/usr/bin/aurora-diag-red; \
+		install -m 755 installer/aurora-diag-ext sysroot/usr/bin/aurora-diag-ext; \
+		install -m 755 installer/aurora-diag-extview sysroot/usr/bin/aurora-diag-extview; \
+		install -m 755 installer/aurora-diag-vscode sysroot/usr/bin/aurora-diag-vscode; \
+		install -m 755 installer/aurora-diag-cpp sysroot/usr/bin/aurora-diag-cpp; \
+		install -m 755 installer/aurora-diag-audio sysroot/usr/bin/aurora-diag-audio; \
+		install -m 755 installer/aurora-store-icons sysroot/usr/bin/aurora-store-icons; \
 		mkdir -p sysroot/usr/share/debconf; install -m 644 installer/apt/stubs/confmodule sysroot/usr/share/debconf/confmodule; \
 		install -m 755 installer/apt/stubs/deb-systemd-helper sysroot/usr/bin/deb-systemd-helper; \
 		for n in deb-systemd-invoke invoke-rc.d update-rc.d; do install -m 755 installer/apt/stubs/aurora-nop sysroot/usr/bin/$$n; done; \
@@ -594,6 +614,8 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # es de Aurora, Linux o Windows. Sus reglas por programa: /etc/aurora/run.conf.
 	@mkdir -p sysroot/etc/aurora
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
+	@install -m 755 installer/aurora-identidad sysroot/usr/bin/aurora-identidad
+	@install -m 644 installer/aurora-run/run-defaults.conf sysroot/etc/aurora/run-defaults.conf
 
 # ---------------------------------------------------------------------------
 # Wine 11 de Arch (WoW64: programas Windows de 32 y 64 bits con un solo ntdll.so
@@ -630,13 +652,37 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		mkdir -p sysroot/usr/lib/firefox/distribution sysroot/usr/lib/firefox/browser/defaults/preferences; \
 		install -m 644 installer/firefox/policies.json sysroot/usr/lib/firefox/distribution/policies.json; \
 		install -m 644 installer/firefox/aurora.js sysroot/usr/lib/firefox/browser/defaults/preferences/aurora.js; \
+		mkdir -p sysroot/usr/lib/firefox/defaults/pref; \
+		install -m 644 installer/firefox/aurora-autoconfig.js sysroot/usr/lib/firefox/defaults/pref/aurora-autoconfig.js; \
+		install -m 644 installer/firefox/aurora.cfg sysroot/usr/lib/firefox/aurora.cfg; \
+		sh installer/aurora-identidad arreglar sysroot/usr/lib/firefox; \
 		mkdir -p sysroot/usr/share/applications; \
 		install -m 644 installer/firefox/firefox.desktop sysroot/usr/share/applications/firefox.desktop; \
+		install -m 755 installer/firefox/firefox-gpu sysroot/usr/bin/firefox-gpu; \
+		install -m 644 installer/firefox/firefox-gpu.desktop sysroot/usr/share/applications/firefox-gpu.desktop; \
+		install -m 755 installer/firefox/firefox-sw sysroot/usr/bin/firefox-sw; \
+		install -m 644 installer/firefox/firefox-sw.desktop sysroot/usr/share/applications/firefox-sw.desktop; \
 		mkdir -p sysroot/usr/share/aurora; grep -q '^Navegador|' sysroot/usr/share/aurora/dock.conf 2>/dev/null || echo 'Navegador|firefox|Fx|FF7139|/system/icons/app-firefox.bmp|/usr/bin/firefox' >> sysroot/usr/share/aurora/dock.conf; \
 		for s in 16 32 48 64 128; do \
 			mkdir -p sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps; \
 			install -m 644 build/firefox/root/usr/lib/firefox/browser/chrome/icons/default/default$$s.png sysroot/usr/share/icons/hicolor/$${s}x$${s}/apps/firefox.png; \
 		done; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Servidor de sonido: PulseAudio (lo unico por lo que Firefox saca sonido) y
+# alsa-utils. Las librerias que la ISO ya trae no se pisan (cp -n).
+# installer/pulse: configuracion; aurora-pulseaudio busca las tarjetas sin udev.
+# ---------------------------------------------------------------------------
+	@if [ "$(WITH_PULSE)" = "1" ]; then \
+		bash scripts/fetch-pulseaudio.sh || exit 1; \
+		echo "[Makefile] Instalando PulseAudio..."; \
+		cp -an build/pulse/root/usr/. sysroot/usr/ || true; \
+		mkdir -p sysroot/etc/pulse sysroot/etc/alsa/conf.d; \
+		install -m 644 installer/pulse/daemon.conf installer/pulse/client.conf sysroot/etc/pulse/; \
+		install -m 644 installer/pulse/99-aurora-pulse.conf sysroot/etc/alsa/conf.d/; \
+		install -m 755 installer/pulse/aurora-pulseaudio sysroot/usr/bin/aurora-pulseaudio; \
+		test -x sysroot/usr/bin/pulseaudio || exit 1; \
 	fi
 
 # ---------------------------------------------------------------------------
@@ -663,6 +709,10 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@install -D -m 755 scripts/aurora-update sysroot/usr/sbin/aurora-update
 	@install -D -m 755 scripts/aurora-disk sysroot/usr/sbin/aurora-disk
 	@mkdir -p sysroot/usr/share/aurora-update
+	@# Valores de fabrica de /etc para aurora-update (aurora-etc los compara con los del equipo).
+	@# Fuera lo que es de cada instalacion o secreto: contraseñas, fstab, red, sudo sin contraseña.
+	@rm -rf sysroot/usr/share/aurora/etc; mkdir -p sysroot/usr/share/aurora/etc; \
+		tar -C sysroot/etc $(foreach f,shadow gshadow fstab resolv.conf hostname machine-id localtime timezone ld.so.cache mtab sudo-nopasswd aurora/sandbox aurora-installer,--exclude=./$(f)) -cf - . | tar -C sysroot/usr/share/aurora/etc -xf -
 	@if [ -f installer/update-dev.pub ]; then install -m 644 installer/update-dev.pub sysroot/usr/share/aurora-update/dev.pub; else echo "[Makefile] AVISO: falta installer/update-dev.pub: aurora-update no podra verificar nada (scripts/mk-update-bundle.sh --genkey)"; fi
 	@[ "$(OWN_LIBC)" = "1" ] || scripts/check-sysroot-libc.sh
 	@scripts/mk-update-bundle.sh --embed --sysroot sysroot

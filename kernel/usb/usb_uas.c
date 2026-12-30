@@ -208,9 +208,13 @@ static void uas_urb_complete(usb_bulk_urb_t *urb) {
   uas_urb_wait_t *w = (uas_urb_wait_t *)urb->context;
   if (!w)
     return;
+  // Todo con el cerrojo: `w` esta en la pila de quien espera, que no vuelve
+  // hasta que lo soltemos (wait_common).
+  unsigned long flags = spin_lock_irqsave(&w->wq.lock);
   w->error = urb->status;
   w->done = 1;
-  wake_up_all(&w->wq);
+  wake_up_all_locked(&w->wq);
+  spin_unlock_irqrestore(&w->wq.lock, flags);
 }
 
 // ===========================================================================
@@ -656,8 +660,9 @@ static void uas_dump(block_device_t *bdev) {
            u->num_sectors, bdev->is_read_only ? " [RO]" : "");
 }
 
+static void uas_flush_marker(block_device_t *bdev) { (void)bdev; }
 static block_ops_t uas_ops = {
-    .submit = uas_submit, .flush = NULL, .dump = uas_dump};
+    .submit = uas_submit, .flush = uas_flush_marker, .dump = uas_dump};
 
 static int uas_spawn_worker(uas_dev_t *u) {
   while (g_uas_spawn != NULL)
