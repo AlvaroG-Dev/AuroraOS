@@ -197,6 +197,7 @@ window_t *window_create(int x, int y, int w, int h, const char *title,
 
   win->maximized = 0;
   win->min_w = win->min_h = 0;
+  win->solid_x0 = win->solid_x1 = win->solid_y0 = win->solid_y1 = 0;
   win->pending_max = 0;
   win->restore_x = win->restore_y = win->restore_w = win->restore_h = 0;
   spin_init(&win->content_lock);
@@ -581,10 +582,11 @@ static void draw_window(window_t *win, rect_t s_clip) {
       }
       uint32_t last = 0xFFFFFFFFu;
       int last_na = 255;
+      int cy = y - SH - tb, solid = cy >= win->solid_y0 && cy < win->solid_y1;
       for (int x = imax(sc.x, SH + inset);
            x < imin(sc.x + sc.w, SH + win->width - inset); x++) {
         uint32_t px = row[x], a = px >> 24;
-        if (!a)
+        if (!a || (solid && x - SH >= win->solid_x0 && x - SH < win->solid_x1))
           continue;
         uint32_t rgb = px & 0x00FFFFFF;
         if (rgb != last) {

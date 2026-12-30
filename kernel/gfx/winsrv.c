@@ -771,6 +771,18 @@ int winsrv_set_state(task_t *owner, int win_id, int state) {
     return -1;
   }
   window_t *win = e->win;
+  if (state & (WINSRV_STATE_SOLID_X | WINSRV_STATE_SOLID_Y)) {
+    int a = (state >> 14) & 0x3FFF, b = state & 0x3FFF;
+    if (state & WINSRV_STATE_SOLID_X) {
+      win->solid_x0 = a;
+      win->solid_x1 = b;
+    } else {
+      win->solid_y0 = a;
+      win->solid_y1 = b;
+    }
+    spin_unlock_irqrestore(&winsrv_lock, flags);
+    return 0;
+  }
   if (state & WINSRV_STATE_MIN_SIZE) {
     win->min_w = (state >> 14) & 0x3FFF;
     win->min_h = (state & 0x3FFF) + (win->height - win->content_h);

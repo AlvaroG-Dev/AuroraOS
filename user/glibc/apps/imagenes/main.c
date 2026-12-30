@@ -416,6 +416,9 @@ static void draw_image(void) {
   int x1 = (int)(left + g_iw * z + 0.5), y1 = (int)(top + g_ih * z + 0.5);
   if (x1 > g_cw) x1 = g_cw;
   if (y1 > vh) y1 = vh;
+  // La foto no lleva cristal: sus colores se ven tal cual.
+  int sy0 = y0 > 2 ? y0 : 2;
+  sys_win_set_solid(g_win, x0, sy0, x1 > x0 ? x1 - x0 : 0, y1 > sy0 ? y1 - sy0 : 0);
   uint32_t ck[2] = {P->panel, P->field};
   float inv = (float)(1.0 / z);
   for (int y = y0; y < y1; y++) {
@@ -509,11 +512,15 @@ static void layout_buttons(void) {
 static void redraw(void) {
   int vh = view_h();
   fill(0, 0, g_cw, vh, P->bg);
-  if (g_img)
+  if (g_img) {
     draw_image();
-  else
+    // La barra de título toma su color de aquí: con el de la foto no se leía.
+    fill(0, 0, g_cw, 2, P->bg);
+  } else {
+    sys_win_set_solid(g_win, 0, 0, 0, 0);
     aui_empty(&cv, 0, 0, g_cw, vh, "sim-image-x-generic", g_err[0] ? "No se puede mostrar" : "Ninguna imagen abierta",
               g_err[0] ? g_err : "Pulsa Abrir y elige una foto o un dibujo.");
+  }
   int by = vh, bty = by + (BAR_H - 36) / 2;
   fill(0, by, g_cw, BAR_H, P->panel);
   fill(0, by, g_cw, 1, P->line);
