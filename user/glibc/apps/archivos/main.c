@@ -9,7 +9,9 @@
 //     eliminar y cambio de vista (lista / iconos).
 //   - Doble clic o Intro abren: carpetas, texto en Notas, imágenes en
 //     Imágenes, programas con el lanzador. Retroceso sube; F2 renombra;
-//     Supr elimina; F5 actualiza; Ctrl+N crea una carpeta.
+//     Supr elimina; F5 actualiza; Ctrl+N crea una carpeta; Ctrl+C, Ctrl+X y
+//     Ctrl+V copian y mueven. Clic derecho: menú con lo mismo.
+//   - Miniaturas de las imágenes; la ventana se puede redimensionar.
 // Colores neutros del tema de Aurora; el azul de su icono como acento.
 
 #define syscall aurora_syscall
@@ -40,10 +42,11 @@
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
 
-#define WIN_W 960
-#define WIN_H 600
+static aui_canvas_t cv; // cambia con la ventana
+#define WIN_W cv.w
+#define WIN_H cv.h
 #define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
-#define SIDE_W 208
+#define SIDE_W (WIN_W >= 660 ? 212 : 0)
 #define TOOL_H 56
 #define CMD_H 44
 #define HEAD_H 30
@@ -64,7 +67,7 @@ static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF, 0xFF1421
                                     0xFF0F2A55, 0xFF3D8BFF, 0xFF98A2B3, 0xFFE9EEEB, 0xFFE9EEEB};
 static const palette_t *P = &PAL_DARK;
 
-static uint32_t g_px[WIN_W * WIN_H];
+#define g_px cv.px
 static const font_aa_t *g_font;
 static int g_win = -1;
 static int g_dirty = 1;
@@ -97,16 +100,20 @@ static int g_hover = -1; // 1xx botones, 2xx lugares, 3xx cabeceras, 4xx migas, 
 typedef struct {
   const char *label;
   char path[PATH_MAX_A];
-  uint32_t color;
   const char *icon; // icono simbólico del initrd (/system/icons/ui)
 } place_t;
-static place_t g_places[] = {
-    {"Inicio", "", 0xFF3B8FEA, "sim-user-home"},
-    {"Datos", "/data", 0xFF2DA66B, "sim-drive-harddisk"},
-    {"Programas", "/usr/bin", 0xFF8A63E8, "sim-applications-system"},
-    {"Temporal", "/tmp", 0xFFFF8A3D, "sim-folder-download"},
-};
-#define NPLACES ((int)(sizeof(g_places) / sizeof(g_places[0])))
+static place_t g_places[12];
+static int g_nplaces, g_side_scroll;
+#define NPLACES g_nplaces
+
+static void place_add(const char *label, const char *path, const char *icon) {
+  if (g_nplaces >= 12)
+    return;
+  place_t *p = &g_places[g_nplaces++];
+  p->label = label;
+  p->icon = icon;
+  snprintf(p->path, sizeof(p->path), "%s", path);
+}
 
 static uint64_t now_ms(void) {
   struct timespec ts;
@@ -114,14 +121,16 @@ static uint64_t now_ms(void) {
   return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+#define CELL_W 124
+#define CELL_H 134
 static int grid_cols(void) {
-  int c = (WIN_W - SIDE_W - 20) / 120;
+  int c = (WIN_W - SIDE_W - 20) / CELL_W;
   return c < 1 ? 1 : c;
 }
 static int list_top(void) { return TOOL_H + CMD_H + (g_grid ? 0 : HEAD_H); }
 static int list_h(void) { return WIN_H - list_top() - STATUS_H; }
-static int visible_rows(void) { return list_h() / ROW_H; }
-static int grid_rows(void) { return list_h() / 112; }
+static int visible_rows(void) { return list_h() < ROW_H ? 1 : list_h() / ROW_H; }
+static int grid_rows(void) { return list_h() < CELL_H ? 1 : (list_h() - 6) / CELL_H; }
 
 static void apply_filter(void);
 // ---- Carpetas ----
@@ -322,6 +331,10 @@ static int is_runnable(const char *full) {
   return 0;
 }
 
+#define X_ZIP ".zip.tar.gz.xz.bz2.zst.7z.rar.tgz.deb.rpm."
+#define X_AUD ".mp3.ogg.wav.flac.opus.m4a.aac."
+#define X_VID ".mp4.mkv.webm.avi.mov.m4v."
+static int ext_in(const char *x, const char *list);
 static const char *type_of(const entry_t *e) {
   if (e->is_dir)
     return "Carpeta";
@@ -330,6 +343,16 @@ static const char *type_of(const entry_t *e) {
     return "App Windows";
   if (!name_cmp(x, "txt") || !name_cmp(x, "md"))
     return "Texto";
+  if (!name_cmp(x, "deb"))
+    return "Instalador";
+  if (ext_in(x, X_ZIP))
+    return "Comprimido";
+  if (ext_in(x, X_AUD))
+    return "Audio";
+  if (ext_in(x, X_VID))
+    return "Vídeo";
+  if (!name_cmp(x, "pdf"))
+    return "PDF";
   if (img_is_image_name(e->name))
     return "Imagen";
   if (!name_cmp(x, "c") || !name_cmp(x, "h") || !name_cmp(x, "py") || !name_cmp(x, "sh"))
@@ -431,7 +454,15 @@ static void apply_filter(void) {
 }
 
 // ---- Tipos, colores y fechas ----
-enum { K_DIR, K_TEXT, K_IMG, K_CODE, K_APP, K_DRV, K_LIB, K_OTHER };
+enum { K_DIR, K_TEXT, K_IMG, K_CODE, K_APP, K_DRV, K_LIB, K_OTHER, K_ZIP, K_AUD, K_VID };
+static int ext_in(const char *x, const char *list) { // list: ".zip.tar."
+  char t[24];
+  int n = snprintf(t, sizeof(t), ".%s.", x);
+  for (int i = 0; i < n; i++)
+    if (t[i] >= 'A' && t[i] <= 'Z')
+      t[i] = (char)(t[i] + 32);
+  return n > 2 && strstr(list, t) != NULL;
+}
 static int kind_of(const entry_t *e) {
   if (e->is_dir)
     return K_DIR;
@@ -447,6 +478,12 @@ static int kind_of(const entry_t *e) {
   if (!name_cmp(x, "c") || !name_cmp(x, "h") || !name_cmp(x, "py") || !name_cmp(x, "sh") ||
       !name_cmp(x, "js") || !name_cmp(x, "cpp") || !name_cmp(x, "mk"))
     return K_CODE;
+  if (ext_in(x, X_ZIP))
+    return K_ZIP;
+  if (ext_in(x, X_AUD))
+    return K_AUD;
+  if (ext_in(x, X_VID))
+    return K_VID;
   if (!name_cmp(x, "txt") || !name_cmp(x, "md") || !x[0])
     return K_TEXT;
   return K_OTHER;
@@ -458,11 +495,14 @@ static void fmt_size(char *out, size_t cap, int64_t s) {
   else if (s < 1024)
     snprintf(out, cap, "%d B", (int)s);
   else if (s < 1024 * 1024)
-    snprintf(out, cap, "%.1f KB", s / 1024.0);
+    snprintf(out, cap, "%d KB", (int)((s + 1023) / 1024));
   else if (s < 1024LL * 1024 * 1024)
     snprintf(out, cap, "%.1f MB", s / (1024.0 * 1024));
   else
     snprintf(out, cap, "%.2f GB", s / (1024.0 * 1024 * 1024));
+  for (; *out; out++) // coma decimal
+    if (*out == '.')
+      *out = ',';
 }
 
 static void fmt_date(char *out, size_t cap, int64_t t) {
@@ -486,40 +526,10 @@ static void fmt_date(char *out, size_t cap, int64_t t) {
 }
 
 // ---- Dibujo ----
-static aui_canvas_t cv = {g_px, WIN_W, WIN_H};
-
 static void fill(int x, int y, int w, int h, uint32_t c) { aui_fill(&cv, x, y, w, h, c); }
 static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   aui_fill_round(&cv, x, y, w, h, r, c);
 }
-static int text(int x, int y, const char *s, uint32_t col) {
-  return ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(g_font), s, col & 0xFFFFFF, g_font);
-}
-static void text_bold(int x, int y, const char *s, uint32_t col) {
-  aui_text_bold(&cv, x, y - aui_cap_shift(font_system_ui_bold()), s, col, font_system_ui_bold());
-}
-
-// Texto recortado a `maxw` píxeles con "..." al final.
-static void text_fit(int x, int y, const char *s, int maxw, uint32_t col) {
-  if (ui_text_width(g_font, s) <= maxw) {
-    text(x, y, s, col);
-    return;
-  }
-  char buf[256];
-  int n = (int)strlen(s);
-  if (n > 250)
-    n = 250;
-  while (n > 0) {
-    n--;
-    while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80)
-      n--;
-    snprintf(buf, sizeof(buf), "%.*s...", n, s);
-    if (ui_text_width(g_font, buf) <= maxw)
-      break;
-  }
-  text(x, y, buf, col);
-}
-
 // Icono de tipo: PNG del tema guardado en el initrd (nada se dibuja aquí).
 static void icon_tile(int k, int x, int y, int size) {
   const char *n = "file";
@@ -528,9 +538,134 @@ static void icon_tile(int k, int x, int y, int size) {
   case K_IMG: n = "image"; break;
   case K_APP: n = "exec"; break;
   case K_DRV: n = "app"; break;
+  case K_ZIP: n = "package"; break;
+  case K_AUD: n = "audio"; break;
+  case K_VID: n = "video"; break;
   default: break;
   }
   aic_draw(&cv, n, x, y, size, 0);
+}
+
+// ---- Miniaturas ----
+// Se decodifica una por vuelta del bucle, solo de lo que está a la vista.
+#define THUMB_N 160
+typedef struct {
+  char path[PATH_MAX_A];
+  int64_t mtime;
+  int w, h; // 0 = no se pudo
+  uint32_t *px;
+} thumb_t;
+static thumb_t g_th[THUMB_N];
+static int g_nth, g_th_next;
+static char g_th_want[PATH_MAX_A];
+static int64_t g_th_want_m;
+
+static const thumb_t *thumb_get(const entry_t *e) {
+  char full[PATH_MAX_A];
+  join(full, sizeof(full), g_cwd, e->name);
+  for (int i = 0; i < g_nth; i++)
+    if (g_th[i].mtime == e->mtime && !strcmp(g_th[i].path, full))
+      return g_th[i].w ? &g_th[i] : NULL;
+  if (!g_th_want[0] && e->size > 0 && e->size < 24 * 1024 * 1024) {
+    snprintf(g_th_want, sizeof(g_th_want), "%s", full);
+    g_th_want_m = e->mtime;
+  }
+  return NULL;
+}
+
+static void thumb_work(void) {
+  if (!g_th_want[0])
+    return;
+  thumb_t *t = &g_th[g_th_next];
+  g_th_next = (g_th_next + 1) % THUMB_N;
+  if (g_nth < THUMB_N)
+    g_nth++;
+  free(t->px);
+  memset(t, 0, sizeof(*t));
+  snprintf(t->path, sizeof(t->path), "%s", g_th_want);
+  t->mtime = g_th_want_m;
+  g_th_want[0] = 0;
+  g_dirty = 1;
+  int w = 0, h = 0;
+  uint32_t *src = aic_read(t->path, &w, &h);
+  if (!src || w < 1 || h < 1) {
+    free(src);
+    return;
+  }
+  const int M = 88, MH = 70; // el hueco de la vista de iconos
+  float k = (float)M / (float)w < (float)MH / (float)h ? (float)M / (float)w : (float)MH / (float)h;
+  if (k > 1)
+    k = 1;
+  int tw = (int)((float)w * k), th = (int)((float)h * k);
+  tw = tw < 1 ? 1 : tw;
+  th = th < 1 ? 1 : th;
+  t->px = malloc((size_t)tw * (size_t)th * 4);
+  for (int y = 0; t->px && y < th; y++)
+    for (int x = 0; x < tw; x++) { // promedio de área
+      int x0 = x * w / tw, x1 = (x + 1) * w / tw, y0 = y * h / th, y1 = (y + 1) * h / th;
+      x1 = x1 <= x0 ? x0 + 1 : x1;
+      y1 = y1 <= y0 ? y0 + 1 : y1;
+      int sx = (x1 - x0 + 7) / 8, sy = (y1 - y0 + 7) / 8; // como mucho 8x8 muestras
+      uint32_t rr = 0, gg = 0, bb = 0, aa = 0, n = 0;
+      for (int j = y0; j < y1; j += sy)
+        for (int i = x0; i < x1; i += sx, n++) {
+          uint32_t p = src[(size_t)j * (size_t)w + (size_t)i], a = p >> 24;
+          aa += a;
+          rr += ((p >> 16) & 255) * a / 255;
+          gg += ((p >> 8) & 255) * a / 255;
+          bb += (p & 255) * a / 255;
+        }
+      uint32_t a = aa / n;
+      t->px[y * tw + x] = a ? (a << 24) | ((rr * 255 / aa) << 16) | ((gg * 255 / aa) << 8) | (bb * 255 / aa) : 0;
+    }
+  free(src);
+  if (t->px) {
+    t->w = tw;
+    t->h = th;
+  }
+}
+
+// Miniatura centrada en (x, y, w, h), con las esquinas redondeadas.
+static void thumb_draw(const thumb_t *t, int x, int y, int w, int h) {
+  int tw = t->w, th = t->h;
+  if (tw > w || th > h) {
+    float k = (float)w / (float)tw < (float)h / (float)th ? (float)w / (float)tw : (float)h / (float)th;
+    tw = (int)((float)tw * k);
+    th = (int)((float)th * k);
+    tw = tw < 1 ? 1 : tw;
+    th = th < 1 ? 1 : th;
+  }
+  x += (w - tw) / 2;
+  y += (h - th) / 2;
+  int rad = tw > 40 && th > 24 ? 6 : 3;
+  for (int j = 0; j < th; j++)
+    for (int i = 0; i < tw; i++) {
+      int x0 = i * t->w / tw, x1 = (i + 1) * t->w / tw, y0 = j * t->h / th, y1 = (j + 1) * t->h / th;
+      x1 = x1 <= x0 ? x0 + 1 : x1;
+      y1 = y1 <= y0 ? y0 + 1 : y1;
+      uint32_t rr = 0, gg = 0, bb = 0, aa = 0, n = 0;
+      for (int b = y0; b < y1; b++)
+        for (int a = x0; a < x1; a++, n++) {
+          uint32_t p = t->px[b * t->w + a];
+          rr += (p >> 16) & 255;
+          gg += (p >> 8) & 255;
+          bb += p & 255;
+          aa += p >> 24;
+        }
+      int ci = i < tw - 1 - i ? i : tw - 1 - i, cj = j < th - 1 - j ? j : th - 1 - j;
+      uint32_t a = aa / n;
+      if (ci < rad && cj < rad)
+        a = a * aui_corner_cov(rad, ci, cj) / 255;
+      aui_blend(&cv, x + i, y + j, ((rr / n) << 16) | ((gg / n) << 8) | (bb / n), a);
+    }
+}
+
+static void draw_entry_icon(const entry_t *e, int x, int y, int w, int h, int size) {
+  const thumb_t *t = kind_of(e) == K_IMG ? thumb_get(e) : NULL;
+  if (t)
+    thumb_draw(t, x, y, w, h);
+  else
+    icon_tile(kind_of(e), x + (w - size) / 2, y + (h - size) / 2, size);
 }
 
 static void btn_bg(int x, int y, int w, int h, int id, int enabled) {
@@ -562,7 +697,7 @@ static void draw_breadcrumbs(int x0, int x1, int y, int h) {
   // Ancho total y recorte por la izquierda si no cabe.
   int widths[32], total = 0;
   for (int i = 0; i < n; i++) {
-    widths[i] = ui_text_width(g_font, segs[i]) + 16;
+    widths[i] = ui_text_width(i == n - 1 ? font_system_ui_bold() : g_font, segs[i]) + 18;
     total += widths[i] + (i ? 12 : 0);
   }
   int first = 0, avail = x1 - x0 - 16;
@@ -571,7 +706,6 @@ static void draw_breadcrumbs(int x0, int x1, int y, int h) {
     first++;
   }
   int x = x0 + 8;
-  int fh = g_font->height;
   g_ncrumb = 0;
   char acc[PATH_MAX_A];
   acc[0] = 0;
@@ -591,10 +725,9 @@ static void draw_breadcrumbs(int x0, int x1, int y, int h) {
     int id = 400 + g_ncrumb;
     if (g_hover == id && !last)
       fill_round(x, y + 5, widths[i], h - 10, 7, P->hover);
-    if (last)
-      text_bold(x + 8, y + (h - fh) / 2, segs[i], P->text);
-    else
-      text(x + 8, y + (h - fh) / 2, segs[i], P->text);
+    if (x + widths[i] > x1) // un nombre larguísimo: se acaba en "…"
+      widths[i] = x1 - x;
+    aui_text_box(&cv, x + 8, y, widths[i] - 12, h, segs[i], P->text, last ? font_system_ui_bold() : g_font, 0);
     g_crumb_x[g_ncrumb] = x;
     g_crumb_w[g_ncrumb] = widths[i];
     snprintf(g_crumb_path[g_ncrumb], PATH_MAX_A, "%s", i == 0 ? "/" : acc);
@@ -778,6 +911,9 @@ static void fmt_bytes(char *out, size_t cap, uint64_t b) {
     snprintf(out, cap, "%llu B", (unsigned long long)b);
   else
     snprintf(out, cap, v < 10 ? "%.1f %s" : "%.0f %s", v, u[i]);
+  for (; *out; out++)
+    if (*out == '.')
+      *out = ',';
 }
 
 #define DISK_H 62
@@ -800,250 +936,259 @@ static int disk_active(void) {
 
 static const char *k_sort_label[4] = {"Nombre", "Fecha de modificación", "Tipo", "Tamaño"};
 
+// Columnas: con poco ancho desaparecen primero el tipo y luego la fecha.
 static int col_name_x(void) { return SIDE_W + 20; }
-static int col_date_x(void) { return WIN_W - 470; }
-static int col_type_x(void) { return WIN_W - 290; }
-static int col_size_x(void) { return WIN_W - 130; }
+static int col_size_x(void) { return WIN_W - 124; }
+static int col_type_x(void) { return WIN_W - SIDE_W >= 620 ? WIN_W - 262 : -1; }
+static int col_date_x(void) {
+  int w = WIN_W - SIDE_W;
+  return w >= 620 ? WIN_W - 452 : w >= 480 ? WIN_W - 316 : -1;
+}
+static int col_name_end(void) { return col_date_x() > 0 ? col_date_x() : col_size_x(); }
 
 static int sel_entry(void) { return g_sel >= 0 && g_sel < g_nv ? g_vis[g_sel] : -1; }
 
-static void redraw(void) {
-  const int fh = g_font->height;
-  fill(0, 0, WIN_W, WIN_H, P->bg);
+static aui_menu_t g_menu;
+static char g_clip[PATH_MAX_A]; // copiado o cortado
+static int g_clip_cut;
+static int search_w(void) { return WIN_W - SIDE_W < 560 ? 130 : 230; }
 
-  // ---- Barra lateral ----
+// Barra de órdenes: icono y texto si cabe; si no, solo el icono.
+enum { C_NEW, C_COPY, C_CUT, C_PASTE, C_REN, C_DEL, C_N };
+static const char *const k_cmd_label[C_N] = {"Nueva carpeta", "Copiar", "Mover", "Pegar", "Cambiar nombre", "Eliminar"};
+static const char *const k_cmd_icon[C_N] = {"sim-folder-new", "sim-edit-copy", "sim-edit-cut", "sim-edit-paste",
+                                            "sim-document-edit", "sim-user-trash"};
+static int cmd_ok(int i) { return i == C_NEW ? 1 : i == C_PASTE ? g_clip[0] != 0 : sel_entry() >= 0; }
+static void cmd_rect(int i, int *x, int *w) {
+  int full = 0;
+  for (int k = 0; k < C_N; k++)
+    full += 46 + ui_text_width(g_font, k_cmd_label[k]);
+  int txt = full + 14 + 100 < WIN_W - SIDE_W;
+  *x = SIDE_W + 14;
+  for (int k = 0;; k++) {
+    *w = txt ? 42 + ui_text_width(g_font, k_cmd_label[k]) : 36;
+    if (k == i)
+      return;
+    *x += *w + 4;
+  }
+}
+
+// Alto total de la barra lateral y desplazamiento (muchos discos).
+static int side_h(void) { return 46 + g_nplaces * 36 + 46 + g_ndisks * DISK_H + 8; }
+
+static void draw_side(void) {
+  if (!SIDE_W)
+    return;
+  const font_aa_t *fs = font_system_ui_small(), *fb = font_system_ui_bold();
+  int max = side_h() - WIN_H;
+  g_side_scroll = g_side_scroll > max ? max : g_side_scroll;
+  g_side_scroll = g_side_scroll < 0 ? 0 : g_side_scroll;
   fill(0, 0, SIDE_W, WIN_H, P->side);
-  fill(SIDE_W - 1, 0, 1, WIN_H, P->line);
-  int sy = 18;
-  text_bold(18, sy, "Favoritos", P->dim);
-  sy += fh + 12;
-  for (int i = 0; i < NPLACES; i++) {
-    int active = !strcmp(g_places[i].path, g_cwd);
-    if (active)
-      fill_round(10, sy - 5, SIDE_W - 20, 34, 9, P->sel);
-    else if (g_hover == 200 + i)
-      fill_round(10, sy - 5, SIDE_W - 20, 34, 9, P->hover);
-    aic_draw(&cv, g_places[i].icon, 22, sy + 4, 16, active ? P->sel_text : P->dim);
-    text(50, sy + (24 - fh) / 2, g_places[i].label, active ? P->sel_text : P->text);
-    sy += 36;
+  int y = 10 - g_side_scroll, bw = SIDE_W - 20;
+  aui_text_box(&cv, 20, y, bw, 30, "Favoritos", P->dim, fb, 0);
+  y += 36;
+  for (int i = 0; i < NPLACES; i++, y += 36) {
+    int on = !strcmp(g_places[i].path, g_cwd);
+    if (on || g_hover == 200 + i)
+      fill_round(10, y, bw, 34, 9, on ? P->sel : P->hover);
+    aic_draw(&cv, g_places[i].icon, 21, y + 9, 16, on ? P->accent : P->dim);
+    aui_text_box(&cv, 48, y, bw - 46, 34, g_places[i].label, on ? P->sel_text : P->text, g_font, 0);
   }
-  // Discos: nombre, tamaño y barra de uso.
-  disks_refresh();
-  sy += 10;
-  text_bold(18, sy, "Discos", P->dim);
-  sy += fh + 12;
+  y += 10;
+  aui_text_box(&cv, 20, y, bw, 30, "Discos", P->dim, fb, 0);
+  y += 36;
   int act = disk_active();
-  for (int i = 0; i < g_ndisks; i++) {
+  for (int i = 0; i < g_ndisks; i++, y += DISK_H) {
     disk_t *d = &g_disks[i];
-    int on = i == act;
-    if (on)
-      fill_round(10, sy - 5, SIDE_W - 20, DISK_H - 4, 9, P->sel);
-    else if (g_hover == 500 + i)
-      fill_round(10, sy - 5, SIDE_W - 20, DISK_H - 4, 9, P->hover);
-    aic_draw(&cv, d->icon, 22, sy + 2, 16, on ? P->sel_text : P->dim);
-    text(50, sy + (20 - fh) / 2, d->label, on ? P->sel_text : P->text);
-    if (d->unmounted) {
-      char l[64], a[32];
-      fmt_bytes(a, sizeof(a), d->total);
-      snprintf(l, sizeof(l), "%s - pulsa para abrir", a);
-      text(22, sy + 34, l, P->dim);
-      sy += DISK_H;
-      continue;
-    }
-    if (d->dev[0]) { // extraible montada: boton de expulsar
-      int ex = SIDE_W - 40, ey = sy + 1;
-      uint32_t ec = g_hover == 600 + i ? P->text : (on ? P->sel_text : P->dim);
-      for (int r = 0; r < 6; r++) // triangulo
-        fill(ex + 6 - r, ey + 2 + r, 2 * r + 2, 1, ec);
-      fill(ex, ey + 10, 14, 2, ec);
-    }
-    if (!strcmp(d->icon, "sim-media-optical")) { // solo lectura: "0 B libres" no dice nada
-      char l[64], a[32];
-      fmt_bytes(a, sizeof(a), d->total);
-      snprintf(l, sizeof(l), "%s - solo lectura", a);
-      text(22, sy + 26, l, on ? P->sel_text : P->dim);
-      sy += DISK_H;
-      continue;
-    }
-    float frac = d->total ? (float)((double)d->used / (double)d->total) : 0;
-    uint32_t col = frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent;
-    int bx = 22, bw = SIDE_W - 44, by = sy + 26;
-    fill_round(bx, by, bw, 4, 2, on ? aui_mix(P->sel, P->text, 25) : P->line);
-    int fw = (int)(bw * frac);
-    if (fw < 4 && d->used)
-      fw = 4;
-    if (fw > 0)
-      fill_round(bx, by, fw, 4, 2, col);
+    int on = i == act, eject = d->dev[0] && !d->unmounted, optical = !strcmp(d->icon, "sim-media-optical");
     char a[32], b[32], l[80];
-    fmt_bytes(a, sizeof(a), d->total - d->used);
+    if (on || g_hover == 500 + i || g_hover == 600 + i)
+      fill_round(10, y, bw, DISK_H - 4, 9, on ? P->sel : P->hover);
+    aic_draw(&cv, d->icon, 21, y + 8, 16, on ? P->accent : P->dim);
+    aui_text_box(&cv, 48, y + 4, bw - 46 - (eject ? 28 : 0), 24, d->label, on ? P->sel_text : P->text, g_font, 0);
+    if (eject)
+      aic_draw(&cv, "sim-media-eject", SIDE_W - 40, y + 8, 16, g_hover == 600 + i ? P->accent : P->dim);
     fmt_bytes(b, sizeof(b), d->total);
-    snprintf(l, sizeof(l), "%s libres de %s", a, b);
-    text(bx, by + 8, l, on ? P->sel_text : P->dim);
-    sy += DISK_H;
+    if (d->unmounted)
+      snprintf(l, sizeof(l), "%s, pulsa para abrir", b);
+    else if (optical) // solo lectura: "0 B libres" no dice nada
+      snprintf(l, sizeof(l), "%s, solo lectura", b);
+    else {
+      fmt_bytes(a, sizeof(a), d->total - d->used);
+      snprintf(l, sizeof(l), "%s libres de %s", a, b);
+      float frac = d->total ? (float)((double)d->used / (double)d->total) : 0;
+      aui_meter(&cv, 48, y + 30, bw - 54, 5, (int)(frac * 100 + 0.99f),
+                on ? aui_mix(P->sel, P->text, 40) : P->line,
+                frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent);
+    }
+    aui_text_box(&cv, 48, y + (d->unmounted || optical ? 28 : 38), bw - 46, 16, l, on ? P->sel_text : P->dim, fs, 0);
   }
+  fill(SIDE_W - 1, 0, 1, WIN_H, P->line);
+  aui_scrollbar(&cv, SIDE_W - 8, 4, WIN_H - 8, side_h(), WIN_H, g_side_scroll, aui_mix(P->line, P->dim, 90));
+}
 
-
-  // ---- Barra superior: navegación, ruta y buscador ----
-  int ty = (TOOL_H - 34) / 2, bx = SIDE_W + 14;
-  int canb = g_nback > 0, canf = g_nfwd > 0, canu = strcmp(g_cwd, "/") != 0;
-  struct { const char *ic; int ok; int id; } nav[4] = {
-      {"sim-go-previous", canb, 100}, {"sim-go-next", canf, 101}, {"sim-go-up", canu, 102}, {"sim-view-refresh", 1, 103}};
+static void draw_top(void) {
+  // Navegación, ruta y buscador.
+  int ty = (TOOL_H - 34) / 2, bx = SIDE_W + 14, sw = search_w();
+  const char *const ic[4] = {"sim-go-previous", "sim-go-next", "sim-go-up", "sim-view-refresh"};
+  const int ok[4] = {g_nback > 0, g_nfwd > 0, strcmp(g_cwd, "/") != 0, 1};
   for (int i = 0; i < 4; i++) {
-    int x = bx + i * 38;
-    btn_bg(x, ty, 34, 34, nav[i].id, nav[i].ok);
-    aic_draw(&cv, nav[i].ic, x + 9, ty + 9, 16, nav[i].ok ? P->text : P->dim);
+    btn_bg(bx + i * 38, ty, 34, 34, 100 + i, ok[i]);
+    aic_draw(&cv, ic[i], bx + i * 38 + 9, ty + 9, 16, ok[i] ? P->text : aui_mix(P->bg, P->dim, 110));
   }
-  int sx0 = WIN_W - 14 - 220;
-  draw_breadcrumbs(bx + 4 * 38 + 6, sx0 - 12, ty, 34);
-  // Buscador.
-  fill_round(sx0, ty, 220, 34, 10, g_search_focus ? P->accent : P->field);
-  fill_round(sx0 + 1, ty + 1, 218, 32, 9, P->field);
-  aic_draw(&cv, "sim-edit-find", sx0 + 9, ty + 8, 18, P->dim);
+  int sx = WIN_W - 14 - sw;
+  draw_breadcrumbs(bx + 4 * 38 + 6, sx - 12, ty, 34);
+  if (g_search_focus)
+    fill_round(sx - 1, ty - 1, sw + 2, 36, 11, P->accent);
+  fill_round(sx, ty, sw, 34, 10, P->field);
+  aic_draw(&cv, "sim-edit-find", sx + 10, ty + 9, 16, P->dim);
+  aui_text_box(&cv, sx + 34, ty, sw - 62, 34, g_filter_len ? g_filter : "Buscar aquí", g_filter_len ? P->text : P->dim,
+               g_font, 0);
   if (g_filter_len)
-    text_fit(sx0 + 36, ty + (34 - fh) / 2, g_filter, 220 - 36 - 28, P->text);
-  else
-    text(sx0 + 36, ty + (34 - fh) / 2, "Buscar", P->dim);
-  if (g_filter_len) {
-    aui_line(&cv, sx0 + 220 - 22, ty + 12, sx0 + 220 - 12, ty + 22, 1.6f, P->dim);
-    aui_line(&cv, sx0 + 220 - 12, ty + 12, sx0 + 220 - 22, ty + 22, 1.6f, P->dim);
+    aic_draw(&cv, "sim-window-close", sx + sw - 25, ty + 10, 14, g_hover == 131 ? P->text : P->dim);
+  if (g_search_focus && ((now_ms() / 500) & 1) == 0) {
+    int w = g_filter_len ? ui_text_width(g_font, g_filter) : 0;
+    fill(sx + 35 + (w > sw - 62 ? sw - 62 : w), ty + 8, 1, 18, P->text);
   }
-  if (g_search_focus && ((now_ms() / 500) & 1) == 0)
-    fill(sx0 + 37 + (g_filter_len ? ui_text_width(g_font, g_filter) : 0), ty + 8, 1, 18, P->text);
   fill(SIDE_W, TOOL_H - 1, WIN_W - SIDE_W, 1, P->line);
-
-  // ---- Barra de comandos ----
+  // Órdenes.
   int cy = TOOL_H + (CMD_H - 32) / 2;
-  int has = sel_entry() >= 0;
-  static const char *const cmd_label[3] = {"Nueva carpeta", "Cambiar nombre", "Eliminar"};
-  int cx = SIDE_W + 14;
-  for (int i = 0; i < 3; i++) {
-    int w = 38 + ui_text_width(g_font, cmd_label[i]);
-    int ok = i == 0 || has;
-    btn_bg(cx, cy, w, 32, 110 + i, ok);
-    uint32_t col = ok ? P->text : P->dim;
-    uint32_t ic = P->dim;
-    static const char *const cmd_icon[3] = {"sim-folder-new", "sim-document-edit", "sim-edit-delete"};
-    aic_draw(&cv, cmd_icon[i], cx + 10, cy + 8, 16, ic);
-    text(cx + 32, cy + (32 - fh) / 2, cmd_label[i], col);
-    cx += w + 6;
+  for (int i = 0; i < C_N; i++) {
+    int x, w, on = cmd_ok(i);
+    cmd_rect(i, &x, &w);
+    btn_bg(x, cy, w, 32, 110 + i, on);
+    uint32_t c = on ? P->text : aui_mix(P->bg, P->dim, 130);
+    aic_draw(&cv, k_cmd_icon[i], x + 10, cy + 8, 16, i == C_NEW ? P->accent : c);
+    if (w > 36)
+      aui_text_box(&cv, x + 32, cy, w - 34, 32, k_cmd_label[i], c, g_font, 0);
   }
-  // Selector de vista (segmentado).
   int vx = WIN_W - 14 - 76;
   fill_round(vx, cy, 76, 32, 9, P->field);
   fill_round(vx + (g_grid ? 38 : 0) + 3, cy + 3, 32, 26, 7, P->sel);
-  aic_draw(&cv, "sim-view-list", vx + 10, cy + 7, 18, g_grid ? P->dim : P->sel_text);
-  aic_draw(&cv, "sim-view-grid", vx + 48, cy + 7, 18, g_grid ? P->sel_text : P->dim);
+  aic_draw(&cv, "sim-view-list", vx + 11, cy + 8, 16, g_grid ? P->dim : P->accent);
+  aic_draw(&cv, "sim-view-grid", vx + 49, cy + 8, 16, g_grid ? P->accent : P->dim);
   fill(SIDE_W, TOOL_H + CMD_H - 1, WIN_W - SIDE_W, 1, P->line);
+}
 
-  // ---- Contenido ----
-  int top = list_top();
-  int rows = visible_rows();
+static int is_cut(const entry_t *e) {
+  if (!g_clip_cut || !g_clip[0])
+    return 0;
+  char full[PATH_MAX_A];
+  join(full, sizeof(full), g_cwd, e->name);
+  return !strcmp(full, g_clip);
+}
+
+static void redraw(void) {
+  fill(0, 0, WIN_W, WIN_H, P->bg);
+  disks_refresh();
+  draw_side();
+  draw_top();
+  int top = list_top(), rows = visible_rows();
+  g_th_want[0] = 0;
   if (!g_grid) {
-    // Cabecera con columnas ordenables.
     int hy = TOOL_H + CMD_H;
     int xs[4] = {col_name_x() + 34, col_date_x(), col_type_x(), col_size_x()};
+    const int ws[4] = {120, 176, 130, 104};
+    const font_aa_t *fs = font_system_ui_small();
     for (int i = 0; i < 4; i++) {
-      int hv = g_hover == 300 + i;
-      if (hv)
-        fill_round(xs[i] - 8, hy + 3, (i == 3 ? 110 : (i == 0 ? 120 : 170)), HEAD_H - 6, 7, P->hover);
-      text_bold(xs[i], hy + (HEAD_H - fh) / 2, k_sort_label[i], g_sort == i ? P->text : P->dim);
-      if (g_sort == i) {
-        int ax = xs[i] + ui_text_width(font_system_ui_bold(), k_sort_label[i]) + 14;
-        aic_draw(&cv, g_sort_desc ? "sim-pan-down" : "sim-pan-up", ax - 5, hy + HEAD_H / 2 - 5, 10, P->accent);
-      }
+      if (xs[i] < 0)
+        continue;
+      if (g_hover == 300 + i)
+        fill_round(xs[i] - 8, hy + 3, ws[i] + (i == 3 ? 10 : 0), HEAD_H - 6, 7, P->hover);
+      int tw = ui_text_width(fs, k_sort_label[i]), tx = i == 3 ? xs[i] + ws[i] - 4 - tw : xs[i];
+      aui_text_box(&cv, tx, hy, tw + 2, HEAD_H, k_sort_label[i], g_sort == i ? P->accent : P->dim, fs, 0);
+      if (g_sort == i)
+        aic_draw(&cv, g_sort_desc ? "sim-pan-down" : "sim-pan-up", i == 3 ? tx - 14 : tx + tw + 5, hy + HEAD_H / 2 - 5,
+                 10, P->accent);
     }
     fill(SIDE_W, hy + HEAD_H - 1, WIN_W - SIDE_W, 1, P->line);
     for (int r = 0; r < rows && g_scroll + r < g_nv; r++) {
-      int vi = g_scroll + r, ei = g_vis[vi];
-      entry_t *e = &g_ent[ei];
-      int y = top + r * ROW_H;
-      int sel = vi == g_sel;
-      if (sel)
-        fill_round(SIDE_W + 8, y + 2, WIN_W - SIDE_W - 16, ROW_H - 4, 8, P->sel);
-      else if (g_hover == vi)
-        fill_round(SIDE_W + 8, y + 2, WIN_W - SIDE_W - 16, ROW_H - 4, 8, P->hover);
+      int vi = g_scroll + r, y = top + r * ROW_H, sel = vi == g_sel;
+      entry_t *e = &g_ent[g_vis[vi]];
+      if (sel || g_hover == vi)
+        fill_round(SIDE_W + 8, y + 1, WIN_W - SIDE_W - 24, ROW_H - 2, 8, sel ? P->sel : P->hover);
       uint32_t tc = sel ? P->sel_text : P->text, dc = sel ? P->sel_text : P->dim;
-      int ty2 = y + (ROW_H - fh) / 2;
-      icon_tile(kind_of(e), col_name_x(), y + (ROW_H - 24) / 2, 24);
-      text_fit(col_name_x() + 34, ty2, e->name, col_date_x() - col_name_x() - 50, tc);
+      if (is_cut(e))
+        tc = dc = aui_mix(P->bg, P->dim, 150);
+      draw_entry_icon(e, col_name_x(), y + 5, 26, 24, 24);
+      aui_text_box(&cv, xs[0], y, col_name_end() - xs[0] - 16, ROW_H, e->name, tc, g_font, 0);
       char buf[48];
-      fmt_date(buf, sizeof(buf), e->mtime);
-      text(col_date_x(), ty2, buf, dc);
-      text(col_type_x(), ty2, type_of(e), dc);
-      if (e->is_dir)
-        snprintf(buf, sizeof(buf), "-");
-      else
+      if (xs[1] > 0) {
+        fmt_date(buf, sizeof(buf), e->mtime);
+        aui_text_box(&cv, xs[1], y, 172, ROW_H, buf, dc, g_font, 0);
+      }
+      if (xs[2] > 0)
+        aui_text_box(&cv, xs[2], y, 128, ROW_H, type_of(e), dc, g_font, 0);
+      if (!e->is_dir) {
         fmt_size(buf, sizeof(buf), e->size);
-      text(col_size_x(), ty2, buf, dc);
+        aui_text_box(&cv, xs[3], y, 100, ROW_H, buf, dc, g_font, 1);
+      }
     }
   } else {
-    int cols = grid_cols(), grows = grid_rows();
-    int first = g_scroll * cols;
-    for (int r = 0; r < grows; r++)
-      for (int c = 0; c < cols; c++) {
-        int vi = first + r * cols + c;
-        if (vi >= g_nv)
-          break;
-        entry_t *e = &g_ent[g_vis[vi]];
-        int x = SIDE_W + 10 + c * 120, y = top + 6 + r * 112;
-        int sel = vi == g_sel;
-        if (sel)
-          fill_round(x + 4, y, 112, 106, 12, P->sel);
-        else if (g_hover == vi)
-          fill_round(x + 4, y, 112, 106, 12, P->hover);
-        icon_tile(kind_of(e), x + 4 + 24, y + 10, 64);
-        char nm[128];
-        snprintf(nm, sizeof(nm), "%s", e->name);
-        while (strlen(nm) > 4 && ui_text_width(g_font, nm) > 104) {
-          nm[strlen(nm) - 1] = 0;
-          int l = (int)strlen(nm);
-          while (l > 0 && ((unsigned char)nm[l - 1] & 0xC0) == 0x80)
-            nm[--l] = 0;
-          if (ui_text_width(g_font, nm) <= 90 && ui_text_width(g_font, nm) > 0) {
-            snprintf(nm + strlen(nm), sizeof(nm) - strlen(nm), "...");
-            break;
+    int cols = grid_cols(), first = g_scroll * cols;
+    int cw = (WIN_W - SIDE_W - 20) / cols;
+    for (int vi = first; vi < first + grid_rows() * cols && vi < g_nv; vi++) {
+      entry_t *e = &g_ent[g_vis[vi]];
+      int x = SIDE_W + 10 + (vi - first) % cols * cw + (cw - CELL_W) / 2, y = top + 6 + (vi - first) / cols * CELL_H;
+      int sel = vi == g_sel;
+      if (sel || g_hover == vi)
+        fill_round(x + 3, y, CELL_W - 6, CELL_H - 4, 12, sel ? P->sel : P->hover);
+      draw_entry_icon(e, x + (CELL_W - 88) / 2, y + 10, 88, 70, 64);
+      // Nombre centrado, en dos líneas si hace falta.
+      uint32_t nc = is_cut(e) ? P->dim : sel ? P->sel_text : P->text;
+      const char *nm = e->name;
+      int mw = CELL_W - 16;
+      for (int ln = 0; ln < 2 && *nm; ln++) {
+        char t[128];
+        int k = snprintf(t, sizeof(t), "%s", nm);
+        k = k > 127 ? 127 : k;
+        if (ln == 0 && ui_text_width(g_font, t) > mw) {
+          while (k > 1 && ui_text_width(g_font, t) > mw) {
+            while (k > 1 && ((unsigned char)t[--k] & 0xC0) == 0x80) {
+            }
+            t[k] = 0;
           }
+          for (int j = k; j > k / 2; j--) // mejor cortar en espacio, guion o punto
+            if (t[j - 1] == ' ' || t[j - 1] == '-' || t[j - 1] == '_' || nm[j] == '.') {
+              k = j;
+              break;
+            }
+          t[k] = 0;
         }
-        int tw = ui_text_width(g_font, nm);
-        text(x + 4 + (112 - tw) / 2, y + 82, nm, sel ? P->sel_text : P->text);
+        int tw = ui_text_width(g_font, t);
+        aui_text_box(&cv, x + 8 + (tw < mw ? (mw - tw) / 2 : 0), y + 84 + ln * 19, mw, 20, t, nc, g_font, 0);
+        nm += ln ? strlen(nm) : (size_t)k;
       }
+    }
   }
-  if (g_nv == 0) {
-    if (g_filter_len)
-      text(col_name_x(), top + 16, "Ningún elemento coincide con la búsqueda", P->dim);
-    else
-      text(col_name_x(), top + 16, "Esta carpeta está vacía", P->dim);
-  }
-
-  // ---- Barra de estado ----
+  if (g_nv == 0)
+    aui_empty(&cv, SIDE_W, top, WIN_W - SIDE_W, list_h(), g_filter_len ? "sim-edit-find" : "sim-folder",
+              g_filter_len ? "Sin resultados" : "Carpeta vacía",
+              g_filter_len ? "Nada de esta carpeta coincide con la búsqueda."
+                           : "Crea una carpeta o pega aquí algo que hayas copiado.");
+  // Barra de estado.
   fill(SIDE_W, WIN_H - STATUS_H, WIN_W - SIDE_W, 1, P->line);
-  char st[200];
+  char st[260];
   if (g_msg[0]) {
     snprintf(st, sizeof(st), "%s", g_msg);
   } else if (sel_entry() >= 0) {
     entry_t *e = &g_ent[sel_entry()];
     char sz[32];
     fmt_size(sz, sizeof(sz), e->size);
-    if (e->is_dir)
-      snprintf(st, sizeof(st), "%d elemento%s  ·  1 seleccionado  ·  %s", g_nv, g_nv == 1 ? "" : "s", e->name);
-    else
-      snprintf(st, sizeof(st), "%d elemento%s  ·  1 seleccionado  ·  %s", g_nv, g_nv == 1 ? "" : "s", sz);
+    snprintf(st, sizeof(st), "%s   ·   %s%s%s", e->name, type_of(e), e->is_dir ? "" : "   ·   ", e->is_dir ? "" : sz);
   } else {
-    snprintf(st, sizeof(st), "%d elemento%s", g_nv, g_nv == 1 ? "" : "s");
+    snprintf(st, sizeof(st), "%s", g_cwd);
   }
-  text_fit(SIDE_W + 16, WIN_H - STATUS_H + (STATUS_H - fh) / 2, st, WIN_W - SIDE_W - 32, P->dim);
-
-  // ---- Barra de desplazamiento ----
+  char cn[32];
+  snprintf(cn, sizeof(cn), "%d elemento%s", g_nv, g_nv == 1 ? "" : "s");
+  const font_aa_t *fs = font_system_ui_small();
+  int cnw = ui_text_width(fs, cn);
+  aui_text_box(&cv, WIN_W - 20 - cnw, WIN_H - STATUS_H, cnw + 2, STATUS_H, cn, P->dim, fs, 0);
+  aui_text_box(&cv, SIDE_W + 20, WIN_H - STATUS_H, WIN_W - SIDE_W - 60 - cnw, STATUS_H, st, P->dim, fs, 0);
   int total = g_grid ? (g_nv + grid_cols() - 1) / grid_cols() : g_nv;
-  int shown = g_grid ? grid_rows() : rows;
-  if (total > shown) {
-    int track = list_h() - 8;
-    int h = track * shown / total;
-    if (h < 24)
-      h = 24;
-    int y = top + 4 + (track - h) * g_scroll / (total - shown);
-    fill_round(WIN_W - 8, y, 4, h, 2, P->line);
-  }
+  aui_scrollbar(&cv, WIN_W - 10, top + 4, list_h() - 8, total, g_grid ? grid_rows() : rows, g_scroll,
+                aui_mix(P->line, P->dim, 90));
+  aui_menu_draw(&cv, &g_menu);
   sys_win_blit(g_win, 0, 0, WIN_W, WIN_H, 0, 0, WIN_W, g_px);
   g_dirty = 0;
 }
@@ -1155,23 +1300,113 @@ static void rename_sel(void) {
   select_name(name);
 }
 
+// Ejecuta una orden (cp, mv, rm) enseñando que sigue en marcha. 0 = bien.
+static int run_cmd(const char *what, char **argv, int argc) {
+  int pid = spawn_args(argv[0], argv, argc), st = 0;
+  if (pid < 0)
+    return -1;
+  uint64_t t0 = now_ms();
+  for (int n = 0;; n++) {
+    int r = waitpid(pid, &st, WNOHANG);
+    if (r == pid || r < 0)
+      return r < 0 ? -1 : st;
+    if (now_ms() - t0 > 250 && n % 10 == 0) {
+      snprintf(g_msg, sizeof(g_msg), "%s, un momento%.*s", what, 1 + n / 10 % 3, "...");
+      winsrv_event_t ev; // la ventana sigue viva; cerrar espera a que acabe
+      while (sys_win_poll_event(g_win, &ev, 0) > 0)
+        if (ev.type == WINSRV_EV_RESIZE)
+          aui_canvas_resize(&cv, ev.x, ev.y);
+      redraw();
+    }
+    struct pollfd pw = {-1, 0, 0};
+    poll(&pw, 1, 20);
+  }
+}
+
+static void clip_sel(int cut) {
+  int ei = sel_entry();
+  if (ei < 0)
+    return;
+  join(g_clip, sizeof(g_clip), g_cwd, g_ent[ei].name);
+  g_clip_cut = cut;
+  snprintf(g_msg, sizeof(g_msg), cut ? "Ve a otra carpeta y pulsa Pegar para mover «%.80s»"
+                                     : "Copiado «%.80s». Pulsa Pegar donde lo quieras",
+           g_ent[ei].name);
+}
+
+static void paste(void) {
+  if (!g_clip[0])
+    return;
+  const char *base = strrchr(g_clip, '/');
+  base = base ? base + 1 : g_clip;
+  size_t cl = strlen(g_clip);
+  if (!strncmp(g_cwd, g_clip, cl) && (g_cwd[cl] == '/' || !g_cwd[cl])) {
+    aui_error("No se puede pegar aquí", "Una carpeta no se puede copiar ni mover dentro de sí misma.");
+    return;
+  }
+  char dst[PATH_MAX_A], name[160];
+  snprintf(name, sizeof(name), "%.120s", base);
+  join(dst, sizeof(dst), g_cwd, name);
+  stat_t st;
+  if (g_clip_cut && !strcmp(dst, g_clip)) { // cortar y pegar en el mismo sitio
+    g_clip[0] = 0;
+    return;
+  }
+  // Si ya hay algo con ese nombre, se guarda como "nombre (copia).ext".
+  const char *dot = strrchr(base, '.');
+  int stem = dot && dot != base ? (int)(dot - base) : (int)strlen(base);
+  for (int i = 1; stat_path(dst, &st) == 0 && i < 100; i++) {
+    if (i == 1)
+      snprintf(name, sizeof(name), "%.*s (copia)%s", stem > 100 ? 100 : stem, base, base + stem);
+    else
+      snprintf(name, sizeof(name), "%.*s (copia %d)%s", stem > 100 ? 100 : stem, base, i, base + stem);
+    join(dst, sizeof(dst), g_cwd, name);
+  }
+  int bad;
+  if (g_clip_cut) {
+    char *av[] = {"/usr/bin/mv", "--", g_clip, dst, NULL};
+    bad = sys_rename(g_clip, dst) != 0 && run_cmd("Moviendo", av, 4) != 0;
+  } else {
+    char *av[] = {"/usr/bin/cp", "-a", "--", g_clip, dst, NULL};
+    bad = run_cmd("Copiando", av, 5) != 0;
+  }
+  int cut = g_clip_cut;
+  reload();
+  if (bad) {
+    aui_error(cut ? "No se pudo mover" : "No se pudo copiar todo", "Comprueba que hay espacio libre y que tienes permiso en esta carpeta.");
+    return;
+  }
+  if (cut)
+    g_clip[0] = 0;
+  select_name(name);
+  snprintf(g_msg, sizeof(g_msg), cut ? "«%.80s» movido aquí" : "«%.80s» copiado aquí", name);
+}
+
 static void delete_sel(void) {
   int ei = sel_entry();
   if (ei < 0)
     return;
   char h[200], full[PATH_MAX_A];
   snprintf(h, sizeof(h), "¿Eliminar «%s»?", g_ent[ei].name);
-  if (!aui_confirm_warning(h, g_ent[ei].is_dir ? "La carpeta debe estar vacía. Esta acción no se puede deshacer."
+  if (!aui_confirm_warning(h, g_ent[ei].is_dir ? "Se borra la carpeta con todo lo que hay dentro. Esta acción no se puede deshacer."
                                                : "Esta acción no se puede deshacer.",
                            "Eliminar"))
     return;
   join(full, sizeof(full), g_cwd, g_ent[ei].name);
-  long r = g_ent[ei].is_dir
-               ? syscall(SYS_UNLINKAT, (uint64_t)(int64_t)AT_FDCWD, (uint64_t)full, 0x200 /* AT_REMOVEDIR */, 0, 0)
-               : sys_unlink(full);
+  if (!strcmp(g_cwd, "/")) {
+    aui_error("Es una carpeta del sistema", "AuroraOS la necesita para funcionar, así que desde aquí no se puede borrar.");
+    return;
+  }
+  long r;
+  if (g_ent[ei].is_dir) {
+    char *av[] = {"/usr/bin/rm", "-rf", "--one-file-system", "--", full, NULL};
+    r = run_cmd("Eliminando", av, 5);
+  } else {
+    r = sys_unlink(full);
+  }
   if (r != 0) {
-    aui_error("No se pudo eliminar",
-              g_ent[ei].is_dir ? "La carpeta no está vacía o no tienes permiso." : "No tienes permiso o el archivo está en uso.");
+    reload();
+    aui_error("No se pudo eliminar", "No tienes permiso o hay algo en uso.");
     return;
   }
   int keep = g_sel;
@@ -1203,6 +1438,9 @@ static void menu_cmd(int cmd) {
   case MENU_CMD_RENAME: rename_sel(); break;
   case MENU_CMD_DELETE: delete_sel(); break;
   case MENU_CMD_REFRESH: reload(); break;
+  case MENU_CMD_COPY: clip_sel(0); break;
+  case MENU_CMD_CUT: clip_sel(1); break;
+  case MENU_CMD_PASTE: paste(); break;
   }
   g_dirty = 1;
 }
@@ -1213,31 +1451,23 @@ static void menu_cmd(int cmd) {
 // 400.. migas, 0.. elementos.
 static int hit_test(int x, int y) {
   if (x < SIDE_W) {
-    int sy = 18 + g_font->height + 12;
-    for (int i = 0; i < NPLACES; i++) {
-      if (y >= sy - 5 && y < sy + 29)
-        return 200 + i;
-      sy += 36;
-    }
-    sy += 10 + g_font->height + 12;
-    for (int i = 0; i < g_ndisks; i++) {
-      if (y >= sy - 5 && y < sy - 5 + DISK_H - 4) {
-        if (g_disks[i].dev[0] && !g_disks[i].unmounted && x >= SIDE_W - 46 && y < sy + 18)
-          return 600 + i; // expulsar
-        return 500 + i;
-      }
-      sy += DISK_H;
-    }
-    return -1;
+    int sy = 46 - g_side_scroll;
+    if (y >= sy && y < sy + NPLACES * 36)
+      return 200 + (y - sy) / 36;
+    sy += NPLACES * 36 + 46;
+    if (y < sy || (y - sy) / DISK_H >= g_ndisks)
+      return -1;
+    int i = (y - sy) / DISK_H;
+    return (g_disks[i].dev[0] && !g_disks[i].unmounted && x >= SIDE_W - 46 && (y - sy) % DISK_H < 30 ? 600 : 500) + i;
   }
   int ty = (TOOL_H - 34) / 2, bx = SIDE_W + 14;
   if (y >= ty && y < ty + 34) {
     for (int i = 0; i < 4; i++)
       if (x >= bx + i * 38 && x < bx + i * 38 + 34)
         return 100 + i;
-    int sx0 = WIN_W - 14 - 220;
-    if (x >= sx0 && x < sx0 + 220) {
-      if (g_filter_len && x >= sx0 + 220 - 30)
+    int sx0 = WIN_W - 14 - search_w();
+    if (x >= sx0 && x < WIN_W - 14) {
+      if (g_filter_len && x >= WIN_W - 14 - 30)
         return 131;
       return 130;
     }
@@ -1248,13 +1478,11 @@ static int hit_test(int x, int y) {
   }
   int cy = TOOL_H + (CMD_H - 32) / 2;
   if (y >= cy && y < cy + 32) {
-    int cx = SIDE_W + 14;
-    static const char *const lab[3] = {"Nueva carpeta", "Cambiar nombre", "Eliminar"};
-    for (int i = 0; i < 3; i++) {
-      int w = 38 + ui_text_width(g_font, lab[i]);
+    for (int i = 0; i < C_N; i++) {
+      int cx, w;
+      cmd_rect(i, &cx, &w);
       if (x >= cx && x < cx + w)
         return 110 + i;
-      cx += w + 6;
     }
     int vx = WIN_W - 14 - 76;
     if (x >= vx && x < vx + 76)
@@ -1265,7 +1493,7 @@ static int hit_test(int x, int y) {
     int xs[4] = {col_name_x() + 34, col_date_x(), col_type_x(), col_size_x()};
     int hit = -1;
     for (int i = 0; i < 4; i++)
-      if (x >= xs[i] - 8)
+      if (xs[i] > 0 && x >= xs[i] - 8)
         hit = i;
     return hit >= 0 ? 300 + hit : -1;
   }
@@ -1274,8 +1502,8 @@ static int hit_test(int x, int y) {
       int vi = g_scroll + (y - list_top()) / ROW_H;
       return vi < g_nv ? vi : -1;
     }
-    int c = (x - SIDE_W - 10) / 120, r = (y - list_top() - 6) / 112;
-    if (c < 0 || c >= grid_cols() || r < 0)
+    int c = (x - SIDE_W - 10) / ((WIN_W - SIDE_W - 20) / grid_cols()), r = (y - list_top() - 6) / CELL_H;
+    if (c < 0 || c >= grid_cols() || r < 0 || r >= grid_rows())
       return -1;
     int vi = g_scroll * grid_cols() + r * grid_cols() + c;
     return vi < g_nv ? vi : -1;
@@ -1283,13 +1511,64 @@ static int hit_test(int x, int y) {
   return -1;
 }
 
+static void on_context(int x, int y) {
+  int h = hit_test(x, y), in = h >= 0 && h < 100000 && x >= SIDE_W && y >= list_top() && y < WIN_H - STATUS_H;
+  if (x < SIDE_W || y < list_top() || y >= WIN_H - STATUS_H)
+    return;
+  g_menu.n = 0;
+  if (in) {
+    g_sel = h;
+    g_msg[0] = 0;
+    aui_menu_add(&g_menu, "sim-document-open", "Abrir", 1, 0);
+    aui_menu_add(&g_menu, NULL, "", 0, 0);
+    aui_menu_add(&g_menu, "sim-edit-copy", "Copiar", 110 + C_COPY, 0);
+    aui_menu_add(&g_menu, "sim-edit-cut", "Mover", 110 + C_CUT, 0);
+    aui_menu_add(&g_menu, "sim-document-edit", "Cambiar nombre", 110 + C_REN, 0);
+    aui_menu_add(&g_menu, "sim-user-trash", "Eliminar", 110 + C_DEL, 0);
+  } else {
+    aui_menu_add(&g_menu, "sim-folder-new", "Nueva carpeta", 110 + C_NEW, 0);
+    aui_menu_add(&g_menu, "sim-edit-paste", "Pegar", 110 + C_PASTE, !g_clip[0]);
+    aui_menu_add(&g_menu, NULL, "", 0, 0);
+    aui_menu_add(&g_menu, "sim-view-refresh", "Actualizar", 103, 0);
+  }
+  aui_menu_open(&g_menu, &cv, x, y);
+  g_dirty = 1;
+}
+
+static void run_id(int h) {
+  switch (h) {
+  case 1: open_entry(g_sel); break;
+  case 103: reload(); break;
+  case 110 + C_NEW: new_folder(); break;
+  case 110 + C_COPY: clip_sel(0); break;
+  case 110 + C_CUT: clip_sel(1); break;
+  case 110 + C_PASTE: paste(); break;
+  case 110 + C_REN: rename_sel(); break;
+  case 110 + C_DEL: delete_sel(); break;
+  }
+  g_dirty = 1;
+}
+
 static void on_click(int x, int y) {
+  if (g_menu.open) {
+    int i = aui_menu_hit(&g_menu, x, y);
+    g_menu.open = 0;
+    g_dirty = 1;
+    if (i >= 0)
+      run_id(g_menu.item[i].id);
+    return;
+  }
   int h = hit_test(x, y);
   int was_search = g_search_focus;
   g_search_focus = h == 130;
   if (was_search != g_search_focus)
     g_dirty = 1;
   if (h < 0) {
+    if (x >= SIDE_W && y >= list_top() && y < WIN_H - STATUS_H) { // clic en vacío
+      g_sel = -1;
+      g_msg[0] = 0;
+      g_dirty = 1;
+    }
     return;
   }
   if (h >= 600 && h < 600 + g_ndisks) {
@@ -1322,9 +1601,7 @@ static void on_click(int x, int y) {
   else if (h == 101) go_forward();
   else if (h == 102) go_up();
   else if (h == 103) reload();
-  else if (h == 110) new_folder();
-  else if (h == 111) rename_sel();
-  else if (h == 112) delete_sel();
+  else if (h >= 110 && h < 110 + C_N) run_id(h);
   else if (h == 120 || h == 121) {
     g_grid = h == 121;
     g_scroll = 0;
@@ -1403,6 +1680,11 @@ static void on_byte(unsigned char c) {
       g_filter_len = 0;
       apply_filter();
     }
+    if (g_menu.open || g_clip_cut) {
+      g_menu.open = 0;
+      g_clip_cut = 0;
+      g_dirty = 1;
+    }
     g_esc[0] = 0x1B;
     g_esc_n = 1;
     return;
@@ -1410,6 +1692,10 @@ static void on_byte(unsigned char c) {
   if (c == 0x06) { // Ctrl+F
     g_search_focus = 1;
     g_dirty = 1;
+    return;
+  }
+  if (!g_search_focus && (c == 0x03 || c == 0x18 || c == 0x16)) { // Ctrl+C, X, V
+    run_id(110 + (c == 0x03 ? C_COPY : c == 0x18 ? C_CUT : C_PASTE));
     return;
   }
   if (c == 0x0E) { // Ctrl+N
@@ -1466,8 +1752,27 @@ int main(int argc, char **argv) {
     argv++;
     argc--;
   }
+  if (!aui_canvas_resize(&cv, 1080, 660))
+    return 1;
   const char *home = getenv("HOME");
-  snprintf(g_places[0].path, PATH_MAX_A, "%s", home && home[0] ? home : "/");
+  if (!home || !home[0])
+    home = "/";
+  place_add("Inicio", home, "sim-user-home");
+  static const char *const sub[][3] = {
+      {"Escritorio", "Escritorio", "sim-video-display"},   {"Escritorio", "Desktop", "sim-video-display"},
+      {"Documentos", "Documentos", "sim-file"},            {"Documentos", "Documents", "sim-file"},
+      {"Descargas", "Descargas", "sim-folder-download"},   {"Descargas", "Downloads", "sim-folder-download"},
+      {"Imágenes", "Imágenes", "sim-image-x-generic"},     {"Imágenes", "Imagenes", "sim-image-x-generic"},
+      {"Imágenes", "Pictures", "sim-image-x-generic"}};
+  for (unsigned i = 0; i < sizeof(sub) / sizeof(sub[0]); i++) {
+    char p[PATH_MAX_A];
+    stat_t st;
+    join(p, sizeof(p), home, sub[i][1]);
+    if (stat_path(p, &st) == 0 && strcmp(g_places[g_nplaces - 1].label, sub[i][0]))
+      place_add(sub[i][0], p, strcmp(sub[i][2], "sim-file") ? sub[i][2] : "sim-folder");
+  }
+  place_add("Datos", "/data", "sim-drive-harddisk");
+  place_add("Programas", "/usr/bin", "sim-applications-system");
   if (load_dir(argc > 1 ? argv[1] : g_places[0].path) != 0)
     load_dir("/");
 
@@ -1477,7 +1782,8 @@ int main(int argc, char **argv) {
   sys_win_set_icon(g_win, "/system/icons/app-archivos.bmp");
   sys_win_set_menu(g_win, MENU_CAP(MENU_CMD_NEW) | MENU_CAP(MENU_CMD_OPEN) |
                               MENU_CAP(MENU_CMD_RENAME) | MENU_CAP(MENU_CMD_DELETE) |
-                              MENU_CAP(MENU_CMD_REFRESH));
+                              MENU_CAP(MENU_CMD_REFRESH) | MENU_CAP(MENU_CMD_COPY) |
+                              MENU_CAP(MENU_CMD_CUT) | MENU_CAP(MENU_CMD_PASTE));
   g_theme_seen = sys_theme_get();
   P = (g_theme_seen & 1) ? &PAL_LIGHT : &PAL_DARK;
   aui_dlg_accent = P->accent;
@@ -1490,15 +1796,34 @@ int main(int argc, char **argv) {
         _exit(0);
       } else if (ev.type == WINSRV_EV_TTY_INPUT) {
         on_byte((unsigned char)ev.x);
+      } else if (ev.type == WINSRV_EV_RESIZE) {
+        if (aui_canvas_resize(&cv, ev.x, ev.y)) {
+          g_menu.open = 0;
+          clamp_scroll();
+          ensure_sel_visible();
+          redraw();
+        }
       } else if (ev.type == WINSRV_EV_MENU) {
         menu_cmd(ev.x);
       } else if (ev.type == WINSRV_EV_MOUSE) {
         int btn = (int)(ev.data & 0xFF);
         int released = (ev.data >> 8) & 1;
         int motion = (int)((ev.data >> 9) & 1);
-        if (btn == 64 || btn == 65)
-          scroll_by(btn == 64 ? -2 : 2);
-        else if (btn == 0 && !released && !motion)
+        if (g_menu.open && motion) {
+          int k = aui_menu_hit(&g_menu, ev.x, ev.y);
+          g_dirty |= k != g_menu.hover;
+          g_menu.hover = k;
+          continue;
+        }
+        if ((btn == 64 || btn == 65) && ev.x < SIDE_W) {
+          g_side_scroll += btn == 64 ? -40 : 40;
+          g_dirty = 1;
+        } else if (btn == 64 || btn == 65) {
+          g_menu.open = 0;
+          scroll_by(btn == 64 ? (g_grid ? -1 : -3) : (g_grid ? 1 : 3));
+        } else if (btn == 2 && !released && !motion) {
+          on_context(ev.x, ev.y);
+        } else if (btn == 0 && !released && !motion)
           on_click(ev.x, ev.y);
         if (motion || btn != 0) {
           int h = hit_test(ev.x, ev.y);
@@ -1523,8 +1848,9 @@ int main(int argc, char **argv) {
       g_dirty = 1; // parpadeo del cursor
     if (g_dirty)
       redraw();
+    thumb_work();
     struct pollfd pfd = {-1, 0, 0};
-    poll(&pfd, 1, g_search_focus ? 120 : 30);
+    poll(&pfd, 1, g_dirty ? 0 : g_search_focus ? 120 : 30);
   }
   return 0;
 }

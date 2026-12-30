@@ -30,7 +30,7 @@ static aic_entry_t g_aic[AIC_MAX] __attribute__((unused));
 static int g_naic __attribute__((unused));
 
 static inline uint32_t *aic_read(const char *name, int *w, int *h) {
-  char path[96];
+  char path[640];
   if (name[0] == '/') // ruta absoluta (p. ej. /system/icons/app-notas.bmp)
     snprintf(path, sizeof(path), "%s", name);
   else
@@ -70,33 +70,33 @@ static inline uint32_t *aic_scale(const uint32_t *src, int sw, int sh, int size)
   uint32_t *out = (uint32_t *)malloc((size_t)size * size * 4);
   if (!out)
     return NULL;
+  // Pesos fraccionarios: cada píxel de destino cubre un trozo exacto del
+  // original, así los trazos finos no salen con grosor desigual.
+  const float kx = (float)sw / (float)size, ky = (float)sh / (float)size;
   for (int j = 0; j < size; j++) {
-    int y0 = j * sh / size, y1 = (j + 1) * sh / size;
-    if (y1 <= y0)
-      y1 = y0 + 1;
+    float fy0 = (float)j * ky, fy1 = fy0 + (ky < 1 ? 1 : ky);
     for (int i = 0; i < size; i++) {
-      int x0 = i * sw / size, x1 = (i + 1) * sw / size;
-      if (x1 <= x0)
-        x1 = x0 + 1;
-      uint64_t a = 0, r = 0, g = 0, bl = 0;
-      uint32_t cnt = 0;
-      for (int y = y0; y < y1 && y < sh; y++)
-        for (int x = x0; x < x1 && x < sw; x++) {
+      float fx0 = (float)i * kx, fx1 = fx0 + (kx < 1 ? 1 : kx);
+      float a = 0, r = 0, g = 0, bl = 0, wt = 0;
+      for (int y = (int)fy0; y < sh && (float)y < fy1; y++) {
+        float wy = ((float)(y + 1) < fy1 ? (float)(y + 1) : fy1) - ((float)y > fy0 ? (float)y : fy0);
+        for (int x = (int)fx0; x < sw && (float)x < fx1; x++) {
+          float w = wy * (((float)(x + 1) < fx1 ? (float)(x + 1) : fx1) - ((float)x > fx0 ? (float)x : fx0));
           uint32_t p = src[(size_t)y * sw + x];
-          uint32_t pa = p >> 24;
+          float pa = (float)(p >> 24) * w;
+          wt += w;
           a += pa;
-          r += ((p >> 16) & 0xFF) * pa;
-          g += ((p >> 8) & 0xFF) * pa;
-          bl += (p & 0xFF) * pa;
-          cnt++;
+          r += (float)((p >> 16) & 0xFF) * pa;
+          g += (float)((p >> 8) & 0xFF) * pa;
+          bl += (float)(p & 0xFF) * pa;
         }
-      if (!cnt || !a) {
+      }
+      if (wt <= 0 || a <= 0.01f) {
         out[j * size + i] = 0;
         continue;
       }
-      uint32_t oa = (uint32_t)(a / cnt);
-      out[j * size + i] = (oa << 24) | ((uint32_t)(r / a) << 16) |
-                          ((uint32_t)(g / a) << 8) | (uint32_t)(bl / a);
+      out[j * size + i] = ((uint32_t)(a / wt + 0.5f) << 24) | ((uint32_t)(r / a + 0.5f) << 16) |
+                          ((uint32_t)(g / a + 0.5f) << 8) | (uint32_t)(bl / a + 0.5f);
     }
   }
   return out;

@@ -922,9 +922,9 @@ static void draw_bar(const char *title) {
   aui_title(&cv, x0, (BAR_H - f->glyphs['H'].height) / 2, title, P->text);
   if (g_tab == TAB_PERF)
     return;
-  int bw = aui_button_w("sim-process-stop", "Finalizar tarea"), bx = W - 20 - bw;
+  int bw = aui_cmd_w("sim-process-stop", "Finalizar tarea"), bx = W - 20 - bw;
   int can = sel_index() >= 0;
-  aui_button(&cv, bx, 13, bw, 34, "sim-process-stop", "Finalizar tarea", can ? AUI_BTN_DANGER : AUI_BTN_OFF,
+  aui_cmd(&cv, bx, 13, bw, 34, "sim-process-stop", "Finalizar tarea", can ? AUI_BTN_DANGER : AUI_BTN_OFF,
              can && hot(Z_KILL, 0), P->accent);
   zone(bx, 13, bw, 34, Z_KILL, 0);
   int left = x0 + ui_text_width(f, title) + 20, sw = bx - 12 - left;
@@ -1486,8 +1486,8 @@ static void draw_perf(void) {
   int hw = ui_text_width(g_bold, r->title);
   if (r->kind == R_CPU && g_si.ncpu > 1) {
     const char *l = g_show_cores ? "Ver el total" : "Ver cada núcleo";
-    int bw = aui_button_w(NULL, l);
-    aui_button(&cv, W - 24 - bw, 15, bw, 30, NULL, l, AUI_BTN_NORMAL, hot(Z_CORES, 0), P->accent);
+    int bw = aui_cmd_w(NULL, l);
+    aui_cmd(&cv, W - 24 - bw, 15, bw, 30, NULL, l, AUI_BTN_NORMAL, hot(Z_CORES, 0), P->accent);
     zone(W - 24 - bw, 15, bw, 30, Z_CORES, 0);
   }
   box(x, y, hw + 4, 24, r->title, P->text, g_bold);

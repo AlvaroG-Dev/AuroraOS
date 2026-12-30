@@ -9,12 +9,16 @@
 //     desplazarse.
 //   - Guardado automático 1,5 s después del último cambio y al cerrar;
 //     Ctrl+S guarda en el momento. Escritura atómica (fichero.tmp + rename).
+//   - A la izquierda, las notas de la misma carpeta (la más reciente primero):
+//     un clic cambia de nota y guarda la anterior. Ctrl+F busca en el texto.
+//   - Letra Inter para notas; monoespaciada para código y configuración.
 // Colores sólidos; el amarillo de su icono como color propio; sigue el modo
 // claro/oscuro (sys_theme_get).
 
 #define syscall aurora_syscall
 #define puts aurora_puts_userlib
 #define printf aurora_printf_userlib
+#define readdir aurora_readdir_userlib
 
 #include "../../../lib/env.h"
 #include "../../../lib/file.h"
@@ -29,6 +33,8 @@
 
 #undef puts
 #undef printf
+#undef readdir
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 
@@ -39,12 +45,16 @@
 
 extern void _exit(int status) __attribute__((noreturn));
 
-#define WIN_W 680
-#define WIN_H 480
+static aui_canvas_t cv; // cambia con la ventana
+#define WIN_W cv.w
+#define WIN_H cv.h
+#define SIDE_W (WIN_W >= 700 ? 232 : 0)
+#define FOOT_H 32
 #define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
-#define BAR_H 48
-#define MARGIN_X 22
-#define MARGIN_Y 14
+#define BAR_H 56
+#define MARGIN_X 26
+#define MARGIN_Y 16
+#define TX0 (SIDE_W + MARGIN_X)
 #define TEXT_MAX (256 * 1024)
 #define MAX_VLINES 16384
 #define SAVE_DELAY_MS 1500
@@ -61,13 +71,13 @@ static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF,
                                     0xFFB58500, 0xFFFBE7A6};
 static const palette_t *P = &PAL_DARK;
 
-static uint32_t g_px[WIN_W * WIN_H];
-static const font_aa_t *g_font; // editor: monoespaciada (rejilla de columnas)
+#define g_px cv.px
+static const font_aa_t *g_font; // editor: Inter o monoespaciada (code_file)
 static const font_aa_t *g_ui;   // barra y avisos: Inter, como el resto de apps
 static int g_win = -1;
 static int g_dirty = 1;
 static uint32_t g_theme_seen;
-static int g_adv, g_line_h;
+static int g_line_h;
 
 // ---- Documento ----
 static char g_text[TEXT_MAX + 1];
@@ -75,7 +85,7 @@ static int g_len;
 static int g_cur;          // cursor (offset en bytes, siempre al inicio de un carácter)
 static int g_anchor = -1;  // otro extremo de la selección, o -1 si no hay
 static int g_dragging;
-static int g_goal_col = -1; // columna deseada al subir/bajar
+static int g_goal_x = -1; // posición (px) deseada al subir/bajar
 static int g_scroll;        // primera línea visual mostrada
 static char g_path[256];
 static int g_modified;
@@ -97,26 +107,43 @@ static uint64_t now_ms(void) {
   return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
-static int text_cols(void) { return (WIN_W - 2 * MARGIN_X) / g_adv; }
-static int text_rows(void) { return (WIN_H - BAR_H - 2 * MARGIN_Y) / g_line_h; }
-
-static int cp_count(int a, int b) {
-  int n = 0;
-  for (int i = a; i < b; i += ui_utf8_len((unsigned char)g_text[i]))
-    n++;
-  return n;
+static int text_rows(void) {
+  int n = (WIN_H - BAR_H - FOOT_H - 2 * MARGIN_Y) / g_line_h;
+  return n < 1 ? 1 : n;
 }
 
-// Offset del carácter número `col` a partir de `a` (sin pasar de `b`).
-static int col_to_off(int a, int b, int col) {
-  int i = a;
-  while (col-- > 0 && i < b)
-    i += ui_utf8_len((unsigned char)g_text[i]);
+// Avance de un carácter en 1/64 px (el tabulador cuenta como 4 espacios).
+static int cp_adv(int *i) {
+  const char *p = g_text + *i;
+  uint32_t cp = ui_utf8_next(&p);
+  *i = (int)(p - g_text);
+  return cp == '\t' ? 4 * ui_adv64(g_font, ' ') : ui_adv64(g_font, cp);
+}
+// Anchura en px de [a, b).
+static int span_w(int a, int b) {
+  int t = 0;
+  for (int i = a; i < b;)
+    t += cp_adv(&i);
+  return (t + 32) >> 6;
+}
+
+// Offset del hueco entre caracteres más cercano a `x` px a partir de `a`.
+static int x_to_off(int a, int b, int x) {
+  int i = a, t = 0;
+  while (i < b) {
+    int k = i, w = cp_adv(&k);
+    if (t + w / 2 > x * 64)
+      break;
+    t += w;
+    i = k;
+  }
   return i > b ? b : i;
 }
 
 static void layout(void) {
-  int cols = text_cols();
+  int maxw = (WIN_W - TX0 - MARGIN_X) * 64;
+  if (maxw < 40 * 64)
+    maxw = 40 * 64;
   g_nvl = 0;
   int i = 0;
   for (;;) {
@@ -124,16 +151,19 @@ static void layout(void) {
     int le = ls;
     while (le < g_len && g_text[le] != '\n')
       le++;
-    // Partir [ls, le) en trozos de como mucho `cols` caracteres, cortando
+    // Partir [ls, le) en trozos de como mucho `maxw`, cortando
     // tras el último espacio si lo hay.
     int s = ls;
     do {
       int e = s, n = 0, last_space = -1;
-      while (e < le && n < cols) {
+      while (e < le) {
+        int k = e, a = cp_adv(&k);
         if (g_text[e] == ' ')
-          last_space = e + 1;
-        e += ui_utf8_len((unsigned char)g_text[e]);
-        n++;
+          last_space = k; // un espacio al final puede salirse: no se ve
+        else if (n + a > maxw && e > s)
+          break;
+        n += a;
+        e = k;
       }
       int hard = e >= le;
       if (!hard && last_space > s)
@@ -208,7 +238,21 @@ static void choose_path(int argc, char **argv) {
     snprintf(g_path, sizeof(g_path), "/tmp/Notas.txt");
 }
 
+// Código, guiones y configuración: letra monoespaciada.
+static void pick_font(void) {
+  static const char *const ext[] = {".c", ".h", ".sh", ".py", ".js", ".json", ".conf", ".cfg", ".ini", ".log",
+                                    ".xml", ".css", ".cpp", ".rs", ".go", ".mk", ".yml", ".yaml", ".toml",
+                                    ".desktop", ".s", ".html"};
+  const char *b = strrchr(g_path, '/'), *e = strrchr(b ? b : g_path, '.');
+  int code = !strncmp(g_path, "/etc/", 5) || (b && !strcmp(b, "/Makefile"));
+  for (unsigned i = 0; e && i < sizeof(ext) / sizeof(ext[0]); i++)
+    code |= !strcmp(e, ext[i]);
+  g_font = code ? font_system_mono() : font_system_ui();
+  g_line_h = g_font->height + (code ? 6 : 8);
+}
+
 static void load(void) {
+  pick_font();
   int fd = open(g_path, O_RDONLY);
   g_len = 0;
   if (fd >= 0) {
@@ -269,7 +313,7 @@ static int save(void) {
 static void changed(void) {
   g_modified = 1;
   g_changed_ms = now_ms();
-  g_goal_col = -1;
+  g_goal_x = -1;
   layout();
   ensure_visible();
   g_caret_on = 1;
@@ -429,6 +473,7 @@ static void flush_current(void) {
     save();
 }
 
+static void list_notes(void);
 static void new_doc(void) {
   flush_current();
   char dir[256], p[320];
@@ -450,9 +495,87 @@ static void new_doc(void) {
   g_anchor = -1;
   g_scroll = 0;
   g_modified = 0;
+  for (; g_undo_n > 0;)
+    free(g_undo[--g_undo_n]);
+  pick_font();
   layout();
   g_dirty = 1;
+  save(); // aparece ya en la lista
+  list_notes();
   set_status("Nota nueva");
+}
+
+// ---- Lista de notas de la carpeta ----
+#define NOTES_MAX 128
+#define NOTE_H 58
+static struct { char file[128], title[80]; long mtime; } g_notes[NOTES_MAX];
+static int g_nnotes, g_nscroll;
+
+static int cmp_note(const void *a, const void *b) {
+  long x = *(const long *)((const char *)a + __builtin_offsetof(__typeof__(g_notes[0]), mtime));
+  long y = *(const long *)((const char *)b + __builtin_offsetof(__typeof__(g_notes[0]), mtime));
+  return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void list_notes(void) {
+  char dir[256];
+  doc_dir(dir, sizeof(dir));
+  g_nnotes = 0;
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  while (d && (e = readdir(d)) && g_nnotes < NOTES_MAX) {
+    size_t l = strlen(e->d_name);
+    if (e->d_name[0] == '.' || l < 4 || l > 120 ||
+        (strcmp(e->d_name + l - 4, ".txt") && strcmp(e->d_name + l - 3, ".md")))
+      continue;
+    char p[400], buf[240];
+    snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+    long st[18] = {0}; // struct stat de x86-64: st_mtime en el byte 88
+    if (syscall(4 /* stat */, (uint64_t)p, (uint64_t)st, 0, 0, 0) != 0)
+      continue;
+    int fd = open(p, O_RDONLY), n = 0;
+    if (fd < 0)
+      continue;
+    n = (int)read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    buf[n > 0 ? n : 0] = 0;
+    char *t = buf;
+    while (*t == '\n' || *t == '\r' || *t == ' ' || *t == '#' || *t == '\t')
+      t++;
+    t[strcspn(t, "\r\n")] = 0;
+    for (char *c = t; *c; c++)
+      if (*c == '\t')
+        *c = ' ';
+    snprintf(g_notes[g_nnotes].file, sizeof(g_notes[0].file), "%s", e->d_name);
+    snprintf(g_notes[g_nnotes].title, sizeof(g_notes[0].title), "%.76s", *t ? t : "Nota vacía");
+    // Sin partir la última letra UTF-8.
+    char *z = g_notes[g_nnotes].title;
+    size_t zl = strlen(z);
+    while (zl && ((unsigned char)z[zl - 1] & 0xC0) == 0x80)
+      zl--;
+    if (zl && (unsigned char)z[zl - 1] >= 0xC0 && zl - 1 + (size_t)ui_utf8_len((unsigned char)z[zl - 1]) > strlen(z))
+      z[zl - 1] = 0;
+    g_notes[g_nnotes++].mtime = st[11];
+  }
+  if (d)
+    closedir(d);
+  qsort(g_notes, (size_t)g_nnotes, sizeof(g_notes[0]), cmp_note);
+}
+
+static void open_path(const char *p) {
+  char tmp[512];
+  snprintf(tmp, sizeof(tmp), "%s", p);
+  flush_current();
+  snprintf(g_path, sizeof(g_path), "%s", tmp);
+  load();
+  for (; g_undo_n > 0;)
+    free(g_undo[--g_undo_n]);
+  g_scroll = 0;
+  g_anchor = -1;
+  g_cur = 0;
+  layout();
+  list_notes();
+  g_dirty = 1;
 }
 
 static void open_doc(void) {
@@ -464,14 +587,32 @@ static void open_doc(void) {
     g_dirty = 1;
     return;
   }
-  snprintf(g_path, sizeof(g_path), "%s", out);
-  load();
-  g_scroll = 0;
-  g_anchor = -1;
-  layout();
-  ensure_visible();
-  g_dirty = 1;
-  set_status("Abierto");
+  open_path(out);
+}
+
+// Pregunta y borra la nota abierta; pasa a la siguiente de la lista.
+static void delete_doc(void) {
+  const char *b = strrchr(g_path, '/');
+  char q[300];
+  snprintf(q, sizeof(q), "¿Borrar “%s”?", b ? b + 1 : g_path);
+  if (!aui_confirm_warning(q, "La nota se borra del disco y no se puede recuperar.", "Borrar")) {
+    g_dirty = 1;
+    return;
+  }
+  char dir[256];
+  doc_dir(dir, sizeof(dir));
+  sys_unlink(g_path);
+  g_modified = 0;
+  list_notes();
+  if (g_nnotes) {
+    char p[320];
+    snprintf(p, sizeof(p), "%s/%s", dir, g_notes[0].file);
+    open_path(p);
+  } else {
+    snprintf(g_path, sizeof(g_path), "%s/Notas.txt", dir);
+    open_path(g_path);
+  }
+  set_status("Nota borrada");
 }
 
 static void save_as(void) {
@@ -486,7 +627,46 @@ static void save_as(void) {
   }
   snprintf(g_path, sizeof(g_path), "%s", out);
   g_save_err_shown = 0;
+  pick_font();
+  layout();
   save();
+  list_notes();
+  g_dirty = 1;
+}
+
+// ---- Buscar en la nota ----
+static int g_find, g_find_n;
+static char g_find_s[64];
+static int lc(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int find_at(int i) {
+  if (i + g_find_n > g_len)
+    return 0;
+  for (int k = 0; k < g_find_n; k++)
+    if (lc((unsigned char)g_text[i + k]) != lc((unsigned char)g_find_s[k]))
+      return 0;
+  return g_find_n > 0;
+}
+static int find_count(void) {
+  int n = 0;
+  for (int i = 0; g_find_n && i < g_len; i++)
+    n += find_at(i);
+  return n;
+}
+// Selecciona la siguiente aparición desde `from` (da la vuelta al final).
+static void find_next(int from) {
+  for (int k = 0; g_find_n && k < g_len; k++) {
+    int i = (from + k) % g_len;
+    if (find_at(i)) {
+      g_anchor = i;
+      g_cur = i + g_find_n;
+      ensure_visible();
+      break;
+    }
+  }
+  g_dirty = 1;
+}
+static void find_close(void) {
+  g_find = 0;
   g_dirty = 1;
 }
 
@@ -508,7 +688,7 @@ static void move_to(int off, int keep_goal) {
   g_anchor = -1;
   g_cur = off < 0 ? 0 : off > g_len ? g_len : off;
   if (!keep_goal)
-    g_goal_col = -1;
+    g_goal_x = -1;
   ensure_visible();
   g_caret_on = 1;
   g_blink_ms = now_ms();
@@ -517,8 +697,8 @@ static void move_to(int off, int keep_goal) {
 
 static void move_vert(int dv) {
   int v = cur_vline();
-  if (g_goal_col < 0)
-    g_goal_col = cp_count(g_vl_start[v], g_cur);
+  if (g_goal_x < 0)
+    g_goal_x = span_w(g_vl_start[v], g_cur);
   int nv = v + dv;
   if (nv < 0) {
     move_to(0, 1);
@@ -528,7 +708,7 @@ static void move_vert(int dv) {
     move_to(g_len, 1);
     return;
   }
-  int off = col_to_off(g_vl_start[nv], g_vl_end[nv], g_goal_col);
+  int off = x_to_off(g_vl_start[nv], g_vl_end[nv], g_goal_x);
   // En una línea partida, el final pertenece a la siguiente: quedarse antes.
   if (off == g_vl_end[nv] && !g_vl_hard[nv] && off > g_vl_start[nv])
     off = prev_char(off);
@@ -570,6 +750,24 @@ static void on_escape_seq(const char *seq) {
 }
 
 static void on_byte(unsigned char c) {
+  if (g_find && g_esc_n == 0 && c != 0x1B) {
+    if (c == '\r' || c == '\n') {
+      find_next(has_sel() ? sel_a() + 1 : g_cur);
+    } else if (c == 0x7F || c == 0x08) {
+      while (g_find_n > 0 && ((unsigned char)g_find_s[--g_find_n] & 0xC0) == 0x80)
+        ;
+      g_find_s[g_find_n] = 0;
+    } else if (c == 0x06) {
+      find_close();
+    } else if (c >= 0x20 && g_find_n < (int)sizeof(g_find_s) - 1) {
+      g_find_s[g_find_n++] = (char)c;
+      g_find_s[g_find_n] = 0;
+      if ((c & 0xC0) == 0x80 || c < 0x80)
+        find_next(has_sel() ? sel_a() : 0);
+    }
+    g_dirty = 1;
+    return;
+  }
   if (g_esc_n > 0) {
     g_esc[g_esc_n++] = (char)c;
     // Fin de secuencia: una letra o '~' tras ESC [ / ESC O.
@@ -614,6 +812,9 @@ static void on_byte(unsigned char c) {
       delete_range(prev_char(g_cur), g_cur);
   } else if (c == 0x13) { // Ctrl+S
     save();
+  } else if (c == 0x06) { // Ctrl+F
+    g_find = 1;
+    g_dirty = 1;
   } else if (c == 0x0E) { // Ctrl+N
     new_doc();
   } else if (c == 0x0F) { // Ctrl+O
@@ -650,24 +851,35 @@ static int off_at(int x, int y) {
     v = g_nvl - 1;
   if (v < 0)
     v = 0;
-  int col = (x - MARGIN_X + g_adv / 2) / g_adv;
-  if (col < 0)
-    col = 0;
-  int off = col_to_off(g_vl_start[v], g_vl_end[v], col);
+  int off = x_to_off(g_vl_start[v], g_vl_end[v], x - TX0 < 0 ? 0 : x - TX0);
   if (off == g_vl_end[v] && !g_vl_hard[v] && off > g_vl_start[v])
     off = prev_char(off);
   return off;
 }
 
 static int tb_hit(int x, int y);
-static int g_tb_down = -1, g_tb_hover = -1;
+static int g_tb_down = -1, g_tb_hover = -1, g_note_hover = -1;
+static int note_at(int x, int y) {
+  int i = g_nscroll + (y - BAR_H - 8) / NOTE_H;
+  return x < SIDE_W && y >= BAR_H + 8 && y < WIN_H && i < g_nnotes ? i : -1;
+}
 static void click_at(int x, int y) {
   if (y < BAR_H) {
     g_tb_down = tb_hit(x, y);
     g_dirty = 1;
     return;
   }
-  if (y < BAR_H + MARGIN_Y - 4)
+  if (x < SIDE_W) {
+    int i = note_at(x, y);
+    if (i >= 0) {
+      char dir[256], p[400];
+      doc_dir(dir, sizeof(dir));
+      snprintf(p, sizeof(p), "%s/%s", dir, g_notes[i].file);
+      open_path(p);
+    }
+    return;
+  }
+  if (y >= WIN_H - FOOT_H)
     return;
   move_to(off_at(x, y), 0);
   g_anchor = g_cur; // arrastrar desde aquí selecciona
@@ -686,42 +898,44 @@ static void drag_to(int x, int y) {
 }
 
 // ---- Dibujo ----
-static void fill(int x, int y, int w, int h, uint32_t c) {
-  if (x < 0) { w += x; x = 0; }
-  if (y < 0) { h += y; y = 0; }
-  if (x + w > WIN_W) w = WIN_W - x;
-  if (y + h > WIN_H) h = WIN_H - y;
-  for (int j = 0; j < h; j++) {
-    uint32_t *r = &g_px[(y + j) * WIN_W + x];
-    for (int i = 0; i < w; i++)
-      r[i] = c;
-  }
-}
-
-static void text(int x, int y, const char *s, uint32_t col) {
-  ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, x, y - aui_cap_shift(g_ui), s, col & 0xFFFFFF, g_ui);
-}
+static void fill(int x, int y, int w, int h, uint32_t c) { aui_fill(&cv, x, y, w, h, c); }
 
 // ---- Barra de herramientas ----
-enum { TB_NEW, TB_OPEN, TB_SAVE, TB_SAVEAS, TB_COUNT };
-static const char *k_tb_label[TB_COUNT] = {"Nuevo", "Abrir", "Guardar", "Guardar como"};
+enum { TB_NEW, TB_OPEN, TB_SAVE, TB_SAVEAS, TB_UNDO, TB_DEL, TB_FIND, TB_COUNT };
+static const char *const k_tb_label[TB_COUNT] = {"Nueva", "Abrir", "Guardar", "Guardar como", "", "", ""};
+static const char *const k_tb_tip[TB_COUNT] = {"Nota nueva (Ctrl+N)", "Abrir otro archivo (Ctrl+O)",
+                                               "Guardar ahora (Ctrl+S)", "Guardar con otro nombre",
+                                               "Deshacer (Ctrl+Z)", "Borrar esta nota", "Buscar (Ctrl+F)"};
+static const char *const k_tb_icon[TB_COUNT] = {"sim-document-new", "sim-document-open", "sim-document-save",
+                                                "sim-document-save-as", "sim-edit-undo", "sim-user-trash",
+                                                "sim-edit-find"};
 static int g_tb_x[TB_COUNT], g_tb_w[TB_COUNT];
-#define TB_H 32
+#define TB_H 34
+#define FIND_W 250
 
 static void tb_layout(void) {
-  int x = 12;
+  // Con sitio, icono y texto; si no, solo iconos.
+  int full = 0;
+  for (int i = 0; i < TB_COUNT; i++)
+    full += k_tb_label[i][0] ? 46 + ui_text_width(g_ui, k_tb_label[i]) : 42;
+  int text = full + 40 < WIN_W - (g_find ? FIND_W : 0), x = 12;
   for (int i = 0; i < TB_COUNT; i++) {
-    g_tb_w[i] = 40 + ui_text_width(g_ui, k_tb_label[i]);
+    g_tb_w[i] = text && k_tb_label[i][0] ? 42 + ui_text_width(g_ui, k_tb_label[i]) : 38;
     g_tb_x[i] = x;
     x += g_tb_w[i] + 4;
   }
+  g_tb_x[TB_FIND] = WIN_W - 12 - g_tb_w[TB_FIND];
+  if (g_find)
+    g_tb_x[TB_FIND] = WIN_W - 12 - FIND_W;
 }
 
 static int tb_hit(int x, int y) {
   if (y < (BAR_H - TB_H) / 2 || y >= (BAR_H + TB_H) / 2)
     return -1;
+  if (g_find && x >= WIN_W - 44)
+    return TB_FIND; // la equis del buscador
   for (int i = 0; i < TB_COUNT; i++)
-    if (x >= g_tb_x[i] && x < g_tb_x[i] + g_tb_w[i])
+    if (x >= g_tb_x[i] && x < g_tb_x[i] + g_tb_w[i] && !(g_find && i == TB_FIND))
       return i;
   return -1;
 }
@@ -731,114 +945,169 @@ static void tb_run(int i) {
   else if (i == TB_OPEN) open_doc();
   else if (i == TB_SAVE) save();
   else if (i == TB_SAVEAS) save_as();
-}
-
-static void tb_icon(aui_canvas_t *c, int i, int x, int y, uint32_t col, uint32_t bg) {
-  (void)bg;
-  static const char *const n[TB_COUNT] = {"sim-document-new", "sim-document-open", "sim-document-save",
-                                          "sim-document-save-as"};
-  aic_draw(c, n[i], x - 1, y - 1, 18, col);
+  else if (i == TB_UNDO) undo();
+  else if (i == TB_DEL) delete_doc();
+  else if (i == TB_FIND) {
+    g_find = !g_find;
+    g_dirty = 1;
+  }
 }
 
 static void tb_draw(void) {
-  aui_canvas_t cv = {g_px, WIN_W, WIN_H};
+  tb_layout();
   int by = (BAR_H - TB_H) / 2;
   for (int i = 0; i < TB_COUNT; i++) {
-    int on = i == g_tb_down, hv = i == g_tb_hover;
-    if (on || hv)
-      aui_fill_round(&cv, g_tb_x[i], by, g_tb_w[i], TB_H, 8, on ? P->sel : P->line);
-    tb_icon(&cv, i, g_tb_x[i] + 10, by + (TB_H - 16) / 2, P->text, on || hv ? P->line : P->bar);
-    text(g_tb_x[i] + 34, by + (TB_H - g_ui->height) / 2, k_tb_label[i], P->text);
+    if (g_find && i == TB_FIND)
+      continue;
+    int on = i == g_tb_down, hv = i == g_tb_hover, off = i == TB_UNDO && !g_undo_n;
+    if ((on || hv) && !off)
+      aui_fill_round(&cv, g_tb_x[i], by, g_tb_w[i], TB_H, 9, on ? P->sel : P->line);
+    aic_draw(&cv, k_tb_icon[i], g_tb_x[i] + 11, by + 9, 16,
+             off ? aui_mix(P->bar, P->dim, 110) : i == TB_NEW ? P->accent : P->text);
+    if (g_tb_w[i] > 38)
+      aui_text_box(&cv, g_tb_x[i] + 34, by, g_tb_w[i] - 38, TB_H, k_tb_label[i], P->text, g_ui, 0);
   }
+  if (g_find) {
+    int x = WIN_W - 12 - FIND_W;
+    aui_fill_round(&cv, x, by, FIND_W, TB_H, 9, P->accent);
+    aui_fill_round(&cv, x + 1, by + 1, FIND_W - 2, TB_H - 2, 8, P->bg);
+    aic_draw(&cv, "sim-edit-find", x + 10, by + 9, 16, P->dim);
+    char n[24] = "";
+    if (g_find_n) {
+      int c = find_count();
+      snprintf(n, sizeof(n), c ? "%d" : "Nada", c);
+    }
+    aui_text_box(&cv, x + FIND_W - 90, by, 54, TB_H, n, P->dim, font_system_ui_small(), 1);
+    aui_text_box(&cv, x + 34, by, FIND_W - 130, TB_H, g_find_n ? g_find_s : "Buscar en la nota",
+                 g_find_n ? P->text : P->dim, g_ui, 0);
+    if (g_caret_on) {
+      int w = g_find_n ? ui_text_width(g_ui, g_find_s) : 0;
+      fill(x + 35 + (w > FIND_W - 130 ? FIND_W - 130 : w), by + 8, 1, TB_H - 16, P->text);
+    }
+    aic_draw(&cv, "sim-window-close", x + FIND_W - 26, by + 10, 14, P->dim);
+  }
+}
+
+static void draw_side(void) {
+  if (!SIDE_W)
+    return;
+  fill(0, BAR_H, SIDE_W, WIN_H - BAR_H, P->bar);
+  fill(SIDE_W - 1, BAR_H, 1, WIN_H - BAR_H, P->line);
+  const char *cur = strrchr(g_path, '/');
+  cur = cur ? cur + 1 : g_path;
+  int vis = (WIN_H - BAR_H - 12) / NOTE_H;
+  if (g_nscroll > g_nnotes - vis)
+    g_nscroll = g_nnotes - vis;
+  if (g_nscroll < 0)
+    g_nscroll = 0;
+  for (int i = 0; i < vis && g_nscroll + i < g_nnotes; i++) {
+    int k = g_nscroll + i, y = BAR_H + 8 + i * NOTE_H, on = !strcmp(g_notes[k].file, cur);
+    if (on || g_note_hover == k)
+      aui_fill_round(&cv, 8, y, SIDE_W - 18, NOTE_H - 4, 10, on ? P->sel : aui_mix(P->bar, P->line, 130));
+    char f[128];
+    snprintf(f, sizeof(f), "%s", g_notes[k].file);
+    char *dot = strrchr(f, '.');
+    if (dot)
+      *dot = 0;
+    aui_text_box(&cv, 20, y + 6, SIDE_W - 42, 22, g_notes[k].title, P->text, on ? font_system_ui_bold() : g_ui, 0);
+    aui_text_box(&cv, 20, y + 29, SIDE_W - 42, 16, f, P->dim, font_system_ui_small(), 0);
+  }
+  aui_scrollbar(&cv, SIDE_W - 9, BAR_H + 8, WIN_H - BAR_H - 16, g_nnotes, vis, g_nscroll, P->line);
+}
+
+// Texto de [a, b) saltando los tabuladores.
+static void draw_run(int x, int y, int a, int b) {
+  int s = a;
+  for (int i = a; i <= b; i++)
+    if (i == b || g_text[i] == '\t') {
+      if (i > s)
+        ui_draw_text_n(g_px, WIN_W, WIN_W, WIN_H, x + span_w(a, s), y, g_text + s, i - s, P->text & 0xFFFFFF, g_font);
+      s = i + 1;
+    }
+}
+
+static void mark(int v, int y, int a, int b, uint32_t col) {
+  int s0 = a > g_vl_start[v] ? a : g_vl_start[v], s1 = b < g_vl_end[v] ? b : g_vl_end[v];
+  if (s1 > s0) {
+    int x0 = TX0 + span_w(g_vl_start[v], s0), x1 = TX0 + span_w(g_vl_start[v], s1);
+    fill(x0, y, x1 - x0, g_line_h, col);
+  }
+}
+
+static void draw_foot(void) {
+  int y = WIN_H - FOOT_H, x = TX0, w = WIN_W - x - MARGIN_X;
+  const font_aa_t *f = font_system_ui_small();
+  fill(SIDE_W, y, WIN_W - SIDE_W, 1, P->line);
+  int words = 0, chars = 0, in = 0;
+  for (int i = 0; i < g_len; i++) {
+    int sp = g_text[i] == ' ' || g_text[i] == '\n' || g_text[i] == '\t';
+    words += !sp && !in;
+    in = !sp;
+    chars += ((unsigned char)g_text[i] & 0xC0) != 0x80;
+  }
+  char info[80];
+  snprintf(info, sizeof(info), "%d palabra%s   ·   %d letra%s", words, words == 1 ? "" : "s", chars,
+           chars == 1 ? "" : "s");
+  int iw = ui_text_width(f, info);
+  aui_text_box(&cv, WIN_W - MARGIN_X - iw, y, iw + 2, FOOT_H, info, P->dim, f, 0);
+  if (g_tb_hover >= 0) { // explica el botón que hay bajo el puntero
+    aui_text_box(&cv, x, y, w - iw - 16, FOOT_H, k_tb_tip[g_tb_hover], P->text, f, 0);
+    return;
+  }
+  const char *base = strrchr(g_path, '/');
+  base = base ? base + 1 : g_path;
+  const char *st = g_status[0] && now_ms() - g_status_ms < 2500 ? g_status
+                   : g_modified ? "Escribiendo, se guarda solo" : "Guardada";
+  int sw = ui_text_width(f, st), bw = ui_text_width(f, base), room = w - iw - 16;
+  if (bw > room - sw - 16)
+    bw = room - sw - 16;
+  if (bw > 30) {
+    aui_text_box(&cv, x, y, bw + 1, FOOT_H, base, P->text, f, 0);
+    x += bw + 14;
+    room -= bw + 14;
+  }
+  aui_text_box(&cv, x, y, room, FOOT_H, st, g_modified ? P->accent : P->dim, f, 0);
 }
 
 static void redraw(void) {
   fill(0, 0, WIN_W, WIN_H, P->bg);
-  // Barra: nombre del fichero, estado y ayuda.
   fill(0, 0, WIN_W, BAR_H, P->bar);
   fill(0, BAR_H - 1, WIN_W, 1, P->line);
   tb_draw();
-  const char *base = strrchr(g_path, '/');
-  base = base ? base + 1 : g_path;
-  int ty = (BAR_H - g_ui->height) / 2;
-  char info[64];
-  {
-    int words = 0, in = 0;
-    for (int i = 0; i < g_len; i++) {
-      int sp = g_text[i] == ' ' || g_text[i] == '\n' || g_text[i] == '\t';
-      if (!sp && !in)
-        words++;
-      in = !sp;
-    }
-    snprintf(info, sizeof(info), "%d palabra%s", words, words == 1 ? "" : "s");
-  }
-  int iw = ui_text_width(g_ui, info);
-  text(WIN_W - MARGIN_X - iw, ty, info, P->dim);
-  // Nombre del fichero y estado, entre la barra de herramientas y el contador.
-  char st[128], head[300];
-  uint64_t t = now_ms();
-  if (g_status[0] && t - g_status_ms < 2500)
-    snprintf(st, sizeof(st), "%s", g_status);
-  else
-    snprintf(st, sizeof(st), "%s", g_modified ? "Editado" : "");
-  snprintf(head, sizeof(head), "%s", base);
-  int room = WIN_W - MARGIN_X - iw - 24 - (g_tb_x[TB_COUNT - 1] + g_tb_w[TB_COUNT - 1] + 24);
-  while (strlen(head) > 4 && ui_text_width(g_ui, head) + 10 + ui_text_width(g_ui, st) > room)
-    head[strlen(head) - 1] = 0;
-  int hx = g_tb_x[TB_COUNT - 1] + g_tb_w[TB_COUNT - 1] + 24;
-  int x = ui_draw_text(g_px, WIN_W, WIN_W, WIN_H, hx, ty, head, P->text & 0xFFFFFF, g_ui);
-  text(x + 10, ty, st, P->accent);
-
-  // Texto.
+  draw_side();
   int rows = text_rows();
-  int cv = cur_vline();
+  int curv = cur_vline();
   for (int r = 0; r < rows && g_scroll + r < g_nvl; r++) {
     int v = g_scroll + r;
     int y = BAR_H + MARGIN_Y + r * g_line_h;
+    if (g_find && g_find_n)
+      for (int i = g_vl_start[v] > g_find_n ? g_vl_start[v] - g_find_n : 0; i < g_vl_end[v]; i++)
+        if (find_at(i))
+          mark(v, y, i, i + g_find_n, aui_mix(P->bg, P->sel, 170));
     if (has_sel()) {
       int a = sel_a(), b = sel_b();
-      int s0 = a > g_vl_start[v] ? a : g_vl_start[v];
-      int s1 = b < g_vl_end[v] ? b : g_vl_end[v];
+      mark(v, y, a, b, g_find ? aui_mix(P->sel, P->accent, 90) : P->sel);
       // Un salto de línea seleccionado se ve como un hueco al final.
-      int nl = g_vl_hard[v] && b > g_vl_end[v] && a <= g_vl_end[v];
-      if (s1 > s0 || nl) {
-        int x0 = MARGIN_X + cp_count(g_vl_start[v], s0) * g_adv;
-        int x1 = MARGIN_X + cp_count(g_vl_start[v], s1 > s0 ? s1 : s0) * g_adv +
-                 (nl ? g_adv / 2 : 0);
-        fill(x0, y, x1 - x0, g_line_h, P->sel);
-      }
+      if (g_vl_hard[v] && b > g_vl_end[v] && a <= g_vl_end[v])
+        fill(TX0 + span_w(g_vl_start[v], g_vl_end[v]), y, 5, g_line_h, P->sel);
     }
-    ui_draw_text_n(g_px, WIN_W, WIN_W, WIN_H, MARGIN_X, y, g_text + g_vl_start[v],
-                   g_vl_end[v] - g_vl_start[v], P->text & 0xFFFFFF, g_font);
-    if (v == cv && g_caret_on && !has_sel()) {
-      int cx = MARGIN_X + cp_count(g_vl_start[v], g_cur) * g_adv;
-      fill(cx - 1, y + 1, 2, g_line_h - 2, P->caret);
-    }
+    draw_run(TX0, y + (g_line_h - g_font->height) / 2, g_vl_start[v], g_vl_end[v]);
+    if (v == curv && g_caret_on && !has_sel() && !g_find)
+      fill(TX0 + span_w(g_vl_start[v], g_cur) - 1, y + 2, 2, g_line_h - 4, P->caret);
   }
   if (g_len == 0)
-    text(MARGIN_X + 6, BAR_H + MARGIN_Y, "Escribe tu nota...", P->dim);
-
-  // Barra de desplazamiento fina si no cabe todo.
-  if (g_nvl > rows) {
-    int track = WIN_H - BAR_H - 8;
-    int h = track * rows / g_nvl;
-    if (h < 24)
-      h = 24;
-    int y = BAR_H + 4 + (track - h) * g_scroll / (g_nvl - rows);
-    fill(WIN_W - 6, y, 3, h, P->line);
-  }
+    aui_text(&cv, TX0 + 6, BAR_H + MARGIN_Y + 4, "Escribe aquí. La nota se guarda sola.", P->dim, g_ui);
+  aui_scrollbar(&cv, WIN_W - 10, BAR_H + 6, WIN_H - BAR_H - FOOT_H - 12, g_nvl, rows, g_scroll,
+                aui_mix(P->line, P->dim, 90));
+  draw_foot();
   sys_win_blit(g_win, 0, 0, WIN_W, WIN_H, 0, 0, WIN_W, g_px);
   g_dirty = 0;
 }
 
 int main(int argc, char **argv) {
   g_ui = font_system_ui();
-  g_font = font_system_mono();
-  if (!g_font)
+  if (!g_ui || !aui_canvas_resize(&cv, 860, 560))
     return 1;
-  g_adv = g_font->glyphs['M'].advance;
-  g_line_h = g_font->height + 6;
-  tb_layout();
   int auto_open = argc > 1 && !strcmp(argv[1], "--abrir"); // pruebas: abre el diálogo al empezar
   if (auto_open)
     argc = 1;
@@ -846,6 +1115,7 @@ int main(int argc, char **argv) {
   load();
   layout();
   ensure_visible();
+  list_notes();
 
   g_win = sys_win_create(180, 100, WIN_W, WIN_H + TITLEBAR_H, "Notas");
   if (g_win < 0)
@@ -872,13 +1142,22 @@ int main(int argc, char **argv) {
         _exit(0);
       } else if (ev.type == WINSRV_EV_TTY_INPUT) {
         on_byte((unsigned char)ev.x);
+      } else if (ev.type == WINSRV_EV_RESIZE) {
+        if (aui_canvas_resize(&cv, ev.x, ev.y)) {
+          layout();
+          ensure_visible();
+          redraw();
+        }
       } else if (ev.type == WINSRV_EV_MENU) {
         menu_cmd(ev.x);
       } else if (ev.type == WINSRV_EV_MOUSE) {
         int btn = (int)(ev.data & 0xFF);
         int released = (ev.data >> 8) & 1;
         int motion = (int)((ev.data >> 9) & 1);
-        if (btn == 64 || btn == 65) {
+        if ((btn == 64 || btn == 65) && ev.x < SIDE_W) {
+          g_nscroll += btn == 64 ? -1 : 1;
+          g_dirty = 1;
+        } else if (btn == 64 || btn == 65) {
           int max = g_nvl - text_rows();
           g_scroll += btn == 64 ? -3 : 3;
           if (g_scroll > max)
@@ -903,8 +1182,10 @@ int main(int argc, char **argv) {
         }
         if (motion || btn != 0) {
           int h = tb_hit(ev.x, ev.y);
-          if (h != g_tb_hover) {
+          int nh = note_at(ev.x, ev.y);
+          if (h != g_tb_hover || nh != g_note_hover) {
             g_tb_hover = h;
+            g_note_hover = nh;
             g_dirty = 1;
           }
         }
@@ -919,8 +1200,12 @@ int main(int argc, char **argv) {
       P = (th & 1) ? &PAL_LIGHT : &PAL_DARK;
       g_dirty = 1;
     }
-    if (g_modified && t - g_changed_ms >= SAVE_DELAY_MS)
-      save();
+    if (g_modified && t - g_changed_ms >= SAVE_DELAY_MS && save() == 0)
+      list_notes();
+    if (g_esc_n == 1 && g_esc[0] == 0x1B) { // Esc suelto: cierra el buscador
+      g_esc_n = 0;
+      find_close();
+    }
     if (t - g_blink_ms >= 530) {
       g_blink_ms = t;
       g_caret_on = !g_caret_on;

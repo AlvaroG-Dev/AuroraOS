@@ -440,7 +440,7 @@ static inline int aui_canvas_resize(aui_canvas_t *c, int w, int h) {
 enum { AUI_BTN_NORMAL, AUI_BTN_PRIMARY, AUI_BTN_DANGER, AUI_BTN_OFF };
 
 // Botón estándar: icono simbólico opcional + texto, centrados juntos.
-static inline void aui_button(aui_canvas_t *c, int x, int y, int w, int h,
+static inline void aui_cmd(aui_canvas_t *c, int x, int y, int w, int h,
                               const char *icon, const char *label, int style,
                               int hover, uint32_t accent) {
   const aui_pal_t *P = aui_pal();
@@ -470,7 +470,7 @@ static inline void aui_button(aui_canvas_t *c, int x, int y, int w, int h,
     aui_text_box(c, x0 + iw + gap, y, tw, h, label, fg, f, 0);
 }
 // Anchura cómoda para ese botón.
-static inline int aui_button_w(const char *icon, const char *label) {
+static inline int aui_cmd_w(const char *icon, const char *label) {
   int has = label && label[0];
   return (has ? ui_text_width(font_system_ui(), label) + 28 : 18) + (icon ? 16 + (has ? 8 : 0) : 0);
 }
@@ -497,6 +497,71 @@ static inline void aui_scrollbar(aui_canvas_t *c, int x, int y, int h, int total
     hh = 28;
   int max = total - vis;
   aui_fill_round(c, x, y + (h - hh) * (pos > max ? max : pos) / max, 6, hh, 3, col);
+}
+
+// ---------------------------------------------------------------------------
+// Menú contextual (clic derecho) dentro de la propia ventana
+// ---------------------------------------------------------------------------
+// aui_menu_open(&m, &cv, x, y) con m.item[] y m.n rellenos; aui_menu_draw al
+// final del repintado; aui_menu_hit devuelve la opción bajo el puntero o -1.
+// Una opción con text "" es una línea de separación.
+typedef struct {
+  struct { const char *icon, *text; int id, off; } item[12];
+  int n, x, y, w, h, open, hover;
+} aui_menu_t;
+#define AUI_MENU_ROW 32
+static inline int aui__menu_row_h(const aui_menu_t *m, int i) {
+  return m->item[i].text[0] ? AUI_MENU_ROW : 9;
+}
+static inline void aui_menu_add(aui_menu_t *m, const char *icon, const char *text, int id, int off) {
+  if (m->n < 12) {
+    m->item[m->n].icon = icon;
+    m->item[m->n].text = text;
+    m->item[m->n].id = id;
+    m->item[m->n++].off = off;
+  }
+}
+static inline void aui_menu_open(aui_menu_t *m, const aui_canvas_t *c, int x, int y) {
+  m->w = 150;
+  m->h = 12;
+  for (int i = 0; i < m->n; i++) {
+    int w = ui_text_width(font_system_ui(), m->item[i].text) + 66;
+    m->w = w > m->w ? w : m->w;
+    m->h += aui__menu_row_h(m, i);
+  }
+  m->x = x + m->w > c->w - 4 ? c->w - 4 - m->w : x;
+  m->y = y + m->h > c->h - 4 ? c->h - 4 - m->h : y;
+  if (m->x < 2) m->x = 2;
+  if (m->y < 2) m->y = 2;
+  m->hover = -1;
+  m->open = 1;
+}
+static inline int aui_menu_hit(const aui_menu_t *m, int x, int y) {
+  if (!m->open || x < m->x || x >= m->x + m->w)
+    return -1;
+  for (int i = 0, yy = m->y + 6; i < m->n; yy += aui__menu_row_h(m, i++))
+    if (y >= yy && y < yy + aui__menu_row_h(m, i))
+      return m->item[i].text[0] && !m->item[i].off ? i : -1;
+  return -1;
+}
+static inline void aui_menu_draw(aui_canvas_t *c, const aui_menu_t *m) {
+  if (!m->open)
+    return;
+  const aui_pal_t *P = aui_pal();
+  aui_fill_round(c, m->x - 1, m->y - 1, m->w + 2, m->h + 2, 12, P->line);
+  aui_fill_round(c, m->x, m->y, m->w, m->h, 11, P->panel);
+  for (int i = 0, y = m->y + 6; i < m->n; y += aui__menu_row_h(m, i++)) {
+    if (!m->item[i].text[0]) {
+      aui_fill(c, m->x + 12, y + 4, m->w - 24, 1, P->line);
+      continue;
+    }
+    uint32_t fg = m->item[i].off ? aui_mix(P->panel, P->dim, 130) : P->text;
+    if (m->hover == i)
+      aui_fill_round(c, m->x + 6, y, m->w - 12, AUI_MENU_ROW, 8, P->hover);
+    if (m->item[i].icon)
+      aic_draw(c, m->item[i].icon, m->x + 16, y + 8, 16, m->item[i].off ? fg : P->dim);
+    aui_text_box(c, m->x + 42, y, m->w - 54, AUI_MENU_ROW, m->item[i].text, fg, font_system_ui(), 0);
+  }
 }
 
 // Área bajo una curva de n muestras `v` (0..max) y su línea encima, suavizadas
@@ -709,12 +774,9 @@ static inline int aui_dialog(int kind, const char *heading, const char *body,
           bg = (bg & 0xFFFFFF) - 0x181818;
         else if (primary && hover == i)
           bg = (bg & 0xFFFFFF) + 0x101010;
-        aui_fill_round(&cv, bx[i], by, bw[i], btn_h, 9, bg);
         if (focus == i && !primary) // anillo de foco para Tab
-          for (int k = 0; k < 2; k++) {
-            aui_fill(&cv, bx[i] + 9, by + k, bw[i] - 18, 1, aui_kind_color(kind));
-            aui_fill(&cv, bx[i] + 9, by + btn_h - 1 - k, bw[i] - 18, 1, aui_kind_color(kind));
-          }
+          aui_fill_round(&cv, bx[i] - 2, by - 2, bw[i] + 4, btn_h + 4, 11, aui_kind_color(kind));
+        aui_fill_round(&cv, bx[i], by, bw[i], btn_h, 9, bg);
         aui_text_centered(&cv, bx[i], by, bw[i], btn_h, blab[i],
                           primary ? 0xFFFFFFFF : P->text, fr);
       }
