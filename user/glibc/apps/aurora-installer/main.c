@@ -34,6 +34,7 @@
 #include "../../../lib/text_aa.h"
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_dialogs.h"
 #include "../discos/discos_ui.h"
 #include "fonts/interregular_13.h"
 #include "fonts/interregular_15.h"

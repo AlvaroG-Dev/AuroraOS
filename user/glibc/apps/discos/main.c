@@ -23,6 +23,7 @@
 
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
+#include "../../../lib/aurora_dialogs.h"
 #include "discos_ui.h"
 
 static aui_canvas_t cv;

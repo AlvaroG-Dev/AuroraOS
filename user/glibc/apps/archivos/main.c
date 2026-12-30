@@ -997,7 +997,9 @@ static void draw_side(void) {
   y += 10;
   aui_text_box(&cv, 20, y, bw, 30, "Discos", P->dim, fb, 0);
   y += 36;
-  int act = disk_active();
+  int act = disk_active(); // solo si no hay ya un favorito marcado
+  for (int i = 0; i < NPLACES; i++)
+    act = !strcmp(g_places[i].path, g_cwd) ? -1 : act;
   for (int i = 0; i < g_ndisks; i++, y += DISK_H) {
     disk_t *d = &g_disks[i];
     int on = i == act, eject = d->dev[0] && !d->unmounted, optical = !strcmp(d->icon, "sim-media-optical");
