@@ -1,0 +1,29 @@
+#!/bin/bash
+# aurora-diag-arranque: junta en un solo fichero lo que queda de un arranque fallido
+# tras actualizar (logs del kernel, estado de los slots, resultado de aurora-update).
+# Solo lee; la ESP se monta en solo lectura. Uso: sudo bash aurora-diag-arranque
+[ "$(id -u)" = 0 ] || { echo "ejecuta con sudo"; exit 1; }
+D=$(mktemp -d /tmp/diag.XXXXXX); O=$D/diag; mkdir -p $O
+{ date; uname -a; cat /proc/cmdline; echo; cat /proc/bootdev
+  echo "--- version"; cat /usr/share/aurora-update/version
+  echo "--- boot.installed"; cat /usr/share/aurora-update/boot.installed
+  echo "--- /data/update"; ls -laR /data/update 2>&1 | head -60; cat /data/update/last-failure /data/update/backup/version 2>&1
+  echo "--- servicio"; cat /run/aurora-update/status /run/aurora-update/log
+  echo "--- df"; df -h; echo "--- pci"; grep . /sys/bus/pci/devices/*/uevent 2>/dev/null | grep -E 'PCI_ID|DRIVER'
+  echo "--- dmesg"; dmesg
+} > $O/estado.txt 2>&1
+for f in /data/aurora.log /data/aurora.log.anterior /data/last_kmsg.log /proc/last_kmsg; do
+  [ -r $f ] && tail -c 3000000 $f > $O/$(echo $f | tr / _ | sed 's/^_//')
+done
+part=$(sed -n 's/^part=//p' /proc/bootdev | head -1)
+E=/run/aurora-esp; own=
+if ! mountpoint -q $E 2>/dev/null; then mkdir -p $E; mount -t vfat -o ro /dev/$part $E && own=1; fi
+ls -laR $E > $O/esp.txt 2>&1
+for f in boot.state prev.log aurora.conf; do [ -f $E/aurora/$f ] && cp $E/aurora/$f $O/esp_$f; done
+( cd $E/aurora && sha256sum kernel.elf slots/*/kernel.elf ) >> $O/esp.txt 2>&1
+[ -n "$own" ] && umount $E
+H=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6); [ -d "$H" ] || H=/data
+OUT=$H/aurora-diag-arranque.tar.gz
+tar -C $D -czf $OUT diag && chown "${SUDO_USER:-root}" $OUT
+rm -rf $D
+echo; echo "LISTO: envia este fichero -> $OUT"; ls -lh $OUT
