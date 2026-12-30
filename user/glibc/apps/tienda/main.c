@@ -1191,7 +1191,211 @@ static FILE *open_run_log(void) {
   return f;
 }
 
-static void run_failed(const char *base) {
+// ---------------------------------------------------------------------------
+// Bibliotecas que le faltan a un AppImage: buscarlas, instalarlas y reabrir
+// ---------------------------------------------------------------------------
+static int g_retry; // ya se instaló algo para este fichero: no volver a ofrecer
+
+// ¿El fallo del registro puede ser de bibliotecas?
+static int log_wants_deps(void) {
+  static char buf[8192];
+  FILE *f = fopen(g_run_log, "r");
+  if (!f)
+    return 0;
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = 0;
+  return strstr(buf, "shared librar") || strstr(buf, "shared object") || strstr(buf, "version `") ||
+         strstr(buf, "platform plugin");
+}
+
+static void wait_window(const char *base, const char *what, int pct, int indeterminate) {
+  winsrv_event_t ev;
+  while (sys_win_poll_event(g_win, &ev, 0) > 0) {
+  }
+  uint64_t now = aui__now_ms();
+  const aui_pal_t *P = (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
+  g_P = P;
+  aui_fill(&g_cv, 0, 0, PW, 200, P->bg);
+  draw_pkg_icon(28, 28, 64);
+  text_fit(112, 30, base, PW - 140, P->text, 1);
+  text_fit(112, 30 + g_fb->height + 4, what, PW - 140, P->dim, 0);
+  draw_progress(28, 130, PW - 56, pct, indeterminate, now);
+  sys_win_blit(g_win, 0, 0, PW, 200, 0, 0, PW, g_cv.px);
+  struct pollfd pfd = {-1, 0, 0};
+  poll(&pfd, 1, 30);
+}
+
+static int sudo_with_password(const char *pass) {
+  int p[2];
+  if (pipe(p) < 0)
+    return 0;
+  int c = fork();
+  if (c == 0) {
+    dup2(p[0], 0);
+    close(p[0]);
+    close(p[1]);
+    execl("/usr/bin/sudo", "sudo", "-S", "-v", (char *)NULL);
+    _exit(127);
+  }
+  close(p[0]);
+  if (write(p[1], pass, strlen(pass)) >= 0 && write(p[1], "\n", 1) < 0) {
+  }
+  close(p[1]);
+  int st = 0;
+  if (c < 0 || waitpid(c, &st, 0) != c)
+    return 0;
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+// Deja sudo listo para aurora-pkg. 0 = el usuario canceló o no puede.
+static int get_root(void) {
+  if (getuid() == 0)
+    return 1;
+  static char out[256];
+  char *argv[] = {"sudo", "-n", "true", NULL};
+  if (run_capture(argv, out, sizeof(out)) == 0)
+    return 1;
+  const char *label = "Escribe tu contraseña para instalarlas";
+  for (int i = 0; i < 3; i++) {
+    char pass[128] = "";
+    aui_field_secret = 1;
+    int ok = aui_prompt("Contraseña", label, "", "Instalar", pass, sizeof(pass));
+    aui_field_secret = 0;
+    if (!ok)
+      return 0;
+    ok = sudo_with_password(pass);
+    memset(pass, 0, sizeof(pass));
+    if (ok)
+      return 1;
+    label = "Contraseña incorrecta, prueba otra vez";
+  }
+  return 0;
+}
+
+#define MAX_DEPS 16
+// Mira qué le falta a la aplicación y lo resuelve. 0 = no era cosa de bibliotecas.
+static int fix_deps(const char *file, const char *base) {
+  static char out[8192], pkg[MAX_DEPS][80];
+  char old_need[96] = "", old_have[96] = "", nopkg[96] = "", newer[64] = "";
+  int npkg = 0, len = 0;
+  g_win = aui__create_fixed_window(PW, 200 + AUI_TITLEBAR_H, "Revisando la aplicación");
+  if (g_win < 0)
+    return 0;
+  sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
+  char *argv[] = {"/usr/bin/aurora-appimage-deps", "--maquina", (char *)file, NULL};
+  int pid = 0;
+  int fd = spawn_pipe(argv, &pid);
+  char what[96] = "Buscando qué le falta...";
+  while (fd >= 0) {
+    struct pollfd pf = {fd, POLLIN, 0};
+    if (poll(&pf, 1, 0) > 0) {
+      ssize_t r = read(fd, out + len, (size_t)(sizeof(out) - 1 - len));
+      if (r <= 0)
+        break;
+      len += (int)r;
+      out[len] = 0;
+      char *m = NULL;
+      for (char *q = out; (q = strstr(q, "MSG ")) != NULL; q += 4)
+        m = q + 4;
+      if (m)
+        snprintf(what, sizeof(what), "%.*s", (int)strcspn(m, "\n"), m);
+    }
+    wait_window(base, what, 0, 1);
+  }
+  if (fd >= 0) {
+    close(fd);
+    int st = 0;
+    waitpid(pid, &st, 0);
+  }
+  sys_win_destroy(g_win);
+  out[len] = 0;
+  for (char *s = NULL, *l = strtok_r(out, "\n", &s); l; l = strtok_r(NULL, "\n", &s)) {
+    char *a = strchr(l, ' ');
+    if (!a)
+      continue;
+    *a++ = 0;
+    char *b = strchr(a, ' ');
+    if (b)
+      *b++ = 0;
+    if (!strcmp(l, "PKG") && npkg < MAX_DEPS) {
+      int dup = 0;
+      for (int i = 0; i < npkg; i++)
+        dup |= !strcmp(pkg[i], a);
+      if (!dup)
+        snprintf(pkg[npkg++], sizeof(pkg[0]), "%s", a);
+    } else if (!strcmp(l, "OLD") && b) {
+      snprintf(old_need, sizeof(old_need), "%s", a);
+      snprintf(old_have, sizeof(old_have), "%s", b);
+    } else if (!strcmp(l, "NOPKG")) {
+      snprintf(nopkg, sizeof(nopkg), "%s", a);
+    } else if (!strcmp(l, "SYS")) {
+      snprintf(newer, sizeof(newer), "%s", a);
+    }
+  }
+
+  char h[160], body[420];
+  snprintf(h, sizeof(h), "No se pudo abrir %s", base);
+  if (newer[0] || old_need[0] || nopkg[0]) {
+    if (newer[0])
+      snprintf(body, sizeof(body),
+               "Pide %s: es para un sistema más nuevo. Aurora usa la base de Ubuntu 24.04; "
+               "descarga una versión de la aplicación para 24.04.",
+               newer);
+    else if (old_need[0])
+      snprintf(body, sizeof(body),
+               "La versión no coincide: pide %s y en Ubuntu 24.04 solo existe %s. "
+               "Descarga la versión de la aplicación para Ubuntu 24.04.",
+               old_need, old_have);
+    else
+      snprintf(body, sizeof(body), "Le falta %s y ningún paquete de Ubuntu 24.04 la trae.", nopkg);
+    aui_error(h, body);
+    return 1;
+  }
+  if (!npkg)
+    return 0;
+
+  int n = snprintf(body, sizeof(body), "Le faltan bibliotecas del sistema: ");
+  for (int i = 0; i < npkg && n < (int)sizeof(body) - 90; i++)
+    n += snprintf(body + n, sizeof(body) - n, "%s%s", i ? ", " : "", pkg[i]);
+  if (g_retry) { // ya se instaló y sigue faltando: no insistir
+    aui_error(h, body);
+    return 1;
+  }
+  snprintf(body + n, sizeof(body) - n, ". ¿Instalarlas y abrir la aplicación?");
+  if (!aui_confirm("Faltan bibliotecas", body, "Cancelar", "Instalar") || !get_root())
+    return 1;
+
+  g_win = aui__create_fixed_window(PW, 200 + AUI_TITLEBAR_H, "Instalando bibliotecas");
+  if (g_win < 0)
+    return 1;
+  sys_win_set_icon(g_win, "/system/icons/app-tienda.bmp");
+  static char *iargv[MAX_DEPS + 3];
+  iargv[0] = "aurora-pkg";
+  iargv[1] = "install";
+  for (int i = 0; i < npkg; i++)
+    iargv[2 + i] = pkg[i];
+  iargv[2 + npkg] = NULL;
+  op_start("Instalando", base, iargv);
+  while (g_op.active) {
+    op_pump();
+    char st[128];
+    snprintf(st, sizeof(st), "%s...  %d %%", op_stage(), op_percent());
+    wait_window(base, st, op_percent(), g_op.total <= 0);
+  }
+  sys_win_destroy(g_win);
+  if (g_op.status != 0) {
+    fail_reason(body, sizeof(body), "No se pudieron instalar");
+    aui_error(h, body);
+    return 1;
+  }
+  execl("/usr/bin/tienda", "tienda", "--ejecutar", file, "--reintento", (char *)NULL);
+  return 1;
+}
+
+static void run_failed(const char *file, const char *base) {
+  if (is_appimage(file) && log_wants_deps() && fix_deps(file, base))
+    return;
   // Del registro: la biblioteca que falta o, si no, la última línea.
   static char tail[4096];
   char why[220] = "El programa terminó con un error al arrancar.";
@@ -1275,7 +1479,7 @@ static int run_exec(const char *file) {
     if (waitpid(pid, &st, WNOHANG) == pid) {
       sys_win_destroy(g_win);
       if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-        run_failed(base);
+        run_failed(file, base);
         _exit(1);
       }
       _exit(0);
@@ -1308,7 +1512,7 @@ static int run_exec(const char *file) {
       _exit(0);
   }
   if ((!WIFEXITED(st) || WEXITSTATUS(st) != 0) && aui__now_ms() - t0 < 120000)
-    run_failed(base);
+    run_failed(file, base);
   _exit(0);
 }
 
@@ -1320,8 +1524,10 @@ int main(int argc, char **argv) {
     return 1;
   if (argc >= 3 && !strcmp(argv[1], "--paquete"))
     return run_package(argv[2]);
-  if (argc >= 3 && !strcmp(argv[1], "--ejecutar"))
+  if (argc >= 3 && !strcmp(argv[1], "--ejecutar")) {
+    g_retry = argc >= 4 && !strcmp(argv[3], "--reintento");
     return run_exec(argv[2]);
+  }
   if (argc >= 3 && !strcmp(argv[1], "--instalar")) {
     static char *a[] = {"aurora-pkg", "install", NULL, NULL};
     a[2] = argv[2];

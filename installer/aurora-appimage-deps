@@ -1,0 +1,91 @@
+#!/bin/bash
+# aurora-appimage-deps [--maquina] FICHERO.AppImage
+# Dice que bibliotecas del sistema le faltan a un AppImage y en que paquete de Ubuntu
+# 24.04 estan (la base de AuroraOS). La Tienda lo usa para ofrecer instalarlas.
+# Salida con --maquina, una linea por caso:
+#   MSG texto                avance
+#   PKG paquete biblioteca   falta y se puede instalar
+#   OLD biblioteca hay       pide una version que 24.04 no tiene
+#   NOPKG biblioteca         ningun paquete de Ubuntu la trae
+#   SYS texto                pide un sistema mas nuevo (GLIBC_x.y...)
+maq=0; [ "$1" = "--maquina" ] && { maq=1; shift; }
+f=$(readlink -f "$1" 2>/dev/null)
+[ -f "$f" ] || { echo "uso: aurora-appimage-deps [--maquina] FICHERO.AppImage" >&2; exit 2; }
+msg() { if [ $maq = 1 ]; then echo "MSG $*"; else echo "$*"; fi; }
+LD=/lib64/ld-linux-x86-64.so.2
+tmp=$(mktemp -d /tmp/appimage-deps.XXXXXX) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+msg "Revisando la aplicacion..."
+( cd "$tmp" && env -u APPIMAGE_EXTRACT_AND_RUN "$f" --appimage-extract >/dev/null 2>&1 )
+r="$tmp/squashfs-root"
+[ -d "$r" ] || { echo "no se pudo descomprimir $f" >&2; exit 1; }
+
+# Carpetas con bibliotecas propias: se buscan ahi antes que en el sistema.
+shopt -s globstar nullglob
+declare -A dirs
+for so in "$r"/**/*.so "$r"/**/*.so.*; do dirs["${so%/*}"]=1; done
+libpath=$(printf '%s:' "${!dirs[@]}")
+# Los programas y los complementos que se cargan al abrir la ventana.
+objs=("$r"/AppRun "$r"/AppRun.wrapped "$r"/usr/bin/* "$r"/bin/* "$r"/usr/plugins/platforms/*.so
+      "$r"/opt/*/bin/* "$r"/opt/*/*)
+declare -A falta sys
+n=0
+for o in "${objs[@]}"; do
+  [ -f "$o" ] || continue
+  [ "$(head -c 4 "$o" | tr -d '\0')" = $'\177ELF' ] || continue
+  n=$((n + 1)); [ $n -gt 80 ] && break
+  out=$(LD_TRACE_LOADED_OBJECTS=1 LD_LIBRARY_PATH="$libpath" "$LD" "$o" 2>&1) # como ldd
+  while IFS= read -r l; do
+    case $l in
+      *"=> not found"*) l=${l%% =>*}; falta["${l//[[:space:]]/}"]=1 ;;
+      *"version \`"*"' not found"*) v=${l#*version \`}; v=${v%%\'*}
+        case $v in GLIBC_*|GLIBCXX_*|CXXABI_*) sys["$v"]=1 ;; esac ;;
+    esac
+  done <<<"$out"
+done
+for v in "${!sys[@]}"; do
+  if [ $maq = 1 ]; then echo "SYS $v"; else echo "Pide $v: es para un sistema mas nuevo que AuroraOS (Ubuntu 24.04)."; fi
+done
+[ ${#falta[@]} -gt 0 ] || { [ ${#sys[@]} -gt 0 ] || msg "No falta ninguna biblioteca."; exit 0; }
+
+# Indice "fichero -> paquete" de Ubuntu (50 MB, se guarda un dia).
+idx="${AURORA_CONTENTS:-}"
+if [ -z "$idx" ]; then
+  dir="${HOME:-/tmp}/.cache/aurora"; mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ] || dir=/tmp
+  idx="$dir/Contents-amd64.gz"
+  if [ ! -s "$idx" ] || [ $(( $(date +%s) - $(stat -c %Y "$idx") )) -gt 86400 ]; then
+    msg "Descargando la lista de bibliotecas de Ubuntu..."
+    curl -fsSL --max-time 600 -o "$idx.part" http://archive.ubuntu.com/ubuntu/dists/noble/Contents-amd64.gz &&
+      mv "$idx.part" "$idx"
+  fi
+  [ -s "$idx" ] || { echo "sin conexion: no puedo saber en que paquetes estan" >&2; exit 1; }
+fi
+
+msg "Buscando los paquetes..."
+# Raiz del nombre (libwebkit2gtk-4.0.so.37 -> libwebkit2gtk), para ver que version hay.
+stem() { local s=${1%%.so*}; [[ $s =~ ^(.*[^0-9.-])-[0-9][0-9.]*$ ]] && s=${BASH_REMATCH[1]}; echo "$s"; }
+: >"$tmp/pat"
+for l in "${!falta[@]}"; do printf '/%s\n' "$(stem "$l")" >>"$tmp/pat"; done
+gzip -dc "$idx" | grep -F -f "$tmp/pat" |
+  grep -E '^(usr/)?lib/x86_64-linux-gnu/([^[:space:]]+/)?[^/[:space:]]+\.so\.[0-9.]+[[:space:]]' >"$tmp/hits"
+
+for l in "${!falta[@]}"; do
+  # Primero en la carpeta principal de bibliotecas; si no, en una subcarpeta.
+  pkg=$(awk -v l="$l" '{ n = split($1, a, "/"); if (a[n] == l) { d = (a[n-1] == "x86_64-linux-gnu") ? 0 : 1;
+          if (best == "" || d < bd) { split($NF, p, ","); m = split(p[1], q, "/"); best = q[m]; bd = d } } }
+          END { print best }' "$tmp/hits")
+  if [ -n "$pkg" ]; then
+    if [ $maq = 1 ]; then echo "PKG $pkg $l"; else echo "Falta $l: sudo aurora-pkg install $pkg"; fi
+    continue
+  fi
+  s=$(stem "$l")
+  hay=$(awk -v s="$s" '{ n = split($1, a, "/"); b = a[n]; if (index(b, s) == 1) { c = substr(b, length(s) + 1);
+          if (c ~ /^(\.so|-[0-9])/ && b ~ /\.so\.[0-9]+$/) { print b; exit } } }' "$tmp/hits")
+  if [ -n "$hay" ]; then
+    if [ $maq = 1 ]; then echo "OLD $l $hay"; else
+      echo "Pide $l, pero Ubuntu 24.04 solo tiene $hay: descarga la version de la app para Ubuntu 24.04."; fi
+  else
+    if [ $maq = 1 ]; then echo "NOPKG $l"; else echo "Falta $l y ningun paquete de Ubuntu 24.04 la trae."; fi
+  fi
+done
