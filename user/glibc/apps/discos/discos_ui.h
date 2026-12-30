@@ -12,6 +12,10 @@ extern int openat(int dirfd, const char *path, int flags, ...);
 extern int dup2(int a, int b);
 extern void _exit(int status) __attribute__((noreturn));
 
+extern unsigned getuid(void);
+extern int c_mkdir(const char *path, unsigned mode) __asm__("mkdir");
+extern int c_pipe(int fd[2]) __asm__("pipe");
+
 #define dm_SIDE_W 230
 #define dm_MAX_DISKS 8
 #define dm_MAX_PARTS 40
@@ -131,7 +135,23 @@ static int dm_read_file_(const char *path, char *buf, int cap) {
   return (int)n;
 }
 // Lanza un programa en segundo plano con la salida en `out`; devuelve el pid.
-static int dm_spawn(char *const argv[], const char *out) {
+// Un usuario normal no puede leer ni cambiar discos: sus órdenes van con sudo
+// (dm_auth pide antes la contraseña) y las salidas a una carpeta suya.
+static char *dm_path(int slot, const char *name) {
+  static char b[4][96];
+  if (!getuid()) snprintf(b[slot], sizeof(b[0]), "/run/%s", name);
+  else {
+    snprintf(b[slot], sizeof(b[0]), "/tmp/aurora-discos-%u", getuid());
+    c_mkdir(b[slot], 0700);
+    snprintf(b[slot], sizeof(b[0]), "/tmp/aurora-discos-%u/%s", getuid(), name);
+  }
+  return b[slot];
+}
+static int dm_spawn(char *const argv0[], const char *out) {
+  char *argv[12]; int n = 0;
+  if (getuid()) { argv[n++] = "/usr/bin/sudo"; argv[n++] = "-n"; }
+  for (int i = 0; argv0[i] && n < 11; i++) argv[n++] = argv0[i];
+  argv[n] = NULL;
   int pid = fork();
   if (pid == 0) {
     int fd = openat(-100, out, 01 | 0100 | 01000, 0644);
@@ -178,7 +198,7 @@ static void dm_build_segs(void) {
 }
 static void dm_parse_list(void) {
   static char buf[16384];
-  int n = dm_read_file_("/run/aurora-disklist.txt", buf, sizeof(buf));
+  int n = dm_read_file_(dm_path(0, "aurora-disklist.txt"), buf, sizeof(buf));
   char keep[16]; dm_scpy(keep, dm_g_nd > 0 ? dm_g_disks[dm_g_sd].name : "", sizeof(keep));
   dm_g_nd = dm_g_np = dm_g_nf = 0;
   if (n <= 0) { dm_g_ns = 0; return; }
@@ -216,10 +236,46 @@ static void dm_parse_list(void) {
   dm_g_sel = -1;
   dm_build_segs();
 }
+static int dm_g_noauth; // el usuario no dio permiso de administrador
+// 1 si se puede trabajar con los discos; pide la contraseña si hace falta.
+static int dm_auth(void) {
+  if (!getuid()) return 1;
+  char *argv[] = {"/usr/bin/true", NULL};
+  int st = 1, pid = dm_spawn(argv, "/dev/null");
+  if (pid > 0) c_waitpid(pid, &st, 0);
+  const char *msg = "Escribe tu contraseña para ver y cambiar los discos.";
+  while (st != 0) {
+    char pw[128];
+    int fd[2];
+    aui_dlg_accent = dm_ACC;
+    aui_prompt_secret = 1;
+    int ok = aui_prompt("Permiso de administrador", msg, "", "Continuar", pw, (int)sizeof(pw) - 2);
+    aui_prompt_secret = 0;
+    if (!ok || c_pipe(fd) != 0) { memset(pw, 0, sizeof(pw)); dm_g_noauth = 1; dm_g_dirty = 1; return 0; }
+    pid = fork();
+    if (pid == 0) {
+      int nul = openat(-100, "/dev/null", 01);
+      dup2(fd[0], 0); dup2(nul, 1); dup2(nul, 2); close(fd[0]); close(fd[1]);
+      char *av[] = {"/usr/bin/sudo", "-v", NULL};
+      execv(av[0], av);
+      _exit(127);
+    }
+    int l = dm_slen_(pw);
+    pw[l] = '\n';
+    write(fd[1], pw, (unsigned long)l + 1);
+    close(fd[1]); close(fd[0]); // el otro extremo, al final: si sudo ya salió, write no da SIGPIPE
+    memset(pw, 0, sizeof(pw));
+    st = 1;
+    if (pid > 0) c_waitpid(pid, &st, 0);
+    msg = "Contraseña incorrecta, o tu usuario no es administrador.";
+  }
+  dm_g_noauth = 0;
+  return 1;
+}
 static void dm_load_disks(void) {
-  if (dm_g_loading) return;
+  if (dm_g_loading || !dm_auth()) return;
   char *argv[] = {"/usr/sbin/aurora-disk", "list", NULL};
-  int pid = dm_spawn(argv, "/run/aurora-disklist.txt");
+  int pid = dm_spawn(argv, dm_path(0, "aurora-disklist.txt"));
   if (pid > 0) { dm_g_lpid = pid; dm_g_loading = 1; }
   dm_g_dirty = 1;
 }
@@ -239,18 +295,21 @@ static dm_cmd_t *dm_q_add(const char *desc) {
 }
 static void dm_c_arg(dm_cmd_t *c, const char *s) { if (c->n < 6) dm_scpy(c->a[c->n++], s, 96); }
 static void dm_c_argn(dm_cmd_t *c, long long v) { char t[24]; dm_lltoa_(v, t); dm_c_arg(c, t); }
+static char dm_g_stale[256];
 static void dm_q_start_current(void) {
   dm_cmd_t *c = &dm_g_q[dm_g_qi];
   char *argv[8]; for (int i = 0; i < c->n; i++) argv[i] = c->a[i]; argv[c->n] = NULL;
+  // Lo que quedara de la operación anterior no cuenta (si no soy root no puedo borrarlo).
   unlink("/run/aurora-disk.progress");
+  if (dm_read_file_("/run/aurora-disk.progress", dm_g_stale, sizeof(dm_g_stale)) <= 0) dm_g_stale[0] = 0;
   dm_g_pct = 1; dm_scpy(dm_g_msg, c->desc, sizeof(dm_g_msg));
-  dm_g_pid = dm_spawn(argv, "/run/aurora-disk.out");
+  dm_g_pid = dm_spawn(argv, dm_path(1, "aurora-disk.out"));
   dm_g_running = 1; dm_g_failed = 0; dm_g_done_msg = 0;
 }
-static void dm_q_run(void) { dm_g_qi = 0; dm_q_start_current(); dm_g_dirty = 1; }
+static void dm_q_run(void) { if (!dm_auth()) return; dm_g_qi = 0; dm_q_start_current(); dm_g_dirty = 1; }
 static void dm_poll_op(void) {
   char b[256];
-  if (dm_read_file_("/run/aurora-disk.progress", b, sizeof(b)) > 0) {
+  if (dm_read_file_("/run/aurora-disk.progress", b, sizeof(b)) > 0 && !dm_seq(b, dm_g_stale)) {
     int neg = b[0] == '-', i = neg ? 1 : 0, v = 0;
     while (b[i] >= '0' && b[i] <= '9') v = v * 10 + (b[i++] - '0');
     while (b[i] == ' ') i++;
@@ -366,7 +425,7 @@ static void dm_poll_min(void) {
   char b[128]; dm_ed_t *e = &dm_g_ed;
   if (e->open && e->kind == dm_E_RESIZE) {
     e->minbusy = 0;
-    if (dm_read_file_("/run/aurora-min.txt", b, sizeof(b)) > 0 && b[0] == 'm') {
+    if (dm_read_file_(dm_path(2, "aurora-min.txt"), b, sizeof(b)) > 0 && b[0] == 'm') {
       long long mn = (dm_atoll_(b + 7) * 2 + dm_SECT_MIB * 64 - 1) / dm_SECT_MIB * dm_SECT_MIB;   // + margen de 64 MiB
       if (mn < dm_SECT_MIB) mn = dm_SECT_MIB;
       e->minz = mn < e->z0 ? mn : e->z0;
@@ -399,7 +458,7 @@ static void dm_do_resize(void) {
   dm_scpy(e->dev, q->dev, sizeof(e->dev)); dm_scpy(e->fs, q->fs, sizeof(e->fs)); e->col = dm_fs_color(q->fs);
   if (ext) {   // minimo en segundo plano: la interfaz sigue viva
     char *argv[] = {"/usr/sbin/aurora-disk", "minsize", (char *)q->dev, NULL};
-    dm_g_mpid = dm_spawn(argv, "/run/aurora-min.txt");
+    dm_g_mpid = dm_spawn(argv, dm_path(2, "aurora-min.txt"));
     if (dm_g_mpid > 0) e->minbusy = 1; else e->can_size = 0;
   } else if (!q->fs[0]) e->minz = dm_SECT_MIB;
   dm_ed_note();
@@ -764,11 +823,12 @@ static void dm_draw_main(void) {
   if (!dm_g_nd) {
     if (dm_g_loading) { dm_ctxt(dm_SIDE_W, 0, W - dm_SIDE_W, H, "Leyendo los discos...", dm_P->dim, 0); return; }
     int ey = aui_empty(&dm_g_cv, dm_SIDE_W, 0, W - dm_SIDE_W, H - 60, "sim-drive-harddisk",
-                       "No se ha encontrado ningún disco",
-                       "Conecta un disco o un pendrive USB y pulsa Buscar otra vez.");
+                       dm_g_noauth ? "Hace falta permiso de administrador" : "No se ha encontrado ningún disco",
+                       dm_g_noauth ? "Discos necesita tu contraseña para ver y cambiar los discos."
+                                   : "Conecta un disco o un pendrive USB y pulsa Buscar otra vez.");
     (void)ey;
     dm_g_tb_on[8] = 1; dm_g_tb[8] = (dm_rc_t){dm_SIDE_W + (W - dm_SIDE_W - 170) / 2, H / 2 + 90 > H - 50 ? H - 50 : H / 2 + 90, 170, 38};
-    dm_button(dm_g_tb[8], "Buscar otra vez", 1, 1);
+    dm_button(dm_g_tb[8], dm_g_noauth ? "Dar permiso" : "Buscar otra vez", 1, 1);
     return;
   }
   // Cabecera del disco, con lo que afecta al disco entero.

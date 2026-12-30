@@ -5,6 +5,7 @@
 #pragma once
 #include "aurora_icons.h"
 
+static int aui_prompt_secret; // 1 = aui_prompt oculta lo que se escribe
 static uint32_t aui_dlg_accent = 0xFF3B8FEA; // la app pone aquí su color propio
 
 // ---- Iconos de fichero (los usan también Archivos y Notas) ----
@@ -55,7 +56,18 @@ static inline void aui_field_draw(aui_canvas_t *c, const aui_pal_t *P, int x, in
   aui_fill_round(c, x, y, w, h, 8, aui_dlg_accent);
   aui_fill_round(c, x + 1, y + 1, w - 2, h - 2, 7, P->panel);
   // Se muestra el final del texto si no cabe.
+  char dots[384];
   const char *s = f->buf;
+  if (aui_prompt_secret) { // contraseñas: un punto por letra
+    int n = 0;
+    for (const char *q = f->buf; *q && n < 380; q++)
+      if (((unsigned char)*q & 0xC0) != 0x80) {
+        memcpy(dots + n, "\xE2\x80\xA2", 3);
+        n += 3;
+      }
+    dots[n] = 0;
+    s = dots;
+  }
   while (*s && (ui_text_width(fr, s) > w - 20 || ((unsigned char)*s & 0xC0) == 0x80))
     s++;
   int ty = y + (h - fr->height) / 2 - aui_cap_shift(fr);

@@ -1012,6 +1012,8 @@ static void draw_side(void) {
     aui_text_box(&cv, 20, y + 6, SIDE_W - 42, 22, g_notes[k].title, P->text, on ? font_system_ui_bold() : g_ui, 0);
     aui_text_box(&cv, 20, y + 29, SIDE_W - 42, 16, f, P->dim, font_system_ui_small(), 0);
   }
+  if (!g_nnotes)
+    aui_text_box(&cv, 20, BAR_H + 14, SIDE_W - 40, 24, "Aquí verás tus notas", P->dim, g_ui, 0);
   aui_scrollbar(&cv, SIDE_W - 9, BAR_H + 8, WIN_H - BAR_H - 16, g_nnotes, vis, g_nscroll, P->line);
 }
 

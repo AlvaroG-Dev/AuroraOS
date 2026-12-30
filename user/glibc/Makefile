@@ -39,6 +39,9 @@ install: $(GLIBC_APPS)
 # Las cabeceras comunes (aurora_ui.h...) también obligan a recompilar.
 APP_DEPS := $(wildcard ../lib/*.h ../lib/*.c ../syscall.h apps/*/*.h)
 
+# La terminal incluye su emulador (terminal.c): sin esto no se recompilaba.
+terminal: apps/terminal/terminal.c
+
 $(GLIBC_APPS): %: apps/%/main.c aurora-note.c $(APP_DEPS)
 	@mkdir -p $(SYSDIR)
 	$(GLIBC_CC) $(GLIBC_CFLAGS) -o $@ $< aurora-note.c -Wl,-u,aurora_app_note $(GLIBC_LIBS)
