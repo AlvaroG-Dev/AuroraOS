@@ -570,6 +570,7 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		sed -n 's/^Package: //p' build/apt/status.gen > $$A/fake-packages; \
 		install -m 755 installer/apt/aurora-pkg sysroot/usr/bin/aurora-pkg; \
 		install -m 755 installer/aurora-appimage-deps sysroot/usr/bin/aurora-appimage-deps; \
+		mkdir -p sysroot/usr/sbin; install -m 755 installer/dbus/aurora-dbus sysroot/usr/sbin/aurora-dbus; \
 		install -m 755 installer/apt/aurora-diag-code sysroot/usr/bin/aurora-diag-code; \
 		install -m 755 installer/aurora-diag-pc sysroot/usr/bin/aurora-diag-pc; \
 		install -m 755 installer/aurora-diag-firefox sysroot/usr/bin/aurora-diag-firefox; \

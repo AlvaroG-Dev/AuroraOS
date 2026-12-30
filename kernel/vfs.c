@@ -96,6 +96,16 @@ static vfs_node_t stderr_node;
 // ===========================================================================
 // Mount table
 // ===========================================================================
+// Espacios de montaje: cada uno tiene su propia tabla. Todos los procesos usan
+// la inicial salvo los que hacen unshare/clone(CLONE_NEWNS) (bubblewrap/Flatpak,
+// sandbox de apps).
+struct vfs_mnt_ns {
+  struct vfs_mount *mounts;
+  int refs;            // procesos que la usan
+  void *owner;         // user_ns que la creo (NULL = la inicial)
+  struct vfs_mnt_ns *next;
+};
+
 struct vfs_mount {
   char path[VFS_PATH_MAX];
   vfs_fs_ops_t *ops;
@@ -104,12 +114,36 @@ struct vfs_mount {
   unsigned long mflags; // VFS_MS_*
   size_t len;           // strlen(path), al dia bajo g_mounts_lock
   vfs_lookup_ex_fn lookup_ex;
-  char bind_source[VFS_PATH_MAX];
+  char bind_source[VFS_PATH_MAX]; // solo informativo (/proc/mounts)
+  // Directorio (o fichero) del FS que se ve en `path`: "" = la raiz del FS. Un
+  // bind es el mismo (ops, fs_priv) con otro `root`, asi sigue valido aunque el
+  // origen se mueva (pivot_root) o se desmonte.
+  char root[VFS_PATH_MAX];
+  uint8_t private_fs;   // FS creado en un espacio privado: se libera con su ultimo mount
+  uint8_t inherited;    // copiado al crear el espacio
+  uint32_t locked;      // ro/nosuid/nodev/noexec que un userns no puede quitar
   struct vfs_mount *next;
 };
 
-static struct vfs_mount *g_mounts = NULL;
+static struct vfs_mnt_ns g_init_ns = {.refs = 1};
+static struct vfs_mnt_ns *g_ns_list = &g_init_ns;
 static spinlock_t g_mounts_lock;
+
+static inline struct vfs_mnt_ns *cur_ns(void) {
+  process_t *p = process_current();
+  return (p && p->mntns) ? (struct vfs_mnt_ns *)p->mntns : &g_init_ns;
+}
+// La tabla de mounts del proceso actual.
+#define NS_MOUNTS (cur_ns()->mounts)
+
+// ¿Queda algun mount (en cualquier espacio) de este FS? (con g_mounts_lock)
+static int fs_referenced(const vfs_fs_ops_t *ops, const void *priv) {
+  for (struct vfs_mnt_ns *ns = g_ns_list; ns; ns = ns->next)
+    for (struct vfs_mount *m = ns->mounts; m; m = m->next)
+      if (m->ops == ops && m->fs_priv == priv)
+        return 1;
+  return 0;
+}
 
 // ===========================================================================
 // Normalización de paths
@@ -236,7 +270,7 @@ vfs_node_t *vfs_node_new(void) {
 static struct vfs_mount *mount_best(const char *norm, size_t nlen) {
   struct vfs_mount *best = NULL;
   size_t bl = 0;
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
     size_t ml = m->len;
     if (ml <= bl || ml > nlen)
       continue;
@@ -288,18 +322,21 @@ int vfs_mount(const char *path, vfs_fs_ops_t *ops, void *fs_priv) {
 
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
 
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
-    if (strcmp(m->path, norm) == 0) {
-      spin_unlock_irqrestore(&g_mounts_lock, flags);
-      return -EEXIST;
+  // En la tabla inicial no se apilan montajes; en un espacio privado si (como Linux).
+  if (cur_ns() == &g_init_ns)
+    for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
+      if (strcmp(m->path, norm) == 0) {
+        spin_unlock_irqrestore(&g_mounts_lock, flags);
+        return -EEXIST;
+      }
     }
-  }
 
   struct vfs_mount *m = (struct vfs_mount *)kzalloc(sizeof(*m));
   if (!m) {
     spin_unlock_irqrestore(&g_mounts_lock, flags);
     return -ENOMEM;
   }
+  m->private_fs = cur_ns() != &g_init_ns;
 
   size_t plen = strlen(norm);
   for (size_t i = 0; i < plen; i++)
@@ -309,8 +346,8 @@ int vfs_mount(const char *path, vfs_fs_ops_t *ops, void *fs_priv) {
   m->fs_priv = fs_priv;
   m->len = plen;
   m->lookup_ex = lookup_ex_of(ops);
-  m->next = g_mounts;
-  g_mounts = m;
+  m->next = NS_MOUNTS;
+  NS_MOUNTS = m;
 
   spin_unlock_irqrestore(&g_mounts_lock, flags);
 
@@ -318,6 +355,31 @@ int vfs_mount(const char *path, vfs_fs_ops_t *ops, void *fs_priv) {
   return 0;
 }
 
+// Copia un mount (con g_mounts_lock). NULL sin memoria.
+static struct vfs_mount *mount_dup(const struct vfs_mount *m) {
+  struct vfs_mount *c = (struct vfs_mount *)kmalloc(sizeof(*c));
+  if (c)
+    memcpy(c, m, sizeof(*c));
+  return c;
+}
+
+static void mount_set_path(struct vfs_mount *m, const char *path) {
+  size_t l = strlen(path);
+  if (l >= sizeof(m->path))
+    l = sizeof(m->path) - 1;
+  memmove(m->path, path, l);
+  m->path[l] = '\0';
+  m->len = l;
+}
+
+static int path_is_under(const char *p, const char *mp, size_t mlen) {
+  if (mlen == 1) // "/" : todo cuelga de ahí
+    return p[0] == '/';
+  return strncmp(p, mp, mlen) == 0 && (p[mlen] == '\0' || p[mlen] == '/');
+}
+
+// Bind de `source_path` (directorio o fichero) sobre `mount_path`, con los
+// montajes que cuelguen del origen (MS_REC).
 int vfs_mount_bind(const char *mount_path, const char *source_path) {
   if (!mount_path || !source_path)
     return -EINVAL;
@@ -333,43 +395,84 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
   vfs_node_t *src = vfs_lookup_err(norm_source, 0, &lerr);
   if (!src)
     return lerr;
-  if (!(src->flags & VFS_DIRECTORY)) {
-    vfs_node_free(src);
-    return -ENOTDIR;
-  }
+  int src_dir = (src->flags & VFS_DIRECTORY) != 0;
+  // La ruta ya sin symlinks.
+  memcpy(norm_source, src->name, strlen(src->name) + 1);
   vfs_node_free(src);
-
-  // [SEC] Un bind hereda las banderas del montaje de origen (nosuid, nodev...):
-  // tras pivot_root los tmpfs se re-montan con bind y perdian nosuid/nodev.
-  unsigned long src_mflags = vfs_mount_flags(norm_source);
-
-  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
-    if (strcmp(m->path, norm_mount) == 0) {
-      spin_unlock_irqrestore(&g_mounts_lock, flags);
-      return -EEXIST;
-    }
+  vfs_node_t *dst = vfs_lookup_err(norm_mount, 0, &lerr);
+  if (dst) {
+    int dst_dir = (dst->flags & VFS_DIRECTORY) != 0;
+    memcpy(norm_mount, dst->name, strlen(dst->name) + 1);
+    vfs_node_free(dst);
+    if (src_dir != dst_dir)
+      return -ENOTDIR;
   }
 
-  struct vfs_mount *m = (struct vfs_mount *)kzalloc(sizeof(*m));
-  if (!m) {
+  size_t slen = strlen(norm_source);
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  if (cur_ns() == &g_init_ns)
+    for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next)
+      if (strcmp(m->path, norm_mount) == 0) {
+        spin_unlock_irqrestore(&g_mounts_lock, flags);
+        return -EEXIST;
+      }
+
+  struct vfs_mount *base = mount_best(norm_source, slen);
+  if (!base) {
+    spin_unlock_irqrestore(&g_mounts_lock, flags);
+    return -ENOENT;
+  }
+  // Primero el propio bind; despues los montajes que cuelgan del origen (por
+  // delante en la lista: si apilan sobre la misma ruta, mandan ellos).
+  struct vfs_mount *head = mount_dup(base);
+  if (!head) {
     spin_unlock_irqrestore(&g_mounts_lock, flags);
     return -ENOMEM;
   }
-  size_t ml = strlen(norm_mount);
-  for (size_t i = 0; i < ml; i++)
-    m->path[i] = norm_mount[i];
-  m->path[ml] = '\0';
-  m->len = ml;
-  m->is_bind = 1;
-  m->mflags = src_mflags;
-  size_t sl = strlen(norm_source);
-  for (size_t i = 0; i < sl; i++)
-    m->bind_source[i] = norm_source[i];
-  m->bind_source[sl] = '\0';
-  m->next = g_mounts;
-  g_mounts = m;
+  const char *rel = base->len == 1 ? norm_source : norm_source + base->len;
+  if (!strcmp(rel, "/"))
+    rel = "";
+  if (strlen(base->root) + strlen(rel) >= sizeof(head->root)) {
+    spin_unlock_irqrestore(&g_mounts_lock, flags);
+    kfree(head);
+    return -ENAMETOOLONG;
+  }
+  memcpy(head->root + strlen(base->root), rel, strlen(rel) + 1);
+  mount_set_path(head, norm_mount);
+  memcpy(head->bind_source, norm_source, slen + 1);
+  head->is_bind = 1;
+  head->inherited = 0;
+  struct vfs_mount *chain = head, *tail = head;
 
+  // Submontajes: se copian en el orden de la lista (el primero manda).
+  struct vfs_mount *subs = NULL, **subp = &subs;
+  size_t ml = strlen(norm_mount);
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
+    if (m == base || m->len <= slen || !path_is_under(m->path, norm_source, slen))
+      continue;
+    const char *suffix = m->path + (slen == 1 ? 0 : slen);
+    if (path_is_under(m->path, norm_mount, ml) || ml + strlen(suffix) >= sizeof(m->path))
+      continue; // el destino esta dentro del origen: no recursar sobre si mismo
+    struct vfs_mount *c = mount_dup(m);
+    if (!c)
+      break;
+    char np[VFS_PATH_MAX];
+    size_t pl = ml == 1 ? 0 : ml;
+    memcpy(np, norm_mount, pl);
+    memcpy(np + pl, suffix, strlen(suffix) + 1);
+    mount_set_path(c, np);
+    c->is_bind = 1;
+    c->inherited = 0;
+    c->next = NULL;
+    *subp = c;
+    subp = &c->next;
+  }
+  if (subs) {
+    *subp = head;
+    chain = subs;
+  }
+  tail->next = NS_MOUNTS;
+  NS_MOUNTS = chain;
   spin_unlock_irqrestore(&g_mounts_lock, flags);
 
   LOG_INFO("[VFS] bind mount '%s' -> '%s'", norm_mount, norm_source);
@@ -384,34 +487,17 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
 int vfs_drop_mounts_in_range(uint64_t base, uint64_t size) {
   int dropped = 0;
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  for (int again = 1; again;) {
-    again = 0;
-    struct vfs_mount **pp = &g_mounts;
+  for (struct vfs_mnt_ns *ns = g_ns_list; ns; ns = ns->next) {
+    struct vfs_mount **pp = &ns->mounts;
     while (*pp) {
       struct vfs_mount *m = *pp;
-      int kill = 0;
-      if (!m->is_bind && m->ops && (uint64_t)(uintptr_t)m->ops >= base &&
-          (uint64_t)(uintptr_t)m->ops < base + size)
-        kill = 1;
-      else if (m->is_bind) {
-        for (struct vfs_mount *o = g_mounts; o && !kill; o = o->next) {
-          if (o == m || o->is_bind || !o->ops)
-            continue;
-          if ((uint64_t)(uintptr_t)o->ops < base || (uint64_t)(uintptr_t)o->ops >= base + size)
-            continue;
-          size_t ol = strlen(o->path);
-          if (strncmp(m->bind_source, o->path, ol) == 0 &&
-              (m->bind_source[ol] == '\0' || m->bind_source[ol] == '/'))
-            kill = 1;
-        }
-      }
-      if (kill) {
+      if (m->ops && (uint64_t)(uintptr_t)m->ops >= base &&
+          (uint64_t)(uintptr_t)m->ops < base + size) {
         LOG_WARN("[VFS] mount '%s' retirado: su sistema de ficheros se descargo", m->path);
         *pp = m->next;
         kfree(m);
         dropped++;
-        again = 1;
-        break;
+        continue;
       }
       pp = &m->next;
     }
@@ -433,7 +519,7 @@ int vfs_umount(const char *path) {
 
   size_t nlen = strlen(norm);
 
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
     if (strcmp(m->path, norm) == 0)
       continue;
     if (norm[0] == '/' && nlen == 1) {
@@ -447,7 +533,7 @@ int vfs_umount(const char *path) {
     }
   }
 
-  struct vfs_mount **pp = &g_mounts;
+  struct vfs_mount **pp = &NS_MOUNTS;
   while (*pp) {
     if (strcmp((*pp)->path, norm) == 0) {
       struct vfs_mount *victim = *pp;
@@ -474,6 +560,104 @@ int vfs_umount(const char *path) {
 // No toca inodos, fds, ni cwd del llamante: el árbol se reconstruye
 // en cada vfs_lookup().
 // ---------------------------------------------------------------------------
+struct pivot_ctx {
+  const char *nr, *po_rel;
+  size_t nrlen;
+  struct vfs_mnt_ns *ns;
+  vfs_node_t *seen[512];
+  int nseen;
+};
+
+// La ruta `p` tras el pivot. po_rel "" = el arbol viejo desaparece (pivot_root(".",".")).
+static void pivot_path(const struct pivot_ctx *c, char *p) {
+  char out[VFS_PATH_MAX];
+  if (path_is_under(p, c->nr, c->nrlen)) {
+    const char *suffix = p + c->nrlen;
+    if (!*suffix)
+      suffix = "/";
+    memcpy(out, suffix, strlen(suffix) + 1);
+  } else {
+    size_t pl = strlen(c->po_rel), ml = strlen(p);
+    if (!pl) {
+      // El arbol viejo desaparece. Un /proc abierto en el sigue valiendo en
+      // Linux (bubblewrap escribe uid_map por ese fd despues del pivot):
+      // procfs es uno solo, asi que pasa al /proc de la raiz nueva.
+      const char *proc = NULL;
+      for (const char *q = p; *q && !proc; q++)
+        if (strncmp(q, "/proc", 5) == 0 && (q[5] == '\0' || q[5] == '/'))
+          proc = q;
+      if (proc)
+        memcpy(out, proc, strlen(proc) + 1);
+      else
+        memcpy(out, "/", 2);
+    } else {
+      if (ml == 1)
+        ml = 0;
+      if (pl + ml >= sizeof(out))
+        return;
+      memcpy(out, c->po_rel, pl);
+      memcpy(out + pl, p, ml);
+      out[pl + ml] = '\0';
+    }
+  }
+  memcpy(p, out, strlen(out) + 1);
+}
+
+// cwd y ficheros abiertos de los procesos del espacio: en Linux apuntan a
+// inodos; aqui llevan la ruta, que hay que reescribir.
+static int pivot_proc_cb(process_t *p, void *arg) {
+  struct pivot_ctx *c = (struct pivot_ctx *)arg;
+  struct vfs_mnt_ns *ns = p->mntns ? (struct vfs_mnt_ns *)p->mntns : &g_init_ns;
+  if (ns != c->ns)
+    return 0;
+  if (p->cwd[0] == '/')
+    pivot_path(c, p->cwd);
+  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
+    file_descriptor_t *f = p->fds[i];
+    vfs_node_t *n = f ? f->node : NULL;
+    if (!n || n->mntns != c->ns || n->name[0] != '/')
+      continue;
+    int k = 0;
+    while (k < c->nseen && c->seen[k] != n)
+      k++;
+    if (k < c->nseen || c->nseen >= 512)
+      continue;
+    c->seen[c->nseen++] = n;
+    pivot_path(c, n->name);
+  }
+  return 0;
+}
+
+// Los directorios abiertos antes de clone(CLONE_NEWNS) siguen siendo del
+// espacio del padre y pivot_proc_cb no los toca. El que hace pivot_root se
+// queda con una copia propia en este espacio para que tambien se reescriban:
+// bubblewrap abre /proc antes del clone y lo usa despues del pivot.
+static void pivot_own_dirfds(void) {
+  process_t *p = process_current();
+  if (!p)
+    return;
+  for (int i = 0; i < MAX_PROCESS_FDS; i++) {
+    file_descriptor_t *f = p->fds[i];
+    vfs_node_t *n = f ? f->node : NULL;
+    if (!n || !(n->flags & VFS_DIRECTORY) || n->name[0] != '/' || !n->mntns ||
+        n->mntns == cur_ns())
+      continue;
+    vfs_node_t *mine = vfs_lookup(n->name);
+    if (!mine)
+      continue;
+    file_descriptor_t *nf = vfs_kernel_fd_new(mine, f->flags);
+    vfs_node_free(mine);
+    if (!nf)
+      continue;
+    mutex_lock(&p->fd_lock);
+    int same = p->fds[i] == f;
+    if (same)
+      p->fds[i] = nf;
+    mutex_unlock(&p->fd_lock);
+    vfs_fd_put_ref(same ? f : nf);
+  }
+}
+
 int vfs_pivot_root(const char *new_root, const char *put_old) {
   if (!new_root || !put_old)
     return -EINVAL;
@@ -491,15 +675,17 @@ int vfs_pivot_root(const char *new_root, const char *put_old) {
     return -EINVAL;
 
   size_t nrlen = strlen(nr);
-  if (strncmp(po, nr, nrlen) != 0)
+  if (!path_is_under(po, nr, nrlen))
     return -EINVAL;
-  if (po[nrlen] != '/')
+  // pivot_root(".", "."): el viejo raiz se descarta (solo en espacios privados).
+  int discard = po[nrlen] == '\0';
+  if (discard && cur_ns() == &g_init_ns)
     return -EINVAL;
 
   {
     unsigned long lf = spin_lock_irqsave(&g_mounts_lock);
     struct vfs_mount *found = NULL;
-    for (struct vfs_mount *m = g_mounts; m; m = m->next) {
+    for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
       if (strcmp(m->path, nr) == 0) {
         found = m;
         break;
@@ -520,44 +706,219 @@ int vfs_pivot_root(const char *new_root, const char *put_old) {
   }
   vfs_node_free(po_node);
 
-  const char *po_rel = po + nrlen;
+  struct pivot_ctx *c = (struct pivot_ctx *)kzalloc(sizeof(*c));
+  if (!c)
+    return -ENOMEM;
+  c->nr = nr;
+  c->nrlen = nrlen;
+  c->po_rel = po + nrlen;
+  c->ns = cur_ns();
+  pivot_own_dirfds();
 
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
-    if (strcmp(m->path, nr) == 0) {
-      m->path[0] = '/';
-      m->path[1] = '\0';
-    } else if (strncmp(m->path, nr, nrlen) == 0 && m->path[nrlen] == '/') {
-      const char *suffix = m->path + nrlen;
-      size_t slen = strlen(suffix);
-      for (size_t i = 0; i <= slen; i++)
-        m->path[i] = suffix[i];
-    } else if (strcmp(m->path, "/") == 0) {
-      size_t polen = strlen(po_rel);
-      if (polen >= sizeof(m->path)) {
-        spin_unlock_irqrestore(&g_mounts_lock, flags);
-        return -ENAMETOOLONG;
-      }
-      for (size_t i = 0; i <= polen; i++)
-        m->path[i] = po_rel[i];
-    } else {
-      char newpath[VFS_PATH_MAX];
-      size_t polen = strlen(po_rel);
-      size_t mplen = strlen(m->path);
-      if (polen + mplen + 1 > sizeof(newpath)) {
-        spin_unlock_irqrestore(&g_mounts_lock, flags);
-        return -ENAMETOOLONG;
-      }
-      memcpy(newpath, po_rel, polen);
-      memcpy(newpath + polen, m->path, mplen + 1);
-      memcpy(m->path, newpath, sizeof(m->path));
+  struct vfs_mount **pp = &NS_MOUNTS;
+  while (*pp) {
+    struct vfs_mount *m = *pp;
+    if (discard && !path_is_under(m->path, nr, nrlen)) {
+      *pp = m->next;
+      kfree(m);
+      continue;
     }
+    pivot_path(c, m->path);
     m->len = strlen(m->path);
+    pp = &m->next;
   }
   spin_unlock_irqrestore(&g_mounts_lock, flags);
 
+  process_for_each(pivot_proc_cb, c);
+  kfree(c);
   LOG_INFO("[VFS] pivot_root('%s', '%s') OK", nr, po);
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Espacios de montaje
+// ---------------------------------------------------------------------------
+// Libera una lista de mounts ya fuera de toda tabla; los FS privados que se
+// quedan sin mounts se destruyen.
+static void mounts_release(struct vfs_mount *list) {
+  while (list) {
+    struct vfs_mount *m = list;
+    list = m->next;
+    if (m->private_fs && m->ops && m->ops->umount) {
+      unsigned long f = spin_lock_irqsave(&g_mounts_lock);
+      int used = fs_referenced(m->ops, m->fs_priv);
+      for (struct vfs_mount *o = list; o && !used; o = o->next)
+        used = o->ops == m->ops && o->fs_priv == m->fs_priv;
+      spin_unlock_irqrestore(&g_mounts_lock, f);
+      if (!used)
+        m->ops->umount(m->fs_priv);
+    }
+    kfree(m);
+  }
+}
+
+// Copia la tabla del proceso actual. `owner` = user_ns del que la crea.
+void *vfs_mntns_clone(void *owner) {
+  struct vfs_mnt_ns *ns = (struct vfs_mnt_ns *)kzalloc(sizeof(*ns));
+  if (!ns)
+    return NULL;
+  ns->refs = 1;
+  ns->owner = owner;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  struct vfs_mount **tail = &ns->mounts;
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
+    struct vfs_mount *c = mount_dup(m);
+    if (!c) {
+      spin_unlock_irqrestore(&g_mounts_lock, flags);
+      mounts_release(ns->mounts);
+      kfree(ns);
+      return NULL;
+    }
+    c->inherited = 1;
+    if (owner)
+      c->locked = (uint32_t)c->mflags &
+                  (VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV | VFS_MS_NOEXEC);
+    c->next = NULL;
+    *tail = c;
+    tail = &c->next;
+  }
+  ns->next = g_ns_list;
+  g_ns_list = ns;
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  return ns;
+}
+
+void *vfs_mntns_get(void *p) {
+  struct vfs_mnt_ns *ns = (struct vfs_mnt_ns *)p;
+  if (ns)
+    __atomic_add_fetch(&ns->refs, 1, __ATOMIC_ACQ_REL);
+  return ns;
+}
+
+void vfs_mntns_put(void *p) {
+  struct vfs_mnt_ns *ns = (struct vfs_mnt_ns *)p;
+  if (!ns || __atomic_sub_fetch(&ns->refs, 1, __ATOMIC_ACQ_REL) > 0)
+    return;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  struct vfs_mnt_ns **pp = &g_ns_list;
+  while (*pp && *pp != ns)
+    pp = &(*pp)->next;
+  if (*pp)
+    *pp = ns->next;
+  struct vfs_mount *list = ns->mounts;
+  ns->mounts = NULL;
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  mounts_release(list);
+  kfree(ns);
+}
+
+void *vfs_mntns_owner(void *p) {
+  return p ? ((struct vfs_mnt_ns *)p)->owner : NULL;
+}
+
+// MNT_DETACH: quita `path` y todo lo que cuelgue.
+int vfs_umount_detach(const char *path) {
+  char norm[VFS_PATH_MAX];
+  int rc = normalize_path(path, norm, sizeof(norm));
+  if (rc != 0)
+    return rc;
+  size_t nlen = strlen(norm);
+  struct vfs_mount *gone = NULL;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  struct vfs_mount **pp = &NS_MOUNTS;
+  int top_done = 0;
+  while (*pp) {
+    struct vfs_mount *m = *pp;
+    int exact = strcmp(m->path, norm) == 0;
+    if ((exact && !top_done) || (m->len > nlen && path_is_under(m->path, norm, nlen))) {
+      top_done |= exact;
+      *pp = m->next;
+      m->next = gone;
+      gone = m;
+      continue;
+    }
+    pp = &m->next;
+  }
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  if (!top_done) {
+    mounts_release(gone);
+    return -EINVAL;
+  }
+  mounts_release(gone);
+  return 0;
+}
+
+// Flags del mount de `path`: lo que un userns no puede quitar y si es heredado.
+int vfs_mount_info(const char *path, uint32_t *locked, int *inherited, int *is_bind) {
+  char norm[VFS_PATH_MAX];
+  if (normalize_path(path, norm, sizeof(norm)) != 0)
+    return -EINVAL;
+  int rc = -EINVAL;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next)
+    if (strcmp(m->path, norm) == 0) {
+      if (locked)
+        *locked = m->locked;
+      if (inherited)
+        *inherited = m->inherited;
+      if (is_bind)
+        *is_bind = m->is_bind;
+      rc = 0;
+      break;
+    }
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  return rc;
+}
+
+// proc/sysfs/devfs para un espacio privado: el mismo FS que ve el sistema en
+// `from` (subdirectorio `sub`) montado en `target`.
+int vfs_mount_system(const char *target, const char *from, const char *sub) {
+  char norm[VFS_PATH_MAX];
+  if (normalize_path(target, norm, sizeof(norm)) != 0)
+    return -EINVAL;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  struct vfs_mount *src = NULL;
+  for (struct vfs_mount *m = g_init_ns.mounts; m && !src; m = m->next)
+    if (strcmp(m->path, from) == 0)
+      src = m;
+  struct vfs_mount *c = src ? mount_dup(src) : NULL;
+  if (!c) {
+    spin_unlock_irqrestore(&g_mounts_lock, flags);
+    return src ? -ENOMEM : -ENODEV;
+  }
+  if (strlen(c->root) + strlen(sub) < sizeof(c->root))
+    memcpy(c->root + strlen(c->root), sub, strlen(sub) + 1);
+  mount_set_path(c, norm);
+  c->inherited = 0;
+  c->locked = 0;
+  c->private_fs = 0;
+  c->next = NS_MOUNTS;
+  NS_MOUNTS = c;
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  return 0;
+}
+
+// Identidad de una ruta (FS + ruta dentro del FS), para los sockets AF_UNIX:
+// dos rutas que llegan al mismo fichero por un bind dan la misma cadena.
+int vfs_canon_path(const char *path, char *out, size_t outlen) {
+  vfs_node_t *n = vfs_lookup_nofollow(path);
+  if (!n)
+    return -ENOENT;
+  char norm[VFS_PATH_MAX];
+  memcpy(norm, n->name, strlen(n->name) + 1);
+  vfs_node_free(n);
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  struct vfs_mount *m = mount_best(norm, strlen(norm));
+  if (!m) {
+    spin_unlock_irqrestore(&g_mounts_lock, flags);
+    return -ENOENT;
+  }
+  const char *rel = m->len == 1 ? norm : norm + m->len;
+  int w = snprintf(out, outlen, "/%lx%s%s", (unsigned long)(uintptr_t)m->fs_priv,
+                   m->root, rel);
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+  return (w > 0 && (size_t)w < outlen) ? 0 : -ENAMETOOLONG;
 }
 
 struct vfs_fs_ops *vfs_get_mount_ops(const char *path) {
@@ -571,7 +932,7 @@ struct vfs_fs_ops *vfs_get_mount_ops(const char *path) {
   struct vfs_mount *best = NULL;
   size_t best_len = 0;
   size_t norm_len = strlen(norm);
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
     size_t ml = strlen(m->path);
     if (ml > best_len) {
       int match = 0;
@@ -601,7 +962,7 @@ void *vfs_get_mount_priv(const char *path) {
 
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
   void *ret = NULL;
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
     if (strcmp(m->path, norm) == 0) {
       ret = m->fs_priv;
       break;
@@ -638,7 +999,7 @@ int vfs_set_mount_flags(const char *path, unsigned long mflags) {
     return rc;
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
   rc = -EINVAL;
-  for (struct vfs_mount *m = g_mounts; m; m = m->next)
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next)
     if (strcmp(m->path, norm) == 0) {
       m->mflags = mflags;
       rc = 0;
@@ -655,12 +1016,18 @@ int vfs_sync_all(void) {
   } snap[32];
   int n = 0;
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  for (struct vfs_mount *m = g_mounts; m && n < 32; m = m->next)
-    if (!m->is_bind && m->ops && m->ops->sync) {
-      snap[n].ops = m->ops;
-      snap[n].priv = m->fs_priv;
-      n++;
-    }
+  for (struct vfs_mnt_ns *ns = g_ns_list; ns; ns = ns->next)
+    for (struct vfs_mount *m = ns->mounts; m && n < 32; m = m->next)
+      if (m->ops && m->ops->sync) {
+        int dup = 0;
+        for (int i = 0; i < n && !dup; i++)
+          dup = snap[i].ops == m->ops && snap[i].priv == m->fs_priv;
+        if (dup)
+          continue;
+        snap[n].ops = m->ops;
+        snap[n].priv = m->fs_priv;
+        n++;
+      }
   spin_unlock_irqrestore(&g_mounts_lock, flags);
   int worst = 0;
   for (int i = 0; i < n; i++) {
@@ -677,14 +1044,11 @@ struct umount_busy_arg {
   int busy;
 };
 
-static int path_is_under(const char *p, const char *mp, size_t mlen) {
-  if (mlen == 1) // "/" : todo cuelga de ahí
-    return p[0] == '/';
-  return strncmp(p, mp, mlen) == 0 && (p[mlen] == '\0' || p[mlen] == '/');
-}
-
 static int umount_busy_cb(process_t *p, void *argp) {
   struct umount_busy_arg *a = (struct umount_busy_arg *)argp;
+  struct vfs_mnt_ns *ns = p->mntns ? (struct vfs_mnt_ns *)p->mntns : &g_init_ns;
+  if (ns != cur_ns())
+    return 0;
   if (path_is_under(p->cwd, a->path, a->len)) {
     a->busy = 1;
     return 1;
@@ -726,16 +1090,14 @@ int vfs_umount_fs(const char *path) {
   if (strcmp(norm, "/") == 0)
     return -EBUSY;
 
-  // Solo cuentan los mounts con FS propio; un bind no tiene estado que liberar.
   vfs_fs_ops_t *ops = NULL;
   void *priv = NULL;
-  int is_bind = 0, found = 0;
+  int found = 0;
   unsigned long fl = spin_lock_irqsave(&g_mounts_lock);
-  for (struct vfs_mount *m = g_mounts; m; m = m->next)
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next)
     if (strcmp(m->path, norm) == 0) {
       ops = m->ops;
       priv = m->fs_priv;
-      is_bind = m->is_bind;
       found = 1;
       break;
     }
@@ -749,7 +1111,7 @@ int vfs_umount_fs(const char *path) {
     return -EBUSY;
 
   klog_file_quiesce(norm); // el hilo del log en vivo suelta su inodo antes de liberar el FS
-  if (!is_bind && ops && ops->sync)
+  if (ops && ops->sync)
     ops->sync(priv);
   rc = vfs_umount(norm); // -EBUSY si hay mounts anidados
   if (rc != 0) {
@@ -757,7 +1119,16 @@ int vfs_umount_fs(const char *path) {
     return rc;
   }
   fs_ops_drain(); // ya no esta en la tabla: nadie nuevo llega a priv
-  if (!is_bind && ops && ops->umount)
+  // Si otro bind u otro espacio lo sigue usando, se libera con el ultimo.
+  fl = spin_lock_irqsave(&g_mounts_lock);
+  int used = fs_referenced(ops, priv);
+  if (used)
+    for (struct vfs_mnt_ns *ns = g_ns_list; ns; ns = ns->next)
+      for (struct vfs_mount *m = ns->mounts; m; m = m->next)
+        if (m->ops == ops && m->fs_priv == priv)
+          m->private_fs = 1;
+  spin_unlock_irqrestore(&g_mounts_lock, fl);
+  if (!used && ops && ops->umount)
     ops->umount(priv);
   klog_file_resume();
   return 0;
@@ -931,26 +1302,6 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
     struct vfs_mount *m = mount_best(cur, clen);
     if (m)
       mflags = (uint32_t)m->mflags;
-    for (int b = 0; m && m->is_bind; b++) {
-      size_t sl = strlen(m->bind_source), rest = clen - m->len;
-      if (m->len == 1)
-        rest = clen > 1 ? clen : 0;
-      if (sl == 1)
-        sl = 0; // origen "/"
-      if (b >= 8 || sl + rest + 2 > sizeof(inner)) {
-        m = NULL;
-        break;
-      }
-      memmove(inner + sl, cur + clen - rest, rest + 1);
-      memcpy(inner, m->bind_source, sl);
-      clen = sl + rest;
-      if (!clen) {
-        inner[0] = '/';
-        inner[clen = 1] = '\0';
-      }
-      cur = inner;
-      m = mount_best(cur, clen);
-    }
     if (!m) {
       spin_unlock_irqrestore(&g_mounts_lock, flags);
       return NULL;
@@ -959,6 +1310,20 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
     void *fs_priv = m->fs_priv;
     vfs_lookup_ex_fn ex = m->lookup_ex;
     const char *rel = m->len == 1 ? cur : cur + m->len;
+    size_t rootlen = strlen(m->root);
+    if (rootlen) {
+      size_t rl = strlen(rel);
+      if (rootlen + rl >= sizeof(inner)) {
+        spin_unlock_irqrestore(&g_mounts_lock, flags);
+        *err = -ENAMETOOLONG;
+        return NULL;
+      }
+      memcpy(inner, m->root, rootlen);
+      memcpy(inner + rootlen, rel, rl + 1);
+      if (rl == 1 && rel[0] == '/')
+        inner[rootlen] = '\0';
+      rel = inner;
+    }
     if (!*rel)
       rel = "/";
     __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
@@ -992,6 +1357,7 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
       if (!node->fs)
         node->fs = ops;
       node->mflags = mflags;
+      node->mntns = cur_ns();
       node->ref_count = 1; // la del llamante
       if (!node->is_symlink || no_follow)
         return node;
@@ -1007,14 +1373,10 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
       *err = -(int)((size_t)0 - lpos);
       return NULL;
     }
-    if (lpos) { // symlink a mitad de ruta
+    if (lpos) { // symlink a mitad de ruta (lpos cuenta desde la raiz del FS)
       size_t rest = strlen(rel + lpos);
-      if (!expand)
+      if (!expand || rest >= nlen)
         return NULL;
-      if (cur != norm && (rest >= nlen || strcmp(norm + nlen - rest, rel + lpos) != 0)) {
-        memcpy(norm, cur, clen + 1); // el enlace esta en el origen del bind
-        nlen = clen;
-      }
       if ((*err = splice_link(norm, nlen - rest, link)) != 0)
         return NULL;
       *err = -ENOENT;
@@ -1295,14 +1657,14 @@ int vfs_truncate(const char *path, uint64_t new_size) {
 
 // [3.3.c] Recolecta los basenames de las mounts cuyo padre es `norm`.
 // Devuelve el número escrito en out_names (max MAX_SYNTH_MOUNTS).
-#define MAX_SYNTH_MOUNTS 16
+#define MAX_SYNTH_MOUNTS 48
 
 static size_t collect_child_mounts(const char *norm,
                                    char out_names[][VFS_PATH_MAX], size_t max) {
   size_t count = 0;
   size_t nlen = strlen(norm);
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  for (struct vfs_mount *m = g_mounts; m && count < max; m = m->next) {
+  for (struct vfs_mount *m = NS_MOUNTS; m && count < max; m = m->next) {
     const char *mp = m->path;
     const char *base = NULL;
 
@@ -1325,6 +1687,12 @@ static size_t collect_child_mounts(const char *norm,
       }
     }
     if (has_slash)
+      continue;
+    // Montajes apilados en la misma ruta: una sola entrada.
+    int dup = 0;
+    for (struct vfs_mount *o = NS_MOUNTS; o != m && !dup; o = o->next)
+      dup = strcmp(o->path, mp) == 0;
+    if (dup)
       continue;
 
     if (out_names) { // NULL: solo contar
@@ -1353,76 +1721,39 @@ int vfs_statfs(const char *path, struct vfs_statfs *out) {
   if (rc != 0)
     return rc;
 
-  // Un bind mount no tiene ops propias: se reescribe el path hacia su origen
-  // y se vuelve a buscar (antes devolvia -ENOSYS y statvfs() de apt/df fallaba).
-  for (int depth = 0; depth < 8; depth++) {
-    unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-    struct vfs_mount *best = NULL;
-    size_t best_len = 0;
-    size_t norm_len = strlen(norm);
-    for (struct vfs_mount *m = g_mounts; m; m = m->next) {
-      size_t ml = strlen(m->path);
-      if (ml > best_len) {
-        int match = 0;
-        if (ml == 1 && m->path[0] == '/')
-          match = 1;
-        else if (ml <= norm_len && strncmp(norm, m->path, ml) == 0) {
-          if (norm[ml] == '\0' || norm[ml] == '/')
-            match = 1;
-        }
-        if (match) {
-          best = m;
-          best_len = ml;
-        }
-      }
-    }
-    if (!best) {
-      spin_unlock_irqrestore(&g_mounts_lock, flags);
-      return -ENOENT;
-    }
-    if (best->is_bind) {
-      char next[VFS_PATH_MAX];
-      size_t sl = strlen(best->bind_source);
-      const char *rest = (best_len == 1) ? norm : norm + best_len;
-      if (sl + strlen(rest) + 1 > sizeof(next)) {
-        spin_unlock_irqrestore(&g_mounts_lock, flags);
-        return -ENAMETOOLONG;
-      }
-      memcpy(next, best->bind_source, sl);
-      strcpy(next + sl, rest);
-      spin_unlock_irqrestore(&g_mounts_lock, flags);
-      if (normalize_path(next, norm, sizeof(norm)) != 0)
-        return -EINVAL;
-      continue;
-    }
-    vfs_fs_ops_t *ops = best->ops;
-    void *fs_priv = best->fs_priv;
-    unsigned long mflags = best->mflags;
-    __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  struct vfs_mount *best = mount_best(norm, strlen(norm));
+  if (!best) {
     spin_unlock_irqrestore(&g_mounts_lock, flags);
-
-    memset(out, 0, sizeof(*out));
-    if (ops && ops->statfs) {
-      rc = ops->statfs(fs_priv, out);
-      fs_op_done();
-      if (rc != 0)
-        return rc;
-    } else {
-      // FS sin statfs propio (p. ej. debugfs de un .kur): valores neutros.
-      out->f_type = 0x64626720; // DEBUGFS_MAGIC
-      out->f_bsize = 4096;
-      out->f_frsize = 4096;
-      out->f_namelen = 255;
-    }
-    if (out->f_frsize == 0)
-      out->f_frsize = out->f_bsize;
-    out->f_flags = mflags & (VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV |
-                             VFS_MS_NOEXEC | VFS_MS_SYNCHRONOUS | VFS_MS_NOATIME);
-    // Identificador de FS estable (el mismo que usa st_dev).
-    out->f_fsid = fs_dev_id(ops);
-    return 0;
+    return -ENOENT;
   }
-  return -ELOOP;
+  vfs_fs_ops_t *ops = best->ops;
+  void *fs_priv = best->fs_priv;
+  unsigned long mflags = best->mflags;
+  __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+
+  memset(out, 0, sizeof(*out));
+  if (ops && ops->statfs) {
+    rc = ops->statfs(fs_priv, out);
+    fs_op_done();
+    if (rc != 0)
+      return rc;
+  } else {
+    fs_op_done();
+    // FS sin statfs propio (p. ej. debugfs de un .kur): valores neutros.
+    out->f_type = 0x64626720; // DEBUGFS_MAGIC
+    out->f_bsize = 4096;
+    out->f_frsize = 4096;
+    out->f_namelen = 255;
+  }
+  if (out->f_frsize == 0)
+    out->f_frsize = out->f_bsize;
+  out->f_flags = mflags & (VFS_MS_RDONLY | VFS_MS_NOSUID | VFS_MS_NODEV |
+                           VFS_MS_NOEXEC | VFS_MS_SYNCHRONOUS | VFS_MS_NOATIME);
+  // Identificador de FS estable (el mismo que usa st_dev).
+  out->f_fsid = fs_dev_id(ops);
+  return 0;
 }
 
 int vfs_readdir_node_c(vfs_node_t *node, uint64_t index, vfs_rd_cursor_t *cur,
@@ -1798,7 +2129,8 @@ int vfs_link(const char *oldpath, const char *newpath) {
     return -EEXIST;
 
   int lerr;
-  vfs_node_t *target = vfs_lookup_err(old_norm, 0, &lerr);
+  // Como Linux: link() enlaza el propio symlink, no su destino.
+  vfs_node_t *target = vfs_lookup_err(old_norm, 1, &lerr);
   if (!target)
     return lerr;
   if (target->flags & VFS_DIRECTORY) {
@@ -2246,6 +2578,21 @@ static int64_t dev_zero_write(vfs_node_t *node, uint64_t offset, size_t size,
 static vfs_ops_t dev_zero_ops = {
     .read = dev_zero_read,
     .write = dev_zero_write,
+};
+
+// /dev/full: lee ceros y toda escritura da ENOSPC. bubblewrap lo monta en cada
+// sandbox y no arranca si falta.
+static int64_t dev_full_write(vfs_node_t *node, uint64_t offset, size_t size,
+                              const void *buf) {
+  (void)node;
+  (void)offset;
+  (void)buf;
+  return size ? -ENOSPC : 0;
+}
+
+static vfs_ops_t dev_full_ops = {
+    .read = dev_zero_read,
+    .write = dev_full_write,
 };
 
 // ---------------------------------------------------------------------------
@@ -2745,6 +3092,7 @@ static const devfs_entry_t devfs_entries[] = {
     {"hidinject", &dev_hidinject_ops, VFS_CHARDEVICE, (10u << 8) | 206},
     {"null", &dev_null_ops, VFS_CHARDEVICE, (1u << 8) | 3},
     {"zero", &dev_zero_ops, VFS_CHARDEVICE, (1u << 8) | 5},
+    {"full", &dev_full_ops, VFS_CHARDEVICE, (1u << 8) | 7},
     {"kmsg", &dev_kmsg_ops, VFS_CHARDEVICE, (1u << 8) | 11},
     {"tty", &dev_tty_ops, VFS_CHARDEVICE, (5u << 8) | 0},
     {"rtc", &dev_rtc_ops, VFS_CHARDEVICE, (10u << 8) | 135},
@@ -3372,39 +3720,8 @@ void vfs_for_each_mount(vfs_mount_iter_cb_t cb, void *arg) {
   if (!cb)
     return;
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-  for (struct vfs_mount *m = g_mounts; m; m = m->next) {
-    const char *name = NULL;
-
-    if (m->ops && m->ops->name) {
-      name = m->ops->name;
-    } else if (m->is_bind) {
-      // Un bind mount no tiene ops propias. Buscamos el mount más
-      // específico que cubre m->bind_source y usamos su fs_name.
-      // Estamos bajo g_mounts_lock, así que hacemos el scan a mano.
-      size_t src_len = strlen(m->bind_source);
-      size_t best_len = 0;
-      for (struct vfs_mount *src = g_mounts; src; src = src->next) {
-        if (src == m)
-          continue;
-        size_t ml = strlen(src->path);
-        if (ml <= best_len || ml > src_len)
-          continue;
-        int match = 0;
-        if (ml == 1 && src->path[0] == '/')
-          match = 1;
-        else if (strncmp(m->bind_source, src->path, ml) == 0 &&
-                 (m->bind_source[ml] == '\0' || m->bind_source[ml] == '/'))
-          match = 1;
-        if (match) {
-          best_len = ml;
-          name = (src->ops && src->ops->name) ? src->ops->name : NULL;
-        }
-      }
-    }
-
-    if (!name)
-      name = "unknown";
-
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
+    const char *name = (m->ops && m->ops->name) ? m->ops->name : "unknown";
     if (cb(m->path, name, m->is_bind, m->bind_source, arg) != 0)
       break;
   }
@@ -3440,7 +3757,7 @@ void vfs_init(void) {
   stderr_node.gid = 0;
 
   spin_init(&g_mounts_lock);
-  g_mounts = NULL;
+  g_init_ns.mounts = NULL;
 
   int rc = vfs_mount("/", tarfs_get_vfs_ops(), NULL);
   if (rc != 0) {
@@ -3553,6 +3870,8 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   // firma de ops->open no permite pasar contexto por-open, así que
   // interceptamos aquí.
   int free_fd = -1;
+  if (strcmp(path, "/dev/pts/ptmx") == 0)
+    path = "/dev/ptmx"; // devpts montado aparte (sandbox)
   if (strcmp(path, "/dev/ptmx") == 0 || strncmp(path, "/dev/pts/", 9) == 0) {
     for (int i = 0; i < MAX_PROCESS_FDS; i++) {
       if (!proc->fds[i]) {

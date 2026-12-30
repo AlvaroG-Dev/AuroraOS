@@ -136,6 +136,9 @@ typedef struct process {
   // este codigo (process_exit_group_current).
   int group_exiting;
   int group_exit_code;
+  // Hilo que esta haciendo execve y ha mandado salir a los demas
+  // (exec_de_thread): sus SIGKILL solo terminan el hilo, no el proceso.
+  struct task *exec_task;
   // Tarea que ejecuto process_exit() (el ultimo hilo en salir, no siempre
   // el principal). free_reaped_zombie() espera a que termine antes de
   // liberar el espacio de direcciones. Con referencia.
@@ -217,6 +220,7 @@ typedef struct process {
   uint8_t seccomp_mode;
   struct seccomp_filter *seccomp;
   struct user_ns *userns; // [S7] NULL = espacio de usuario inicial
+  void *mntns;            // espacio de montaje (vfs.c); NULL = el inicial
   char *root;             // [S7] chroot (NULL = "/")
   char *uts_host;         // [S7] hostname del espacio UTS propio (NULL = global)
   uint32_t ipcns;         // [S7] espacio IPC (0 = inicial)

@@ -8,6 +8,7 @@
 // correcto, y coherente con el modelo "reconstruir el árbol en cada
 // acceso" del VFS de Aurora.
 
+#include "pidfd_inotify.h"
 #include "ktime.h"
 #include "syscall.h"
 #include "cmdline.h"
@@ -2392,14 +2393,14 @@ static size_t kappend_dev(char *buf, size_t len, size_t cap, uint64_t dev) {
 }
 
 static char *gen_mountinfo(size_t *out_len) {
-  const size_t CAP = 4096;
+  const size_t CAP = 32768;
   char *buf = (char *)kmalloc(CAP);
   if (!buf)
     return NULL;
   buf[0] = '\0';
   size_t len = 0;
 
-#define MAX_MOUNTS 32
+#define MAX_MOUNTS 128
   struct mountinfo_entry *entries =
       (struct mountinfo_entry *)kmalloc(MAX_MOUNTS * sizeof(*entries));
   if (!entries) {
@@ -2766,6 +2767,11 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
   return 0;
 }
 
+// Lo que hay en /proc/<pid>/ns (lo usan el listado y la busqueda).
+static const char *const procfs_ns_names[] = {
+    "user", "pid", "pid_for_children", "net", "mnt",
+    "uts",  "ipc", "cgroup",           "time", NULL};
+
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
     "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
@@ -2897,7 +2903,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
   if (strcmp(dname, "/proc/sys/kernel") == 0) {
     static const char *l[] = {"hostname",    "printk",    "pid_max",
-                              "threads-max", "osrelease", "random"};
+                              "threads-max", "osrelease", "random",
+                              "overflowuid", "overflowgid"};
     const size_t N = sizeof(l) / sizeof(l[0]);
     if (index >= N) {
       out->name[0] = '\0';
@@ -3016,6 +3023,21 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         if (index == 0 && process_find_by_pid(pid_v)) {
           kfmt_u64(out->name, sizeof(out->name), pid_v);
           out->type = VFS_DIRECTORY;
+        } else {
+          out->name[0] = '\0';
+          out->type = 0;
+        }
+        return 0;
+      }
+      if (strcmp(slash, "/ns") == 0) {
+        size_t n = 0;
+        while (procfs_ns_names[n])
+          n++;
+        out->size = 0;
+        if (index < n && process_find_by_pid(pid_v)) {
+          memcpy(out->name, procfs_ns_names[index],
+                 strlen(procfs_ns_names[index]) + 1);
+          out->type = VFS_FILE;
         } else {
           out->name[0] = '\0';
           out->type = 0;
@@ -3714,28 +3736,46 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
         return NULL;
       return make_dir_node("fdinfo");
     }
-    // /proc/<pid>/ns: Chromium comprueba que existe /proc/self/ns/user para saber si el
-    // sistema tiene espacios de usuario; sin el, su sandbox aborta con int3 (CHECK sin
-    // mensaje). El kernel si los tiene (clone NEWUSER|NEWPID|NEWNET); aqui solo se
-    // anuncian los ficheros, con el identificador del espacio como contenido.
-    if (strcmp(rest, "ns") == 0) {
-      if (!process_find_by_pid(pid))
+    // fdinfo/N: polkit saca de aqui el proceso de un pidfd ("Pid:").
+    if (strncmp(rest, "fdinfo/", 7) == 0) {
+      process_t *proc = process_find_by_pid(pid);
+      const char *d = rest + 7;
+      int fd = 0;
+      if (!proc || !*d)
         return NULL;
-      return make_dir_node("ns");
+      for (; *d >= '0' && *d <= '9' && fd < MAX_PROCESS_FDS; d++)
+        fd = fd * 10 + (*d - '0');
+      if (*d || fd >= MAX_PROCESS_FDS || !proc->fds[fd])
+        return NULL;
+      char *b = (char *)kmalloc(128);
+      if (!b)
+        return NULL;
+      int l = snprintf(b, 128, "pos:\t0\nflags:\t02\n");
+      uint32_t target = pidfd_target(proc->fds[fd]->node);
+      if (target)
+        l += snprintf(b + l, 128 - l, "Pid:\t%u\nNSpid:\t%u\n", target, target);
+      return make_file_node("fdinfo", b, (size_t)l);
     }
+    // /proc/<pid>/ns: Chromium comprueba que existe /proc/self/ns/user para saber si
+    // hay espacios de usuario (sin el, su sandbox aborta con int3) y bubblewrap
+    // (Flatpak) abre <pid>/ns del hijo. Solo se anuncian los ficheros, con el
+    // identificador del espacio como contenido; mnt si distingue cada espacio.
+    if (strcmp(rest, "ns") == 0)
+      return process_find_by_pid(pid) ? make_dir_node("ns") : NULL;
     if (strncmp(rest, "ns/", 3) == 0) {
-      static const char *const nsn[] = {"user", "pid", "pid_for_children", "net", "mnt",
-                                        "uts",  "ipc", "cgroup",           "time", NULL};
-      for (int i = 0; nsn[i]; i++) {
-        if (strcmp(rest + 3, nsn[i]))
+      for (int i = 0; procfs_ns_names[i]; i++) {
+        const char *name = procfs_ns_names[i];
+        if (strcmp(rest + 3, name))
           continue;
-        if (!process_find_by_pid(pid))
-          return NULL;
-        char *nb = (char *)kmalloc(48);
+        process_t *proc = process_find_by_pid(pid);
+        char *nb = proc ? (char *)kmalloc(48) : NULL;
         if (!nb)
           return NULL;
-        int n = snprintf(nb, 48, "%s:[4026531837]", nsn[i]);
-        return make_file_node(nsn[i], nb, (size_t)n);
+        unsigned id = 4026531837u;
+        if (strcmp(name, "mnt") == 0)
+          id = proc->mntns ? (unsigned)((uintptr_t)proc->mntns >> 6) : 4026531840u;
+        int n = snprintf(nb, 48, "%s:[%u]\n", name, id);
+        return make_file_node(name, nb, (size_t)n);
       }
       return NULL;
     }
@@ -3912,11 +3952,9 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     memcpy(n->name, "self", 5);
     n->flags = VFS_FILE;
     n->is_symlink = 1;
-    size_t o = 0;
-    const char *pfx = "/proc/";
-    while (*pfx && o + 1 < sizeof(n->link_target))
-      n->link_target[o++] = *pfx++;
-    o += kfmt_u64(n->link_target + o, sizeof(n->link_target) - o, p->pid);
+    // Relativo, como en Linux: con el destino absoluto /proc/self/... fallaba
+    // en un procfs montado en otro sitio (bubblewrap lo usa en /oldroot/proc).
+    size_t o = kfmt_u64(n->link_target, sizeof(n->link_target), p->pid);
     n->link_target[o] = '\0';
     n->mode = S_IFLNK | 0777;
     n->uid = 0;

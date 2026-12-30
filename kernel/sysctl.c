@@ -138,6 +138,13 @@ static int sysctl_pid_max_write(const char *buf, size_t len) {
 }
 
 // ---------------------------------------------------------------------------
+// kernel/overflowuid y overflowgid: id que se ve para los no mapeados en un
+// userns. bubblewrap (Flatpak) se niega a arrancar si faltan.
+static int sysctl_overflowid_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, 65534);
+}
+
+// ---------------------------------------------------------------------------
 // kernel/threads-max
 // ---------------------------------------------------------------------------
 static uint32_t g_threads_max = 65536;
@@ -449,6 +456,8 @@ static const sysctl_entry_t g_entries[] = {
     {"kernel/pid_max", 0644, sysctl_pid_max_read, sysctl_pid_max_write},
     {"kernel/threads-max", 0644, sysctl_threads_max_read,
      sysctl_threads_max_write},
+    {"kernel/overflowuid", 0444, sysctl_overflowid_read, NULL},
+    {"kernel/overflowgid", 0444, sysctl_overflowid_read, NULL},
     {"kernel/osrelease", 0444, sysctl_osrelease_read, NULL},
     {"kernel/ostype", 0444, sysctl_ostype_read, NULL},
     {"kernel/version", 0444, sysctl_kversion_read, NULL},

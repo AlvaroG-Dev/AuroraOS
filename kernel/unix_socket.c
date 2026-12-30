@@ -144,6 +144,10 @@ typedef struct usock {
   // Nombre propio (bind) y destino por defecto de un DGRAM connect().
   char name[UNIX_NAME_MAX];
   int name_len;
+  // Clave de busqueda: el nombre abstracto tal cual, o la identidad del fichero
+  // (FS + ruta dentro de el), que no cambia con binds ni espacios de montaje.
+  char match[UNIX_NAME_MAX];
+  int match_len;
   struct usock *bnext;
   bool registered;
   char dst[UNIX_NAME_MAX];
@@ -237,9 +241,25 @@ static umsg_t *rq_pop(usock_t *u) {
 // ---------------------------------------------------------------------------
 // Tabla de nombres
 // ---------------------------------------------------------------------------
-static usock_t *find_bound(const char *key, int len) {
+// La clave con la que se busca el socket de `key` (ver usock.match).
+static int match_key(const char *key, int klen, char *out) {
+  if (klen > 0 && key[0] == '/' && klen < UNIX_NAME_MAX) {
+    char path[UNIX_NAME_MAX + 1];
+    memcpy(path, key, (size_t)klen);
+    path[klen] = '\0';
+    if (vfs_canon_path(path, out, UNIX_NAME_MAX) == 0)
+      return (int)strlen(out);
+  }
+  memcpy(out, key, (size_t)klen);
+  return klen;
+}
+
+static usock_t *find_bound(const char *key, int klen) {
+  char want[UNIX_NAME_MAX];
+  int len = match_key(key, klen, want);
+  key = want;
   for (usock_t *u = g_bound; u; u = u->bnext)
-    if (u->name_len == len && memcmp(u->name, key, (size_t)len) == 0)
+    if (u->match_len == len && memcmp(u->match, key, (size_t)len) == 0)
       return u;
   return NULL;
 }
@@ -1031,6 +1051,7 @@ int64_t unix_sys_bind(process_t *proc, int fd, uint64_t addr,
     }
     memcpy(u->name, key, (size_t)klen);
     u->name_len = klen;
+    u->match_len = match_key(key, klen, u->match);
     u->bnext = g_bound;
     g_bound = u;
     u->registered = true;
@@ -1058,6 +1079,7 @@ bind_new:
     }
     memcpy(u->name, key, (size_t)klen);
     u->name_len = klen;
+    u->match_len = match_key(key, klen, u->match);
     u->bnext = g_bound;
     g_bound = u;
     u->registered = true;

@@ -592,33 +592,12 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
   // flag válido que `ls .` y `ls /` pasan en cada invocación, y un
   // check con disyunción (`flags & 0x410000`) los rechazaría por error.
   //
-  // Devolvemos -EISDIR (NO -EOPNOTSUPP). glibc, en sysdeps/posix/
-  // tempname.c (el que usan mkstemp/tmpfile), solo cae a su fallback
-  // (open con nombre random + O_CREAT|O_EXCL) si el errno es EISDIR o
-  // ENOENT. Con EOPNOTSUPP aborta y no prueba el fallback, así que
-  // ed/nano/less morían con "?" o no guardaban.
-  //
-  // El path que llega aquí es un directorio (el usuario pidió "un
-  // fichero anónimo dentro de este directorio"), así que devolver
-  // EISDIR es además semánticamente correcto: coincide con lo que
-  // Linux devuelve cuando el FS no implementa O_TMPFILE.
+  // Devolvemos -EISDIR (NO -EOPNOTSUPP ni -ENOENT): es lo que aceptan a la vez
+  // glibc (tempname.c) y libglnx (ostree/Flatpak) como "este FS no tiene
+  // O_TMPFILE, crea un fichero con nombre aleatorio". Con ENOENT, Flatpak no
+  // podia crear repositorios y con EOPNOTSUPP fallaban ed/nano/less.
   if ((linux_flags & 0x410000) == 0x410000) {
-    // Devolvemos -ENOENT (NO -EISDIR ni -EOPNOTSUPP).
-    //
-    // glibc, en sysdeps/posix/tempname.c, acepta tanto EISDIR como
-    // ENOENT como señal de "O_TMPFILE no soportado por este FS, cae
-    // al fallback de generar nombre random + open(O_CREAT|O_EXCL)".
-    // ENOENT es la constante universal — la aceptan todas las
-    // versiones de glibc desde hace 20 años. EISDIR depende de la
-    // versión y algunos builds la rechazan.
-    //
-    // Devolver ENOENT para un path que existe es raro, pero glibc no
-    // valida la semántica: solo lo usa como señal interna para
-    // decidir el fallback. Es un uso de ENOENT como "feature not
-    // available", no como "file not found".
-    LOG_TRACE("[OPEN-TMPFILE] path='%s' flags=0x%x -> ENOENT", kpath,
-              linux_flags);
-    return -ENOENT;
+    return -EISDIR;
   }
 
   if (linux_flags & 0x200000) // O_PATH: solo cuentan CLOEXEC, DIRECTORY y NOFOLLOW
@@ -3552,14 +3531,30 @@ static int64_t k_link(uint64_t oldp, uint64_t newp, uint64_t a3, uint64_t a4,
   return vfs_link(op, np);
 }
 
-// linkat(olddirfd, oldpath, newdirfd, newpath, flags).
-// Ignoramos flags (AT_SYMLINK_FOLLOW, AT_EMPTY_PATH no soportados).
+// linkat(olddirfd, oldpath, newdirfd, newpath, flags). ostree (Flatpak) enlaza
+// siempre relativo a descriptores de directorio.
 static int64_t k_linkat(uint64_t olddfd, uint64_t oldp, uint64_t newdfd,
                         uint64_t newp, uint64_t flags) {
-  (void)flags;
-  if ((int)olddfd != AT_FDCWD || (int)newdfd != AT_FDCWD)
+  process_t *proc = process_current();
+  if (!proc)
+    return -EFAULT;
+  if (flags & ~(uint64_t)0x400) // AT_SYMLINK_FOLLOW; AT_EMPTY_PATH no
     return -EINVAL;
-  return k_link(oldp, newp, 0, 0, 0);
+  char op[VFS_PATH_MAX], np[VFS_PATH_MAX];
+  int rc = resolve_at_path(proc, (int)olddfd, (const char *)oldp, op, sizeof(op));
+  if (rc != 0)
+    return rc;
+  rc = resolve_at_path(proc, (int)newdfd, (const char *)newp, np, sizeof(np));
+  if (rc != 0)
+    return rc;
+  if (flags & 0x400) {
+    vfs_node_t *n = vfs_lookup(op); // su name es la ruta ya sin symlinks
+    if (!n)
+      return -ENOENT;
+    memcpy(op, n->name, strlen(n->name) + 1);
+    vfs_node_free(n);
+  }
+  return vfs_link(op, np);
 }
 
 // ---------------------------------------------------------------------------
@@ -5334,17 +5329,28 @@ static int64_t k_vfork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   return sys_fork();
 }
 
+// ¿Puede montar/desmontar? En la tabla inicial, solo root de verdad; en un
+// espacio privado, quien tenga CAP_SYS_ADMIN en el userns que lo creo.
+static int may_mount(process_t *p) {
+  if (!p->mntns)
+    return p->euid == 0 && capable(CAP_SYS_ADMIN);
+  void *owner = vfs_mntns_owner(p->mntns);
+  if (!owner)
+    return capable(CAP_SYS_ADMIN);
+  return p->userns == owner && cap_in_ns(p, CAP_SYS_ADMIN);
+}
+
 // ---------- pivot_root ----------
 static int64_t k_pivot_root(uint64_t new_root_uptr, uint64_t put_old_uptr,
                             uint64_t a3, uint64_t a4, uint64_t a5) {
   (void)a3;
   (void)a4;
   (void)a5;
-  if (!capable(CAP_SYS_ADMIN))
-    return -EPERM;
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
+  if (!may_mount(proc))
+    return -EPERM;
 
   char nr[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, (const char *)new_root_uptr, nr, sizeof(nr));
@@ -5419,6 +5425,8 @@ static int64_t k_pivot_root(uint64_t new_root_uptr, uint64_t put_old_uptr,
 typedef struct {
   struct user_ns *userns;
   char *uts_host;
+  void *mntns;
+  int new_mnt;
   uint32_t ipcns;
   uint8_t netns, in_pidns;
   uint64_t cap_eff, cap_prm, cap_inh;
@@ -5439,6 +5447,7 @@ static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
   flags &= NS_FLAGS_CLONE | CLONE_NEWTIME_F;
   sv->userns = p->userns;
   sv->uts_host = p->uts_host;
+  sv->mntns = p->mntns;
   sv->ipcns = p->ipcns;
   sv->netns = p->netns;
   sv->in_pidns = p->in_pidns;
@@ -5472,6 +5481,20 @@ static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
       return -EPERM;
     }
   }
+  if (flags & CLONE_NEWNS_F) {
+    void *ns = vfs_mntns_clone(p->userns);
+    if (!ns) {
+      if (sv->new_user) {
+        userns_put(p->userns);
+        p->userns = sv->userns;
+        p->cap_eff = sv->cap_eff;
+        p->cap_prm = sv->cap_prm;
+      }
+      return -ENOMEM;
+    }
+    p->mntns = ns;
+    sv->new_mnt = 1;
+  }
   if (flags & CLONE_NEWUTS_F) {
     p->uts_host = kstrdup(p->uts_host ? p->uts_host : g_hostname);
     sv->new_uts = 1;
@@ -5493,6 +5516,9 @@ static void ns_rollback(process_t *p, ns_saved_t *sv) {
     userns_put(p->userns);
   if (sv->new_uts && p->uts_host)
     kfree(p->uts_host);
+  if (sv->new_mnt)
+    vfs_mntns_put(p->mntns);
+  p->mntns = sv->mntns;
   p->userns = sv->userns;
   p->uts_host = sv->uts_host;
   p->ipcns = sv->ipcns;
@@ -5510,6 +5536,8 @@ static void ns_commit(process_t *p, ns_saved_t *sv) {
     userns_put(sv->userns);
   if (sv->new_uts && sv->uts_host)
     kfree(sv->uts_host);
+  if (sv->new_mnt)
+    vfs_mntns_put(sv->mntns);
 }
 
 #define CLONE_VM 0x00000100ULL
@@ -8597,8 +8625,14 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  if (proc->euid != 0)
+  if (!may_mount(proc))
     return -EPERM;
+  // Cambios de propagacion (MS_PRIVATE/SLAVE/SHARED/UNBINDABLE): los montajes
+  // no se propagan entre espacios, asi que no hay nada que hacer.
+  if (!type_ptr && !(mflags & (K_MS_BIND | K_MS_REMOUNT)) &&
+      (mflags & ((1UL << 17) | (1UL << 18) | (1UL << 19) | (1UL << 20))))
+    return 0;
+  long tmp_mode = -1;
   // data "cow": ext2 en lectura-escritura con las escrituras desviadas a RAM.
   int want_cow = 0;
   long own_uid = -1, own_gid = -1; // vfat: uid=N,gid=N (dueño de los ficheros)
@@ -8607,6 +8641,12 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     long dn = strncpy_from_user(dat, (const char *)data_ptr, sizeof(dat));
     if (dn > 0 && (size_t)dn < sizeof(dat)) {
       want_cow = strcmp(dat, "cow") == 0;
+      for (const char *md = dat; *md; md++)
+        if (!strncmp(md, "mode=", 5) && (md == dat || md[-1] == ',')) {
+          for (md += 5, tmp_mode = 0; *md >= '0' && *md <= '7'; md++)
+            tmp_mode = tmp_mode * 8 + (*md - '0');
+          break;
+        }
       for (const char *q = dat; *q;) {
         long *dst = !strncmp(q, "uid=", 4) ? &own_uid : !strncmp(q, "gid=", 4) ? &own_gid : NULL;
         if (dst) {
@@ -8635,6 +8675,15 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     if (!vfs_get_mount_ops(target))
       return -EINVAL;
     unsigned long nf = fl & ~(unsigned long)(K_MS_REMOUNT | K_MS_BIND);
+    {
+      uint32_t locked = 0;
+      vfs_mount_info(target, &locked, NULL, NULL);
+      if (proc->userns)
+        nf |= locked;
+    }
+    // Un remount de un bind (o en un espacio privado) solo cambia las banderas.
+    if ((fl & K_MS_BIND) || proc->mntns)
+      return vfs_set_mount_flags(target, nf);
     {
       struct vfs_fs_ops *ro_ops = vfs_get_mount_ops(target);
       if (ro_ops && ro_ops->name && strcmp(ro_ops->name, "ext2") == 0) {
@@ -8667,7 +8716,8 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     rc = resolve_user_path(proc, (const char *)src_ptr, sp, sizeof(sp));
     if (rc != 0)
       return rc;
-    return vfs_mount_bind(target, sp);
+    rc = vfs_mount_bind(target, sp);
+    return rc;
   }
 
   char type[16];
@@ -8689,13 +8739,36 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
 
   unsigned long keep = fl & ~(unsigned long)(K_MS_REMOUNT | K_MS_BIND);
 
-  if (strcmp(type, "tmpfs") == 0) {
+  // Sistemas de ficheros del sistema: la misma vista que el resto.
+  const char *from = NULL, *sub = "";
+  if (strcmp(type, "proc") == 0)
+    from = "/proc";
+  else if (strcmp(type, "sysfs") == 0)
+    from = "/sys";
+  else if (strcmp(type, "devtmpfs") == 0)
+    from = "/dev";
+  else if (strcmp(type, "devpts") == 0)
+    from = "/dev", sub = "/pts";
+  if (from) {
+    rc = vfs_mount_system(target, from, sub);
+    if (rc == 0)
+      vfs_set_mount_flags(target, keep);
+    return rc;
+  }
+
+  if (strcmp(type, "tmpfs") == 0 || strcmp(type, "mqueue") == 0) {
     void *priv = tmpfs_new(64 * 1024 * 1024);
     if (!priv)
       return -ENOMEM;
+    if (tmp_mode >= 0)
+      tmpfs_set_root_mode(priv, (uint32_t)tmp_mode);
+    if (proc->mntns) // como Linux: la raiz es de quien lo monta
+      tmpfs_set_root_owner(priv, proc->fsuid, proc->fsgid);
     rc = vfs_mount(target, tmpfs_get_vfs_ops(), priv);
     if (rc == 0)
       vfs_set_mount_flags(target, keep);
+    else
+      tmpfs_destroy(priv);
     return rc;
   }
 
@@ -8706,6 +8779,8 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
                 strcmp(type, "ext4") == 0;
   if (!is_vfat && !is_iso && !is_ext2)
     return -ENODEV;
+  if (proc->userns)
+    return -EPERM; // un userns no monta dispositivos
 
   // "/dev/sda1" -> "sda1"
   const char *bn = src;
@@ -8746,16 +8821,26 @@ static int64_t k_umount2(uint64_t path_ptr, uint64_t uflags, uint64_t a3,
   (void)a3;
   (void)a4;
   (void)a5;
-  (void)uflags; // FORCE/DETACH no soportados: se comporta como umount normal
   process_t *proc = process_current();
   if (!proc)
     return -EFAULT;
-  if (proc->euid != 0)
+  if (!may_mount(proc))
     return -EPERM;
   char path[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, (const char *)path_ptr, path, sizeof(path));
   if (rc != 0)
     return rc;
+  if (proc->mntns) {
+    if (uflags & K_MNT_DETACH) {
+      // La raiz descartada en pivot_root(".", ".") ya no esta.
+      if (path[0] == '/' && !path[1])
+        return 0;
+      return vfs_umount_detach(path);
+    }
+    int inherited = 0;
+    if (proc->userns && vfs_mount_info(path, NULL, &inherited, NULL) == 0 && inherited)
+      return -EINVAL;
+  }
   return vfs_umount_fs(path);
 }
 

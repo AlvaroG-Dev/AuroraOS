@@ -1489,6 +1489,25 @@ task_t *sched_signal_target_get(struct process *proc, task_t *prefer,
   return found;
 }
 
+int sched_has_other_threads(struct process *proc, task_t *except) {
+  unsigned long flags = spin_lock_irqsave(&sched_lock);
+  int found = 0;
+  task_t *curr = task_list_head;
+  if (curr) {
+    do {
+      if (curr->proc == proc && curr != except &&
+          (curr->state != TASK_DEAD ||
+           __atomic_load_n(&curr->on_cpu, __ATOMIC_ACQUIRE))) {
+        found = 1;
+        break;
+      }
+      curr = curr->next;
+    } while (curr && curr != task_list_head);
+  }
+  spin_unlock_irqrestore(&sched_lock, flags);
+  return found;
+}
+
 task_t *sched_next_thread_get(struct process *proc, task_t *except,
                               uint64_t sigbit) {
   if (!proc)
