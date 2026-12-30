@@ -110,6 +110,7 @@ OTF  := ../precompiled/usr/share/fonts/opentype/inter
 JBM  := ../kernel/gfx/pre-fonts-tmp
 CONV := python3 ../kernel/gfx/convert-font.py
 .PHONY: regen-font
+regen-font: SHELL := /bin/bash
 regen-font:
 	$(CONV) $(OTF)/Inter-Regular.otf 12 font_inter_regular_12 > $(FDIR)/font_inter_regular12.h
 	$(CONV) $(OTF)/Inter-Regular.otf 14 font_inter_regular_14 > $(FDIR)/font_inter_regular14.h
@@ -119,6 +120,11 @@ regen-font:
 	$(CONV) $(OTF)/Inter-SemiBold.otf 22 font_inter_semibold_bold_22 > $(FDIR)/font_inter_semibold22.h
 	$(CONV) $(JBM)/JetBrainsMono-Regular.ttf 14 font_jetbrainsmono_regular_regular_14 --mono > $(FDIR)/font_jetbrains_regular14.h
 	$(CONV) $(JBM)/JetBrainsMono-Bold.ttf 14 font_jetbrainsmono_bold_bold_14 --mono > $(FDIR)/font_jetbrains_bold14.h
+	for f in Regular:13:regular_regular_13:interregular_13 Regular:15:regular_regular_15:interregular_15 \
+	  SemiBold:15:semibold_regular_15:intersemibold_15 SemiBold:34:semibold_regular_34:intersemibold_34 \
+	  SemiBold:48:semibold_regular_48:intersemibold_48; do IFS=: read -r peso tam nom fich <<< "$$f"; \
+	  $(CONV) $(OTF)/Inter-$$peso.otf $$tam font_inter_$$nom | sed 's|"../font_aa.h"|"../../../../lib/font_aa.h"|' \
+	    > glibc/apps/aurora-installer/fonts/$$fich.h; done
 	@{ \
 	  echo '// user/lib/font_system.c — GENERADO. No editar a mano.'; \
 	  echo '// Regenerar con: make -C user regen-font'; \
