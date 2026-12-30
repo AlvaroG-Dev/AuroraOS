@@ -27,24 +27,29 @@ done
 sec "chrome --version (sin sandbox)"; timeout 30 "$B" --version --no-sandbox 2>&1; echo "rc=$?"
 sec "script lanzador"; head -n 60 "$D/google-chrome" 2>&1 | grep -v '^#' | head -n 40
 mkdir -p /tmp/chd; PROF=/tmp/chd/prof
+# El fallo es del usuario normal (uid 1000), no de root: las pruebas van con ese usuario.
+U=${SUDO_USER:-$(cat /run/aurora-session 2>/dev/null)}; [ -z "$U" ] && U=$(getent passwd 1000 | cut -d: -f1)
+if [ -n "$U" ] && [ "$U" != root ]; then ASU="sudo -u $U -H"; else ASU=""; fi
+echo "pruebas como: ${U:-root} (ASU='$ASU')"; id "$U" 2>&1
+UID_N=$(id -u "${U:-root}" 2>/dev/null); ls -ln /run/user /tmp/.config /tmp/.X11-unix 2>&1 | head -n 20
+mkdir -p /tmp/chd/cfg /tmp/chd/cache; chmod 1777 /tmp/chd; chmod 777 /tmp/chd/cfg /tmp/chd/cache; 
 run() { # nombre, args...
   n=$1; shift
   sec "PRUEBA: $n"
-  rm -rf $PROF /tmp/chd/$n.out; mkdir -p $PROF
-  ( timeout 40 "$B" --user-data-dir=$PROF --headless=new --no-first-run --disable-dev-shm-usage \
+  rm -rf $PROF /tmp/chd/$n.out; mkdir -p $PROF; [ -n "$ASU" ] && chown -R "$U" $PROF /tmp/chd/cfg /tmp/chd/cache 2>/dev/null
+  ( $ASU env AURORA_RUN="$(dirname "$B")" XDG_CONFIG_HOME=/tmp/chd/cfg XDG_CACHE_HOME=/tmp/chd/cache timeout 40 "$B" --user-data-dir=$PROF --headless=new --no-first-run --disable-dev-shm-usage \
       --enable-logging=stderr --v=0 "$@" --dump-dom about:blank > /tmp/chd/$n.out 2>&1; echo "rc=$?" >> /tmp/chd/$n.out )
   tail -n 40 /tmp/chd/$n.out
 }
-AURORA_RUN=1 run headless-nosandbox --no-sandbox --disable-gpu
-mkdir -p /tmp/chd/cfg /tmp/chd/cache
-export XDG_CONFIG_HOME=/tmp/chd/cfg XDG_CACHE_HOME=/tmp/chd/cache
+run headless-nosandbox --no-sandbox --disable-gpu
+mkdir -p /tmp/chd/cfg /tmp/chd/cache; chmod 777 /tmp/chd/cfg /tmp/chd/cache
 dmesg -c >/dev/null 2>&1
-AURORA_RUN=1 run headless-sandbox --disable-gpu --v=1 --vmodule=*sandbox*=3,*zygote*=3,*namespace*=3,*credentials*=3
+run headless-sandbox --disable-gpu --v=1 --vmodule=*sandbox*=3,*zygote*=3,*namespace*=3,*credentials*=3
 sec "kernel tras la prueba con sandbox (int3: ultimas syscalls)"
 dmesg | grep -E "LASTSYS|\\[ISR\\]|\\[SEC\\]|userns|SIGTRAP" | tail -n 120
 sec "PRUEBA: ventana (aurora-run, 45 s)"
-rm -rf $PROF; mkdir -p $PROF
-( aurora-run --con linux "${D}/google-chrome" --user-data-dir=$PROF --no-first-run file:///etc/os-release > /tmp/chd/win.out 2>&1 & )
+rm -rf $PROF; mkdir -p $PROF; [ -n "$ASU" ] && chown -R "$U" $PROF
+( $ASU aurora-run --con linux "${D}/google-chrome" --user-data-dir=$PROF --no-first-run file:///etc/os-release > /tmp/chd/win.out 2>&1 & )
 sleep 45
 echo "procesos:"; for p in /proc/[0-9]*; do c=$(tr '\0' ' ' < $p/cmdline 2>/dev/null); case "$c" in *chrome*) echo "${p#/proc/} $(echo "$c" | cut -c1-150)";; esac; done | head -n 20
 tail -n 50 /tmp/chd/win.out
@@ -54,7 +59,7 @@ if [ -n "$D" ] && grep -q -a 'X11; AuroraOS x64' "$B" 2>/dev/null; then
   aurora-identidad quitar "$D" 2>&1
   run headless-sinparche --no-sandbox --disable-gpu
   rm -rf $PROF; mkdir -p $PROF
-  ( aurora-run --con linux "${D}/google-chrome" --user-data-dir=$PROF --no-first-run file:///etc/os-release > /tmp/chd/win2.out 2>&1 & )
+  ( $ASU aurora-run --con linux "${D}/google-chrome" --user-data-dir=$PROF --no-first-run file:///etc/os-release > /tmp/chd/win2.out 2>&1 & )
   sleep 45; echo "ventana sin parche:"; tail -n 30 /tmp/chd/win2.out
   pkill -f "$D/chrome" 2>/dev/null; sleep 2
   aurora-identidad arreglar "$D" 2>&1

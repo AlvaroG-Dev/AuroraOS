@@ -1,5 +1,6 @@
 // kernel/slab.c
 #include "slab.h"
+#include "cpu.h"
 #include "heap.h"
 #include "klog.h"
 #include "paging.h"
@@ -286,6 +287,29 @@ static void slab_list_push(slab_header_t **head, slab_header_t *hdr) {
   *head = hdr;
 }
 
+// Objetos libres a mano por CPU: lo normal es pedir y soltar sin tocar el
+// cerrojo de la cache. Solo los toca su CPU, con las IRQ cortadas.
+#define SLAB_MAG 16
+typedef struct {
+  uint32_t n;
+  void *o[SLAB_MAG];
+} slab_mag_t;
+static struct {
+  slab_mag_t m[SLAB_NUM_CACHES];
+} __attribute__((aligned(64))) g_mags[MAX_CPUS];
+
+static inline unsigned long mag_irq_save(void) {
+  unsigned long f;
+  __asm__ volatile("pushfq; popq %0; cli" : "=r"(f)::"memory");
+  return f;
+}
+static inline void mag_irq_restore(unsigned long f) {
+  if (f & 0x200)
+    __asm__ volatile("sti" ::: "memory");
+}
+
+static void *slab_alloc_core(slab_cache_t *c, slab_mag_t *extra);
+
 void *slab_alloc(size_t size) {
   if (!slab_ready || size == 0)
     return NULL;
@@ -293,7 +317,16 @@ void *slab_alloc(size_t size) {
   slab_cache_t *c = cache_for_size(size);
   if (!c)
     return NULL;
+  unsigned long f = mag_irq_save();
+  slab_mag_t *m = &g_mags[smp_processor_id()].m[c - caches];
+  void *p = m->n ? m->o[--m->n] : slab_alloc_core(c, m);
+  mag_irq_restore(f);
+  return p ? p : slab_alloc_core(c, NULL);
+}
 
+// Saca un objeto. Con `extra` (IRQ cortadas) llena ademas medio cargador de esa
+// CPU, y si no hay hueco devuelve NULL en vez de crecer.
+static void *slab_alloc_core(slab_cache_t *c, slab_mag_t *extra) {
   for (;;) {
     unsigned long flags = spin_lock_irqsave(&c->lock);
 
@@ -315,6 +348,13 @@ void *slab_alloc(size_t size) {
       hdr->freelist = *(void **)obj;
       hdr->objs_free--;
       c->used_count++;
+      while (extra && extra->n < SLAB_MAG / 2 && hdr->objs_free) {
+        void *e = hdr->freelist;
+        hdr->freelist = *(void **)e;
+        hdr->objs_free--;
+        c->used_count++;
+        extra->o[extra->n++] = e;
+      }
       if (hdr->objs_free == 0) {
         slab_list_del(&c->slabs, hdr);
         slab_list_push(&c->full_slabs, hdr);
@@ -324,6 +364,9 @@ void *slab_alloc(size_t size) {
     }
 
     spin_unlock_irqrestore(&c->lock, flags);
+
+    if (extra)
+      return NULL;
 
     // [FIX-OOM] Crecimiento. Al soltar el lock antes de slab_grow, otro
     // thread podría consumir el slab recién creado antes de que lo
@@ -342,6 +385,8 @@ static inline slab_header_t *header_of(void *ptr) {
   uint64_t p = (uint64_t)ptr;
   return (slab_header_t *)(p & ~(PAGE_SIZE - 1));
 }
+
+static void slab_free_core(slab_cache_t *c, slab_header_t *hdr, void *ptr);
 
 void slab_free(void *ptr) {
   if (!ptr || !slab_ready)
@@ -365,6 +410,30 @@ void slab_free(void *ptr) {
     LOG_ERR("[SLAB] slab sin cache: %p", ptr);
     return;
   }
+
+  void *old[SLAB_MAG / 2];
+  uint32_t no = 0;
+  unsigned long f = mag_irq_save();
+  slab_mag_t *m = &g_mags[smp_processor_id()].m[c - caches];
+  for (uint32_t i = 0; i < m->n; i++)
+    if (m->o[i] == ptr) {
+      mag_irq_restore(f);
+      LOG_ERR("[SLAB] kfree con objeto ya libre: %p", ptr);
+      return;
+    }
+  if (m->n == SLAB_MAG) { // lleno: vuelve la mitad mas antigua
+    no = SLAB_MAG / 2;
+    memcpy(old, m->o, sizeof(old));
+    memmove(m->o, m->o + no, (SLAB_MAG - no) * sizeof(void *));
+    m->n -= no;
+  }
+  m->o[m->n++] = ptr;
+  mag_irq_restore(f);
+  for (uint32_t i = 0; i < no; i++)
+    slab_free_core(c, header_of(old[i]), old[i]);
+}
+
+static void slab_free_core(slab_cache_t *c, slab_header_t *hdr, void *ptr) {
 
   unsigned long flags = spin_lock_irqsave(&c->lock);
 

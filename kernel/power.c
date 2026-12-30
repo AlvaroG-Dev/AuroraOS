@@ -270,6 +270,8 @@ __attribute__((noreturn)) void power_request(power_action_t action,
 
   // Volcar los FS antes de tocar procesos: los drivers de disco aun viven.
   etc_persist_flush(); // [U2.3]
+  extern int g_ext2_final_sync;
+  g_ext2_final_sync = 1; // deja los ext4 marcados como desmontados limpios
   if (fat32_sync_all() != 0 || vfs_sync_all() != 0)
     LOG_WARN("[POWER] sync de FS fallo");
 

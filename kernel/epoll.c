@@ -639,7 +639,7 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
 
   int64_t ret;
   uint64_t start = ktime_ns();
-  bool full = false;
+  bool full = false, slept = false;
   for (;;) {
     int n = epoll_collect(ep, kout, maxev, full);
     if (n > 0) {
@@ -652,7 +652,9 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
     uint64_t now = ktime_ns();
     if (deadline && now >= deadline) {
       ret = 0;
-      if (full)
+      // Sin haber esperado (plazo 0) basta con lo que han avisado las colas:
+      // epoll_collect ya mira a todos cada EPOLL_FULL_NS.
+      if (full || !slept)
         break;
       full = true; // ultima mirada, a todos
       continue;
@@ -670,6 +672,7 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
       break;
     }
     full = r == 0;
+    slept = true;
   }
   if (kout != small)
     kfree(kout);

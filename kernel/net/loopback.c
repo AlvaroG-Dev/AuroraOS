@@ -16,6 +16,7 @@
 #include "../uaccess.h" // errno
 #include "netif.h"
 #include "skb.h"
+#include "../sched.h"
 #include "../cpu.h"
 #include "../kthread.h"
 #include "../spinlock.h"
@@ -65,6 +66,15 @@ static int lo_worker(void *arg) {
   return 0;
 }
 
+static inline unsigned long irq_save(void) {
+  unsigned long f;
+  __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) : : "memory");
+  return f;
+}
+static inline void irq_restore(unsigned long f) {
+  __asm__ volatile("push %0; popfq" : : "r"(f) : "memory", "cc");
+}
+
 static int lo_transmit(netif_t *netif, skb_t *skb) {
   if (!netif || !skb)
     return -EINVAL;
@@ -85,7 +95,40 @@ static int lo_transmit(netif_t *netif, skb_t *skb) {
     wake_up_all(&g_lo_wq);
     return 0;
   }
-  netif_rx(skb);
+  // Entregar un paquete suele provocar otro (dato -> ACK -> dato...). Entrando uno
+  // dentro de otro, una transferencia con la ventana abierta gastaba los 32 KiB de
+  // pila y pisaba la de otra tarea. El primero los va sacando de uno en uno.
+  task_t *t = sched_current();
+  if (!t) {
+    netif_rx(skb);
+    return 0;
+  }
+  unsigned long f = irq_save();
+  if (t->lo_busy) {
+    skb->next = NULL;
+    if (t->lo_tail)
+      t->lo_tail->next = skb;
+    else
+      t->lo_head = skb;
+    t->lo_tail = skb;
+    irq_restore(f);
+    return 0;
+  }
+  t->lo_busy = 1;
+  while (skb) {
+    irq_restore(f);
+    netif_rx(skb);
+    f = irq_save();
+    skb = t->lo_head;
+    if (skb) {
+      t->lo_head = skb->next;
+      if (!t->lo_head)
+        t->lo_tail = NULL;
+      skb->next = NULL;
+    }
+  }
+  t->lo_busy = 0;
+  irq_restore(f);
   return 0;
 }
 

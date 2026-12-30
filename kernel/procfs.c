@@ -413,16 +413,17 @@ static char *gen_aurora_prof(size_t *out_len) {
     o = kappend(buf, o, cap, " ");
     o += kfmt_u64(buf + o, cap - o, g_prof_ep_cyc / (f / 1000000 ? f / 1000000 : 1));
     o = kappend(buf, o, cap, "\n");
-    extern uint64_t g_prof_lk_cyc[9], g_prof_lk_cnt[9];
+    extern uint64_t prof_lk_read(int k, uint64_t *cyc);
     for (int i = 0; i < 9; i++) {
-      if (!g_prof_lk_cnt[i])
+      uint64_t lcyc, lcnt = prof_lk_read(i, &lcyc);
+      if (!lcnt)
         continue;
       o = kappend(buf, o, cap, "lk");
       o += kfmt_u64(buf + o, cap - o, (uint64_t)i);
       o = kappend(buf, o, cap, " ");
-      o += kfmt_u64(buf + o, cap - o, g_prof_lk_cnt[i]);
+      o += kfmt_u64(buf + o, cap - o, lcnt);
       o = kappend(buf, o, cap, " ");
-      o += kfmt_u64(buf + o, cap - o, g_prof_lk_cyc[i] / (f / 1000000 ? f / 1000000 : 1));
+      o += kfmt_u64(buf + o, cap - o, lcyc / (f / 1000000 ? f / 1000000 : 1));
       o = kappend(buf, o, cap, "\n");
     }
   }
@@ -502,10 +503,10 @@ static char *gen_aurora_prof(size_t *out_len) {
         }
     }
   }
-  o = kappend(buf, o, cap, "pf_tipo fallos us\n");
+  o = kappend(buf, o, cap, "pf_tipo fallos us us_disco\n");
   for (int i = 0; i < 8 && o < cap - 80; i++) {
-    uint64_t pf_n, pf_cyc;
-    pf_prof_read(i, &pf_n, &pf_cyc);
+    uint64_t pf_n, pf_cyc, pf_io;
+    pf_prof_read(i, &pf_n, &pf_cyc, &pf_io);
     if (!pf_n)
       continue;
     o = kappend(buf, o, cap, "pf");
@@ -514,6 +515,8 @@ static char *gen_aurora_prof(size_t *out_len) {
     o += kfmt_u64(buf + o, cap - o, pf_n);
     o = kappend(buf, o, cap, " ");
     o += kfmt_u64(buf + o, cap - o, pf_cyc / (f / 1000000 ? f / 1000000 : 1));
+    o = kappend(buf, o, cap, " ");
+    o += kfmt_u64(buf + o, cap - o, pf_io / 1000);
     o = kappend(buf, o, cap, "\n");
   }
   buf[o] = '\0';

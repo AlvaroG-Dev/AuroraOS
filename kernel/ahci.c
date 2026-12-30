@@ -923,7 +923,7 @@ static void ahci_cmd_complete(ahci_port_t *p) {
   //
   // Primer nivel de defensa: reintentar la lectura unas cuantas veces
   // antes de darla por perdida.
-  if (transferred == 0) {
+  if (transferred == 0 && p->xfer_left > 0) { // un FLUSH no transfiere nada
     for (int retry = 0; retry < 1000; retry++) {
       __asm__ volatile("pause");
       transferred = hdr->prdbc;
@@ -1401,9 +1401,12 @@ static void ahci_submit_dump(block_device_t *bdev) {
            p->error_count, p->timeout_count);
 }
 
+// bdev_flush() solo manda el BIO_FLUSH si hay algo aqui; lo atiende ahci_submit.
+static void ahci_flush_marker(block_device_t *bdev) { (void)bdev; }
+
 static block_ops_t ahci_ops = {
     .submit = ahci_submit,
-    .flush = NULL,
+    .flush = ahci_flush_marker,
     .dump = ahci_submit_dump,
 };
 

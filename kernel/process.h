@@ -175,6 +175,8 @@ typedef struct process {
   struct vma *vma_root;  // arbol por direccion (vma.c)
   struct vma *vma_spare; // VMA libres para reutilizar (pf.c)
   int vma_spares;
+  int prot_frag; // el ultimo trozo de mprotect esta sin juntar con sus vecinos
+  uint64_t prot_lo, prot_hi;
   uint8_t prof_wc; // su entrada en g_prof_wc + 1 (vfs.c)
   spinlock_t vma_lock;   // para quien mira el espacio de otro proceso (pf.h)
   mutex_t mm_lock;

@@ -108,7 +108,7 @@ static vma_t *vma_new(struct process *proc, uint64_t start, uint64_t end,
   if (v) {
     proc->vma_spare = v->next;
     proc->vma_spares--;
-    memset(v, 0, sizeof(*v));
+    *v = (vma_t){0};
   } else {
     v = (vma_t *)kzalloc(sizeof(vma_t));
     if (!v)
@@ -161,14 +161,11 @@ vma_t *vma_create(struct process *proc, uint64_t start, uint64_t end,
 // pasa a ser [at, end), con el mismo respaldo.
 static vma_t *vma_split(struct process *proc, vma_t *v, uint64_t at,
                         vma_t *right) {
-  right->start = at;
-  right->end = v->end;
   right->flags = v->flags;
   right->type = v->type;
   right->pad = v->pad;
   vma_inherit_backing(right, v, at - v->start);
-  vma_set_range(proc, v, v->start, at);
-  vma_link(proc, right);
+  vma_link_split(proc, v, right, at);
   if (vma_dev_inherit(right, v, proc) != 0)
     LOG_WARN("[PF] vm_ops->open fallo al dividir un VMA_DEV");
   return right;
@@ -187,17 +184,14 @@ static int vma_can_merge(const vma_t *a, const vma_t *b) {
 
 // Junta los VMA contiguos iguales que toquen [start, end]. Un programa que pide o
 // protege memoria a trozos (malloc, V8, Wine, ld.so) deja si no miles de VMA.
-static void vma_merge_range(struct process *proc, uint64_t start, uint64_t end) {
-  vma_t *v = vma_first(proc, start ? start - 1 : 0);
+static void vma_merge_range(struct process *proc, vma_t *v, uint64_t end) {
   while (v && v->next && v->start <= end) {
     vma_t *n = v->next;
     if (!vma_can_merge(v, n)) {
       v = n;
       continue;
     }
-    uint64_t e = n->end;
-    vma_unlink(proc, n);
-    vma_set_range(proc, v, v->start, e);
+    vma_absorb_next(proc, v);
     vma_drop(proc, n);
   }
 }
@@ -465,14 +459,15 @@ static int vma_owns_pages(const vma_t *v) {
 // hilos fallando a la vez, un contador unico era otra linea de cache disputada.
 // ---------------------------------------------------------------------------
 static struct {
-  uint64_t cnt[8], cyc[8], resolved;
+  uint64_t cnt[8], cyc[8], io[8], resolved;
 } __attribute__((aligned(64))) g_pf_cpu[MAX_CPUS];
 
-void pf_prof_read(int type, uint64_t *cnt, uint64_t *cyc) {
-  *cnt = *cyc = 0;
+void pf_prof_read(int type, uint64_t *cnt, uint64_t *cyc, uint64_t *io_ns) {
+  *cnt = *cyc = *io_ns = 0;
   for (int i = 0; i < MAX_CPUS; i++) {
     *cnt += g_pf_cpu[i].cnt[type & 7];
     *cyc += g_pf_cpu[i].cyc[type & 7];
+    *io_ns += g_pf_cpu[i].io[type & 7];
   }
 }
 
@@ -506,6 +501,8 @@ enum {
 extern int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
                                  uint64_t *phys_out, int create);
 extern int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out);
+extern int ext2_is_node(vfs_node_t *node);
+extern void ext2_page_wnote(vfs_node_t *node, uint64_t pgoff);
 
 static int mem_plenty(void) {
   return pmm_free_pages_count() > pmm_total_usable_pages() / 4;
@@ -665,9 +662,18 @@ static int fault_shared(struct process *proc, uint64_t *pml4, vma_t *vma,
   uint32_t cnt = (uint32_t)((we - ws) / PAGE_SIZE);
   uint32_t me = (uint32_t)((page - ws) / PAGE_SIZE);
   uint64_t po0 = pgoff - me;
-  if (priv && ext2_get_pages_around(node, po0, cnt, ph, mem_plenty()) == 0) {
+  // MAP_SHARED de ext2: con escritura solo la pagina que se escribe, para que el
+  // volcado sepa cuales mirar. Las demas, de lectura, y fault_wp las cambia.
+  int e2 = !priv && ext2_is_node(node);
+  if (e2 && write)
+    ext2_page_wnote(node, pgoff);
+  else if (e2)
+    flags &= ~(uint64_t)PTE_WRITABLE;
+  if (e2 && write) {
+    memset(ph, 0, sizeof(ph));
+  } else if ((priv || e2) && ext2_get_pages_around(node, po0, cnt, ph, mem_plenty()) == 0) {
     ;
-  } else if (priv) {
+  } else if (priv || e2) {
     for (uint32_t k = 0; k < cnt; k++)
       if (k == me || ext2_peek_page(node, po0 + k, &ph[k]) != 0)
         ph[k] = 0;
@@ -830,6 +836,10 @@ static int fault_wp(struct process *proc, uint64_t *pml4, uint64_t page,
   if (!privfile && !(raw & PTE_COW)) {
     if (!vma)
       return MF_PERM;
+    if (vma->type == VMA_SHARED && (raw & PTE_SHARED_OBJ) && vma->file_fd &&
+        vma->file_fd->node)
+      ext2_page_wnote(vma->file_fd->node,
+                      (vma->file_offset + (page - vma->start)) / PAGE_SIZE);
     uint64_t was = raw;
     if (__atomic_compare_exchange_n(pte, &was, raw | PTE_WRITABLE, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
@@ -884,6 +894,9 @@ static int mm_fault(struct process *proc, uint64_t cr2, uint64_t err,
   if (!proc || !proc->pml4_phys || cr2 >= USER_LIMIT)
     return MF_NONE;
   uint64_t t0 = rdtsc_now();
+  task_t *me = sched_current();
+  uint64_t io0 = me ? me->io_ns : 0;
+  uint64_t cpu0 = me ? me->run_ns : 0; // al ms, sin leer el reloj aqui
   uint64_t page = cr2 & ~0xFFFULL;
   int write = (err & 0x02) != 0;
   unsigned type = VMA_ANON;
@@ -959,9 +972,20 @@ again:;
   if (rc == MF_OK || rc == MF_MAJOR)
     g_pf_cpu[cpu].resolved++;
   uint64_t freq = klog_get_tsc_freq();
-  if (freq && dt > freq / 200)
-    LOG_WARN("[PF-SLOW] pid=%u cr2=%p type=%u total=%lu us", proc->pid,
-             (void *)page, type, (unsigned long)(dt / (freq / 1000000 + 1)));
+  uint64_t io = me ? me->io_ns - io0 : 0;
+  g_pf_cpu[cpu].io[type & 7] += io;
+  // Esperar al disco la primera vez que se toca un fichero no es un fallo lento: va
+  // a /proc/aurora-prof. Aqui, solo los que tardan por otra cosa.
+  if (freq && dt > freq / 200) {
+    uint64_t us = dt / (freq / 1000000 + 1);
+    uint64_t cpu1 = cpu0;
+    if (me)
+      sched_self_run_ns(&cpu1, NULL);
+    if (us > io / 1000 + 5000)
+      LOG_WARN("[PF-SLOW] pid=%u cr2=%p type=%u total=%lu us (disco %lu, cpu %lu)",
+               proc->pid, (void *)page, type, (unsigned long)us,
+               (unsigned long)(io / 1000), (unsigned long)((cpu1 - cpu0) / 1000));
+  }
   return rc;
 }
 
@@ -1220,16 +1244,28 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
   gather_init(&g, proc);
   int touched = 0;
   vma_t *dead = NULL;
+  // Tramos de VMA seguidos: sus paginas se quitan de una pasada y ellos, enteros,
+  // salen juntos del arbol.
+  uint64_t zs = 0, ze = 0;
+  int zown = 0;
+  vma_t *ca = NULL, *cb = NULL;
   while (v && v->start < end) {
     vma_t *next = v->next;
     uint64_t us = start > v->start ? start : v->start;
     uint64_t ue = end < v->end ? end : v->end;
-    zap_ptes(&g, us, ue, vma_owns_pages(v));
+    int own = vma_owns_pages(v);
+    if (ze != us || own != zown) {
+      if (ze > zs)
+        zap_ptes(&g, zs, ze, zown);
+      zs = us;
+      zown = own;
+    }
+    ze = ue;
     touched++;
     if (us == v->start && ue == v->end) {
-      vma_unlink(proc, v);
-      v->next = dead;
-      dead = v;
+      if (!ca)
+        ca = v;
+      cb = v;
     } else if (us == v->start) {
       if (v->file_fd)
         v->file_offset += ue - v->start;
@@ -1238,6 +1274,12 @@ int64_t vma_unmap_range(struct process *proc, uint64_t start, uint64_t end) {
       vma_set_range(proc, v, v->start, us);
     }
     v = next;
+  }
+  if (ze > zs)
+    zap_ptes(&g, zs, ze, zown);
+  if (ca) {
+    vma_cut(proc, ca, cb);
+    dead = ca;
   }
   zap_tables(&g, start, end);
   gather_flush(&g);
@@ -1313,7 +1355,10 @@ static int prot_ptes(uint64_t *pml4, uint64_t start, uint64_t end,
       // [COW] Una pagina aun compartida por fork no puede volverse escribible
       // aqui: la primera escritura la copiara. Igual la de un fichero en un
       // MAP_PRIVATE.
-      if ((raw & PTE_COW) || (privfile && (raw & PTE_SHARED_OBJ)))
+      // Y la de un MAP_SHARED de ext2 (privfile == 2): fault_wp avisa al FS.
+      if ((raw & PTE_COW) ||
+          (privfile && (raw & PTE_SHARED_OBJ) &&
+           (privfile == 1 || !(raw & PTE_WRITABLE))))
         e &= ~(uint64_t)PTE_WRITABLE;
       if (e == raw)
         continue;
@@ -1337,6 +1382,22 @@ static int in_brk(const struct process *proc, uint64_t a, uint64_t b) {
          b <= ((proc->heap_end + 0xFFFULL) & ~0xFFFULL);
 }
 
+static int prot_privfile(const vma_t *v) {
+  return v->type != VMA_SHARED         ? 0
+         : (v->pad & VMA_F_PRIVRO)     ? 1
+         : v->file_fd && ext2_is_node(v->file_fd->node) ? 2 : 0;
+}
+
+// Junta con sus vecinos el trozo que mprotect dejo aparte.
+static void prot_settle(struct process *proc) {
+  if (!proc->prot_frag)
+    return;
+  proc->prot_frag = 0;
+  vma_merge_range(proc, vma_first(proc, proc->prot_lo ? proc->prot_lo - 1 : 0),
+                  proc->prot_hi);
+  proc->prot_hi = 0;
+}
+
 static int64_t sys_mprotect_nolock(struct process *proc, uint64_t addr, uint64_t length,
                      uint64_t prot) {
   if (!proc)
@@ -1353,9 +1414,40 @@ static int64_t sys_mprotect_nolock(struct process *proc, uint64_t addr, uint64_t
     return -ENOMEM;
 
   uint64_t new_flags = prot_to_flags(prot);
+  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
+  uint64_t lo = ~0ULL, hi = 0, pos = addr;
+  int reduced = 0, changed = 0;
+  int64_t ret = 0;
+
+  // Un compilador JIT cambia una y otra vez los permisos del mismo trozo: mientras
+  // no pase a otro, el trozo sigue siendo un VMA aparte y solo cambian sus
+  // permisos. Se vuelve a juntar con sus vecinos al tocar otro sitio.
+  int again = addr == proc->prot_lo && end == proc->prot_hi;
+  if (!again) {
+    prot_settle(proc);
+    proc->prot_lo = addr;
+    proc->prot_hi = end;
+  }
 
   // Como mucho se parten el primero y el ultimo.
   vma_t *first = vma_first(proc, addr);
+  // Un extremo de un VMA que pasa a ser como su vecino (malloc ampliando su zona
+  // sobre una reserva PROT_NONE): basta con mover la frontera entre los dos.
+  if (first && first->start <= addr && first->end >= end &&
+      first->flags != new_flags && (first->start == addr) != (first->end == end)) {
+    int up = first->start == addr; // el trozo se une al de antes
+    vma_t *o = up ? first->prev : first->next;
+    vma_t as = *first;
+    as.flags = new_flags;
+    if (up ? vma_can_merge(o, &as) : vma_can_merge(&as, o)) {
+      reduced = prot_ptes(pml4, addr, end, new_flags, prot_privfile(first), &lo, &hi);
+      vma_t *r = up ? first : o; // el de la derecha empieza en otro sitio
+      if (r->type != VMA_ANON)
+        r->file_offset += up ? end - addr : addr - end;
+      vma_move_edge(proc, up ? o : first, up ? end : addr);
+      goto flush;
+    }
+  }
   vma_t *spare[2] = {NULL, NULL};
   int need = 0;
   for (vma_t *v = first; v && v->start < end; v = v->next)
@@ -1368,10 +1460,7 @@ static int64_t sys_mprotect_nolock(struct process *proc, uint64_t addr, uint64_t
       return -ENOMEM;
     }
 
-  uint64_t *pml4 = (uint64_t *)phys_to_virt(proc->pml4_phys);
-  uint64_t lo = ~0ULL, hi = 0, pos = addr;
-  int reduced = 0, changed = 0;
-  int64_t ret = 0;
+  vma_t *from = first && first->prev ? first->prev : first;
   for (vma_t *v = first; v && v->start < end; v = v->next) {
     if (v->start > pos) { // sin VMA: el brk, o un hueco
       if (!in_brk(proc, pos, v->start))
@@ -1387,8 +1476,7 @@ static int64_t sys_mprotect_nolock(struct process *proc, uint64_t addr, uint64_t
       vma_split(proc, v, end, spare[--need]);
     v->flags = new_flags;
     changed = 1;
-    reduced |= prot_ptes(pml4, v->start, v->end, new_flags,
-                         v->type == VMA_SHARED && (v->pad & VMA_F_PRIVRO), &lo,
+    reduced |= prot_ptes(pml4, v->start, v->end, new_flags, prot_privfile(v), &lo,
                          &hi);
     pos = v->end;
   }
@@ -1397,9 +1485,12 @@ static int64_t sys_mprotect_nolock(struct process *proc, uint64_t addr, uint64_t
       ret = -ENOMEM;
     reduced |= prot_ptes(pml4, pos, end, new_flags, 0, &lo, &hi);
   }
-  if (changed)
-    vma_merge_range(proc, addr, end);
+  if (changed && again)
+    proc->prot_frag = 1;
+  else if (changed)
+    vma_merge_range(proc, from, end);
 
+flush:
   // Si solo se amplian permisos no hace falta avisar a las demas CPUs: la que
   // tuviera los viejos falla una vez y se corrige sola (fault_spurious).
   if (reduced)
@@ -1515,8 +1606,6 @@ static int64_t mmap_file(struct process *proc, uint64_t base, uint64_t len,
     // a escritura copia en vez de escribir en el initrd).
     if (node_on(n, "tarfs"))
       v->pad = VMA_F_PRIVRO;
-    else if (node_on(n, "ext2"))
-      ext2_mmap_shared_note(n);
   } else if (!(flags & MMAP_MAP_SHARED) && (n->flags & VFS_FILE) &&
              n->ops->get_page) {
     // MAP_PRIVATE de fichero con get_page (tmpfs/memfd/ext2): comparte las
@@ -1600,7 +1689,7 @@ static int64_t sys_mmap_nolock(struct process *proc, uint64_t addr, uint64_t len
       !prev->file_fd) {
     vma_set_range(proc, prev, prev->start, base + len);
     if (vma_can_merge(prev, next))
-      vma_merge_range(proc, base + len, base + len);
+      vma_merge_range(proc, vma_first(proc, base + len - 1), base + len);
     return (int64_t)base;
   }
   if (next && next->start == base + len && next->type == VMA_ANON &&
@@ -1676,6 +1765,7 @@ static int64_t sys_mremap_nolock(struct process *proc, uint64_t old_addr, uint64
                    uint64_t new_size, uint64_t flags, uint64_t new_addr) {
   if (!proc || old_size == 0)
     return -EINVAL;
+  prot_settle(proc); // exige una sola zona
   if (flags & ~(uint64_t)(MREMAP_MAYMOVE | MREMAP_FIXED))
     return -EINVAL;
   int fixed = (flags & MREMAP_FIXED) != 0;
@@ -1731,7 +1821,7 @@ static int64_t sys_mremap_nolock(struct process *proc, uint64_t old_addr, uint64
   if (!fixed && v->end == old_addr + old_size &&
       (!v->next || v->next->start >= new_end)) {
     vma_set_range(proc, v, v->start, new_end);
-    vma_merge_range(proc, new_end, new_end);
+    vma_merge_range(proc, vma_first(proc, new_end - 1), new_end);
     return (int64_t)old_addr;
   }
 
@@ -1777,7 +1867,7 @@ static int64_t sys_mremap_nolock(struct process *proc, uint64_t old_addr, uint64
 
   // Los PTE ya estan vacios: solo se retira el VMA viejo y su respaldo.
   (void)vma_unmap_range(proc, old_addr, old_addr + old_size);
-  vma_merge_range(proc, dst, dst + new_size);
+  vma_merge_range(proc, vma_first(proc, dst ? dst - 1 : 0), dst + new_size);
   return (int64_t)dst;
 }
 

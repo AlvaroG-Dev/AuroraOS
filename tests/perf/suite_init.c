@@ -71,6 +71,10 @@ int main(void) {
     printf("SUITE %-22s %s rc=%d %.1f s\n", names[i] + 3, rc ? "FALLO" : "ok", rc,
            (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9);
   }
+  if (ok && umount("/mnt") != 0) {
+    printf("SUITE umount /mnt FALLO %d\n", errno);
+    bad++;
+  }
   printf("SUITE-FIN %d fallidos de %d\n", bad, n);
   for (;;)
     pause();

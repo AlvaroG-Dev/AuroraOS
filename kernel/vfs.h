@@ -251,6 +251,7 @@ typedef struct vfs_ops {
 struct vfs_node {
   char name[VFS_PATH_MAX];
   uint32_t flags;
+  uint32_t mflags; // VFS_MS_* del mount por el que se llego (lo pone el lookup)
   size_t size;
   uint32_t inode;
   vfs_ops_t *ops;
@@ -364,6 +365,37 @@ typedef struct {
 int vfs_readdir_node_c(vfs_node_t *node, uint64_t index, vfs_rd_cursor_t *cur,
                        vfs_dirent_t *out);
 
+// getdents por lotes. El FS recorre el directorio desde `pos` (0 = principio;
+// el resto son valores suyos, estables aunque se borren entradas) y llama a emit
+// con cada entrada y la posicion siguiente; si emit devuelve != 0 no cabe y se
+// para ahi. Sin iterate se usa ops->readdir, entrada a entrada.
+typedef struct vfs_dirctx {
+  uint64_t pos;
+  int (*emit)(struct vfs_dirctx *c, const char *name, size_t nlen, uint64_t ino,
+              uint32_t vfs_type, uint64_t next);
+} vfs_dirctx_t;
+typedef int (*vfs_iterate_fn)(vfs_node_t *dir, vfs_dirctx_t *c);
+
+// Lookup que no repite trabajo: devuelve el nodo, o NULL. Con NULL, *pos = 0 si
+// la ruta no existe; si no, path[0..*pos) es un symlink intermedio, `link` su
+// destino (VFS_PATH_MAX) y el VFS sigue por ahi.
+// Un lookup_ex sin nodo puede dejar en *pos el motivo si no es -ENOENT.
+#define VFS_LK_ERR(e) ((size_t)0 - (size_t)(e))
+typedef vfs_node_t *(*vfs_lookup_ex_fn)(void *fs_priv, const char *path,
+                                        char *link, size_t *pos);
+// Se registran aparte (no son campos de vfs_ops/vfs_fs_ops) para no cambiar el
+// ABI de los .kur ya compilados.
+void vfs_register_iterate(const vfs_ops_t *ops, vfs_iterate_fn fn);
+void vfs_register_lookup_ex(const vfs_fs_ops_t *ops, vfs_lookup_ex_fn fn);
+// getdents64 en `buf` (del kernel). Bytes, 0 al final, -EINVAL si no cabe ni una.
+int64_t vfs_getdents(vfs_node_t *dir, uint64_t *pos, void *buf, size_t size);
+// Nodo a cero sin limpiar los dos buffers de ruta (1 KiB).
+vfs_node_t *vfs_node_new(void);
+// Abre un nodo ya buscado (consume su referencia). `created`: lo acaba de crear
+// este open y no se comprueban sus permisos.
+int vfs_open_node_for_proc(void *proc_ptr, vfs_node_t *node, int flags,
+                           int created);
+
 // --- Init y mount ---
 void vfs_init(void);
 
@@ -446,6 +478,15 @@ vfs_node_t *vfs_lookup(const char *path);
 // path apunta a un symlink, devuelve el nodo del symlink con
 // is_symlink=1 y link_target relleno. Se usa para lstat() y readlink().
 vfs_node_t *vfs_lookup_nofollow(const char *path);
+// Como las dos de arriba, y si no hay nodo deja en *err el motivo (-ENOENT,
+// -ENOTDIR, -ELOOP, -ENAMETOOLONG).
+vfs_node_t *vfs_lookup_err(const char *path, int no_follow, int *err);
+// Ruta a la que lleva `path` tras seguir sus symlinks, exista o no el final
+// (open(O_CREAT) por un enlace que cuelga). `out` de VFS_PATH_MAX.
+int vfs_resolve_links(const char *path, char *out);
+// vfs_node_t/vfs_stat_t: nlink o blocks a 0 de verdad (0 = "el FS no lo dice").
+#define VFS_NLINK_NONE UINT32_MAX
+#define VFS_BLOCKS_NONE UINT64_MAX
 
 // [3.1] Lee el target de un symlink en `path`. Escribe hasta bufsize-1
 // bytes + NUL. Devuelve la longitud SIN NUL, o -EINVAL si no es

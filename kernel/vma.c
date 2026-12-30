@@ -149,17 +149,11 @@ void vma_link(struct process *p, vma_t *v) {
   vma_readers_unlock(p, f);
 }
 
+static void tree_del(struct process *p, vma_t *v);
 void vma_unlink(struct process *p, vma_t *v) {
   unsigned long f = vma_readers_lock(p);
-  while (v->left || v->right) {
-    vma_t *c = !v->left                         ? v->right
-               : !v->right                      ? v->left
-               : v->left->prio > v->right->prio ? v->left
-                                                : v->right;
-    rotate_up(p, c);
-  }
+  tree_del(p, v);
   vma_t *par = v->parent;
-  link_child(p, par, v, NULL);
   if (v->prev)
     v->prev->next = v->next;
   else
@@ -182,6 +176,130 @@ void vma_set_range(struct process *p, vma_t *v, uint64_t start, uint64_t end) {
   gap_propagate(v);
   if (v->next)
     gap_propagate(v->next);
+  vma_readers_unlock(p, f);
+}
+
+// `r` pasa a ser la parte de `v` desde `at`. Es el siguiente de v, asi que su
+// sitio en el arbol se sabe sin buscarlo, y como no hay hueco entre los dos ni
+// cambia el de despues, los max_gap de arriba tampoco cambian.
+void vma_link_split(struct process *p, vma_t *v, vma_t *r, uint64_t at) {
+  unsigned long f = vma_readers_lock(p);
+  r->start = at;
+  r->end = v->end;
+  v->end = at;
+  vma_t *n = v->next, *par;
+  if (!v->right) {
+    v->right = r;
+    par = v;
+  } else {
+    n->left = r; // el siguiente de v es el menor de su rama derecha
+    par = n;
+  }
+  r->left = r->right = NULL;
+  r->parent = par;
+  r->prev = v;
+  r->next = n;
+  v->next = r;
+  if (n)
+    n->prev = r;
+  r->max_gap = 0;
+  r->prio = treap_rand();
+  while (r->parent && r->prio > r->parent->prio)
+    rotate_up(p, r);
+  vma_readers_unlock(p, f);
+}
+
+static void tree_del(struct process *p, vma_t *v) {
+  while (v->left || v->right) {
+    vma_t *c = !v->left                         ? v->right
+               : !v->right                      ? v->left
+               : v->left->prio > v->right->prio ? v->left
+                                                : v->right;
+    rotate_up(p, c);
+  }
+  link_child(p, v->parent, v, NULL);
+}
+
+// `v` absorbe al siguiente, que empieza donde el acaba. Tampoco mueve huecos.
+void vma_absorb_next(struct process *p, vma_t *v) {
+  unsigned long f = vma_readers_lock(p);
+  vma_t *n = v->next;
+  tree_del(p, n);
+  v->end = n->end;
+  v->next = n->next;
+  if (n->next)
+    n->next->prev = v;
+  if (p->vma_cache == n)
+    p->vma_cache = v;
+  n->parent = n->next = n->prev = NULL;
+  vma_readers_unlock(p, f);
+}
+
+// La frontera entre `v` y el siguiente, que se tocan, pasa a `at`.
+void vma_move_edge(struct process *p, vma_t *v, uint64_t at) {
+  unsigned long f = vma_readers_lock(p);
+  v->end = at;
+  v->next->start = at;
+  vma_readers_unlock(p, f);
+}
+
+static void tree_split(vma_t *t, uint64_t key, vma_t **l, vma_t **r) {
+  if (!t) {
+    *l = *r = NULL;
+    return;
+  }
+  if (t->start < key) {
+    tree_split(t->right, key, &t->right, r);
+    if (t->right)
+      t->right->parent = t;
+    *l = t;
+  } else {
+    tree_split(t->left, key, l, &t->left);
+    if (t->left)
+      t->left->parent = t;
+    *r = t;
+  }
+  gap_update(t);
+}
+static vma_t *tree_join(vma_t *l, vma_t *r) {
+  if (!l || !r)
+    return l ? l : r;
+  vma_t *t, *c;
+  if (l->prio > r->prio) {
+    t = l;
+    c = t->right = tree_join(l->right, r);
+  } else {
+    t = r;
+    c = t->left = tree_join(l, r->left);
+  }
+  c->parent = t;
+  gap_update(t);
+  return t;
+}
+
+// Quita de una vez los VMA de `a` a `b` (seguidos en la lista). Siguen unidos por
+// ->next y b->next queda a NULL.
+void vma_cut(struct process *p, vma_t *a, vma_t *b) {
+  if (a == b) {
+    vma_unlink(p, a);
+    return;
+  }
+  unsigned long f = vma_readers_lock(p);
+  vma_t *prev = a->prev, *next = b->next, *l, *m, *r;
+  tree_split(p->vma_root, a->start, &l, &r);
+  tree_split(r, b->end, &m, &r);
+  if (prev)
+    prev->next = next;
+  else
+    p->vma_list = next;
+  if (next)
+    next->prev = prev;
+  b->next = NULL;
+  p->vma_cache = NULL;
+  p->vma_root = tree_join(l, r);
+  if (p->vma_root)
+    p->vma_root->parent = NULL;
+  gap_propagate(next);
   vma_readers_unlock(p, f);
 }
 

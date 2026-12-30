@@ -6840,8 +6840,12 @@ static void test_bcache_basic(void) {
   bc_put(b);
 
   // Expulsión: con tope de 8 KiB y 32 bloques sucios, no se pierde ninguno.
+  // Lo que ya habia (superbloques y descriptores fijados por los discos
+  // montados) cuenta: se empieza a escribir cuando la mitad esta sucia.
   size_t old_limit = bc_get_limit();
   bc_set_limit(8 * 1024);
+  struct bc_stats st0;
+  bc_get_stats(&st0);
   for (uint32_t i = 0; i < 32; i++) {
     b = bc_get(&dev, 20 + i, 1024);
     TEST_ASSERT(b != NULL, "get %u", i);
@@ -6853,7 +6857,8 @@ static void test_bcache_basic(void) {
   }
   struct bc_stats st;
   bc_get_stats(&st);
-  TEST_ASSERT(st.bufs <= 9, "tope respetado (%llu bufs)", (unsigned long long)st.bufs);
+  TEST_ASSERT(st.bufs <= 9 + 2 * st0.bufs, "tope respetado (%llu bufs, %llu antes)",
+              (unsigned long long)st.bufs, (unsigned long long)st0.bufs);
   TEST_ASSERT(st.evictions > 0, "hubo expulsiones");
   TEST_ASSERT(bc_sync_dev(&dev) == 0, "sync final");
   int ok = 1;

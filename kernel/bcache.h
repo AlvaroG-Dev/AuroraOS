@@ -6,17 +6,17 @@
 // dispositivo, <= 4096). Un mismo bdev debe usar siempre el mismo `bs`.
 //
 // Modelo: write-back. bc_get() devuelve el búfer con una referencia; el
-// llamante modifica bc_data() y llama a bc_mark_dirty() antes de bc_put().
-// Los búfers sucios se escriben en bc_sync_dev()/bc_sync_all() o al ser
-// expulsados (LRU, solo los de refs == 0). Un hilo de write-back periódico
-// se añadirá con ext2 (E2); aquí solo está el mecanismo.
+// llamante modifica bc_data() y llama a bc_mark_dirty() DESPUÉS de cambiarlo y
+// antes de bc_put(). Los sucios se escriben en bc_sync_*(), cada 5 s (ext2) o
+// cuando son demasiados (bc_balance). Solo se expulsan búfers limpios y sin uso.
 //
-// Concurrencia v1: un único mutex global que se mantiene durante la E/S
-// (simple y correcto; se afinará en E7).
+// Concurrencia: los aciertos no comparten cerrojo entre CPUs y ninguna E/S se
+// hace con cerrojos de la caché tomados (ver el orden en bcache.c).
 #ifndef KERNEL_BCACHE_H
 #define KERNEL_BCACHE_H
 
 #include "block.h"
+#include "mutex.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,6 +30,9 @@ bc_buf_t *bc_get(block_device_t *bdev, uint64_t blk, uint32_t bs);
 // Como bc_get pero sin leer del disco: el contenido sale a cero. Para
 // bloques recién asignados que se van a sobrescribir entero.
 bc_buf_t *bc_get_new(block_device_t *bdev, uint64_t blk, uint32_t bs);
+
+// Como bc_get_new pero sin poner a cero: SOLO si se va a escribir entero.
+bc_buf_t *bc_get_over(block_device_t *bdev, uint64_t blk, uint32_t bs);
 
 // El búfer si ya está en caché (con referencia), NULL si no (no lee del disco).
 bc_buf_t *bc_get_cached(block_device_t *bdev, uint64_t blk, uint32_t bs);
@@ -57,14 +60,28 @@ int bc_sync_all(void);
 // referencias. Se usa en umount para que el siguiente montaje relea el disco.
 int bc_invalidate_dev(block_device_t *bdev);
 
+// Sistema de ficheros montado en `bdev`: los metadatos se retratan con `lock`
+// tomado, entre dos operaciones; antes se llama a pre(arg) para que deje en la
+// caché lo que tenga pendiente. lock == NULL: quitarlo.
+void bc_set_fs(block_device_t *bdev, mutex_t *lock, void (*pre)(void *),
+               void *arg);
+uint32_t bc_dirty_meta(block_device_t *bdev); // bloques de metadatos sucios
+void bc_balance(block_device_t *bdev, uint32_t bs); // tras escribir, sin cerrojos
+
 // Journal (jbd2) de un dispositivo: los metadatos sucios (los que no son datos de
-// ficheros) se escriben como UNA transacción por commit() y solo después en su
-// sitio; luego done() deja el journal vacío. commit() se llama con la caché
-// bloqueada: no puede llamar a bc_*. max_blocks = bloques por transacción.
+// ficheros) se escriben como UNA transacción por commit(), que al volver la ha
+// dejado firme en el disco (y con ella los datos escritos antes); luego van a su
+// sitio sin barrera. commit() devuelve -ENOSPC si el log está lleno: entonces se
+// llama a ckpt(), que lo vacía cuando lo confirmado ya está firme en su sitio.
+// `bufs` es un retrato privado. Ninguna de las dos puede llamar a bc_sync_*.
+// max_blocks = bloques por transacción.
 typedef int (*bc_commit_fn)(void *priv, bc_buf_t **bufs, uint32_t n);
-typedef void (*bc_done_fn)(void *priv);
-void bc_set_journal(block_device_t *bdev, bc_commit_fn commit, bc_done_fn done,
+typedef int (*bc_ckpt_fn)(void *priv);
+void bc_set_journal(block_device_t *bdev, bc_commit_fn commit, bc_ckpt_fn ckpt,
                     void *priv, uint32_t max_blocks); // commit == NULL: quitarlo
+// Vacía el log. Hace falta tras bc_sync_dev() y ANTES de dar otro uso a un bloque
+// de metadatos liberado: si no, reproducir el log pisaría su contenido nuevo.
+int bc_checkpoint(block_device_t *bdev);
 
 // Cota de memoria en bytes (por defecto 16 MiB). Expulsa lo que sobre.
 void bc_set_limit(size_t bytes);

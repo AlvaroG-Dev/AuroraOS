@@ -660,8 +660,9 @@ static void uas_dump(block_device_t *bdev) {
            u->num_sectors, bdev->is_read_only ? " [RO]" : "");
 }
 
+static void uas_flush_marker(block_device_t *bdev) { (void)bdev; }
 static block_ops_t uas_ops = {
-    .submit = uas_submit, .flush = NULL, .dump = uas_dump};
+    .submit = uas_submit, .flush = uas_flush_marker, .dump = uas_dump};
 
 static int uas_spawn_worker(uas_dev_t *u) {
   while (g_uas_spawn != NULL)
