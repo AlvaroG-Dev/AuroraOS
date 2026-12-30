@@ -239,6 +239,19 @@ void ap_entry(void) {
   gdt_ap_init(my_cpu);
   DIAG('F');
 
+  // %gs -> cpu_local_data[my_cpu] ANTES de cualquier otro codigo C: con la base
+  // a 0, smp_processor_id() y sched_current() leen la memoria baja fisica, que
+  // en hardware real tiene basura del firmware (en QEMU suele ser 0). Asi
+  // syscall_init_ap() indexaba fuera de tabla y el AP moria con #GP al arrancar.
+  cpu_local_data[my_cpu].cpu_id = my_cpu;
+  cpu_local_data[my_cpu].lapic_id = my_apic_id;
+  cpu_local_data[my_cpu].kernel_stack = smp_boot_params->ap_stack_top[my_cpu];
+  cpu_local_data[my_cpu].current_task = NULL;
+  cpu_local_data[my_cpu].ticks_since_resched = 0;
+  wrmsr(MSR_GS_BASE, (uint64_t)&cpu_local_data[my_cpu]);
+  wrmsr(MSR_KERNEL_GS_BASE, 0);
+  DIAG('H');
+
   // ---------------------------------------------------------------------
   // [FIX] Cargar la IDT ANTES de cualquier wrmsr.
   //
@@ -271,19 +284,6 @@ void ap_entry(void) {
   uint64_t star = rdmsr(MSR_STAR);
   LOG_DEBUG("[AP] CPU %d STAR=0x%lx (R3_CS=0x%lx)", my_cpu, (unsigned long)star,
             (unsigned long)((star >> 48) & 0xFFFF));
-
-  // Configurar %gs apuntando a cpu_local_data[my_cpu].
-  uint64_t cpu_ptr = (uint64_t)&cpu_local_data[my_cpu];
-  wrmsr(MSR_GS_BASE, cpu_ptr);
-  wrmsr(MSR_KERNEL_GS_BASE, 0);
-  DIAG('H');
-
-  cpu_local_data[my_cpu].cpu_id = my_cpu;
-  cpu_local_data[my_cpu].lapic_id = my_apic_id;
-  cpu_local_data[my_cpu].kernel_stack = smp_boot_params->ap_stack_top[my_cpu];
-  cpu_local_data[my_cpu].current_task = NULL;
-  cpu_local_data[my_cpu].ticks_since_resched = 0;
-  DIAG('I');
 
   apic_init_ap();
   extern void lapic_timer_init_ap(void);

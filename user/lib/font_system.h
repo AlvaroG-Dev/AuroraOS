@@ -11,3 +11,5 @@ const font_aa_t *font_system_mono(void);
 // misma que usa el escritorio. La mono queda para terminal y editor.
 const font_aa_t *font_system_ui(void);
 const font_aa_t *font_system_ui_bold(void);
+// Títulos de página y de estados vacíos: Inter SemiBold 22.
+const font_aa_t *font_system_ui_title(void);

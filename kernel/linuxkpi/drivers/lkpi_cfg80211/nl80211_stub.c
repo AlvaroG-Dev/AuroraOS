@@ -14,7 +14,7 @@
 
 extern int aurora_wifi_init(void);
 extern void aurora_wifi_exit(void);
-extern void aurora_wifi_connect_result(struct net_device *dev, int status);
+extern void aurora_wifi_connect_result(struct net_device *dev, int status, int reason);
 extern void aurora_wifi_disconnected(struct net_device *dev);
 extern void aurora_wifi_timeout(struct net_device *dev, const char *what);
 int nl80211_init(void) { return aurora_wifi_init(); }
@@ -42,7 +42,7 @@ void nl80211_send_assoc_timeout(struct cfg80211_registered_device *rdev, struct 
 	aurora_wifi_timeout(netdev, "sin respuesta a la asociacion");
 }
 void nl80211_send_connect_result(struct cfg80211_registered_device *rdev, struct net_device *netdev, struct cfg80211_connect_resp_params *params, gfp_t gfp) {
-	aurora_wifi_connect_result(netdev, params->status);
+	aurora_wifi_connect_result(netdev, params->status, params->timeout_reason);
 }
 void nl80211_send_roamed(struct cfg80211_registered_device *rdev, struct net_device *netdev, struct cfg80211_roam_info *info, gfp_t gfp) { }
 void nl80211_send_port_authorized(struct cfg80211_registered_device *rdev, struct net_device *netdev, const u8 *peer_addr, const u8 *td_bitmap, u8 td_bitmap_len) { }

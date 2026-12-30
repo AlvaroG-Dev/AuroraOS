@@ -36,7 +36,10 @@ install: $(GLIBC_APPS)
 
 # Cada app lleva la nota .note.aurora (aurora-note.c): aurora-run la reconoce
 # como app nativa de Aurora y no como app Linux.
-$(GLIBC_APPS): %: apps/%/main.c aurora-note.c
+# Las cabeceras comunes (aurora_ui.h...) también obligan a recompilar.
+APP_DEPS := $(wildcard ../lib/*.h ../lib/*.c ../syscall.h apps/*/*.h)
+
+$(GLIBC_APPS): %: apps/%/main.c aurora-note.c $(APP_DEPS)
 	@mkdir -p $(SYSDIR)
 	$(GLIBC_CC) $(GLIBC_CFLAGS) -o $@ $< aurora-note.c -Wl,-u,aurora_app_note $(GLIBC_LIBS)
 

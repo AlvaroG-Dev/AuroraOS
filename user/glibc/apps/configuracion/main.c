@@ -52,7 +52,7 @@ extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
 
 #define WIN_W 860
-#define WIN_H 580
+#define WIN_H 620
 #define TITLEBAR_H 38 // = AURORA_TITLEBAR_HEIGHT (kernel/gfx/theme.h)
 #define SIDE_W 212
 #define CX (SIDE_W + 28) // margen izquierdo del contenido
@@ -90,9 +90,17 @@ static const uint32_t k_sec_col[S_COUNT] = {0xFF8B5CF6, 0xFFFF7A59, 0xFF0891B2, 
                                             0xFF64748B, 0xFF14B8A6, 0xFF475569};
 #define G_ETH S_COUNT
 #define G_LO (S_COUNT + 1)
-#define HEAD_Y 22 // título de la sección
-#define BODY_Y 54 // primera tarjeta
+#define HEAD_Y 24 // título de la sección
+#define BODY_Y 84 // primera tarjeta, bajo el título y su explicación
 static int g_sec = S_APARIENCIA;
+// Para qué sirve cada sección, bajo su título.
+static const char *k_sec_desc[S_COUNT] = {
+    "Modo claro u oscuro y estilo de las ventanas", "La imagen de fondo del escritorio",
+    "Qué se muestra en la barra de arriba", "Brillo y resolución", "Volumen y dispositivos de salida",
+    "Estado de las conexiones por cable y direcciones", "Redes inalámbricas cercanas", "Teclados, ratones y altavoces inalámbricos",
+    "Qué conexiones pueden entrar en este equipo", "El hardware detectado y su controlador", "Carga, salud y ahorro de energía",
+    "Zona horaria, formato y ajuste automático", "Espacio usado en cada disco", "Versiones nuevas de AuroraOS",
+    "Este equipo y la versión del sistema"};
 
 static uint64_t now_ms(void) {
   struct timespec ts;
@@ -464,7 +472,7 @@ static int bt_run(const char *a1, const char *a2, const char *a3) {
 
 
 // ---- Wi-Fi (/dev/aurora-wifi; redes guardadas, CLI y servicio: aurora-wifi) ----
-#define WF_MAX 24
+#define WF_MAX 64
 typedef struct {
   char ssid[40], sec[12];
   int freq, sig, known;
@@ -472,10 +480,12 @@ typedef struct {
 static wf_row_t g_wf[WF_MAX];
 static int g_nwf;
 static int g_wf_dev; // existe /dev/aurora-wifi
-static char g_wf_state[16], g_wf_iface[16], g_wf_ssid[40], g_wf_err[48];
+static char g_wf_state[16], g_wf_iface[16], g_wf_ssid[40], g_wf_err[96];
 static char g_known[16][40];
 static int g_nknown;
 static int g_wf_pid; // hijo aurora-wifi en curso
+static int g_wf_connecting; // ese hijo está conectando a g_wf_target
+static char g_wf_target[40], g_wf_fail[96]; // último intento y por qué falló
 static char g_wf_sel[40]; // red elegida (pide clave)
 static int g_pw_edit;
 static char g_pw[64];
@@ -507,7 +517,7 @@ static void load_known(void) {
 }
 
 static void load_wifi(void) {
-  static char buf[6144];
+  static char buf[8192];
   g_nwf = 0;
   g_wf_state[0] = g_wf_iface[0] = g_wf_ssid[0] = g_wf_err[0] = 0;
   g_wf_dev = read_small("/dev/aurora-wifi", buf, sizeof(buf)) >= 0;
@@ -549,7 +559,14 @@ static void load_wifi(void) {
               at = i;
           if (at < 0 && g_nwf < WF_MAX)
             at = g_nwf++;
-          else if (at >= 0 && g_wf[at].sig >= sig)
+          else if (at < 0) { // lista llena: fuera la más débil si esta es mejor
+            int weak = 0;
+            for (int i = 1; i < g_nwf; i++)
+              if (g_wf[i].sig < g_wf[weak].sig)
+                weak = i;
+            if (sig > g_wf[weak].sig)
+              at = weak;
+          } else if (at >= 0 && g_wf[at].sig >= sig)
             at = -1;
           if (at >= 0) {
             wf_row_t *r = &g_wf[at];
@@ -573,9 +590,33 @@ static void load_wifi(void) {
       g_wf[j + 1] = t;
     }
   }
-  int st;
-  if (g_wf_pid > 0 && waitpid(g_wf_pid, &st, 1) == g_wf_pid)
+  int st = 0, r = g_wf_pid > 0 ? (int)waitpid(g_wf_pid, &st, 1) : 0;
+  if (r != 0 && g_wf_pid > 0) { // terminó (o ya no existe)
     g_wf_pid = 0;
+    if (g_wf_connecting) {
+      g_wf_connecting = 0;
+      if (g_msg[0] && !strncmp(g_msg, "Conectando", 10))
+        g_msg[0] = 0;
+      if (r > 0 && st != 0 && strcmp(g_wf_state, "connected"))
+        snprintf(g_wf_fail, sizeof(g_wf_fail), "%s",
+                 !strcmp(g_wf_state, "failed") && g_wf_err[0]
+                     ? g_wf_err
+                     : "No se pudo iniciar. Pulsa Buscar y comprueba la clave.");
+    }
+  }
+  if (g_wf_connecting) { // el driver aún no ha cambiado de estado
+    if (strcmp(g_wf_state, "handshake") && strcmp(g_wf_state, "connected")) {
+      snprintf(g_wf_state, sizeof(g_wf_state), "connecting");
+      snprintf(g_wf_ssid, sizeof(g_wf_ssid), "%s", g_wf_target);
+    }
+  } else if (g_wf_fail[0]) {
+    if (!strcmp(g_wf_state, "connected")) {
+      g_wf_fail[0] = 0;
+    } else {
+      snprintf(g_wf_state, sizeof(g_wf_state), "failed");
+      snprintf(g_wf_err, sizeof(g_wf_err), "%s", g_wf_fail);
+    }
+  }
 }
 
 static int wf_busy(void) {
@@ -1065,16 +1106,7 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   fill(x + r, y, w - 2 * r, h, c);
   fill(x, y + r, r, h - 2 * r, c);
   fill(x + w - r, y + r, r, h - 2 * r, c);
-  for (int j = 0; j < r; j++)
-    for (int i = 0; i < r; i++) {
-      int dx = r - i, dy = r - j;
-      if (dx * dx + dy * dy <= r * r) {
-        fill(x + i, y + j, 1, 1, c);
-        fill(x + w - 1 - i, y + j, 1, 1, c);
-        fill(x + i, y + h - 1 - j, 1, 1, c);
-        fill(x + w - 1 - i, y + h - 1 - j, 1, 1, c);
-      }
-    }
+  aui_corners(g_px, WIN_W, WIN_H, x, y, w, h, r, c);
 }
 
 static void stroke_round(int x, int y, int w, int h, int r, int t, uint32_t c, uint32_t inner) {
@@ -1141,15 +1173,16 @@ static void mini_desktop(int x, int y, int w, int h, int light) {
   fill_round(x + w / 2 - 30, y + h - 14, 60, 9, 4, bar);
 }
 
-#define MODE_Y (BODY_Y + 4)
+#define MODE_Y (BODY_Y + 26)
 #define MODE_W 200
 #define MODE_H 124
 #define HOST_Y 80 // fila del nombre del equipo (Acerca de)
 
 static void draw_presets(void);
+static void page_empty(const char *icon, const char *title, const char *txt);
 static void draw_apariencia(void) {
   int fh = g_font->height;
-  text(CX, HEAD_Y, "Modo", P->text);
+  text(CX, BODY_Y, "Modo", P->text);
   int light = (int)(g_theme_seen & 1);
   for (int i = 0; i < 2; i++) {
     int x = CX + i * (MODE_W + 24), y = MODE_Y;
@@ -1197,7 +1230,6 @@ static void wall_rect(int i, int *x, int *y) {
 }
 
 static void draw_fondo(void) {
-  text(CX, HEAD_Y, "Fondo de escritorio", P->text);
   for (int i = 0; i < g_nwall; i++) {
     int x, y;
     wall_rect(i, &x, &y);
@@ -1252,7 +1284,6 @@ static void draw_pantalla(void) {
     snprintf(ratio, sizeof(ratio), "-");
   if (!strcmp(ratio, "8:5"))
     snprintf(ratio, sizeof(ratio), "16:10");
-  text(CX, HEAD_Y, "Pantalla", P->text);
   draw_brillo_card(BODY_Y, w);
   int y0 = BODY_Y + BRI_CARD_H + 14;
   card(CX, y0, w, 36 * 3);
@@ -1276,7 +1307,7 @@ static void draw_pantalla(void) {
 
 
 // ---- Zonas pulsables (se rellenan al dibujar cada página) ----
-enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE,
+enum { H_WF_SCAN = 1, H_WF_DISC, H_WF_CONN, H_WF_FORGET, H_WF_PWGO, H_WF_PW, H_WF_PAGE, H_WF_CANCEL,
        H_GOTO, H_DISP_FILT, H_DISP_PAGE, H_UPD_CHECK, H_UPD_APPLY, H_UPD_ROLLBACK, H_FW_TOGGLE, H_FW_PROFILE, H_FW_SAVE, H_FW_DEL, H_FW_PORT,
        H_PRESET, H_BAR_OPT, H_BAR_BIT, H_POWER_SAVE, H_AUTO_TIME, H_SYNC_NOW, H_TZ, H_SET_INC, H_SET_DEC,
        H_SET_APPLY, H_SL_VOL, H_SL_BRI, H_SND_MUTE, H_SND_TEST };
@@ -1449,24 +1480,29 @@ static void ip_str(char *o, size_t n, uint32_t ip) {
   snprintf(o, n, "%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, ip >> 24);
 }
 
-static void page_title(const char *t, const char *sub) {
-  text(CX, HEAD_Y, t, P->text);
-  if (sub)
-    text(CX + ui_text_width(g_font, t) + 14, HEAD_Y, sub, P->dim);
-}
-
 // Pequeño par etiqueta (tenue) / valor, en una celda de ancho cw.
 static void cell(int x, int y, int cw, const char *k, const char *v) {
   text(x, y, k, P->dim);
   text_fit(x, y + g_font->height + 3, v, cw - 10, P->text);
 }
 
+// Pantalla vacía en el área de contenido de la sección.
+static void page_empty(const char *icon, const char *title, const char *txt) {
+  aui_canvas_t cv = {g_px, WIN_W, WIN_H};
+  int y = aui_empty(&cv, SIDE_W, BODY_Y, WIN_W - SIDE_W, WIN_H - BODY_Y - 40,
+                    icon ? icon : "", title, txt);
+  if (!icon) { // sonido: el altavoz se dibuja a mano (una línea de texto)
+    int top = y - 14 - 124 - (g_font->height + 5);
+    draw_speaker(SIDE_W + (WIN_W - SIDE_W) / 2 - 16, top + 20, 32, 2, P->dim);
+  }
+}
+
 // ---- Red ----
 static void draw_red(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
-  page_title("Red", NULL);
   if (g_nif == 0) {
-    text(CX, BODY_Y + 8, "No hay interfaces de red.", P->dim);
+    page_empty("sim-network-wired", "No hay conexiones de red",
+               "Conecta un cable de red o un adaptador USB y aparecerá aquí.");
     return;
   }
   int y = BODY_Y;
@@ -1630,7 +1666,6 @@ static void draw_wifi_missing(int w) {
 static void draw_wifi(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   uint32_t C = k_sec_col[S_WIFI];
-  page_title("Wi-Fi", NULL);
   if (!g_wf_dev) {
     draw_wifi_missing(w);
     return;
@@ -1723,8 +1758,10 @@ static void draw_wifi(void) {
     int ok = sec_supported(r->sec);
     int bx2 = CX + w - 16 - 92;
     if (!cur && ok) {
-      btn(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, "Conectar", C, 0xFFFFFFFF);
-      hit(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, H_WF_CONN, k);
+      int asking = g_wf_sel[0] && !strcmp(r->ssid, g_wf_sel);
+      btn(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, asking ? "Cancelar" : "Conectar", asking ? P->line : C,
+          asking ? P->text : 0xFFFFFFFF);
+      hit(bx2, y + (WF_ROW_H - 28) / 2, 92, 28, asking ? H_WF_CANCEL : H_WF_CONN, k);
       if (r->known) {
         btn(bx2 - 82, y + (WF_ROW_H - 28) / 2, 74, 28, "Olvidar", P->line, P->text);
         hit(bx2 - 82, y + (WF_ROW_H - 28) / 2, 74, 28, H_WF_FORGET, k);
@@ -1776,7 +1813,6 @@ static int disp_visible(int *idx) {
 static void draw_disp(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   uint32_t C = k_sec_col[S_DISP];
-  page_title("Dispositivos", NULL);
   int nodrv = 0, bound = 0;
   for (int i = 0; i < g_npci; i++) {
     int b = pci_bucket(&g_pci[i]);
@@ -1832,17 +1868,19 @@ static void draw_disp(void) {
     tile(pci_glyph(d), CX + 12, y + 7, 32, col);
     const char *vn = vendor_name(d->ven);
     char title[96], sub[96];
+    snprintf(title, sizeof(title), "%s", class_name(d));
     if (vn)
-      snprintf(title, sizeof(title), "%s  %04x", vn, d->dev);
+      snprintf(sub, sizeof(sub), "%s  -  %04x:%04x  -  ranura %02x:%02x.%x", vn, d->ven, d->dev, d->bus, d->slot, d->func);
     else
-      snprintf(title, sizeof(title), "Fabricante %04x  %04x", d->ven, d->dev);
-    snprintf(sub, sizeof(sub), "%s  -  %02x:%02x.%x  -  %04x:%04x", class_name(d), d->bus, d->slot, d->func, d->ven, d->dev);
+      snprintf(sub, sizeof(sub), "%04x:%04x  -  ranura %02x:%02x.%x", d->ven, d->dev, d->bus, d->slot, d->func);
     text_fit(CX + 56, y + 6, title, w - 56 - 200, P->text);
     text_fit(CX + 56, y + 8 + fh, sub, w - 56 - 200, P->dim);
     int cw = 0;
     if (d->drv[0]) {
-      cw = ui_text_width(g_font, d->drv) + 22;
-      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, d->drv, mix(P->card, C, 70), P->text, NULL);
+      char dl[48];
+      snprintf(dl, sizeof(dl), "Driver %s", d->drv);
+      cw = ui_text_width(g_font, dl) + 22;
+      chip(CX + w - 14 - cw, y + (rh - 24) / 2, 24, dl, mix(P->card, P->ok, 70), P->text, NULL);
     } else if ((b <= 3 && d->cls != 6) || pci_nodrv_note(d) || pci_is_rtsx(d)) {
       const char *nt = pci_nodrv_note(d);
       const char *l = nt ? nt : "Sin driver";
@@ -1867,9 +1905,9 @@ static void bt_button(int x, int y, const char *label, int enabled) {
 
 static void draw_bt(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
-  text(CX, HEAD_Y, "Bluetooth", P->text);
   if (!g_bt_have_ctrl) {
-    text(CX, BODY_Y + 8, "No hay controlador Bluetooth (o el servicio no ha arrancado).", P->dim);
+    page_empty("sim-bluetooth-active", "No hay Bluetooth",
+               "No se ha encontrado ningún controlador Bluetooth, o el servicio no ha arrancado.");
     return;
   }
   // Barra superior: estado + buscar
@@ -1930,7 +1968,6 @@ static void bt_click(int x, int y) {
 
 static void draw_almac(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
-  text(CX, HEAD_Y, "Almacenamiento", P->text);
   if (g_nmnt == 0) {
     text(CX, BODY_Y + 8, "No hay sistemas de ficheros montados.", P->dim);
     return;
@@ -1981,7 +2018,6 @@ static void draw_almac(void) {
 static void draw_actual(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   upd_t *u = &g_upd;
-  page_title("Actualizaciones", "canal de desarrollo");
   int busy = !strcmp(u->state, "busy");
   uint32_t C = k_sec_col[S_ACTUAL];
   // Estado + botones
@@ -2268,7 +2304,6 @@ static void fw_open_port(void) {
 #define FW_ROW_H 30
 static void draw_fw(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
-  page_title("Cortafuegos", NULL);
   if (!g_fw_have) {
     text(CX, BODY_Y + 8, "El kernel no tiene cortafuegos (arranque con sec.fw=0).", P->dim);
     return;
@@ -2569,11 +2604,9 @@ static void draw_brillo_card(int y, int w) {
 static void draw_sonido(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   uint32_t C = g_lv.col;
-  page_title("Sonido", NULL);
   if (g_lv.vol < 0) {
-    card(CX, BODY_Y, w, 64);
-    text(CX + 16, BODY_Y + 14, "No hay ningún dispositivo de sonido.", P->text);
-    text_fit(CX + 16, BODY_Y + 18 + fh, "Si conectas unos auriculares o un altavoz USB aparecerán aquí solos.", w - 32, P->dim);
+    page_empty(NULL, "No hay ningún dispositivo de sonido",
+               "Si conectas unos auriculares o un altavoz USB aparecerán aquí solos.");
     return;
   }
   // Volumen
@@ -2645,7 +2678,7 @@ static const int k_preset_alpha[PRESET_N] = {170, 120, 255, 170, 215};
 static const int k_preset_rad[PRESET_N] = {7, 9, 5, 3, 6};
 static const int k_preset_dock[PRESET_N] = {100, 100, 100, 82, 92};
 static const uint32_t k_preset_acc[PRESET_N] = {0xFF3EE89B, 0xFF5AC8FA, 0xFF3EE89B, 0xFF3EE89B, 0xFF8E9AAF};
-#define PRE_Y 316
+#define PRE_Y (BODY_Y + 286)
 #define PRE_H 78
 
 static void preset_rect(int i, int *x, int *w) {
@@ -2737,7 +2770,6 @@ static void bar_preview(char *o, size_t cap) {
 
 static void draw_barra(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
-  page_title("Barra superior", NULL);
   // Vista previa de la zona derecha de la barra
   fill_round(CX, BODY_Y, w, 34, 10, P->card);
   char pv[96];
@@ -2804,11 +2836,9 @@ static void load_bat(void) {
 static void draw_bateria(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   uint32_t C = k_sec_col[S_BATERIA];
-  page_title("Batería", NULL);
   if (!g_bat.have) {
-    card(CX, BODY_Y, w, 64);
-    text(CX + 16, BODY_Y + 14, "No se ha encontrado ninguna batería.", P->text);
-    text_fit(CX + 16, BODY_Y + 18 + fh, "Es un equipo de sobremesa o el firmware (ACPI) no la describe.", w - 32, P->dim);
+    text(CX, BODY_Y, "No se ha encontrado ninguna batería.", P->text);
+    text_fit(CX, BODY_Y + g_font->height + 4, "Es un equipo de sobremesa o el firmware (ACPI) no la describe.", w, P->dim);
   } else {
     int charging = !strcmp(g_bat.status, "Charging"), full = !strcmp(g_bat.status, "Full");
     int disch = !strcmp(g_bat.status, "Discharging");
@@ -2928,7 +2958,6 @@ static void tz_env(void) {
 static void draw_hora(void) {
   int fh = g_font->height, w = WIN_W - CX - 28;
   uint32_t C = k_sec_col[S_HORA];
-  page_title("Fecha y hora", NULL);
   tz_env();
   time_t now = time(NULL);
   struct tm tm;
@@ -3139,6 +3168,11 @@ static void redraw(void) {
     tile(i, 14, y, 26, k_sec_col[i]);
     text(50, y - 2 + (30 - fh) / 2, k_sections[i], on ? P->sel_text : P->text);
   }
+  {
+    aui_canvas_t cv = {g_px, WIN_W, WIN_H};
+    aui_title(&cv, CX, HEAD_Y, k_sections[g_sec], P->text);
+    text_fit(CX, HEAD_Y + 28, k_sec_desc[g_sec], WIN_W - CX - 28, P->dim);
+  }
   switch (g_sec) {
   case S_APARIENCIA: draw_apariencia(); break;
   case S_FONDO: draw_fondo(); break;
@@ -3177,10 +3211,22 @@ static void set_section(int s) {
   g_dirty = 1;
 }
 
-static void wifi_connect_to(const char *ssid, const char *pass, int known) {
-  if (g_wf_pid > 0)
+static void wifi_connect_to(const char *name, const char *pass, int known) {
+  char ssid[40]; // copia: name puede ser g_wf_sel, que se vacía más abajo
+  snprintf(ssid, sizeof(ssid), "%s", name);
+  if (g_wf_pid > 0) {
+    snprintf(g_msg, sizeof(g_msg), "Espera: todavía hay otra operación Wi-Fi en curso.");
     return;
+  }
   g_wf_pid = known ? wf_run("reconnect", ssid, NULL) : wf_run("connect", ssid, pass);
+  g_wf_fail[0] = 0;
+  if (g_wf_pid <= 0) {
+    g_wf_pid = 0;
+    snprintf(g_msg, sizeof(g_msg), "No se pudo ejecutar aurora-wifi.");
+    return;
+  }
+  g_wf_connecting = 1;
+  snprintf(g_wf_target, sizeof(g_wf_target), "%s", ssid);
   g_wf_sel[0] = 0;
   g_pw_edit = 0;
   g_pw[0] = 0;
@@ -3210,12 +3256,14 @@ static int on_hit(int id, int arg) {
     return 1;
   case H_WF_SCAN:
     if (!wf_busy()) {
+      g_wf_fail[0] = 0;
       g_wf_pid = wf_run("scan", NULL, NULL);
       g_msg[0] = 0;
       snprintf(g_wf_state, sizeof(g_wf_state), "scanning");
     }
     return 1;
   case H_WF_DISC:
+    g_wf_fail[0] = 0;
     wf_run("disconnect", NULL, NULL);
     g_msg[0] = 0;
     return 1;
@@ -3239,6 +3287,11 @@ static int on_hit(int id, int arg) {
     load_wifi();
     return 1;
   }
+  case H_WF_CANCEL:
+    g_wf_sel[0] = 0;
+    g_pw[0] = 0;
+    g_pw_edit = 0;
+    return 1;
   case H_WF_PW:
     g_pw_edit = 1;
     return 1;

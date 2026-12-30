@@ -152,16 +152,7 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   fill(x + r, y, w - 2 * r, h, c);
   fill(x, y + r, r, h - 2 * r, c);
   fill(x + w - r, y + r, r, h - 2 * r, c);
-  for (int j = 0; j < r; j++)
-    for (int i = 0; i < r; i++) {
-      int dx = r - i, dy = r - j;
-      if (dx * dx + dy * dy <= r * r) {
-        px(x + i, y + j, c);
-        px(x + w - 1 - i, y + j, c);
-        px(x + i, y + h - 1 - j, c);
-        px(x + w - 1 - i, y + h - 1 - j, c);
-      }
-    }
+  aui_corners(g_px, W, H, x, y, w, h, r, c);
 }
 static void ring(int x, int y, int w, int h, int r, uint32_t line, uint32_t inner) {
   fill_round(x, y, w, h, r, line);

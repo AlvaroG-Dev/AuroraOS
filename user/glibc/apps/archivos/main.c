@@ -857,6 +857,14 @@ static void redraw(void) {
         fill(ex + 6 - r, ey + 2 + r, 2 * r + 2, 1, ec);
       fill(ex, ey + 10, 14, 2, ec);
     }
+    if (!strcmp(d->icon, "sim-media-optical")) { // solo lectura: "0 B libres" no dice nada
+      char l[64], a[32];
+      fmt_bytes(a, sizeof(a), d->total);
+      snprintf(l, sizeof(l), "%s - solo lectura", a);
+      text(22, sy + 26, l, on ? P->sel_text : P->dim);
+      sy += DISK_H;
+      continue;
+    }
     float frac = d->total ? (float)((double)d->used / (double)d->total) : 0;
     uint32_t col = frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent;
     int bx = 22, bw = SIDE_W - 44, by = sy + 26;

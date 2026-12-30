@@ -116,6 +116,36 @@ static inline void aui_fill(aui_canvas_t *c, int x, int y, int w, int h,
 static inline float aui_sqrt(float v) { return __builtin_sqrtf(v); }
 static inline float aui_clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
+// Cobertura (0..255) del píxel (i, j) de una esquina de radio r, contando
+// desde la esquina exterior hacia dentro.
+static inline uint32_t aui_corner_cov(int r, int i, int j) {
+  float dx = (float)(r - i) - 0.5f, dy = (float)(r - j) - 0.5f;
+  return (uint32_t)(aui_clamp01((float)r + 0.5f - aui_sqrt(dx * dx + dy * dy)) * 255.0f);
+}
+// *d pasa hacia c según cov, los cuatro canales (ventanas con alfa incluidas).
+static inline void aui_mix_px(uint32_t *d, uint32_t c, uint32_t cov) {
+  uint32_t o = 0;
+  for (int s = 0; s < 32; s += 8)
+    o |= ((((c >> s) & 0xFF) * cov + ((*d >> s) & 0xFF) * (255 - cov)) / 255) << s;
+  *d = o;
+}
+// Las cuatro esquinas suavizadas de un rectángulo, sobre un búfer ARGB suelto.
+static inline void aui_corners(uint32_t *px, int pw, int ph, int x, int y, int w,
+                               int h, int r, uint32_t c) {
+  for (int j = 0; j < r; j++)
+    for (int i = 0; i < r; i++) {
+      uint32_t cov = aui_corner_cov(r, i, j);
+      if (!cov)
+        continue;
+      int xs[2] = {x + i, x + w - 1 - i}, ys[2] = {y + j, y + h - 1 - j};
+      for (int k = 0; k < 4; k++) {
+        int px_ = xs[k & 1], py_ = ys[k >> 1];
+        if (px_ >= 0 && py_ >= 0 && px_ < pw && py_ < ph)
+          aui_mix_px(&px[py_ * pw + px_], c, cov);
+      }
+    }
+}
+
 // Rectángulo con esquinas redondeadas antialiasadas (radio r).
 static inline void aui_fill_round(aui_canvas_t *c, int x, int y, int w, int h,
                                   int r, uint32_t rgb) {
@@ -342,6 +372,45 @@ static inline int aui_wrap(const font_aa_t *f, const char *s, int maxw,
         p++;
   }
   return n;
+}
+
+// ---------------------------------------------------------------------------
+// Títulos y pantallas vacías
+// ---------------------------------------------------------------------------
+// Título grande de página. `y` es la parte alta de las mayúsculas.
+static inline void aui_title(aui_canvas_t *c, int x, int y, const char *s,
+                             uint32_t rgb) {
+  const font_aa_t *f = font_system_ui_title();
+  const glyph_aa_t *H = &f->glyphs['H'];
+  aui_text(c, x, y - (f->height - H->bearing_y), s, rgb, f);
+}
+
+// Pantalla vacía centrada en (x, y, w, h): icono simbólico en un disco, título
+// y explicación (se parte en líneas). Devuelve la y libre bajo el texto, para
+// poner ahí el botón de la acción principal.
+static inline int aui_empty(aui_canvas_t *c, int x, int y, int w, int h,
+                            const char *icon, const char *title,
+                            const char *text) {
+  const aui_pal_t *P = aui_pal();
+  const font_aa_t *fr = font_system_ui(), *ft = font_system_ui_title();
+  const char *ls[4];
+  int ll[4], tw = w - 48 > 420 ? 420 : w - 48;
+  int n = text ? aui_wrap(fr, text, tw, ls, ll, 4) : 0;
+  int lh = fr->height + 5, total = 72 + 20 + 24 + 8 + n * lh;
+  int top = y + (h - total) / 2;
+  aui_fill_round(c, x + w / 2 - 36, top, 72, 72, 36, P->field);
+  aic_draw(c, icon, x + w / 2 - 17, top + 19, 34, P->dim);
+  int ty = top + 92;
+  aui_text_centered(c, x, ty, w, 24, title, P->text, ft);
+  ty += 32;
+  for (int i = 0; i < n; i++, ty += lh) {
+    char tmp[160];
+    int len = ll[i] < 159 ? ll[i] : 159;
+    memcpy(tmp, ls[i], (size_t)len);
+    tmp[len] = 0;
+    aui_text_centered(c, x, ty, w, lh, tmp, P->dim, fr);
+  }
+  return ty + 14;
 }
 
 // ---------------------------------------------------------------------------

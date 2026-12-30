@@ -1209,13 +1209,14 @@ static void fill_round(int x, int y, int w, int h, int r, uint32_t c) {
   fill(x + w - r, y + r, r, h - 2 * r, c);
   for (int j = 0; j < r; j++)
     for (int i = 0; i < r; i++) {
-      int dx = r - i, dy = r - j;
-      if (dx * dx + dy * dy <= r * r) {
-        fill(x + i, y + j, 1, 1, c);
-        fill(x + w - 1 - i, y + j, 1, 1, c);
-        fill(x + i, y + h - 1 - j, 1, 1, c);
-        fill(x + w - 1 - i, y + h - 1 - j, 1, 1, c);
-      }
+      uint32_t a = (c >> 24) * aui_corner_cov(r, i, j) / 255;
+      if (!a)
+        continue;
+      uint32_t cc = (c & 0xFFFFFF) | (a << 24);
+      fill(x + i, y + j, 1, 1, cc);
+      fill(x + w - 1 - i, y + j, 1, 1, cc);
+      fill(x + i, y + h - 1 - j, 1, 1, cc);
+      fill(x + w - 1 - i, y + h - 1 - j, 1, 1, cc);
     }
 }
 
