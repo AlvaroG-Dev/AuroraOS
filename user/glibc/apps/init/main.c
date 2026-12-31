@@ -268,12 +268,8 @@ static void fix_home_owner(const struct passwd *pw) {
   // La marca va fuera de la casa: el usuario no puede hacer que se repita.
   char mark[64];
   snprintf(mark, sizeof(mark), "/data/.aurora-owner-%u", (unsigned)pw->pw_uid);
-  if (access(mark, F_OK) == 0)
-    return;
-  int mfd = open(mark, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-  if (mfd < 0)
-    return; // sin donde anotarlo no se repite en cada arranque
-  close(mfd);
+  if (access(mark, F_OK) == 0 || access("/data", W_OK) != 0)
+    return; // hecho, o sin donde anotarlo (no repetir en cada arranque)
   int fd = open(pw->pw_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   struct stat st;
   if (fd < 0 || fstat(fd, &st) != 0) {
@@ -284,6 +280,10 @@ static void fix_home_owner(const struct passwd *pw) {
   if (st.st_uid == 0)
     (void)fchown(fd, pw->pw_uid, pw->pw_gid);
   fix_tree(fd, st.st_dev, pw->pw_uid, pw->pw_gid, 0);
+  // Se anota al terminar: un apagado a mitad repite el recorrido.
+  int mfd = open(mark, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  if (mfd >= 0)
+    close(mfd);
 }
 
 static void session_init(const char *name) {
@@ -590,6 +590,10 @@ static pid_t spawn_lock(void) {
 
 // Servidor Wayland nativo: cada ventana Wayland es una ventana de Aurora.
 static pid_t spawn_wayland(void) {
+  // Usuario de sesion no valido: como root abriria como root lo anclado al Dock.
+  // Sin proceso hijo, init tampoco lo relanza.
+  if (g_sess_bad && !g_installer_mode)
+    return -1;
   pid_t pid = fork();
   if (pid < 0) {
     perror("init: fork");
