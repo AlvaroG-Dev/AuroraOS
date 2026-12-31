@@ -122,9 +122,57 @@ int64_t pty_master_write(tty_pty_t *pty, const void *buf, size_t size) {
   if (!pty || !buf || size == 0)
     return 0;
   const uint8_t *src = (const uint8_t *)buf;
-  for (size_t i = 0; i < size; i++)
-    tty_slave_receive(&pty->slave, src[i]);
-  return (int64_t)size;
+  size_t i = 0;
+  while (i < size && tty_slave_can_receive(&pty->slave, src[i]))
+    tty_slave_receive(&pty->slave, src[i++]);
+  return (int64_t)i; // puede ser menos: el slave está lleno
+}
+
+// El programa ha leído su entrada: hay sitio para quien escribe en el master.
+void pty_input_drained(struct tty_pty *pty) { wake_up_all(&pty->m_read_wq); }
+
+static bool pty_input_has_room(void *arg) {
+  tty_pty_t *pty = (tty_pty_t *)arg;
+  return tty_slave_can_receive(&pty->slave, 'a') ||
+         __atomic_load_n(&pty->slave_open, __ATOMIC_ACQUIRE) == 0;
+}
+
+// write() del master. Como en Linux: si el programa no lee, con O_NONBLOCK se
+// devuelve lo que cupo (o EAGAIN) y sin él se espera, sin el cerrojo del fd para
+// que otro hilo pueda seguir leyendo del master.
+static int64_t pty_master_write_fd(file_descriptor_t *f, const void *ubuf,
+                                   size_t n, uint64_t *pos) {
+  if (pos != &f->offset)
+    return -ESPIPE;
+  tty_pty_t *pty = (tty_pty_t *)f->node->priv;
+  size_t total = 0;
+  int64_t err = 0;
+  while (total < n) {
+    uint8_t tmp[256];
+    size_t chunk = n - total < sizeof(tmp) ? n - total : sizeof(tmp);
+    if (copy_from_user(tmp, (const uint8_t *)ubuf + total, chunk) < 0) {
+      err = -EFAULT;
+      break;
+    }
+    size_t done = (size_t)pty_master_write(pty, tmp, chunk);
+    total += done;
+    if (done == chunk)
+      continue;
+    if (__atomic_load_n(&pty->slave_open, __ATOMIC_ACQUIRE) == 0) {
+      total = n; // nadie lo va a leer ya
+      break;
+    }
+    if (f->flags & 0x800 /* O_NONBLOCK */) {
+      err = -EAGAIN;
+      break;
+    }
+    int rc = wait_event_interruptible(&pty->m_read_wq, pty_input_has_room, pty);
+    if (rc < 0) {
+      err = rc;
+      break;
+    }
+  }
+  return total ? (int64_t)total : err;
 }
 
 // ---------------------------------------------------------------------------
@@ -290,7 +338,7 @@ static int pty_master_poll_op(vfs_node_t *n, short events) {
 
   if ((events & 1 /*POLLIN*/) && pty_master_readable(p))
     rev |= 1;
-  if (events & 4 /*POLLOUT*/)
+  if ((events & 4 /*POLLOUT*/) && pty_input_has_room(p))
     rev |= 4;
 
   unsigned long flags = spin_lock_irqsave(&g_pty_lock);
@@ -350,6 +398,7 @@ static wait_queue_t *pty_slave_poll_wq_op(vfs_node_t *n) {
 static vfs_ops_t pty_master_ops = {
     .read = pty_master_read_op,
     .write = pty_master_write_op,
+    .write_fd = pty_master_write_fd,
     .poll = pty_master_poll_op,
     .poll_wq = pty_master_poll_wq_op,
     .ioctl = pty_master_ioctl_op,

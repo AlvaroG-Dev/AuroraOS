@@ -16,7 +16,8 @@ typedef struct {
   uint32_t fg;
   uint32_t bg;
   uint8_t attrs;
-  uint8_t pad[3];
+  uint8_t wrapped; // última columna: la línea sigue en la fila de abajo
+  uint8_t pad[2];
 } cell_t;
 
 typedef struct {
@@ -56,6 +57,8 @@ typedef struct {
   uint8_t cursor_alpha;
 
   int parser_state;
+  uint32_t utf8_cp; // carácter UTF-8 a medias (puede llegar en dos lecturas)
+  int utf8_left;
   int params[32];
   int nparams;
   int cur_param;

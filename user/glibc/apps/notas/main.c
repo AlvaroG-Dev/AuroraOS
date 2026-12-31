@@ -438,7 +438,9 @@ static void paste(void) {
   char *buf = malloc(n);
   if (!buf)
     return;
-  n = sys_clip_get(buf, n);
+  int m = sys_clip_get(buf, n);
+  if (m < n)
+    n = m < 0 ? 0 : m; // cambió entre las dos llamadas
   undo_push(0);
   delete_sel();
   // Sin '\r' (texto pegado desde Windows/Wine).

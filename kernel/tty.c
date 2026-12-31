@@ -94,6 +94,10 @@ static void tty_canon_input_locked(tty_t *tty, uint8_t c) {
   }
 
   if (c == tty->cc[TTY_CC_VERASE] || c == '\b') {
+    if (tty->iflag & TTY_IFLAG_IUTF8) // el carácter entero, no un byte
+      while (tty->canon_len > 1 &&
+             ((uint8_t)tty->canon_buf[tty->canon_len - 1] & 0xC0) == 0x80)
+        tty->canon_len--;
     if (tty->canon_len > 0)
       tty->canon_len--;
     return;
@@ -139,7 +143,9 @@ static void tty_echo_serial(char c) {
 // El eco a serial se mantiene para debug (no afecta al usuario).
 // ---------------------------------------------------------------------------
 int tty_clip_shortcut(char c, int ctrl, int shift) {
-  if (!ctrl || !shift)
+  // Wayland y X11 leen el teclado por su cuenta (/dev/input): mandarles además la
+  // orden del menú les hacía copiar o pegar dos veces.
+  if (!ctrl || !shift || winsrv_focused_raw_input())
     return 0;
   if (c == 'C' || c == 'c' || c == 3) {
     winsrv_post_to_focused(WINSRV_EV_MENU, MENU_CMD_COPY, 0, 0);
@@ -177,6 +183,24 @@ void tty_receive_char(tty_t *tty, char c) {
 // (o la secuencia correspondiente a \b, \n, etc.) de vuelta al master
 // vía pty_slave_emit.
 // ---------------------------------------------------------------------------
+
+bool tty_slave_can_receive(tty_t *tty, uint8_t byte) {
+  unsigned long flags = spin_lock_irqsave(&tty->lock);
+  size_t room = TTY_BUF_SIZE - tty->count;
+  bool ok;
+  if ((tty->lflag & TTY_LFLAG_ISIG) && byte &&
+      (byte == tty->cc[TTY_CC_VINTR] || byte == tty->cc[TTY_CC_VQUIT] ||
+       byte == tty->cc[TTY_CC_VSUSP]))
+    ok = true; // Ctrl+C siempre entra: además vacía lo pendiente
+  else if (tty->lflag & TTY_LFLAG_ICANON)
+    // La línea a medias se vuelca entera (con su '\n') al terminarla. Una línea
+    // más larga que el buffer no cabrá nunca: se recorta, como en Linux.
+    ok = tty->canon_len + 2 <= room || tty->count == 0;
+  else
+    ok = room > 0;
+  spin_unlock_irqrestore(&tty->lock, flags);
+  return ok;
+}
 
 void tty_slave_receive(tty_t *tty, uint8_t byte) {
   if (!tty || !tty_ready)
@@ -223,7 +247,7 @@ void tty_slave_receive(tty_t *tty, uint8_t byte) {
       pty_slave_emit(tty->pty, "\r\n", 2);
     } else if (byte == '\b' || byte == 0x7F) {
       pty_slave_emit(tty->pty, "\b \b", 3);
-    } else if (byte >= 0x20 && byte < 0x7F) {
+    } else if (byte >= 0x20) { // también UTF-8 (0x7F ya se ha visto)
       pty_slave_emit(tty->pty, &byte, 1);
     } else if ((tty->lflag & TTY_LFLAG_ECHOCTL) && byte < 0x20 &&
                byte != '\t') {
@@ -258,6 +282,8 @@ void tty_flush_input(tty_t *tty) {
   tty->canon_len = 0;
   tty->eof_pending = 0;
   spin_unlock_irqrestore(&tty->lock, flags);
+  if (tty->pty)
+    pty_input_drained(tty->pty);
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +320,8 @@ int64_t tty_read(tty_t *tty, uint64_t offset, size_t size, void *buf) {
   tty->count -= n;
 
   spin_unlock_irqrestore(&tty->lock, flags);
+  if (tty->pty)
+    pty_input_drained(tty->pty);
   return (int64_t)n;
 }
 

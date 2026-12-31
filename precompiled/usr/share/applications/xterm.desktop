@@ -3,3 +3,4 @@ Type=Application
 Name=XTerm
 Exec=/usr/bin/xterm
 StartupWMClass=xterm
+Categories=System;TerminalEmulator;

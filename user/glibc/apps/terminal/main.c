@@ -13,6 +13,8 @@
 #include "../../../lib/process.h"
 #include "../../../lib/string.h"
 #include "../../../syscall.h"
+#include <errno.h>
+#include <termios.h>
 #include <time.h>
 
 #undef puts
@@ -132,9 +134,51 @@ static void flush_to_window(void) {
   terminal_clear_dirty(&g_term);
 }
 
+// Lo que va a la shell. El master es no bloqueante: si el programa no lee (un
+// pegado grande, p. ej.) lo que no cabe espera aquí y sale con POLLOUT, sin
+// perder nada y sin congelar la ventana.
+static uint8_t *g_out;
+static size_t g_out_len, g_out_off, g_out_cap;
+
+static void pty_flush(void) {
+  while (g_out_off < g_out_len) {
+    ssize_t n = write(g_master, g_out + g_out_off, g_out_len - g_out_off);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && errno != EAGAIN)
+      g_out_off = g_out_len; // la shell ya no está
+    if (n <= 0)
+      break;
+    g_out_off += (size_t)n;
+  }
+  if (g_out_off == g_out_len)
+    g_out_off = g_out_len = 0;
+}
+
+static void pty_send(const void *buf, size_t n) {
+  if (g_master < 0 || !n)
+    return;
+  if (g_out_off) {
+    memmove(g_out, g_out + g_out_off, g_out_len - g_out_off);
+    g_out_len -= g_out_off;
+    g_out_off = 0;
+  }
+  if (g_out_len + n > g_out_cap) {
+    size_t cap = (g_out_len + n) * 2;
+    uint8_t *p = realloc(g_out, cap);
+    if (!p)
+      return;
+    g_out = p;
+    g_out_cap = cap;
+  }
+  memcpy(g_out + g_out_len, buf, n);
+  g_out_len += n;
+  pty_flush();
+}
+
 static void flush_response(void) {
   if (g_term.response_len > 0 && g_master >= 0) {
-    write(g_master, g_term.response, g_term.response_len);
+    pty_send(g_term.response, g_term.response_len);
     g_term.response_len = 0;
   }
 }
@@ -145,11 +189,13 @@ static void flush_response(void) {
 static int g_sel_drag = 0;
 
 static void term_copy_selection(void) {
-  static char txt[65536];
+  static char txt[256 * 1024];
   int n = terminal_sel_text(&g_term, txt, (int)sizeof(txt));
   if (n > 0)
     sys_clip_set(txt, n);
 }
+
+static void term_command(int cmd);
 
 static void handle_mouse_event(const winsrv_event_t *ev) {
   int col = (ev->x - PAD_X) / g_cell_w;
@@ -203,8 +249,11 @@ static void handle_mouse_event(const winsrv_event_t *ev) {
     return;
   }
 
-  if (!g_term.mode_mouse)
+  if (!g_term.mode_mouse) {
+    if (button == 1 && pressed && !motion) // botón central: pegar
+      term_command(MENU_CMD_PASTE);
     return;
+  }
 
   // Wheel: pasar siempre al PTY (aunque sea release=1).
   // Motion sin botón: ignorar (no implementamos any-event tracking).
@@ -224,7 +273,7 @@ static void process_input(const uint8_t *buf, int n) {
   // less también). Pasamos todo al PTY sin tocar el scrollback local.
   if (g_term.using_alternate) {
     if (g_master >= 0)
-      write(g_master, buf, (size_t)n);
+      pty_send(buf, (size_t)n);
     return;
   }
 
@@ -253,7 +302,7 @@ static void process_input(const uint8_t *buf, int n) {
   g_cursor_last_ms = monotonic_ms();
 
   if (g_master >= 0)
-    write(g_master, buf, (size_t)n);
+    pty_send(buf, (size_t)n);
   terminal_scroll_to_bottom(&g_term);
 }
 
@@ -275,16 +324,24 @@ static void enter_dead_mode(void) {
 
 // ---------------------------------------------------------------------------
 // [FIX #3] Bracketed paste: Edición > Pegar de la barra de menús.
-static void term_paste(const char *text, size_t len) {
+static void term_paste(char *text, size_t len) {
   if (!text || len == 0 || g_master < 0)
     return;
-  if (g_term.mode_bracketed_paste) {
-    write(g_master, "\033[200~", 6);
-    write(g_master, text, len);
-    write(g_master, "\033[201~", 6);
-  } else {
-    write(g_master, text, len);
+  // Como xterm: los saltos de línea son la tecla Intro. Sin ESC, para que lo
+  // pegado no pueda cerrar el "bracketed paste" y ejecutarse solo.
+  size_t k = 0;
+  char prev = 0;
+  for (size_t i = 0; i < len; i++) {
+    char c = text[i];
+    if (c != 0x1b && !(c == '\n' && prev == '\r'))
+      text[k++] = c == '\n' ? '\r' : c;
+    prev = c;
   }
+  if (g_term.mode_bracketed_paste)
+    pty_send("\033[200~", 6);
+  pty_send(text, k);
+  if (g_term.mode_bracketed_paste)
+    pty_send("\033[201~", 6);
 }
 
 // Orden de la barra de menús o del menú del botón derecho.
@@ -297,14 +354,16 @@ static void term_command(int cmd) {
     int n = sys_clip_get(NULL, 0);
     char *buf = n > 0 ? malloc((size_t)n) : NULL;
     if (buf) {
-      n = sys_clip_get(buf, n);
+      int m = sys_clip_get(buf, n);
+      if (m < n)
+        n = m; // cambió entre las dos llamadas
       if (n > 0)
         term_paste(buf, (size_t)n);
       free(buf);
       terminal_scroll_to_bottom(&g_term);
     }
   } else if (cmd == CMD_CLEAR && g_master >= 0) {
-    write(g_master, "\f", 1); // Ctrl+L: la shell limpia y repinta su línea
+    pty_send("\f", 1); // Ctrl+L: la shell limpia y repinta su línea
   }
 }
 
@@ -446,7 +505,7 @@ int main(int argc, char **argv) {
 
   setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 0); // tambien si lo abre el Dock
 
-  int master = open("/dev/ptmx", O_RDWR);
+  int master = open("/dev/ptmx", O_RDWR | O_NONBLOCK);
   if (master < 0)
     enter_dead_mode();
   g_master = master;
@@ -463,6 +522,12 @@ int main(int argc, char **argv) {
   int slave = open(slave_path, O_RDWR);
   if (slave < 0)
     enter_dead_mode();
+
+  struct termios tio;
+  if (tcgetattr(slave, &tio) == 0) {
+    tio.c_iflag |= IUTF8; // borrar quita el carácter entero, también ñ o á
+    tcsetattr(slave, TCSANOW, &tio);
+  }
 
   struct winsize ws = {ROWS, COLS, 0, 0};
   ioctl(master, TIOCSWINSZ, &ws);
@@ -576,13 +641,13 @@ int main(int argc, char **argv) {
       case WINSRV_EV_FOCUS:
         if (g_term.mode_focus_events && g_master >= 0) {
           const char seq[] = "\033[I";
-          write(g_master, seq, 3);
+          pty_send(seq, 3);
         }
         break;
       case WINSRV_EV_BLUR:
         if (g_term.mode_focus_events && g_master >= 0) {
           const char seq[] = "\033[O";
-          write(g_master, seq, 3);
+          pty_send(seq, 3);
         }
         break;
 
@@ -724,8 +789,9 @@ int main(int argc, char **argv) {
       }
     }
 
-    // 7. Esperar 16 ms.
-    struct pollfd pfd = {g_master, POLLIN, 0};
+    // 7. Esperar 16 ms, o a que haya sitio para lo que falta por enviar.
+    pty_flush();
+    struct pollfd pfd = {g_master, POLLIN | (g_out_len ? POLLOUT : 0), 0};
     poll(&pfd, 1, 16);
   }
   return 0;

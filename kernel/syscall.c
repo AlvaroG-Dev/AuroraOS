@@ -9869,7 +9869,7 @@ static int64_t a_win_set_menu(uint64_t win_id, uint64_t caps, uint64_t a3,
 }
 
 /* Portapapeles de texto del escritorio (apps nativas y aurora-wayland). */
-#define CLIP_MAX (256 * 1024)
+#define CLIP_MAX (4 * 1024 * 1024)
 static char *g_clip;
 static size_t g_clip_len;
 static uint32_t g_clip_gen; /* sube con cada copia: aurora-wayland lo vigila */

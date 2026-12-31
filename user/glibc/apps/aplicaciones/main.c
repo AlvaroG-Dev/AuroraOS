@@ -1585,6 +1585,13 @@ static void on_byte(unsigned char c) {
     }
     return;
   }
+  if (c == 0x16) { // Ctrl+V
+    char t[256];
+    int k = aui_clip_line(t, (int)sizeof(t));
+    for (int i = 0; i < k; i++)
+      on_byte((unsigned char)t[i]);
+    return;
+  }
   size_t n = strlen(g_search);
   if (c == '\r' || c == '\n') {
     if (g_sel >= 0 && g_sel < g_nvis)

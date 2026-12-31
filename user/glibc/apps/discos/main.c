@@ -47,6 +47,7 @@ int main(void) {
       if (ev.type == WINSRV_EV_CLOSE) { if (dm_busy()) continue; sys_win_destroy(win); _exit(0); }
       else if (ev.type == WINSRV_EV_RESIZE) { if (aui_canvas_resize(&cv, ev.x, ev.y)) dm_resize(cv); }
       else if (ev.type == WINSRV_EV_TTY_INPUT) dm_on_char(ev.x);
+      else if (ev.type == WINSRV_EV_MENU && ev.x == MENU_CMD_PASTE) dm_on_char(0x16);
       else if (ev.type == WINSRV_EV_MOUSE) {
         int btn = (int)(ev.data & 0xFF), released = (int)((ev.data >> 8) & 1), motion = (int)((ev.data >> 9) & 1);
         if (btn == 64 || btn == 65) dm_wheel(btn == 64 ? -1 : 1);

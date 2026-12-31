@@ -78,6 +78,9 @@ void pty_release_slave(void *pty_ptr);
 // Devuelve el número de bytes consumidos.
 int64_t pty_master_write(tty_pty_t *pty, const void *buf, size_t size);
 
+// Aviso de tty.c: el slave ha leído o vaciado su entrada.
+void pty_input_drained(struct tty_pty *pty);
+
 // Lee bytes que el slave escribió (stdout). Bloquea hasta que haya algo.
 int64_t pty_master_read(tty_pty_t *pty, void *buf, size_t size);
 

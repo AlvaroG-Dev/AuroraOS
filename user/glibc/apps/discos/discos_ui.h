@@ -1058,6 +1058,13 @@ static void dm_on_mouse(int x, int y, int phase) {
 }
 static void dm_on_click(int x, int y) { dm_on_mouse(x, y, 0); }
 static void dm_on_char(int c) {
+  if (c == 0x16) { // Ctrl+V
+    char t[64];
+    int k = aui_clip_line(t, (int)sizeof(t));
+    for (int i = 0; i < k; i++)
+      dm_on_char((unsigned char)t[i]);
+    return;
+  }
   if (dm_g_running) return;
   if (dm_g_done_msg) { if (c == 10 || c == 13 || c == 27) dm_g_done_msg = 0; dm_g_dirty = 1; return; }
   if (dm_g_modal.open) {

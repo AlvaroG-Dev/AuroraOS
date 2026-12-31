@@ -27,6 +27,37 @@ typedef struct {
 } aui_field_t;
 
 static inline void aui_field_key(aui_field_t *f, int c) {
+  if (c == 1) { // Ctrl+A
+    f->sel_all = f->len > 0;
+    return;
+  }
+  if (c == 3 || c == 0x18) { // Ctrl+C, Ctrl+X: el campo entero (nunca una clave)
+    if (f->len > 0 && !aui_prompt_secret) {
+      sys_clip_set(f->buf, f->len);
+      if (c == 0x18) {
+        f->len = f->sel_all = 0;
+        f->buf[0] = 0;
+      }
+    }
+    return;
+  }
+  if (c == 0x16) { // Ctrl+V: solo caracteres enteros que quepan
+    char t[1024];
+    int n = aui_clip_line(t, (int)sizeof(t));
+    if (n > 0 && f->sel_all)
+      f->len = f->sel_all = 0;
+    if (n > f->cap - 1 - f->len) {
+      n = f->cap - 1 - f->len;
+      while (n > 0 && ((unsigned char)t[n] & 0xC0) == 0x80)
+        n--;
+    }
+    if (n > 0) {
+      memcpy(f->buf + f->len, t, (size_t)n);
+      f->len += n;
+      f->buf[f->len] = 0;
+    }
+    return;
+  }
   if (c == 0x7F || c == 8) { // retroceso: quita un carácter UTF-8 entero
     if (f->sel_all) {
       f->len = 0;
@@ -160,6 +191,10 @@ static inline int aui_prompt(const char *heading, const char *label, const char 
       struct pollfd pfd = {-1, 0, 0};
       poll(&pfd, 1, 30);
       continue;
+    }
+    if (ev.type == WINSRV_EV_MENU && aui_menu_key(ev.x)) {
+      ev.type = WINSRV_EV_TTY_INPUT;
+      ev.x = aui_menu_key(ev.x);
     }
     if (ev.type == WINSRV_EV_CLOSE) {
       break;
@@ -463,6 +498,10 @@ static inline int aui_file_dialog(int save, const char *title, const char *start
     }
 
     int accept = 0, go_up = 0, enter_dir = -1;
+    if (ev.type == WINSRV_EV_MENU && aui_menu_key(ev.x)) {
+      ev.type = WINSRV_EV_TTY_INPUT;
+      ev.x = aui_menu_key(ev.x);
+    }
     if (ev.type == WINSRV_EV_CLOSE) {
       break;
     } else if (ev.type == WINSRV_EV_MOUSE) {

@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TTY_BUF_SIZE 256
+#define TTY_BUF_SIZE 4096 /* como Linux (N_TTY_BUF_SIZE) */
 
 #define TTY_CC_VINTR 0
 #define TTY_CC_VQUIT 1
@@ -22,6 +22,7 @@
 #define TTY_CC_N 32
 
 #define TTY_IFLAG_ICRNL 0x00000100
+#define TTY_IFLAG_IUTF8 0x00004000
 #define TTY_OFLAG_OPOST 0x00000001
 #define TTY_OFLAG_ONLCR 0x00000004
 #define TTY_LFLAG_ISIG 0x00000001
@@ -107,11 +108,16 @@ int tty_clip_shortcut(char c, int ctrl, int shift);
 // que tiene el slave fd abierto (por ejemplo /bin/sh).
 void tty_slave_receive(tty_t *tty, uint8_t byte);
 
+// ¿Cabe `byte` en la entrada del slave? Si no, el master tiene que esperar a que
+// el programa lea (antes se tiraba: pegar más de 256 bytes perdía el resto).
+bool tty_slave_can_receive(tty_t *tty, uint8_t byte);
+
 // [PTY Fase 2] Emitir bytes desde el slave al master del PTY. Se
 // define en pty.c. tty_slave_receive la llama para el eco.
 // El struct tty_pty ya está forward-declared arriba.
 void pty_slave_emit(struct tty_pty *pty, const void *buf, size_t size);
 
+void pty_input_drained(struct tty_pty *pty);
 void tty_flush_input(tty_t *tty);
 
 int64_t tty_read(tty_t *tty, uint64_t offset, size_t size, void *buf);
