@@ -1140,7 +1140,14 @@ static int run_package(const char *file) {
       snprintf(abs, sizeof(abs), "./%s", file);
       argv[2] = abs;
     }
-    op_start("Instalando", pkg, argv);
+    // Como usuario, apt pide root: la contraseña se pide aqui (no hay terminal).
+    if (aus_get_root("Escribe tu contraseña para instalar", "Instalar"))
+      op_start("Instalando", pkg, argv);
+    else {
+      g_op.done = 1;
+      g_op.status = 1;
+      snprintf(g_op.line, sizeof(g_op.line), "Instalación cancelada");
+    }
   } else {
     g_op.done = 1;
     g_op.status = 1;
