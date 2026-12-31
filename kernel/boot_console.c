@@ -1,5 +1,6 @@
 // kernel/boot_console.c
 #include "boot_console.h"
+#include "cmdline.h"
 #include "gfx/font_aa.h"
 #include "gfx/font_manager.h"
 #include "gfx/gfx.h"
@@ -94,6 +95,9 @@ static void blit_cell_to_fb(uint32_t col, uint32_t row) {
 // FLUSH_CYCLES ciclos (y al quitar el hook / en panic).
 #define FLUSH_CYCLES 150000000ull
 static int g_dirty = 0;
+// Arranque de prueba (aur.trial=1): cada linea se vuelca al terminar, para que
+// lo ultimo visible antes de un reinicio sea de verdad lo ultimo que paso.
+static int g_sync_lines = 0;
 static uint64_t g_last_flush = 0;
 
 static inline uint64_t bc_rdtsc(void) {
@@ -156,6 +160,8 @@ static uint32_t color_for(klog_level_t level, klog_fb_style_t style) {
 // ---------------------------------------------------------------------------
 void boot_console_init(uint32_t *fb, uint32_t width, uint32_t height,
                        uint32_t pitch_px) {
+  char tv[4];
+  g_sync_lines = cmdline_get("aur.trial", tv, sizeof(tv)) && tv[0] == '1';
   g_fb = fb;
   g_fb_w = width;
   g_fb_h = height;
@@ -223,6 +229,8 @@ void boot_console_putchar(char c, klog_level_t level, klog_fb_style_t style) {
       scroll_one_row();
       g_row = g_rows - 1;
     }
+    if (g_sync_lines)
+      flush_if_due(1);
     return;
   }
   if (c == '\t') {
