@@ -325,8 +325,8 @@ static int jail_resolve(process_t *proc, int user_abs, const char *full,
   if (!user_abs) {
     if (strncmp(full, root, rl) == 0 && (full[rl] == '/' || full[rl] == '\0'))
       v = full[rl] ? full + rl : "/";
-    else
-      v = "/";
+    else // directorio (dirfd o cwd) de antes del chroot: como Linux, se resuelve desde el
+      return vfs_resolve_path("/", full, out, outlen);
   }
   char vn[VFS_PATH_MAX];
   int rc = vfs_resolve_path("/", v, vn, sizeof(vn));
@@ -11246,7 +11246,10 @@ uint64_t syscall_handler_c(registers_t *regs) {
         }
         registers_t *sv = cur->syscall_regs;
         cur->syscall_regs = regs;
-        regs->rax = (uint64_t)sr;
+        // SECCOMP_RET_TRAP: como Linux (syscall_rollback), el contexto que ve el
+        // manejador lleva el numero de la syscall en rax; Chromium comprueba que
+        // coincide con si_syscall. El manejador pone ahi el resultado.
+        regs->rax = trap ? num : (uint64_t)sr;
         if (trap)
           signal_raise_sigsys(regs->rip, (int)num, sdata);
         signal_check_pending();

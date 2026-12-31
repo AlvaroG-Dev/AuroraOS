@@ -520,7 +520,8 @@ static int sec_filter(uint32_t nr, uint32_t action) {
   return (int)syscall(317, 1, 0, &prog);
 }
 
-static volatile int g_sigsys_hit, g_sigsys_code, g_sigsys_nr, g_sigsys_arch;
+static volatile int g_sigsys_hit, g_sigsys_code, g_sigsys_nr, g_sigsys_arch, g_sigsys_errno;
+static volatile unsigned long g_sigsys_rax, g_sigsys_rip, g_sigsys_addr;
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
   (void)sig;
   ucontext_t *uc = ucv;
@@ -529,6 +530,10 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv) {
   int *w = (int *)si;
   g_sigsys_nr = w[6];   // _syscall (offset 0x18)
   g_sigsys_arch = w[7]; // _arch (0x1c)
+  g_sigsys_errno = si->si_errno;
+  g_sigsys_addr = *(unsigned long *)((char *)si + 0x10);
+  g_sigsys_rip = (unsigned long)uc->uc_mcontext.gregs[REG_RIP];
+  g_sigsys_rax = (unsigned long)uc->uc_mcontext.gregs[REG_RAX];
   uc->uc_mcontext.gregs[REG_RAX] = 42; // el manejador emula la syscall
 }
 
@@ -607,6 +612,10 @@ static void test_seccomp(const char *self) {
     if (g_sigsys_hit != 1 || g_sigsys_code != 1 || g_sigsys_nr != SYS_getppid_n ||
         (uint32_t)g_sigsys_arch != X86_64_ARCH)
       _exit(31);
+    // Chromium (Trap::SigSys) exige estas tres igualdades.
+    if (g_sigsys_errno != 7 || g_sigsys_addr != g_sigsys_rip ||
+        g_sigsys_rax != (unsigned long)SYS_getppid_n)
+      _exit(32);
     _exit(0);
   }
   rc = wait_child(pid, &sg);
@@ -1065,6 +1074,18 @@ static void test_userns(const char *self) {
           if (!strstr(st, "\nPid:\t1\n"))
             _exit(43); // /proc/N/status con los pids del espacio
         }
+        {
+          // Chromium (IsMultiThreaded): fstatat(/proc, "self/task/") con nlink == 3.
+          int pfd = open("/proc/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+          struct stat tst;
+          memset(&tst, 0, sizeof(tst));
+          int fr = pfd >= 0 ? fstatat(pfd, "self/task/", &tst, 0) : -1;
+          fprintf(stderr, "SEC-DIAG ns task nlink=%ld fr=%d pfd=%d\n", (long)tst.st_nlink, fr, pfd);
+          if (fr != 0 || tst.st_nlink != 3)
+            _exit(45);
+          if (pfd >= 0)
+            close(pfd);
+        }
         if (kill(99, 0) == 0 || errno != ESRCH)
           _exit(36);
         if (getpgid(0) != 0 && getpgid(0) != 1)
@@ -1092,6 +1113,26 @@ static void test_userns(const char *self) {
     ssize_t lrn = lpr > 0 ? read(lk[0], &lcc, 1) : -2;
     CHECK(lpr > 0 && lrn == 0, "al salir el init del espacio de PID mueren los demas (poll=%d read=%ld)", lpr, (long)lrn);
     close(lk[0]);
+  }
+
+  // 3c2) Chromium: un fd de directorio abierto antes del chroot sigue valiendo despues
+  // (IsMultiThreaded hace fstatat(proc_fd, "self/task/") ya enjaulado).
+  {
+    pid = fork();
+    if (pid == 0) {
+      int pfd = open("/proc/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (pfd < 0)
+        _exit(10);
+      if (chroot("/proc/self/fdinfo/") != 0 || chdir("/") != 0)
+        _exit(11);
+      struct stat tst;
+      memset(&tst, 0, sizeof(tst));
+      if (fstatat(pfd, "self/task/", &tst, 0) != 0)
+        _exit(12);
+      _exit(tst.st_nlink == 3 ? 0 : 13);
+    }
+    rc = wait_child(pid, &sg);
+    CHECK(rc == 0, "dirfd previo al chroot: fstatat(proc, self/task) nlink 3 rc=%d", rc);
   }
 
   // 3d) fs compartido: unshare(CLONE_FS) repetido, kill(-1) sin tope, senales al
