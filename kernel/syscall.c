@@ -9870,34 +9870,45 @@ static int64_t a_win_set_menu(uint64_t win_id, uint64_t caps, uint64_t a3,
 
 /* Portapapeles de texto del escritorio (apps nativas y aurora-wayland). */
 #define CLIP_MAX (4 * 1024 * 1024)
-static char *g_clip;
-static size_t g_clip_len;
+/* El texto no cambia una vez puesto: quien pega coge una referencia con el
+ * cerrojo y copia fuera de él, con las interrupciones abiertas. */
+struct clip_text {
+  int refs;
+  size_t len;
+  char data[];
+};
+static struct clip_text *g_clip;
 static uint32_t g_clip_gen; /* sube con cada copia: aurora-wayland lo vigila */
 static spinlock_t g_clip_lock = {.locked = 0};
+
+static void clip_put(struct clip_text *c) {
+  if (c && __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0)
+    kfree(c);
+}
 
 static int64_t a_clip_set(uint64_t buf, uint64_t len, uint64_t a3, uint64_t a4,
                           uint64_t a5) {
   (void)a3; (void)a4; (void)a5;
   if (len > CLIP_MAX)
     return -E2BIG;
-  char *n = NULL;
+  struct clip_text *n = NULL;
   if (len) {
-    n = (char *)kmalloc(len);
+    n = (struct clip_text *)kmalloc(sizeof(*n) + len);
     if (!n)
       return -ENOMEM;
-    if (!access_ok((void *)buf, len) || copy_from_user(n, (const void *)buf, len) < 0) {
+    n->refs = 1;
+    n->len = len;
+    if (!access_ok((void *)buf, len) || copy_from_user(n->data, (const void *)buf, len) < 0) {
       kfree(n);
       return -EFAULT;
     }
   }
   unsigned long f = spin_lock_irqsave(&g_clip_lock);
-  char *old = g_clip;
+  struct clip_text *old = g_clip;
   g_clip = n;
-  g_clip_len = len;
   uint32_t gen = ++g_clip_gen;
   spin_unlock_irqrestore(&g_clip_lock, f);
-  if (old)
-    kfree(old);
+  clip_put(old);
   return (int64_t)gen;
 }
 
@@ -9905,25 +9916,20 @@ static int64_t a_clip_set(uint64_t buf, uint64_t len, uint64_t a3, uint64_t a4,
 static int64_t a_clip_get(uint64_t buf, uint64_t cap, uint64_t a3, uint64_t a4,
                           uint64_t a5) {
   (void)a4; (void)a5;
-  if (cap > CLIP_MAX)
-    cap = CLIP_MAX;
-  char *tmp = cap ? (char *)kmalloc(cap) : NULL;
-  if (cap && !tmp)
-    return -ENOMEM;
   unsigned long f = spin_lock_irqsave(&g_clip_lock);
-  size_t total = g_clip_len, n = total < cap ? total : cap;
-  if (n)
-    memcpy(tmp, g_clip, n);
+  struct clip_text *c = g_clip;
+  if (c)
+    __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED);
   uint32_t gen = g_clip_gen;
   spin_unlock_irqrestore(&g_clip_lock, f);
+  size_t total = c ? c->len : 0, n = total < cap ? total : cap;
   int64_t r = (int64_t)total;
   if (a3 && (!access_ok((void *)a3, sizeof(gen)) ||
              copy_to_user((void *)a3, &gen, sizeof(gen)) < 0))
     r = -EFAULT;
-  if (n && (!access_ok((void *)buf, n) || copy_to_user((void *)buf, tmp, n) < 0))
+  if (n && (!access_ok((void *)buf, n) || copy_to_user((void *)buf, c->data, n) < 0))
     r = -EFAULT;
-  if (tmp)
-    kfree(tmp);
+  clip_put(c);
   return r;
 }
 

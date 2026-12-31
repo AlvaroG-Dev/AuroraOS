@@ -92,9 +92,12 @@ void pty_release_master(void *pty_ptr) {
   if (pty->master_open > 0)
     pty->master_open--;
   int free_it = (pty->master_open == 0 && pty->slave_open == 0);
+  int closed = pty->master_open == 0;
   spin_unlock_irqrestore(&g_pty_lock, flags);
   if (free_it)
     pty_free(pty);
+  else if (closed) // quien esperaba para escribir recibe EIO
+    wake_up_all(&pty->slave.read_wq);
 }
 
 void pty_release_slave(void *pty_ptr) {
@@ -176,18 +179,99 @@ static int64_t pty_master_write_fd(file_descriptor_t *f, const void *ubuf,
 }
 
 // ---------------------------------------------------------------------------
-// Slave → Master. Si el buffer está lleno, DESCARTA lo que sobra.
+// Slave → Master.
 //
-// Se probó back-pressure (bloquear al escritor hasta que hubiera
-// espacio) y produjo deadlocks: el terminal app es single-threaded y
-// si se bloquea escribiendo al master, nadie lee del master y el
-// buffer nunca se drena. El shell bloqueado en pty_slave_emit no
-// retorna a userland y no procesa Ctrl+C.
-//
-// Estrategia actual: buffer de 64 KB + drop silencioso. Suficiente
-// para todos los volcados reales (dmesg son ~16 KB). El log se
-// rate-limita para no inundar el serial si algo se descontrola.
+// Como en Linux: lo que escribe el programa ESPERA a que el terminal lea
+// (pty_slave_write_user), o da EAGAIN con O_NONBLOCK. El eco (pty_slave_emit) no
+// puede esperar, porque lo genera quien escribe en el master, que suele ser el
+// mismo que tiene que leer: si no cabe, se descarta.
 // ---------------------------------------------------------------------------
+
+// Hay sitio para escribir. Con histéresis: se despierta al vaciarse la mitad y no
+// por cada byte leído.
+static bool pty_output_has_room(void *arg) {
+  tty_pty_t *pty = (tty_pty_t *)arg;
+  return __atomic_load_n(&pty->m_count, __ATOMIC_ACQUIRE) <= PTY_M_BUF_SIZE / 2 ||
+         __atomic_load_n(&pty->master_open, __ATOMIC_ACQUIRE) == 0;
+}
+
+// Mete lo que quepa de `src`, con el post-proceso de salida (OPOST|ONLCR:
+// "\n" -> "\r\n"). Devuelve los bytes de `src` consumidos.
+size_t pty_slave_push(tty_pty_t *pty, const uint8_t *src, size_t size) {
+  bool onlcr = (pty->slave.oflag & TTY_OFLAG_OPOST) && (pty->slave.oflag & TTY_OFLAG_ONLCR);
+  size_t i = 0;
+  unsigned long flags = spin_lock_irqsave(&pty->m_lock);
+  for (; i < size; i++) {
+    bool nl = onlcr && src[i] == '\n';
+    if (pty->m_count + (nl ? 2 : 1) > PTY_M_BUF_SIZE)
+      break;
+    if (nl) {
+      pty->m_buf[pty->m_tail] = '\r';
+      pty->m_tail = (pty->m_tail + 1) % PTY_M_BUF_SIZE;
+      pty->m_count++;
+    }
+    pty->m_buf[pty->m_tail] = src[i];
+    pty->m_tail = (pty->m_tail + 1) % PTY_M_BUF_SIZE;
+    pty->m_count++;
+  }
+  spin_unlock_irqrestore(&pty->m_lock, flags);
+  if (i)
+    wake_up_all(&pty->m_read_wq);
+  return i;
+}
+
+// write() de un programa sobre el slave (/dev/pts/N o /dev/tty).
+int64_t pty_slave_write_user(tty_pty_t *pty, const void *ubuf, size_t n, int nonblock) {
+  // Un fd más mientras dura: por /dev/tty se puede escribir sin tener abierto el
+  // slave, y el hueco no debe reutilizarse con alguien esperando en él.
+  unsigned long flags = spin_lock_irqsave(&g_pty_lock);
+  bool alive = pty->in_use && pty->master_open > 0;
+  if (alive)
+    pty->slave_open++;
+  spin_unlock_irqrestore(&g_pty_lock, flags);
+  if (!alive)
+    return -EIO;
+  size_t total = 0;
+  int64_t err = 0;
+  while (total < n) {
+    uint8_t tmp[512];
+    size_t chunk = n - total < sizeof(tmp) ? n - total : sizeof(tmp);
+    if (copy_from_user(tmp, (const uint8_t *)ubuf + total, chunk) < 0) {
+      err = -EFAULT;
+      break;
+    }
+    if (__atomic_load_n(&pty->master_open, __ATOMIC_ACQUIRE) == 0) {
+      err = -EIO; // el terminal se ha cerrado
+      break;
+    }
+    size_t done = pty_slave_push(pty, tmp, chunk);
+    total += done;
+    if (done == chunk)
+      continue;
+    if (nonblock) {
+      err = -EAGAIN;
+      break;
+    }
+    int rc = wait_event_interruptible(&pty->slave.read_wq, pty_output_has_room, pty);
+    if (rc < 0) {
+      err = rc;
+      break;
+    }
+  }
+  pty_release_slave(pty);
+  return total ? (int64_t)total : err;
+}
+
+static int64_t pty_slave_write_fd(file_descriptor_t *f, const void *ubuf, size_t n,
+                                  uint64_t *pos) {
+  if (pos != &f->offset)
+    return -ESPIPE;
+  return pty_slave_write_user((tty_pty_t *)f->node->priv, ubuf, n,
+                              f->flags & 0x800 /* O_NONBLOCK */);
+}
+
+bool pty_slave_writable(tty_pty_t *pty) { return pty_output_has_room(pty); }
+
 void pty_slave_emit(struct tty_pty *pty_opaque, const void *buf, size_t size) {
   tty_pty_t *pty = (tty_pty_t *)pty_opaque;
   if (!pty || !buf || size == 0)
@@ -273,8 +357,12 @@ int64_t pty_master_read(tty_pty_t *pty, void *buf, size_t size) {
       out[i] = pty->m_buf[pty->m_head];
       pty->m_head = (pty->m_head + 1) % PTY_M_BUF_SIZE;
     }
+    bool was_full = pty->m_count > PTY_M_BUF_SIZE / 2;
     pty->m_count -= n;
+    bool room = was_full && pty->m_count <= PTY_M_BUF_SIZE / 2;
     spin_unlock_irqrestore(&pty->m_lock, flags);
+    if (room) // programas esperando para escribir (write o POLLOUT)
+      wake_up_all(&pty->slave.read_wq);
 
     if (n > 0)
       return (int64_t)n;
@@ -436,6 +524,7 @@ static int pty_slave_close_op(vfs_node_t *n) {
 static vfs_ops_t pty_slave_ops = {
     .read = pty_slave_read_op,
     .write = pty_slave_write_op,
+    .write_fd = pty_slave_write_fd,
     .poll = pty_slave_poll_op,
     .poll_wq = pty_slave_poll_wq_op,
     .ioctl = pty_slave_ioctl_op,

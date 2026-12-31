@@ -88,6 +88,12 @@ int64_t pty_master_read(tty_pty_t *pty, void *buf, size_t size);
 // al buffer slave→master y despierta a quien lea del master.
 void pty_slave_emit(struct tty_pty *pty, const void *buf, size_t size);
 
+// Mete en el buffer del master lo que quepa (con "\n" -> "\r\n"); bytes consumidos.
+size_t pty_slave_push(tty_pty_t *pty, const uint8_t *src, size_t size);
+// write() de un programa: espera a que haya sitio, o -EAGAIN si `nonblock`.
+int64_t pty_slave_write_user(tty_pty_t *pty, const void *ubuf, size_t n, int nonblock);
+bool pty_slave_writable(tty_pty_t *pty);
+
 // Condiciones para poll/wait_event.
 bool pty_master_readable(tty_pty_t *pty);
 bool pty_slave_readable(tty_pty_t *pty);

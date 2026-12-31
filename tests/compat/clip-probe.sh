@@ -6,10 +6,22 @@
 #     --step "CLIP: TECLA1=sendkey ctrl-shift-v" --step "CLIP: TECLA2=sendkey ctrl-shift-v" \
 #     --step "CLIP: RATON=mouse_button 1;sleep 1;mouse_move 200 0;sleep 1;mouse_button 0" \
 #     --step "CLIP: TECLA3=sendkey ctrl-v" --step "CLIP: FOTO=shot firefox.ppm"
-export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/0
-D=/tmp/clip; mkdir -p $D /run/user/0; cd $D
+# USUARIO=nombre: todo con ese usuario, como se abren las apps en el escritorio.
+if [ -n "$USUARIO" ] && [ "$(id -u)" = 0 ]; then
+  # Como init: el directorio de la sesión, y el compositor con el mismo usuario.
+  mkdir -p "/run/user/$(id -u "$USUARIO")"; chown "$USUARIO" "/run/user/$(id -u "$USUARIO")"
+  chmod 700 "/run/user/$(id -u "$USUARIO")"
+  H=$(grep "^$USUARIO:" /etc/passwd | cut -d: -f6)
+  mkdir -p "$H" /tmp/.config /tmp/.cache /tmp/.local/share
+  chown "$USUARIO" "$H" /tmp/.config /tmp/.cache /tmp/.local /tmp/.local/share
+  exec su "$USUARIO" -c "CON_FIREFOX=$CON_FIREFOX /usr/bin/clip-probe.sh"
+fi
+U=$(id -u); echo "CLIP: usuario $(id -un) ($U)"
+export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$U
+D=/tmp/clip; mkdir -p $D /run/user/$U; cd $D || exit 1
+ls -la $XDG_RUNTIME_DIR
 pty_paste_test
-if [ ! -S /run/user/0/wayland-0 ]; then
+if [ ! -S $XDG_RUNTIME_DIR/wayland-0 ]; then
   /usr/bin/aurora-wayland > /tmp/aw.log 2>&1 &
   sleep 20
 fi
@@ -55,6 +67,6 @@ sleep 15; echo "CLIP: TECLA2"; espera t2; igual "nativa -> xterm (Ctrl+Mayus+V)"
 if [ -n "$CON_FIREFOX" ]; then
   clip_native set < ff.txt
   aurora-run --con linux /usr/bin/firefox --no-remote file:///tmp/clip/pega.html > ff.log 2>&1 &
-  sleep $CON_FIREFOX; echo "CLIP: TECLA3"; sleep 15; echo "CLIP: FOTO"; sleep 10
+  sleep $CON_FIREFOX; tail -5 ff.log; echo "CLIP: TECLA3"; sleep 15; echo "CLIP: FOTO"; sleep 10
 fi
 echo "CLIP: FIN"

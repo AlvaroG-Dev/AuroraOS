@@ -3047,6 +3047,28 @@ static int64_t dev_tty_write(vfs_node_t *n, uint64_t off, size_t sz,
   return tty_write(t, off, sz, buf);
 }
 
+// Con el fd: si es un pty hay que esperar a que el terminal lea (o EAGAIN).
+static int64_t dev_tty_write_fd(file_descriptor_t *f, const void *ubuf, size_t n,
+                                uint64_t *pos) {
+  struct tty *t = dev_tty_resolve();
+  if (!t)
+    return -ENXIO;
+  if (pos != &f->offset)
+    return -ESPIPE;
+  if (t->pty)
+    return pty_slave_write_user((tty_pty_t *)t->pty, ubuf, n, f->flags & 04000);
+  size_t total = 0;
+  while (total < n) {
+    uint8_t tmp[256];
+    size_t c = n - total < sizeof(tmp) ? n - total : sizeof(tmp);
+    if (copy_from_user(tmp, (const uint8_t *)ubuf + total, c) < 0)
+      return total ? (int64_t)total : -EFAULT;
+    tty_write(t, 0, c, tmp);
+    total += c;
+  }
+  return (int64_t)total;
+}
+
 static int dev_tty_poll(vfs_node_t *n, short events) {
   (void)n;
   struct tty *t = dev_tty_resolve();
@@ -3066,6 +3088,7 @@ static int64_t dev_tty_ioctl(vfs_node_t *n, unsigned long req, uint64_t arg) {
 static vfs_ops_t dev_tty_ops = {
     .read = dev_tty_read,
     .write = dev_tty_write,
+    .write_fd = dev_tty_write_fd,
     .poll = dev_tty_poll,
     .ioctl = dev_tty_ioctl,
 };

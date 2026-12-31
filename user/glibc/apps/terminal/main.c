@@ -141,8 +141,11 @@ static uint8_t *g_out;
 static size_t g_out_len, g_out_off, g_out_cap;
 
 static void pty_flush(void) {
-  while (g_out_off < g_out_len) {
-    ssize_t n = write(g_master, g_out + g_out_off, g_out_len - g_out_off);
+  // Pocos KB por vuelta del bucle: entre medias se lee el eco, que si no se
+  // acumula en el núcleo hasta no caber.
+  for (size_t sent = 0; g_out_off < g_out_len && sent < 8192;) {
+    size_t c = g_out_len - g_out_off;
+    ssize_t n = write(g_master, g_out + g_out_off, c < 2048 ? c : 2048);
     if (n < 0 && errno == EINTR)
       continue;
     if (n < 0 && errno != EAGAIN)
@@ -150,6 +153,7 @@ static void pty_flush(void) {
     if (n <= 0)
       break;
     g_out_off += (size_t)n;
+    sent += (size_t)n;
   }
   if (g_out_off == g_out_len)
     g_out_off = g_out_len = 0;
