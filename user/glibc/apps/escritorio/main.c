@@ -464,18 +464,28 @@ static void present(void) {
 // ---------------------------------------------------------------------------
 // Abrir
 // ---------------------------------------------------------------------------
+// Este servicio es root; lo que se abre con los iconos va con el usuario.
+static void spawn_in_session(const char *path, char **argv, int argc) {
+  char *a[8] = {"/usr/bin/aurora-run", "--sesion", (char *)path};
+  int n = 3;
+  for (int k = 1; k < argc && n < 7; k++)
+    a[n++] = argv[k];
+  a[n] = NULL;
+  spawn_args(a[0], a, n);
+}
+
 static void open_ent(const ent_t *e) {
   if (getenv("ESCRITORIO_DEBUG"))
     fprintf(stderr, "escritorio: abrir %s\n", e->path);
   if (e->is_desktop) {
     char *argv[] = {"/usr/bin/aplicaciones", "--abrir", (char *)e->path, NULL};
-    spawn_args("/usr/bin/aplicaciones", argv, 3);
+    spawn_in_session("/usr/bin/aplicaciones", argv, 3);
   } else if (e->is_dir) {
     char *argv[] = {"/usr/bin/archivos", (char *)e->path, NULL};
-    spawn_args("/usr/bin/archivos", argv, 2);
+    spawn_in_session("/usr/bin/archivos", argv, 2);
   } else {
     char *argv[] = {"/usr/bin/aurora-run", "--", (char *)e->path, NULL};
-    spawn_args("/usr/bin/aurora-run", argv, 3);
+    spawn_in_session("/usr/bin/aurora-run", argv, 3);
   }
 }
 

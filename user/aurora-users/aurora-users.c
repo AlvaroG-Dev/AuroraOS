@@ -682,7 +682,15 @@ static int cmd_sudo(int argc, char **argv) {
     struct stat tst;
     int fresh = geteuid() == 0 && stat(ts, &tst) == 0 && tst.st_uid == 0 &&
                 time(NULL) - tst.st_mtime >= 0 && time(NULL) - tst.st_mtime < 300;
-    if (!fresh && access("/etc/sudo-nopasswd", F_OK) != 0) {
+    int red = i < argc && !strcmp(target, "root") &&
+              (!strcmp(argv[i], "/usr/bin/aurora-wifi") || !strcmp(argv[i], "/usr/bin/aurora-bt"));
+    if (red) { // entorno limpio: aurora-wifi es un script
+      setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+      unsetenv("ENV");
+      unsetenv("BASH_ENV");
+      unsetenv("IFS");
+    }
+    if (!red && !fresh && access("/etc/sudo-nopasswd", F_OK) != 0) {
       if (nonint)
         die("sudo: hace falta una contrasena");
       if (geteuid() != 0)

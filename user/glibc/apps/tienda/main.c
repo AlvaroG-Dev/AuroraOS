@@ -34,6 +34,7 @@ extern unsigned int getuid(void);
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_dialogs.h"
+#include "../../../lib/aurora_sudo.h"
 #include "../../../lib/image_dec.h"
 
 // Las cabeceras de userlib definen su propio open/read/...: de glibc solo se
@@ -861,7 +862,7 @@ static void draw_store(void) {
 }
 
 static void start_install(item_t *it) {
-  if (g_op.active)
+  if (g_op.active || !aus_get_root("Escribe tu contraseña para instalar", "Instalar"))
     return;
   g_msg[0] = 0;
   snprintf(g_cur_pkg, sizeof(g_cur_pkg), "%s", it->pkg);
@@ -870,7 +871,7 @@ static void start_install(item_t *it) {
 }
 
 static void start_remove(item_t *it) {
-  if (g_op.active)
+  if (g_op.active || !aus_get_root("Escribe tu contraseña para quitarla", "Quitar"))
     return;
   g_msg[0] = 0;
   snprintf(g_cur_pkg, sizeof(g_cur_pkg), "%s", it->pkg);
@@ -1322,51 +1323,8 @@ static void wait_window(const char *base, const char *what, int pct, int indeter
   poll(&pfd, 1, 30);
 }
 
-static int sudo_with_password(const char *pass) {
-  int p[2];
-  if (pipe(p) < 0)
-    return 0;
-  int c = fork();
-  if (c == 0) {
-    dup2(p[0], 0);
-    close(p[0]);
-    close(p[1]);
-    execl("/usr/bin/sudo", "sudo", "-S", "-v", (char *)NULL);
-    _exit(127);
-  }
-  close(p[0]);
-  if (write(p[1], pass, strlen(pass)) >= 0 && write(p[1], "\n", 1) < 0) {
-  }
-  close(p[1]);
-  int st = 0;
-  if (c < 0 || waitpid(c, &st, 0) != c)
-    return 0;
-  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-}
-
-// Deja sudo listo para aurora-pkg. 0 = el usuario canceló o no puede.
 static int get_root(void) {
-  if (getuid() == 0)
-    return 1;
-  static char out[256];
-  char *argv[] = {"sudo", "-n", "true", NULL};
-  if (run_capture(argv, out, sizeof(out)) == 0)
-    return 1;
-  const char *label = "Escribe tu contraseña para instalarlas";
-  for (int i = 0; i < 3; i++) {
-    char pass[128] = "";
-    aui_prompt_secret = 1;
-    int ok = aui_prompt("Contraseña", label, "", "Instalar", pass, sizeof(pass));
-    aui_prompt_secret = 0;
-    if (!ok)
-      return 0;
-    ok = sudo_with_password(pass);
-    memset(pass, 0, sizeof(pass));
-    if (ok)
-      return 1;
-    label = "Contraseña incorrecta, prueba otra vez";
-  }
-  return 0;
+  return aus_get_root("Escribe tu contraseña para instalarlas", "Instalar");
 }
 
 #define MAX_DEPS 16

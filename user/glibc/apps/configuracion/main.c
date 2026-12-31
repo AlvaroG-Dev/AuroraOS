@@ -47,6 +47,8 @@
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_icons.h"
 #include "../../../lib/aurora_uiprefs.h"
+#include "../../../lib/aurora_dialogs.h"
+#include "../../../lib/aurora_sudo.h"
 
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
@@ -403,6 +405,31 @@ static bt_row_t *bt_find(const char *addr) {
   return r;
 }
 
+// Como read_small, pero con la salida de `sudo -n <orden> <arg>`.
+static int read_admin(const char *cmd, const char *arg, char *buf, int cap) {
+  int p[2];
+  if (pipe(p) < 0)
+    return -1;
+  int c = fork();
+  if (c == 0) {
+    dup2(p[1], 1);
+    close(p[0]);
+    close(p[1]);
+    execl("/usr/bin/sudo", "sudo", "-n", cmd, arg, (char *)NULL);
+    _exit(127);
+  }
+  close(p[1]);
+  int n = 0, r;
+  while (n < cap - 1 && (r = (int)read(p[0], buf + n, (size_t)(cap - 1 - n))) > 0)
+    n += r;
+  close(p[0]);
+  buf[n] = 0;
+  int st;
+  if (c > 0)
+    waitpid(c, &st, 0);
+  return n;
+}
+
 static void load_bt(void) {
   static char buf[8192];
   char cur[32] = "-";
@@ -413,7 +440,8 @@ static void load_bt(void) {
   // emparejados: lineas "AA:BB:CC:DD:EE:FF <clave>"
   const char *paths[2] = {"/data/aurora-bt/keys", "/run/aurora-bt/keys"};
   for (int k = 0; k < 2; k++) {
-    if (read_small(paths[k], buf, sizeof(buf)) <= 0)
+    if (getuid() ? k || read_admin("/usr/bin/aurora-bt", "list", buf, sizeof(buf)) <= 0
+                 : read_small(paths[k], buf, sizeof(buf)) <= 0)
       continue;
     for (char *l = buf; l && *l;) {
       char *nl = strchr(l, '\n');
@@ -475,9 +503,11 @@ static void load_bt(void) {
 }
 
 static int bt_run(const char *a1, const char *a2, const char *a3) {
-  char *argv[5] = {"aurora-bt", (char *)a1, (char *)a2, (char *)a3, NULL};
-  int argc = a3 ? 4 : a2 ? 3 : 2;
-  return spawn_args("/usr/bin/aurora-bt", argv, argc);
+  // El controlador es de root: sudo deja pasar esta orden sin contraseña.
+  char *argv[8] = {"sudo", "-n", "/usr/bin/aurora-bt", (char *)a1, (char *)a2, (char *)a3, NULL};
+  int argc = a3 ? 6 : a2 ? 5 : 4;
+  return getuid() ? spawn_args("/usr/bin/sudo", argv, argc)
+                  : spawn_args("/usr/bin/aurora-bt", argv + 2, argc - 2);
 }
 
 
@@ -511,7 +541,8 @@ static int wf_known(const char *ssid) {
 static void load_known(void) {
   static char buf[2048];
   g_nknown = 0;
-  if (read_small("/data/aurora-wifi/known", buf, sizeof(buf)) <= 0)
+  if (getuid() ? read_admin("/usr/bin/aurora-wifi", "known", buf, sizeof(buf)) <= 0
+               : read_small("/data/aurora-wifi/known", buf, sizeof(buf)) <= 0)
     return;
   for (char *l = buf; l && *l && g_nknown < 16;) {
     char *nl = strchr(l, '\n');
@@ -635,6 +666,10 @@ static int wf_busy(void) {
 }
 
 static int wf_run(const char *a1, const char *a2, const char *a3) {
+  if (getuid()) { // conectar es de root: sudo lo deja pasar sin contraseña
+    char *s[7] = {"sudo", "-n", "/usr/bin/aurora-wifi", (char *)a1, (char *)a2, (char *)a3, NULL};
+    return spawn_args("/usr/bin/sudo", s, a3 ? 6 : a2 ? 5 : 4);
+  }
   char *argv[6] = {"bash", "/usr/bin/aurora-wifi", (char *)a1, (char *)a2, (char *)a3, NULL};
   int argc = a3 ? 5 : a2 ? 4 : 3;
   return spawn_args("/bin/bash", argv, argc);
@@ -1060,12 +1095,21 @@ static int host_char_ok(unsigned char c) {
          c == '-';
 }
 
+static int admin_self(const char *what, const char *arg);
+
 static void save_hostname(void) {
   int n = (int)strlen(g_edit);
   while (n > 0 && g_edit[n - 1] == '-')
     g_edit[--n] = 0;
   if (n == 0 || g_edit[0] == '-') {
     aui_warning("Nombre del equipo no válido", "Usa solo letras, cifras y guiones, y no empieces por un guion.");
+    return;
+  }
+  if (getuid()) {
+    if (admin_self("nombre", g_edit) == 0)
+      snprintf(g_msg, sizeof(g_msg), "Nombre del equipo cambiado");
+    else
+      aui_warning("No se pudo cambiar el nombre", "Hace falta la contraseña de administrador.");
     return;
   }
   long rc = syscall(SYS_SETHOSTNAME_N, (uint64_t)g_edit, (uint64_t)n, 0, 0, 0);
@@ -2188,7 +2232,29 @@ static void load_fw(void) {
   }
 }
 
+// Orden de administrador a traves de esta misma app (--admin), con contraseña.
+static int admin_self(const char *what, const char *arg) {
+  if (!aus_get_root("Escribe tu contraseña de administrador", "Aceptar"))
+    return -1;
+  int c = fork();
+  if (c == 0) {
+    execl("/usr/bin/sudo", "sudo", "-n", "/usr/bin/configuracion", "--admin", what, arg,
+          (char *)NULL);
+    _exit(127);
+  }
+  int st = 0;
+  if (c < 0 || waitpid(c, &st, 0) != c)
+    return -1;
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+}
+
 static int fw_cmd(const char *cmd) {
+  if (getuid()) {
+    if (admin_self("fw", cmd) == 0)
+      return 0;
+    snprintf(g_msg, sizeof(g_msg), "El cambio necesita permisos de administrador.");
+    return -1;
+  }
   int fd = open("/proc/net/firewall", O_WRONLY);
   if (fd < 0)
     return -1;
@@ -2203,7 +2269,15 @@ static int fw_cmd(const char *cmd) {
 
 static int fw_tool(const char *a1, const char *a2) {
   char *argv[4] = {"aurora-fw", (char *)a1, (char *)a2, NULL};
-  int pid = spawn_args("/usr/bin/aurora-fw", argv, a2 ? 3 : 2);
+  int pid;
+  if (getuid()) {
+    if (!aus_get_root("Escribe tu contraseña de administrador", "Aceptar"))
+      return -1;
+    char *s[6] = {"sudo", "-n", "/usr/bin/aurora-fw", (char *)a1, (char *)a2, NULL};
+    pid = spawn_args("/usr/bin/sudo", s, a2 ? 5 : 4);
+  } else {
+    pid = spawn_args("/usr/bin/aurora-fw", argv, a2 ? 3 : 2);
+  }
   if (pid <= 0)
     return -1;
   int st = 0;
@@ -3452,7 +3526,31 @@ static void on_byte(unsigned char c) {
   g_dirty = 1;
 }
 
+// configuracion --admin fw ORDEN | nombre NOMBRE (lo llama admin_self con sudo).
+static int admin_main(const char *what, const char *arg) {
+  if (!strcmp(what, "fw"))
+    return fw_cmd(arg) == 0 ? 0 : 1;
+  if (!strcmp(what, "nombre")) {
+    snprintf(g_edit, sizeof(g_edit), "%s", arg);
+    for (char *c = g_edit; *c; c++)
+      if (!(*c == '-' || (*c >= '0' && *c <= '9') || ((*c | 32) >= 'a' && (*c | 32) <= 'z')))
+        return 1;
+    size_t n = strlen(g_edit);
+    if (!n || syscall(SYS_SETHOSTNAME_N, (uint64_t)g_edit, (uint64_t)n, 0, 0, 0) != 0)
+      return 1;
+    FILE *f = fopen("/data/aurora-hostname", "w");
+    if (f) {
+      fprintf(f, "%s\n", g_edit);
+      fclose(f);
+    }
+    return 0;
+  }
+  return 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc > 3 && !strcmp(argv[1], "--admin"))
+    return admin_main(argv[2], argv[3]);
   g_font = font_system_ui();
   if (!g_font)
     return 1;

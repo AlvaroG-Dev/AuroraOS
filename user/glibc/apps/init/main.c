@@ -609,7 +609,7 @@ static struct svc g_svcs[] = {
     // Servicio Wi-Fi: reconecta a las redes guardadas (/data/aurora-wifi/known).
     {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Iconos del escritorio (~/Escritorio): capa bajo las ventanas.
-    {"/usr/bin/escritorio", "exec /usr/bin/aurora-run --sesion /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    {"/usr/bin/escritorio", "exec /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Bus de sistema D-Bus (Flatpak, polkit...). Puede instalarse con apt sin reiniciar.
     {"/usr/sbin/aurora-dbus", "exec /usr/sbin/aurora-dbus > /dev/kmsg 2>&1", 0, 0, 0, 0,
      "/usr/bin/dbus-daemon", 0},
