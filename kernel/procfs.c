@@ -1385,9 +1385,9 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
   {
     char tmp[8];
     tmp[0] = '0';
-    tmp[1] = '0' + ((p->umask >> 6) & 7);
-    tmp[2] = '0' + ((p->umask >> 3) & 7);
-    tmp[3] = '0' + (p->umask & 7);
+    tmp[1] = '0' + ((p->fs->umask >> 6) & 7);
+    tmp[2] = '0' + ((p->fs->umask >> 3) & 7);
+    tmp[3] = '0' + (p->fs->umask & 7);
     tmp[4] = '\0';
     o = kappend(buf, o, cap, tmp);
     buf[o++] = '\n';
@@ -2266,6 +2266,14 @@ static int procfs_readdir_bus_pci_bus(uint8_t bus, uint64_t index,
 // ===========================================================================
 // Parser de "<digits>"
 // ===========================================================================
+// En un espacio de PID propio, los numeros de /proc son los de ese espacio.
+static uint32_t pfs_user_to_gpid(uint32_t upid) {
+  process_t *c = process_current();
+  if (!c || pidns_of(c)->level == 0)
+    return upid;
+  return process_gpid_from_user(c, upid, 0);
+}
+
 static int parse_pid(const char *s, uint32_t *out) {
   if (!s || !*s)
     return 0;
@@ -2744,10 +2752,12 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
   struct procfs_root_iter *it = (struct procfs_root_iter *)arg;
   if (p->is_zombie)
     return 0;
+  uint32_t v = process_user_pid(p, process_current());
+  if (v == 0)
+    return 0; // fuera del espacio de PID de quien lista
   if (it->current == it->target) {
     int n = 0;
     char tmp[12];
-    uint32_t v = p->pid;
     if (v == 0)
       tmp[n++] = '0';
     while (v > 0) {
@@ -2981,6 +2991,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
           }
           pid_v = pid_v * 10 + (uint32_t)(*q - '0');
         }
+        if (has_pid)
+          pid_v = pfs_user_to_gpid(pid_v);
       }
     }
 
@@ -3502,6 +3514,10 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
       pid = cur->pid;
     } else if (!parse_pid(pidbuf, &pid)) {
       return NULL;
+    } else {
+      pid = pfs_user_to_gpid(pid);
+      if (!pid)
+        return NULL;
     }
 
     const char *rest = slash + 1;
@@ -3608,8 +3624,8 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
       if (!p)
         return NULL;
       const char *target = "/";
-      if (strcmp(rest, "cwd") == 0 && p->cwd[0])
-        target = p->cwd;
+      if (strcmp(rest, "cwd") == 0 && p->fs->cwd[0])
+        target = p->fs->cwd;
       else if (strcmp(rest, "exe") == 0) {
         if (p->exe_path[0])
           target = p->exe_path;
@@ -3954,7 +3970,7 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     n->is_symlink = 1;
     // Relativo, como en Linux: con el destino absoluto /proc/self/... fallaba
     // en un procfs montado en otro sitio (bubblewrap lo usa en /oldroot/proc).
-    size_t o = kfmt_u64(n->link_target, sizeof(n->link_target), p->pid);
+    size_t o = kfmt_u64(n->link_target, sizeof(n->link_target), process_user_pid(p, p));
     n->link_target[o] = '\0';
     n->mode = S_IFLNK | 0777;
     n->uid = 0;
@@ -3964,7 +3980,7 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
 
   uint32_t pid;
   if (parse_pid(name, &pid)) {
-    process_t *p = process_find_by_pid(pid);
+    process_t *p = process_find_by_pid(pfs_user_to_gpid(pid));
     if (!p)
       return NULL;
     vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));

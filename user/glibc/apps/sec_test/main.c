@@ -976,6 +976,9 @@ static void test_userns(const char *self) {
     if (c < 0)
       _exit(12);
     if (c == 0) {
+      // Chromium (EngageNamespaceSandboxInternal): el zygote debe ser el pid 1.
+      if (getpid() != 1)
+        _exit(19);
       if (ident_map(1000) != 0)
         _exit(20);
       if (unshare(CLONE_NEWUSER) != 0) // segundo espacio, ya sin privilegios de root
@@ -1007,6 +1010,74 @@ static void test_userns(const char *self) {
   }
   rc = wait_child(pid, &sg);
   CHECK(rc == 0, "sandbox Chromium: userns anidado + chroot por hijo CLONE_FS enjaula al padre rc=%d sig=%d", rc, sg);
+
+  // 3c) Espacio de PID: pid 1 dentro, pids propios, huerfanos y muerte del init.
+  {
+    int lk[2];
+    if (pipe(lk) != 0)
+      exit(2);
+    pid = fork();
+    if (pid == 0) {
+      if (setgid(1000) != 0 || setuid(1000) != 0)
+        _exit(10);
+      long c = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+      if (c < 0)
+        _exit(12);
+      if (c == 0) {
+        if (getpid() != 1)
+          _exit(30);
+        if (getppid() != 0)
+          _exit(31);
+        pid_t g = fork();
+        if (g == 0) {
+          if (getpid() != 2)
+            _exit(40);
+          if (getppid() != 1)
+            _exit(41);
+          _exit(7);
+        }
+        if (g != 2)
+          _exit(32);
+        int gst = 0;
+        if (waitpid(g, &gst, 0) != g || !WIFEXITED(gst) || WEXITSTATUS(gst) != 7)
+          _exit(33);
+        char b[16];
+        ssize_t n = readlink("/proc/self", b, sizeof(b) - 1);
+        if (n <= 0)
+          _exit(34);
+        b[n] = 0;
+        if (strcmp(b, "1") != 0)
+          _exit(34);
+        if (kill(1, 0) != 0)
+          _exit(35);
+        if (kill(99, 0) == 0 || errno != ESRCH)
+          _exit(36);
+        if (getpgid(0) != 0 && getpgid(0) != 1)
+          _exit(37); // grupo del espacio exterior: no visible (0)
+        // Un nieto que sobrevive al init: debe morir con el (lk[1] se cierra).
+        pid_t h = fork();
+        if (h == 0) {
+          for (;;)
+            sleep(1);
+        }
+        _exit(h > 0 ? 0 : 38);
+      }
+      int cst = 0;
+      if (waitpid((pid_t)c, &cst, 0) != (pid_t)c)
+        _exit(50);
+      _exit(WIFEXITED(cst) ? WEXITSTATUS(cst) : 99);
+    }
+    close(lk[1]);
+    rc = wait_child(pid, &sg);
+    CHECK(rc == 0, "espacio de PID: pid 1/ppid 0, pids propios, wait, /proc/self rc=%d sig=%d", rc, sg);
+    // Al salir el init del espacio mueren los demas: se cierra su extremo y hay EOF.
+    struct pollfd lpf = {.fd = lk[0], .events = POLLIN};
+    int lpr = poll(&lpf, 1, 8000);
+    char lcc;
+    ssize_t lrn = lpr > 0 ? read(lk[0], &lcc, 1) : -2;
+    CHECK(lpr > 0 && lrn == 0, "al salir el init del espacio de PID mueren los demas (poll=%d read=%ld)", lpr, (long)lrn);
+    close(lk[0]);
+  }
 
   // 4) UTS: el nombre de host del espacio no se filtra al host.
   char host0[64] = "", host1[64] = "";

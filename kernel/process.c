@@ -362,15 +362,71 @@ static uint64_t elf_seg_to_pte_flags(uint32_t pf) {
 // usa "/". Trunca si hace falta.
 // ---------------------------------------------------------------------------
 static void process_set_cwd(process_t *proc, const char *src) {
-  if (!proc)
+  if (!proc || !proc->fs)
     return;
   const char *s = (src && src[0]) ? src : "/";
   size_t n = strlen(s);
-  if (n >= sizeof(proc->cwd))
-    n = sizeof(proc->cwd) - 1;
+  if (n >= sizeof(proc->fs->cwd))
+    n = sizeof(proc->fs->cwd) - 1;
   for (size_t i = 0; i < n; i++)
-    proc->cwd[i] = s[i];
-  proc->cwd[n] = '\0';
+    proc->fs->cwd[i] = s[i];
+  proc->fs->cwd[n] = '\0';
+}
+
+fs_t *fs_alloc(void) {
+  fs_t *f = (fs_t *)kzalloc(sizeof(*f));
+  if (!f)
+    return NULL;
+  f->refs = 1;
+  f->umask = 022;
+  f->cwd[0] = '/';
+  return f;
+}
+
+fs_t *fs_dup(const fs_t *src) {
+  fs_t *f = fs_alloc();
+  if (!f)
+    return NULL;
+  if (src) {
+    f->umask = src->umask;
+    memcpy(f->cwd, src->cwd, sizeof(f->cwd));
+    f->root = src->root ? kstrdup(src->root) : NULL;
+    if (src->root && !f->root) {
+      kfree(f);
+      return NULL;
+    }
+  }
+  return f;
+}
+
+fs_t *fs_get(fs_t *fs) {
+  if (fs)
+    __atomic_fetch_add(&fs->refs, 1, __ATOMIC_ACQ_REL);
+  return fs;
+}
+
+void fs_put(fs_t *fs) {
+  if (!fs || __atomic_sub_fetch(&fs->refs, 1, __ATOMIC_ACQ_REL) != 0)
+    return;
+  if (fs->root)
+    kfree(fs->root);
+  for (int i = 0; i < FS_RETIRED_MAX; i++)
+    if (fs->retired[i])
+      kfree(fs->retired[i]);
+  kfree(fs);
+}
+
+void fs_set_root(fs_t *fs, char *newroot) {
+  char *old = fs->root;
+  __atomic_store_n(&fs->root, newroot, __ATOMIC_RELEASE);
+  if (!old)
+    return;
+  for (int i = 0; i < FS_RETIRED_MAX; i++)
+    if (!fs->retired[i]) {
+      fs->retired[i] = old;
+      return;
+    }
+  // Sin hueco: se deja (una fuga de unos bytes antes que un uso tras liberar).
 }
 
 // ---------------------------------------------------------------------------
@@ -620,7 +676,8 @@ static void process_init_creds(process_t *proc) {
   proc->egid = 0;
   proc->sgid = 0;
   proc->fsgid = 0;
-  proc->umask = 022;
+  if (proc->fs)
+    proc->fs->umask = 022;
   proc->cap_eff = proc->cap_prm = proc->cap_bnd = CAP_FULL_MASK;
   proc->cap_inh = proc->cap_amb = 0;
   proc->keepcaps = 0;
@@ -761,6 +818,13 @@ static process_t *process_spawn_with_ppid(const char *name,
     task_put(task);
     paging_free_user_space(pml4_phys);
     LOG_ERR("[PROC] Error al asignar process_t");
+    return NULL;
+  }
+  proc->fs = fs_alloc();
+  if (!proc->fs) {
+    kfree(proc);
+    task_put(task);
+    paging_free_user_space(pml4_phys);
     return NULL;
   }
 
@@ -1081,6 +1145,15 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     paging_free_user_space(pml4_phys);
     return NULL;
   }
+  proc->fs = fs_alloc();
+  if (!proc->fs) {
+    kfree(proc);
+    task_put(task);
+    if (interp_inode)
+      vfs_node_free(interp_inode);
+    paging_free_user_space(pml4_phys);
+    return NULL;
+  }
 
   proc->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
   proc->ppid = ppid;
@@ -1345,7 +1418,7 @@ static process_t *process_load_with_ppid(const char *path, uint32_t ppid) {
 }
 
 process_t *process_spawn_child(process_t *parent, const char *path) {
-  const char *cwd = (parent && parent->cwd[0]) ? parent->cwd : "/";
+  const char *cwd = (parent && parent->fs->cwd[0]) ? parent->fs->cwd : "/";
   return process_load_with_ppid_args_cwd(path, 0, NULL, 0, NULL, cwd,
                                          parent ? parent->pid : 0);
 }
@@ -1358,7 +1431,7 @@ process_t *process_spawn_child_args(process_t *parent, const char *path,
 process_t *process_spawn_child_args_env(process_t *parent, const char *path,
                                         int argc, const char *const *argv,
                                         int envc, const char *const *envp) {
-  const char *cwd = (parent && parent->cwd[0]) ? parent->cwd : "/";
+  const char *cwd = (parent && parent->fs->cwd[0]) ? parent->fs->cwd : "/";
   return process_load_with_ppid_args_cwd(path, argc, argv, envc, envp, cwd,
                                          parent ? parent->pid : 0);
 }
@@ -1374,13 +1447,121 @@ process_t *process_spawn_child_args_fds_env(process_t *parent, const char *path,
                                             int argc, const char *const *argv,
                                             int envc, const char *const *envp,
                                             const spawn_fds_t *fds) {
-  const char *cwd = (parent && parent->cwd[0]) ? parent->cwd : "/";
+  const char *cwd = (parent && parent->fs->cwd[0]) ? parent->fs->cwd : "/";
   return process_load_with_ppid_args_cwd_fds(
       path, argc, argv, envc, envp, cwd, fds, parent, parent ? parent->pid : 0);
 }
 
 process_t *process_load(const char *path) {
   return process_load_with_ppid(path, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Espacios de PID. El kernel trabaja siempre con el pid global; cada proceso
+// ademas tiene un pid por cada espacio de su cadena (nspid[nivel]) y las
+// syscalls traducen en la frontera con el usuario.
+// ---------------------------------------------------------------------------
+static pidns_t g_pidns_root = {.parent = NULL, .level = 0, .refs = 1};
+
+pidns_t *pidns_of(process_t *p) { return (p && p->pidns) ? p->pidns : &g_pidns_root; }
+
+pidns_t *pidns_new(pidns_t *parent) {
+  if (!parent)
+    parent = &g_pidns_root;
+  if (parent->level >= PIDNS_MAX_LEVEL)
+    return NULL;
+  pidns_t *ns = (pidns_t *)kzalloc(sizeof(*ns));
+  if (!ns)
+    return NULL;
+  ns->parent = parent;
+  ns->level = parent->level + 1;
+  ns->refs = 1;
+  pidns_get(parent);
+  return ns;
+}
+
+void pidns_get(pidns_t *ns) {
+  if (ns && ns != &g_pidns_root)
+    __atomic_fetch_add(&ns->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+void pidns_put(pidns_t *ns) {
+  while (ns && ns != &g_pidns_root) {
+    if (__atomic_sub_fetch(&ns->refs, 1, __ATOMIC_ACQ_REL) != 0)
+      return;
+    pidns_t *up = ns->parent;
+    kfree(ns);
+    ns = up;
+  }
+}
+
+// El espacio `ns` es `anc` o descendiente suyo.
+static int pidns_within(pidns_t *ns, pidns_t *anc) {
+  while (ns && ns->level > anc->level)
+    ns = ns->parent;
+  return ns == anc;
+}
+
+static uint32_t pid_at_level(process_t *p, uint32_t level) {
+  return level == 0 ? p->pid : p->nspid[level];
+}
+
+uint32_t process_user_pid(process_t *target, process_t *viewer) {
+  pidns_t *vns = pidns_of(viewer);
+  if (vns->level == 0)
+    return target->pid;
+  if (!pidns_within(pidns_of(target), vns))
+    return 0;
+  return pid_at_level(target, vns->level);
+}
+
+uint32_t process_gpid_from_user(process_t *viewer, uint32_t upid, int with_zombies) {
+  pidns_t *vns = pidns_of(viewer);
+  if (vns->level == 0)
+    return upid;
+  uint32_t found = 0;
+  unsigned long flags = spin_lock_irqsave(&process_lock);
+  for (process_t *p = process_list; p; p = p->next) {
+    if (p->is_zombie && !with_zombies)
+      continue;
+    if (pidns_within(pidns_of(p), vns) && p->nspid[vns->level] == upid) {
+      found = p->pid;
+      break;
+    }
+  }
+  spin_unlock_irqrestore(&process_lock, flags);
+  return found;
+}
+
+uint32_t process_gpid_to_user(process_t *viewer, uint32_t gpid) {
+  pidns_t *vns = pidns_of(viewer);
+  if (vns->level == 0)
+    return gpid;
+  uint32_t r = 0;
+  unsigned long flags = spin_lock_irqsave(&process_lock);
+  for (process_t *p = process_list; p; p = p->next) {
+    if (p->pid == gpid) {
+      r = process_user_pid(p, viewer);
+      break;
+    }
+  }
+  spin_unlock_irqrestore(&process_lock, flags);
+  return r;
+}
+
+// Da al hijo un pid en cada espacio de la cadena de `ns` (el global ya esta).
+static void pidns_assign(process_t *child, pidns_t *ns) {
+  child->pidns = ns;
+  pidns_get(ns);
+  child->in_pidns = ns->level > 0;
+  child->nspid[0] = child->pid;
+  for (pidns_t *a = ns; a && a->level > 0; a = a->parent)
+    child->nspid[a->level] = __atomic_add_fetch(&a->next_pid, 1, __ATOMIC_ACQ_REL);
+  if (ns->level > 0) {
+    uint32_t zero = 0;
+    __atomic_compare_exchange_n(&ns->init_gpid, &zero, child->pid, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1580,11 +1761,14 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
   z->userns = NULL;
   vfs_mntns_put(z->mntns);
   z->mntns = NULL;
-  if (z->root)
-    kfree(z->root);
+  fs_put(z->fs);
+  z->fs = NULL;
   if (z->uts_host)
     kfree(z->uts_host);
-  z->root = z->uts_host = NULL;
+  z->uts_host = NULL;
+  pidns_put(z->pidns);
+  pidns_put(z->pidns_kids);
+  z->pidns = z->pidns_kids = NULL;
   if (z->task) {
     task_put(z->task);
     z->task = NULL;
@@ -1703,6 +1887,21 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
   if (!parent)
     return -EINVAL;
 
+  // `pid` viene en el espacio de PID del que espera: se pasa a pids globales.
+  if (pidns_of(parent)->level > 0) {
+    if (pid > 0) {
+      uint32_t g = process_gpid_from_user(parent, (uint32_t)pid, 1);
+      if (!g)
+        return -ECHILD;
+      pid = (int32_t)g;
+    } else if (pid < -1) {
+      uint32_t g = process_gpid_from_user(parent, (uint32_t)(-pid), 1);
+      if (!g)
+        return -ECHILD;
+      pid = -(int32_t)g;
+    }
+  }
+
   waitpid_ctx_t ctx = {.parent = parent, .pid = pid, .options = options};
 
   while (1) {
@@ -1752,7 +1951,7 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
     spin_unlock_irqrestore(&process_lock, flags);
 
     if (found_zombie) {
-      uint32_t zpid = found_zombie->pid;
+      uint32_t zpid = process_user_pid(found_zombie, parent);
       int exit_code = found_zombie->exit_code;
       LOG_TRACE("[WAITPID] reaping pid=%u exit_code=%d", zpid, exit_code);
 
@@ -1799,7 +1998,7 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
     }
 
     if (found_stopped) {
-      uint32_t spid = found_stopped->pid;
+      uint32_t spid = process_user_pid(found_stopped, parent);
       if (status_out) {
         stac();
         *status_out = ((stopped_sig & 0xff) << 8) | 0x7f; // WIFSTOPPED
@@ -1811,7 +2010,7 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
     }
 
     if (found_continued) {
-      uint32_t cpid = found_continued->pid;
+      uint32_t cpid = process_user_pid(found_continued, parent);
       if (status_out) {
         stac();
         *status_out = 0xffff; // WIFCONTINUED
@@ -1907,6 +2106,15 @@ void process_exit(process_t *proc, int exit_code) {
   const uint32_t my_ppid = proc->ppid;
 
   int reparented = 0;
+  // Los huerfanos pasan al "init" de su espacio de PID (el pid 1 de ese espacio),
+  // o al pid 1 global si el espacio es el inicial o su init es quien sale.
+  pidns_t *my_ns = pidns_of(proc);
+  const int i_am_ns_init = my_ns->level > 0 && my_ns->init_gpid == my_pid;
+  const uint32_t new_parent =
+      (my_ns->level > 0 && !i_am_ns_init && my_ns->init_gpid) ? my_ns->init_gpid : 1;
+  // Si sale el init de un espacio, mueren todos los de ese espacio (como Linux).
+  uint32_t ns_victims[128];
+  int nvictims = 0;
   // prctl(PR_SET_PDEATHSIG): hijos a avisar, fuera del cerrojo.
   uint32_t pdeath_pid[16];
   int pdeath_sig[16], npdeath = 0;
@@ -1920,8 +2128,11 @@ void process_exit(process_t *proc, int exit_code) {
       // Que no se libere mientras despertamos su child_wq (abajo).
       __atomic_fetch_add(&p->pin_count, 1, __ATOMIC_ACQ_REL);
     }
+    if (i_am_ns_init && p != proc && !p->is_zombie && nvictims < 128 &&
+        pidns_within(pidns_of(p), my_ns))
+      ns_victims[nvictims++] = p->pid;
     if (my_pid != 1 && p->ppid == my_pid && p->pid != my_pid) {
-      p->ppid = 1;
+      p->ppid = new_parent;
       reparented = 1;
       if (p->pdeath_sig > 0 && !p->is_zombie && npdeath < 16) {
         pdeath_pid[npdeath] = p->pid;
@@ -1938,7 +2149,7 @@ void process_exit(process_t *proc, int exit_code) {
   if (reparented) {
     p = process_list;
     while (p) {
-      if (p->pid == 1 && p->task) {
+      if (p->pid == new_parent && p->task) {
         init_task = p->task;
         task_get(init_task);
         break;
@@ -1951,6 +2162,8 @@ void process_exit(process_t *proc, int exit_code) {
 
   for (int i = 0; i < npdeath; i++)
     signal_send_tid(pdeath_pid[i], pdeath_sig[i]);
+  for (int i = 0; i < nvictims; i++)
+    signal_send_tid(ns_victims[i], SIGKILL);
 
   pidfd_notify_exit();
 
@@ -2310,12 +2523,22 @@ void fork_child_start(void) {
   uint32_t *p = self->set_child_tid;
   if (p) {
     self->set_child_tid = NULL;
-    (void)put_user_u32(p, task_tid(self));
+    uint32_t tid = task_tid(self);
+    if (self->proc && tid == self->proc->pid)
+      tid = process_user_pid(self->proc, self->proc); // lider: su pid en su espacio
+    (void)put_user_u32(p, tid);
   }
 }
 
 int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set,
                           uint32_t *ctid_clear) {
+  return sys_clone_process_fs(child_rsp, ptid, ctid_set, ctid_clear, 0);
+}
+
+// share_fs: clone(CLONE_FS), el hijo comparte raiz, cwd y umask con el padre.
+int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
+                             uint32_t *ctid_set, uint32_t *ctid_clear,
+                             int share_fs) {
   process_t *parent = process_current();
   if (!parent) {
     LOG_ERR("[FORK] sin proceso actual");
@@ -2414,8 +2637,20 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
     return -ENOMEM;
   }
 
+  child->fs = share_fs ? fs_get(parent->fs) : fs_dup(parent->fs);
+  if (!child->fs) {
+    LOG_ERR("[FORK] sin memoria para fs");
+    paging_free_user_space(child_pml4_phys);
+    if (child_task->stack)
+      kfree(child_task->stack);
+    kfree(child_task);
+    kfree(child);
+    mm_unlock(parent);
+    return -ENOMEM;
+  }
   child->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
   child->ppid = parent->pid;
+  pidns_assign(child, parent->pidns_kids ? parent->pidns_kids : pidns_of(parent));
   memcpy(child->comm, parent->comm, sizeof(child->comm)); // pdeath_sig no se hereda
   child->pgid = parent->pgid;
   child->sid = parent->sid;
@@ -2479,7 +2714,6 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
   // [FASE 4.2] Heredar el .aur: mismo binario, mismas capabilities.
   child->aur = parent->aur;
 
-  process_set_cwd(child, parent->cwd);
   process_init_signals(child);
   for (int i = 0; i < SIG_MAX; i++)
     child->sigactions[i] = parent->sigactions[i];
@@ -2501,17 +2735,13 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
   child->egid = parent->egid;
   child->sgid = parent->sgid;
   child->fsgid = parent->fsgid;
-  child->umask = parent->umask;
   child->no_new_privs = parent->no_new_privs;
   seccomp_inherit(child, parent);
   child->userns = userns_get(parent->userns);
   child->mntns = vfs_mntns_get(parent->mntns);
-  child->root = parent->root ? kstrdup(parent->root) : NULL;
-  child->fs_peer = 0;
   child->uts_host = parent->uts_host ? kstrdup(parent->uts_host) : NULL;
   child->ipcns = parent->ipcns;
   child->netns = parent->netns;
-  child->in_pidns = parent->in_pidns;
   child->cap_eff = parent->cap_eff;
   child->cap_prm = parent->cap_prm;
   child->cap_inh = parent->cap_inh;
@@ -2528,6 +2758,7 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
+    fs_put(child->fs);
     kfree(child);
     mm_unlock(parent);
     return -ENOMEM;
@@ -2540,6 +2771,7 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
+    fs_put(child->fs);
     kfree(child);
     mm_unlock(parent);
     return -ENOMEM;
@@ -2554,6 +2786,7 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
+    fs_put(child->fs);
     kfree(child);
     mm_unlock(parent);
     return -ENOMEM;
@@ -2580,7 +2813,12 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
   child_task->set_child_tid = ctid_set;
   child_task->clear_child_tid = ctid_clear;
   if (ptid)
-    (void)put_user_u32(ptid, child->pid);
+    (void)put_user_u32(ptid, process_user_pid(child, parent));
+
+  // El pid que ve el padre, antes de publicar: el hijo puede salir y que lo
+  // recojan en cuanto corra.
+  const uint32_t upid = process_user_pid(child, parent);
+  const uint32_t gpid = child->pid;
 
   unsigned long flags = spin_lock_irqsave(&process_lock);
   child->next = process_list;
@@ -2590,9 +2828,9 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
   sched_publish_task(child_task);
 
   LOG_INFO("[FORK] '%s' (PID=%u) clonado a PID=%u", parent->name, parent->pid,
-           child->pid);
+           gpid);
 
-  return (int64_t)child->pid;
+  return (int64_t)upid;
 }
 
 task_t *process_clone_thread(process_t *parent, registers_t *regs,

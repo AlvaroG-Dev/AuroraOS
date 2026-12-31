@@ -261,7 +261,7 @@ int64_t k_inotify_add_watch(uint64_t fd, uint64_t path_uptr, uint64_t mask,
     vfs_fd_put_ref(f);
     return -EFAULT;
   }
-  const char *cwd = proc->cwd[0] ? proc->cwd : "/";
+  const char *cwd = proc->fs->cwd[0] ? proc->fs->cwd : "/";
   int rc = vfs_resolve_path(cwd, raw, abs, sizeof(abs));
   int64_t ret;
   if (rc != 0) {

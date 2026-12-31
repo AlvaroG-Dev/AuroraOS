@@ -577,7 +577,7 @@ static int parse_addr(process_t *proc, uint64_t uaddr, uint64_t addrlen,
   memcpy(path, p, pl);
   path[pl] = '\0';
   char abs[UNIX_NAME_MAX];
-  const char *cwd = (proc && proc->cwd[0]) ? proc->cwd : "/";
+  const char *cwd = (proc && proc->fs->cwd[0]) ? proc->fs->cwd : "/";
   int rc = vfs_resolve_path(cwd, path, abs, sizeof(abs));
   if (rc < 0)
     return rc;
@@ -1465,7 +1465,10 @@ int64_t unix_sys_recvmsg(process_t *proc, int fd, uint64_t msg_uptr,
       *(uint64_t *)(cb + ctl_used) = CMSG_HDR + 12;
       *(int32_t *)(cb + ctl_used + 8) = SOL_SOCKET_L;
       *(int32_t *)(cb + ctl_used + 12) = SCM_CREDENTIALS_T;
-      memcpy(cb + ctl_used + CMSG_HDR, &ri->cred, 12);
+      ucred_t uc = ri->cred;
+      // El pid del emisor, tal como lo ve el receptor (su espacio de PID).
+      uc.pid = (int32_t)process_gpid_to_user(process_current(), (uint32_t)uc.pid);
+      memcpy(cb + ctl_used + CMSG_HDR, &uc, 12);
       ctl_used += CMSG_HDR + 16;
     }
     if (ctl_used &&
@@ -1714,6 +1717,7 @@ int64_t unix_sys_getsockopt(process_t *proc, int fd, uint64_t level,
       bool ok = u->has_peercred;
       ucred_t c = u->peercred;
       UNLOCK();
+      c.pid = (int32_t)process_gpid_to_user(process_current(), (uint32_t)c.pid);
       if (!ok) {
         rc = -ENOTCONN;
         break;

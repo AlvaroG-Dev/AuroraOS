@@ -610,8 +610,8 @@ static int pivot_proc_cb(process_t *p, void *arg) {
   struct vfs_mnt_ns *ns = p->mntns ? (struct vfs_mnt_ns *)p->mntns : &g_init_ns;
   if (ns != c->ns)
     return 0;
-  if (p->cwd[0] == '/')
-    pivot_path(c, p->cwd);
+  if (p->fs->cwd[0] == '/')
+    pivot_path(c, p->fs->cwd);
   for (int i = 0; i < MAX_PROCESS_FDS; i++) {
     file_descriptor_t *f = p->fds[i];
     vfs_node_t *n = f ? f->node : NULL;
@@ -1049,7 +1049,7 @@ static int umount_busy_cb(process_t *p, void *argp) {
   struct vfs_mnt_ns *ns = p->mntns ? (struct vfs_mnt_ns *)p->mntns : &g_init_ns;
   if (ns != cur_ns())
     return 0;
-  if (path_is_under(p->cwd, a->path, a->len)) {
+  if (path_is_under(p->fs->cwd, a->path, a->len)) {
     a->busy = 1;
     return 1;
   }
