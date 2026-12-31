@@ -2133,8 +2133,9 @@ static rect_t resize_proposal(void) {
     h = f.h + dy;
   if (resize_edge & RESIZE_EDGE_TOP)
     h = f.h - dy;
-  w = imax(RESIZE_MIN_W, imin(w, RESIZE_MAX));
-  h = imax(RESIZE_MIN_H, imin(h, RESIZE_MAX));
+  int mw = resize_window ? resize_window->min_w : 0, mh = resize_window ? resize_window->min_h : 0;
+  w = imax(imax(RESIZE_MIN_W, mw), imin(w, RESIZE_MAX));
+  h = imax(imax(RESIZE_MIN_H, mh), imin(h, RESIZE_MAX));
   int x = (resize_edge & RESIZE_EDGE_LEFT) ? f.x + f.w - w : f.x;
   int y = f.y;
   if (resize_edge & RESIZE_EDGE_TOP) {

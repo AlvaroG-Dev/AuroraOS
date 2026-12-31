@@ -1098,6 +1098,14 @@ void tmpfs_set_root_mode(void *fsp, uint32_t mode) {
     fs->root->mode = S_IFDIR | (mode & 07777);
 }
 
+void tmpfs_set_root_owner(void *fsp, uint32_t uid, uint32_t gid) {
+  tmpfs_fs_t *fs = (tmpfs_fs_t *)fsp;
+  if (fs && fs->root) {
+    fs->root->uid = uid;
+    fs->root->gid = gid;
+  }
+}
+
 void *tmpfs_new(size_t max_bytes) {
   tmpfs_fs_t *fs = (tmpfs_fs_t *)kzalloc(sizeof(*fs));
   if (!fs)

@@ -6955,6 +6955,34 @@ static void test_fpu_preserved_across_irq(void) {
 }
 REGISTER_TEST("fpu: XMM se conserva en IRQ", test_fpu_preserved_across_irq);
 
+// QEMU TCG no da #GP con un movaps desalineado; el hardware si. Todo lo que
+// entra en C desde ensamblador debe dejar rsp = 8 (mod 16) en la entrada.
+static volatile int g_align_bad;
+static __attribute__((noinline)) int stack_misaligned(void) {
+  uint64_t frame; // rbp = rsp de entrada - 8
+  __asm__ volatile("mov %%rbp, %0" : "=r"(frame));
+  return (frame & 15) != 0;
+}
+static void align_irq_fn(ktimer_t *t) {
+  (void)t;
+  g_align_bad = stack_misaligned();
+}
+static void test_stack_abi_alignment(void) {
+  extern volatile int smp_ap_misaligned;
+  TEST_ASSERT_EQ(smp_ap_misaligned, 0);
+  TEST_ASSERT_EQ(stack_misaligned(), 0);
+  static ktimer_t t;
+  g_align_bad = -1;
+  ktimer_init(&t, align_irq_fn);
+  ktimer_start(&t, ktime_ns() + 2000000ULL);
+  uint64_t end = ktime_ns() + 500000000ULL;
+  while (g_align_bad < 0 && ktime_ns() < end)
+    sched_yield();
+  ktimer_cancel_sync(&t);
+  TEST_ASSERT_EQ(g_align_bad, 0);
+}
+REGISTER_TEST("smp: pila alineada a 16 al entrar en C", test_stack_abi_alignment);
+
 static void test_fpu_ymm_upper_preserved(void) {
   if (!g_cpu_features.xsave_enabled || !g_cpu_features.avx) {
     TEST_ASSERT(1, "sin AVX: omitido");

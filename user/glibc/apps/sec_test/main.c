@@ -851,6 +851,19 @@ static int self_map(uid_t id) {
   return 0;
 }
 
+// Como Chromium: el mismo id dentro y fuera ("1000 1000 1"), sin ser root en el espacio.
+static int ident_map(uid_t id) {
+  char b[64];
+  snprintf(b, sizeof(b), "%u %u 1\n", (unsigned)id, (unsigned)id);
+  if (wr("/proc/self/setgroups", "deny\n") != 0)
+    return -1;
+  if (wr("/proc/self/gid_map", b) != 0)
+    return -2;
+  if (wr("/proc/self/uid_map", b) != 0)
+    return -3;
+  return 0;
+}
+
 static void test_userns(const char *self) {
   (void)self;
   int sg, rc;
@@ -949,6 +962,51 @@ static void test_userns(const char *self) {
   }
   rc = wait_child(pid, &sg);
   CHECK(rc == 0, "sandbox estilo Chromium (clone NEWUSER|NEWPID|NEWNET + chroot) rc=%d sig=%d", rc, sg);
+
+  // 3b) Chromium (ChrootToSafeEmptyDir): un hijo con CLONE_FS hace chroot("/proc/self/fdinfo/")
+  // y chdir("/"); el PADRE debe quedar enjaulado (comparten raiz y cwd). Antes el clone se
+  // emulaba con un fork y el padre seguia viendo todo el sistema: el zygote de Chrome
+  // abortaba. Ademas, el userns anidado que Chromium crea despues de hacer exec.
+  pid = fork();
+  if (pid == 0) {
+    if (setgid(1000) != 0 || setuid(1000) != 0)
+      _exit(10);
+    long c = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD,
+                     0, 0, 0, 0);
+    if (c < 0)
+      _exit(12);
+    if (c == 0) {
+      if (ident_map(1000) != 0)
+        _exit(20);
+      if (unshare(CLONE_NEWUSER) != 0) // segundo espacio, ya sin privilegios de root
+        _exit(21);
+      if (ident_map(1000) != 0)
+        _exit(22);
+      long f = syscall(SYS_clone, CLONE_FS | SIGCHLD, 0, 0, 0, 0);
+      if (f < 0)
+        _exit(23);
+      if (f == 0) {
+        if (chroot("/proc/self/fdinfo/") != 0)
+          _exit(1);
+        if (chdir("/") != 0)
+          _exit(2);
+        _exit(0);
+      }
+      int fst = 0;
+      if (waitpid((pid_t)f, &fst, 0) != (pid_t)f || !WIFEXITED(fst) || WEXITSTATUS(fst) != 0)
+        _exit(24);
+      if (open("/etc/passwd", O_RDONLY) >= 0 || errno != ENOENT)
+        _exit(25); // el padre no quedo enjaulado
+      if (access("/proc", F_OK) == 0)
+        _exit(26); // Credentials::HasFileSystemAccess de Chromium
+      _exit(0);
+    }
+    int st = 0;
+    waitpid((pid_t)c, &st, 0);
+    _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 99);
+  }
+  rc = wait_child(pid, &sg);
+  CHECK(rc == 0, "sandbox Chromium: userns anidado + chroot por hijo CLONE_FS enjaula al padre rc=%d sig=%d", rc, sg);
 
   // 4) UTS: el nombre de host del espacio no se filtra al host.
   char host0[64] = "", host1[64] = "";

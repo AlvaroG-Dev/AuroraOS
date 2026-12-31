@@ -198,6 +198,9 @@ extern cpu_features_t g_cpu_features;
 #define CPU_SIMD_AVX512 4
 
 void cpu_simd_init(void);
+// En un AP: CR4.OSXSAVE/XCR0 como el BSP, sin escribir en el log. Lo necesitan
+// las entradas de la IDT (xsave) antes de poder cargarla.
+void cpu_simd_enable_ap(void);
 
 // [SEC] Endurecimiento de CR4 por CPUID (SMEP/SMAP/UMIP). El BSP fija la
 // mascara tras paging_init(); cada AP la aplica a su propio CR4 (antes solo

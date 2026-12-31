@@ -1,5 +1,7 @@
 // kernel/smp_boot.c
 volatile int smp_sched_active = 0;
+// APs que entraron en C con la pila mal alineada (lo comprueba un test).
+volatile int smp_ap_misaligned = 0;
 #include "smp_boot.h"
 #include "acpi.h"
 #include "apic.h"
@@ -215,6 +217,12 @@ void ap_entry(void) {
 
   DIAG('A');
 
+  // rbp = rsp de entrada - 8: con el ABI, multiplo de 16.
+  uint64_t frame;
+  __asm__ volatile("mov %%rbp, %0" : "=r"(frame));
+  if (frame & 15)
+    __sync_fetch_and_add(&smp_ap_misaligned, 1);
+
   const acpi_info_t *acpi = acpi_get_info();
   DIAG('B');
 
@@ -263,14 +271,15 @@ void ap_entry(void) {
   // Cargar idt_load() justo después de GDT y antes de cualquier escritura
   // de MSR garantiza que un fallo sea capturable.
   // ---------------------------------------------------------------------
-  // SIMD per-core ANTES de cargar la IDT: las entradas al kernel guardan el
-  // estado con xsave y necesitan CR4.OSXSAVE/XCR0 ya puestos en este AP.
-  extern void cpu_simd_init(void);
-  cpu_simd_init();
-  DIAG('s');
-
+  // Lo unico que va antes es CR4.OSXSAVE/XCR0: las entradas al kernel guardan
+  // el estado con xsave. Nada que escriba en el log antes de idt_load(): eso
+  // dibuja en pantalla, y un fallo ahi reinicia el equipo sin dejar rastro.
+  cpu_simd_enable_ap();
   idt_load();
   DIAG('G');
+
+  cpu_simd_init();
+  DIAG('s');
 
   extern void syscall_init_ap(void);
   syscall_init_ap();

@@ -1,0 +1,42 @@
+#!/bin/sh
+# Bus de sistema D-Bus de AuroraOS (no hay systemd que lo arranque). Lo lanza
+# init en cuanto existe /usr/bin/dbus-daemon (paquete dbus); tambien prepara lo
+# que en Ubuntu hacen los postinst: usuarios, permisos del lanzador de
+# servicios y el permiso de Flatpak para los administradores (grupo wheel).
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+group() { getent group "$1" >/dev/null 2>&1 || groupadd -r "$1"; }
+user() { # nombre casa
+  getent passwd "$1" >/dev/null 2>&1 && return
+  group "$1"
+  useradd -r -M -g "$1" -d "$2" -s /usr/sbin/nologin "$1"
+}
+user messagebus /nonexistent
+
+# Los servicios que corren como otro usuario (o root) se activan con este
+# ayudante, que tiene que ser setuid root y ejecutable solo por el bus.
+h=/usr/lib/dbus-1.0/dbus-daemon-launch-helper
+if [ -x $h ]; then chown root:messagebus $h; chmod 4754 $h; fi
+
+mkdir -p /var/lib/dbus /run/dbus
+command -v dbus-uuidgen >/dev/null 2>&1 && dbus-uuidgen --ensure=/etc/machine-id
+[ -e /var/lib/dbus/machine-id ] || ln -sf /etc/machine-id /var/lib/dbus/machine-id
+# Raiz de solo lectura: /var/run no es un enlace a /run.
+[ -L /var/run ] || { mkdir -p /var/run/dbus; ln -sf /run/dbus/system_bus_socket /var/run/dbus/system_bus_socket; }
+
+[ -x /usr/lib/polkit-1/polkitd ] && user polkitd /nonexistent
+# flatpak-system-helper pregunta a polkit; sin systemd-logind la politica por
+# defecto pediria una contrasena que nadie puede pedir. Se escribe aunque polkit
+# aun no este: asi vale en cuanto se instale, sin reiniciar.
+mkdir -p /etc/polkit-1/rules.d
+cat > /etc/polkit-1/rules.d/49-aurora-flatpak.rules <<'RULES'
+polkit.addRule(function(action, subject) {
+  if (action.id.indexOf("org.freedesktop.Flatpak.") == 0 && subject.isInGroup("wheel"))
+    return polkit.Result.YES;
+});
+RULES
+chmod 755 /etc/polkit-1/rules.d
+chmod 644 /etc/polkit-1/rules.d/49-aurora-flatpak.rules
+
+rm -f /run/dbus/pid
+exec /usr/bin/dbus-daemon --system --nofork --nopidfile

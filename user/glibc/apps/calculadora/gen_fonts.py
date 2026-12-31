@@ -6,11 +6,13 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 TTF = 'kernel/gfx/pre-fonts-tmp/Inter-VariableFont_opsz,wght.ttf'
-CHARS = ' 0123456789,.-+/x%=ACEeor'
+CHARS = ' 0123456789,.-+/x%=ACEeor~'
+# Los signos de verdad ocupan el hueco de su tecla: x -> ×, / -> ÷, - -> −, ~ -> ±
+SIGN = {'x': '\u00d7', '/': '\u00f7', '-': '\u2212', '~': '\u00b1'}
 # (nombre, tamaño px, peso)
-FONTS = [('calc_disp44', 44, 300), ('calc_disp36', 36, 300),
+FONTS = [('calc_disp64', 64, 300), ('calc_disp54', 54, 300), ('calc_disp44', 44, 300), ('calc_disp36', 36, 300),
          ('calc_disp30', 30, 300), ('calc_disp24', 24, 300),
-         ('calc_key', 24, 400), ('calc_expr', 16, 400)]
+         ('calc_key', 24, 400), ('calc_key30', 30, 400), ('calc_expr', 16, 400)]
 
 out = ['// GENERADO por gen_fonts.py (Inter). No editar a mano.',
        '#pragma once', '#include "../../../lib/font_aa.h"', '']
@@ -23,6 +25,7 @@ for name, size, wght in FONTS:
     glyphs = {}
     for ch in CHARS:
         c = ord(ch)
+        ch = SIGN.get(ch, ch)
         adv = int(round(f.getlength(ch)))
         bb = f.getbbox(ch)
         if ch == ' ' or not bb or bb[2] <= bb[0] or bb[3] <= bb[1]:

@@ -144,7 +144,8 @@ void lkpi_netif_carrier(void *handle, int up) {
     nic->dhcp_started = 1;
     dhcp_start(&nic->netif);
   } else if (up) {
-    extern void dhcp_link_changed(netif_t *n);
-    dhcp_link_changed(&nic->netif); // cable repuesto: nuevo lease
+    dhcp_link_changed(&nic->netif); // cable repuesto u otra red: nuevo lease
+  } else if (!up && nic->dhcp_started) {
+    dhcp_link_down(&nic->netif);
   }
 }

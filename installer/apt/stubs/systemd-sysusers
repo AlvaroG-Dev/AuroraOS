@@ -5,6 +5,8 @@ for a; do case "$a" in -*) ;; *) files="$files $a" ;; esac; done
 [ -n "$files" ] || files=$(ls /usr/lib/sysusers.d/*.conf /etc/sysusers.d/*.conf 2>/dev/null)
 set -f
 for f in $files; do
+  # Los postinst pasan solo el nombre ("polkit.conf").
+  case "$f" in */*) ;; *) [ -f "/etc/sysusers.d/$f" ] && f=/etc/sysusers.d/$f || f=/usr/lib/sysusers.d/$f ;; esac
   [ -f "$f" ] || continue
   while IFS= read -r l; do
     case "$l" in ''|'#'*) continue ;; esac

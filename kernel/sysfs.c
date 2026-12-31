@@ -730,8 +730,8 @@ static vfs_node_t *make_resource_node(const pci_dev_t *d, int bar) {
 // ===========================================================================
 // Listas estáticas para readdir
 // ===========================================================================
-static const char *sysfs_root_entries[] = {"bus", "class", "dev", "module",
-                                           "devices"};
+static const char *sysfs_root_entries[] = {"bus",    "class",   "dev",
+                                           "module", "devices", "block"};
 #define SYSFS_N_ROOT \
   (sizeof(sysfs_root_entries) / sizeof(sysfs_root_entries[0]))
 
@@ -866,6 +866,14 @@ static vfs_node_t *sysfs_lookup(void *fs_priv, const char *path) {
     return make_dir("/");
 
   const char *name = path + 1;
+
+  // /sys/block es lo mismo que /sys/class/block. Flatpak lo monta dentro de
+  // cada app y sin el no arranca ninguna.
+  char alias[96];
+  if (strncmp(name, "block", 5) == 0 && (name[5] == '\0' || name[5] == '/')) {
+    snprintf(alias, sizeof(alias), "class/%s", name);
+    name = alias;
+  }
 
   // ---- /sys/bus ----
   if (strcmp(name, "bus") == 0)
@@ -1391,6 +1399,12 @@ static int sysfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
     n += 4;
     if (*n == '\0')
       n = "/";
+  }
+
+  char alias[96];
+  if (strncmp(n, "/block", 6) == 0 && (n[6] == '\0' || n[6] == '/')) {
+    snprintf(alias, sizeof(alias), "/class%s", n);
+    n = alias;
   }
 
   // A partir de aquí `n` es "/", "/bus", "/bus/pci", "/bus/pci/devices",

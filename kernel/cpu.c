@@ -37,6 +37,11 @@ static void enable_avx_xcr0(int avx512) {
   __asm__ volatile("xsetbv" : : "a"(lo), "d"(hi), "c"(0));
 }
 
+void cpu_simd_enable_ap(void) {
+  if (fpu_use_xsave)
+    enable_avx_xcr0((fpu_xsave_lo & 0xE0) == 0xE0);
+}
+
 void cpu_simd_init(void) {
   g_cpu_features.sse2 = cpuid_bit(1, 0, 3, 26);
   g_cpu_features.sse3 = cpuid_bit(1, 0, 2, 0);

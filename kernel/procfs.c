@@ -8,6 +8,7 @@
 // correcto, y coherente con el modelo "reconstruir el árbol en cada
 // acceso" del VFS de Aurora.
 
+#include "pidfd_inotify.h"
 #include "ktime.h"
 #include "syscall.h"
 #include "cmdline.h"
@@ -1630,7 +1631,54 @@ static int gen_pid_statm_cb(process_t *p, void *arg) {
   if (p->pid != c->target_pid)
     return 0;
 
-  size_t o = kappend(c->buf, 0, c->cap, "0 0 0 0 0 0 0\n");
+  // tamano residente compartido codigo lib datos sucio, en paginas.
+  uint64_t size = 0, rss = 0, text = 0, data = 0, shared = 0;
+  unsigned long vf = vma_readers_lock(p);
+  uint64_t *pml4 = p->pml4_phys ? (uint64_t *)phys_to_virt(p->pml4_phys) : NULL;
+  for (vma_t *v = p->vma_list; v; v = v->next) {
+    uint64_t n = (v->end - v->start) / PAGE_SIZE;
+    uint64_t in = pml4 ? paging_count_present_in(pml4, v->start, v->end) : 0;
+    size += n;
+    rss += in;
+    if (v->type == VMA_ELF)
+      text += n;
+    else if (v->type == VMA_FILE)
+      shared += in;
+    else
+      data += n;
+  }
+  vma_readers_unlock(p, vf);
+
+  size_t o = 0;
+  const uint64_t f[7] = {size, rss, shared, text, 0, data, 0};
+  for (int i = 0; i < 7; i++) {
+    o += kfmt_u64(c->buf + o, c->cap - o, f[i]);
+    c->buf[o++] = i < 6 ? ' ' : '\n';
+  }
+  c->buf[o] = '\0';
+  c->len = o;
+  c->found = 1;
+  return 1;
+}
+
+// /proc/<pid>/io con los nombres de Linux; solo se cuenta lo que llega al disco.
+static int gen_pid_io_cb(process_t *p, void *arg) {
+  struct pid_ctx *c = (struct pid_ctx *)arg;
+  if (p->pid != c->target_pid)
+    return 0;
+  uint64_t r = __atomic_load_n(&p->io_rbytes, __ATOMIC_RELAXED);
+  uint64_t w = __atomic_load_n(&p->io_wbytes, __ATOMIC_RELAXED);
+  static const char *const k[7] = {"rchar: ", "wchar: ", "syscr: ", "syscw: ",
+                                   "read_bytes: ", "write_bytes: ",
+                                   "cancelled_write_bytes: "};
+  const uint64_t v[7] = {r, w, 0, 0, r, w, 0};
+  size_t o = 0;
+  for (int i = 0; i < 7; i++) {
+    o = kappend(c->buf, o, c->cap, k[i]);
+    o += kfmt_u64(c->buf + o, c->cap - o, v[i]);
+    c->buf[o++] = '\n';
+  }
+  c->buf[o] = '\0';
   c->len = o;
   c->found = 1;
   return 1;
@@ -1855,6 +1903,41 @@ static char *gen_partitions(size_t *out_len) {
 
     if (o + 64 > CAP)
       break;
+  }
+  buf[o] = '\0';
+  *out_len = o;
+  return buf;
+}
+
+// /proc/diskstats, formato de Linux (iostat, vmstat -d, Monitor de Aurora):
+//   major minor nombre lecturas - sectores ms escrituras - sectores ms - ms ms
+static char *gen_diskstats(size_t *out_len) {
+  const size_t CAP = 8192;
+  char *buf = (char *)kmalloc(CAP);
+  if (!buf)
+    return NULL;
+  size_t o = 0;
+  int n = blk_count();
+  for (int i = 0; i < n && o + 256 < CAP; i++) {
+    block_device_t *b = blk_get_by_index(i);
+    if (!b)
+      continue;
+    uint64_t rms = b->st_ns[0] / 1000000, wms = b->st_ns[1] / 1000000;
+    const uint64_t a[2] = {8, (uint64_t)i};
+    const uint64_t v[11] = {b->st_ios[0], 0, b->st_bytes[0] / 512, rms,
+                            b->st_ios[1], 0, b->st_bytes[1] / 512, wms,
+                            0, rms + wms, rms + wms};
+    for (int k = 0; k < 2; k++) {
+      buf[o++] = ' ';
+      o += kfmt_u64(buf + o, CAP - o, a[k]);
+    }
+    buf[o++] = ' ';
+    o = kappend(buf, o, CAP, b->name);
+    for (int k = 0; k < 11; k++) {
+      buf[o++] = ' ';
+      o += kfmt_u64(buf + o, CAP - o, v[k]);
+    }
+    buf[o++] = '\n';
   }
   buf[o] = '\0';
   *out_len = o;
@@ -2310,14 +2393,14 @@ static size_t kappend_dev(char *buf, size_t len, size_t cap, uint64_t dev) {
 }
 
 static char *gen_mountinfo(size_t *out_len) {
-  const size_t CAP = 4096;
+  const size_t CAP = 32768;
   char *buf = (char *)kmalloc(CAP);
   if (!buf)
     return NULL;
   buf[0] = '\0';
   size_t len = 0;
 
-#define MAX_MOUNTS 32
+#define MAX_MOUNTS 128
   struct mountinfo_entry *entries =
       (struct mountinfo_entry *)kmalloc(MAX_MOUNTS * sizeof(*entries));
   if (!entries) {
@@ -2645,6 +2728,7 @@ static const char *procfs_root_entries[] = {
     "mounts", "loadavg", "bus",         "partitions", "swaps",
     "sys",    "vmstat",  "filesystems", "net", // ← AÑADIR
     "modules", "cmdline", "last_kmsg", "aurora-prof", "bootdev", "lkpi_boot",
+    "diskstats",
 };
 #define PROCFS_N_ROOT_ENTRIES                                                  \
   (sizeof(procfs_root_entries) / sizeof(procfs_root_entries[0]))
@@ -2683,10 +2767,15 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
   return 0;
 }
 
+// Lo que hay en /proc/<pid>/ns (lo usan el listado y la busqueda).
+static const char *const procfs_ns_names[] = {
+    "user", "pid", "pid_for_children", "net", "mnt",
+    "uts",  "ipc", "cgroup",           "time", NULL};
+
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
     "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
-    "fdinfo", "uid_map", "gid_map", "setgroups",
+    "fdinfo", "uid_map", "gid_map", "setgroups", "ns",     "io",
 };
 #define PROCFS_N_PID_ENTRIES                                                   \
   (sizeof(procfs_pid_entries) / sizeof(procfs_pid_entries[0]))
@@ -2814,7 +2903,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
   }
   if (strcmp(dname, "/proc/sys/kernel") == 0) {
     static const char *l[] = {"hostname",    "printk",    "pid_max",
-                              "threads-max", "osrelease", "random"};
+                              "threads-max", "osrelease", "random",
+                              "overflowuid", "overflowgid"};
     const size_t N = sizeof(l) / sizeof(l[0]);
     if (index >= N) {
       out->name[0] = '\0';
@@ -2921,7 +3011,7 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         memcpy(out->name, n, l);
         out->name[l] = '\0';
         out->type = (strcmp(n, "fd") == 0 || strcmp(n, "task") == 0 ||
-                     strcmp(n, "fdinfo") == 0)
+                     strcmp(n, "fdinfo") == 0 || strcmp(n, "ns") == 0)
                         ? VFS_DIRECTORY
                         : VFS_FILE;
         out->size = 0;
@@ -2933,6 +3023,21 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
         if (index == 0 && process_find_by_pid(pid_v)) {
           kfmt_u64(out->name, sizeof(out->name), pid_v);
           out->type = VFS_DIRECTORY;
+        } else {
+          out->name[0] = '\0';
+          out->type = 0;
+        }
+        return 0;
+      }
+      if (strcmp(slash, "/ns") == 0) {
+        size_t n = 0;
+        while (procfs_ns_names[n])
+          n++;
+        out->size = 0;
+        if (index < n && process_find_by_pid(pid_v)) {
+          memcpy(out->name, procfs_ns_names[index],
+                 strlen(procfs_ns_names[index]) + 1);
+          out->type = VFS_FILE;
         } else {
           out->name[0] = '\0';
           out->type = 0;
@@ -3631,6 +3736,49 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
         return NULL;
       return make_dir_node("fdinfo");
     }
+    // fdinfo/N: polkit saca de aqui el proceso de un pidfd ("Pid:").
+    if (strncmp(rest, "fdinfo/", 7) == 0) {
+      process_t *proc = process_find_by_pid(pid);
+      const char *d = rest + 7;
+      int fd = 0;
+      if (!proc || !*d)
+        return NULL;
+      for (; *d >= '0' && *d <= '9' && fd < MAX_PROCESS_FDS; d++)
+        fd = fd * 10 + (*d - '0');
+      if (*d || fd >= MAX_PROCESS_FDS || !proc->fds[fd])
+        return NULL;
+      char *b = (char *)kmalloc(128);
+      if (!b)
+        return NULL;
+      int l = snprintf(b, 128, "pos:\t0\nflags:\t02\n");
+      uint32_t target = pidfd_target(proc->fds[fd]->node);
+      if (target)
+        l += snprintf(b + l, 128 - l, "Pid:\t%u\nNSpid:\t%u\n", target, target);
+      return make_file_node("fdinfo", b, (size_t)l);
+    }
+    // /proc/<pid>/ns: Chromium comprueba que existe /proc/self/ns/user para saber si
+    // hay espacios de usuario (sin el, su sandbox aborta con int3) y bubblewrap
+    // (Flatpak) abre <pid>/ns del hijo. Solo se anuncian los ficheros, con el
+    // identificador del espacio como contenido; mnt si distingue cada espacio.
+    if (strcmp(rest, "ns") == 0)
+      return process_find_by_pid(pid) ? make_dir_node("ns") : NULL;
+    if (strncmp(rest, "ns/", 3) == 0) {
+      for (int i = 0; procfs_ns_names[i]; i++) {
+        const char *name = procfs_ns_names[i];
+        if (strcmp(rest + 3, name))
+          continue;
+        process_t *proc = process_find_by_pid(pid);
+        char *nb = proc ? (char *)kmalloc(48) : NULL;
+        if (!nb)
+          return NULL;
+        unsigned id = 4026531837u;
+        if (strcmp(name, "mnt") == 0)
+          id = proc->mntns ? (unsigned)((uintptr_t)proc->mntns >> 6) : 4026531840u;
+        int n = snprintf(nb, 48, "%s:[%u]\n", name, id);
+        return make_file_node(name, nb, (size_t)n);
+      }
+      return NULL;
+    }
     if (strcmp(rest, "uid_map") == 0)
       return make_idmap_node("uid_map", pid, 0);
     if (strcmp(rest, "gid_map") == 0)
@@ -3673,6 +3821,10 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     if (strcmp(file, "statm") == 0) {
       buf = gen_pid_file(pid, &len, gen_pid_statm_cb);
       return buf ? make_file_node("statm", buf, len) : NULL;
+    }
+    if (strcmp(file, "io") == 0) {
+      buf = gen_pid_file(pid, &len, gen_pid_io_cb);
+      return buf ? make_file_node("io", buf, len) : NULL;
     }
     // [2.3] /proc/<pid>/cgroup — lo lee pgrep, ps, systemd.
     if (strcmp(file, "cgroup") == 0) {
@@ -3758,6 +3910,11 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     char *b = gen_partitions(&len);
     return make_file_node("partitions", b, len);
   }
+  if (strcmp(name, "diskstats") == 0) {
+    size_t len = 0;
+    char *b = gen_diskstats(&len);
+    return make_file_node("diskstats", b, len);
+  }
   if (strcmp(name, "lkpi_boot") == 0) {
     size_t len = 0;
     char *b = lkpi_boot_proc_text(&len);
@@ -3795,11 +3952,9 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     memcpy(n->name, "self", 5);
     n->flags = VFS_FILE;
     n->is_symlink = 1;
-    size_t o = 0;
-    const char *pfx = "/proc/";
-    while (*pfx && o + 1 < sizeof(n->link_target))
-      n->link_target[o++] = *pfx++;
-    o += kfmt_u64(n->link_target + o, sizeof(n->link_target) - o, p->pid);
+    // Relativo, como en Linux: con el destino absoluto /proc/self/... fallaba
+    // en un procfs montado en otro sitio (bubblewrap lo usa en /oldroot/proc).
+    size_t o = kfmt_u64(n->link_target, sizeof(n->link_target), p->pid);
     n->link_target[o] = '\0';
     n->mode = S_IFLNK | 0777;
     n->uid = 0;

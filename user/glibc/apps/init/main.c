@@ -53,7 +53,7 @@ static char *default_envp[] = {
     "WAYLAND_DISPLAY=wayland-0",
     "LANG=C.UTF-8",
     "FONTCONFIG_FILE=/usr/share/fontconfig/fonts.conf",
-    "XDG_DATA_DIRS=/usr/share",
+    "XDG_DATA_DIRS=/var/lib/flatpak/exports/share:/usr/share",
     // Que ningun toolkit dibuje su propia barra de titulo: la unica es la de
     // Aurora (los que no lo respetan se recortan en aurora-wayland, ver
     // /usr/share/aurora/csd-rules.conf).
@@ -171,7 +171,7 @@ static void gpu_env_setup(void) {
 static struct passwd g_sess_pw;
 static char g_sess_buf[512];
 static int g_sess_ok;
-static char g_sess_env[4][160];
+static char g_sess_env[5][160];
 static char *g_sess_envp[96];
 
 static void write_session_file(const char *name) {
@@ -245,6 +245,8 @@ static void session_init(const char *name) {
   snprintf(g_sess_env[1], 160, "HOME=%s", res->pw_dir);
   snprintf(g_sess_env[2], 160, "USER=%s", res->pw_name);
   snprintf(g_sess_env[3], 160, "LOGNAME=%s", res->pw_name);
+  // XDG_DATA_HOME va en tmpfs: las apps de "flatpak --user" en la casa, para que duren.
+  snprintf(g_sess_env[4], 160, "FLATPAK_USER_DIR=%s/.local/share/flatpak", res->pw_dir);
   int j = 0;
   for (int i = 0; default_envp[i] && j < 90; i++) {
     const char *e = default_envp[i];
@@ -253,7 +255,7 @@ static void session_init(const char *name) {
       continue;
     g_sess_envp[j++] = default_envp[i];
   }
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < 5; i++)
     g_sess_envp[j++] = g_sess_env[i];
   g_sess_envp[j] = NULL;
 
@@ -588,6 +590,8 @@ struct svc {
   int fails;           // salidas seguidas sin aguantar 60 s
   time_t started;
   time_t retry_at;     // 0 = sin reintento pendiente
+  const char *need;    // paquete opcional: se arranca cuando aparezca este fichero
+  int started_once;
 };
 static struct svc g_svcs[] = {
     // Servicio Bluetooth: espera a /dev/hci0 y reconecta teclados/ratones emparejados.
@@ -596,13 +600,17 @@ static struct svc g_svcs[] = {
     {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Iconos del escritorio (~/Escritorio): capa bajo las ventanas.
     {"/usr/bin/escritorio", "exec /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    // Bus de sistema D-Bus (Flatpak, polkit...). Puede instalarse con apt sin reiniciar.
+    {"/usr/sbin/aurora-dbus", "exec /usr/sbin/aurora-dbus > /dev/kmsg 2>&1", 0, 0, 0, 0,
+     "/usr/bin/dbus-daemon", 0},
 };
 #define SVC_N ((int)(sizeof(g_svcs) / sizeof(g_svcs[0])))
 
 static void svc_start(struct svc *v) {
   v->retry_at = 0;
-  if (access(v->bin, X_OK) != 0)
+  if (access(v->bin, X_OK) != 0 || (v->need && access(v->need, X_OK) != 0))
     return;
+  v->started_once = 1;
   pid_t pid = fork();
   if (pid == 0) {
     char *argv[] = {"sh", "-c", (char *)v->cmd, NULL};
@@ -652,14 +660,22 @@ static int svc_reaped(pid_t pid) {
 
 static void svc_tick(void) {
   time_t now = time(NULL);
-  for (int i = 0; i < SVC_N; i++)
-    if (g_svcs[i].pid == 0 && g_svcs[i].retry_at && now >= g_svcs[i].retry_at)
-      svc_start(&g_svcs[i]);
+  static time_t looked;
+  for (int i = 0; i < SVC_N; i++) {
+    struct svc *v = &g_svcs[i];
+    if (v->pid == 0 && v->retry_at && now >= v->retry_at)
+      svc_start(v);
+    else if (v->need && !v->started_once && now >= looked + 3)
+      svc_start(v); // recien instalado
+  }
+  if (now >= looked + 3)
+    looked = now;
 }
 
 static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
 static void run_wifi(void) { svc_start(&g_svcs[1]); }
 static void run_escritorio(void) { svc_start(&g_svcs[2]); }
+static void run_dbus(void) { svc_start(&g_svcs[3]); }
 
 // aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
 // volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
@@ -861,6 +877,7 @@ int main(void) {
   run_bluetooth();
   run_wifi();
   run_escritorio();
+  run_dbus();
   if (!testing)
     run_firstboot_packages();
   if (!testing)

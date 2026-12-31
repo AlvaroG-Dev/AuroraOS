@@ -159,7 +159,16 @@ lm_entry:
     ; Cargar dirección virtual de ap_entry desde el header (0x7000 + 0x10)
     mov rax, [0x7000 + 0x10]
 
-    jmp rax
+    ; CALL, no JMP: el ABI exige rsp = 8 (mod 16) al entrar en una funcion C.
+    ; Con JMP toda la pila del AP quedaba desplazada 8 bytes y el primer
+    ; movaps/movdqa a la pila daba #GP, que sin IDT aun cargada reinicia el
+    ; equipo (Portege, 2026-12-31). QEMU TCG no comprueba esa alineacion.
+    and rsp, -16
+    call rax
+.ap_hang:
+    cli
+    hlt
+    jmp .ap_hang
 
 ; -------------------------------------------------------------------------
 ; GDT temporal.

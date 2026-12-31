@@ -110,6 +110,12 @@ static vfs_ops_t pidfd_ops = {
     .poll_wq = pidfd_poll_wq,
 };
 
+uint32_t pidfd_target(const vfs_node_t *node) {
+  return (node && node->ops == &pidfd_ops && node->priv)
+             ? ((const pidfd_ctx_t *)node->priv)->pid
+             : 0;
+}
+
 int64_t k_pidfd_open(uint64_t pid, uint64_t flags, uint64_t a3, uint64_t a4,
                      uint64_t a5) {
   (void)a3;
