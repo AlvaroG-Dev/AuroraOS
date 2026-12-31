@@ -939,11 +939,11 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, " ");
 
   // ---- 5. pgrp ----
-  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(process_current(), p->pgid));
+  o += kfmt_u64(buf + o, cap - o, process_pgid_user(p, process_current()));
   o = kappend(buf, o, cap, " ");
 
   // ---- 6. session ----
-  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(process_current(), p->sid));
+  o += kfmt_u64(buf + o, cap - o, process_sid_user(p, process_current()));
   o = kappend(buf, o, cap, " ");
 
   // ---- 7. tty_nr ----
@@ -3797,19 +3797,21 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
           pidns_t *pn = (name[3] ? proc->pidns_kids : NULL);
           pn = pn ? pn : pidns_of(proc);
           if (pn->level > 0)
-            id = (unsigned)((uintptr_t)pn >> 6);
+            id = pn->id;
         } else if (strcmp(name, "user") == 0) {
           if (proc->userns)
-            id = (unsigned)((uintptr_t)proc->userns >> 6);
+            id = 4026532200u + (unsigned)(((uintptr_t)proc->userns >> 6) & 0xFFFFF);
         } else if (strcmp(name, "uts") == 0) {
-          if (proc->uts_host)
-            id = (unsigned)((uintptr_t)proc->uts_host >> 6);
+          // uts y net aislados vienen siempre con su espacio de usuario: mismo id
+          // para todos los procesos de ese espacio.
+          if (proc->uts_host && proc->userns)
+            id = 4026532200u + (unsigned)(((uintptr_t)proc->userns >> 6) & 0xFFFFF) + 1;
         } else if (strcmp(name, "ipc") == 0) {
           if (proc->ipcns)
             id = 4026532000u + proc->ipcns;
         } else if (strcmp(name, "net") == 0) {
-          if (proc->netns)
-            id = 4026532100u;
+          if (proc->netns && proc->userns)
+            id = 4026532200u + (unsigned)(((uintptr_t)proc->userns >> 6) & 0xFFFFF) + 2;
         }
         int n = snprintf(nb, 48, "%s:[%u]\n", name, id);
         return make_file_node(name, nb, (size_t)n);

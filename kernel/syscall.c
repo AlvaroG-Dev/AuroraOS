@@ -2071,8 +2071,8 @@ static int64_t k_setpgid(uint64_t pid, uint64_t pgid, uint64_t a3, uint64_t a4,
     return -ESRCH;
   uint32_t target_pid = target->pid;
   uint32_t target_pgid = target_pid;
-  if (pgid != 0) {
-    target_pgid = user_to_gpid((uint32_t)pgid);
+  if (pgid != 0 && (!in_pidns(self) || (uint32_t)pgid != process_user_pid(target, self))) {
+    target_pgid = process_pgid_from_user(self, (uint32_t)pgid);
     if (!target_pgid)
       return -EPERM;
   }
@@ -2101,6 +2101,7 @@ static int64_t k_setpgid(uint64_t pid, uint64_t pgid, uint64_t a3, uint64_t a4,
   }
 
   target->pgid = target_pgid;
+  process_set_pgid_ns(target, target_pgid);
   return 0;
 }
 
@@ -2117,7 +2118,7 @@ static int64_t k_getpgid(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *target = (pid == 0) ? self : find_user_pid((uint32_t)pid);
   if (!target)
     return -ESRCH;
-  return (int64_t)gpid_to_user(target->pgid);
+  return (int64_t)process_pgid_user(target, self);
 }
 
 static int64_t k_getpgrp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -2142,6 +2143,7 @@ static int64_t k_setsid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 
   self->sid = self->pid;
   self->pgid = self->pid;
+  process_set_sid_ns(self);
   self->ctty = NULL; // [CTTY] setsid desasocia el terminal de control
   return (int64_t)process_user_pid(self, self);
 }
@@ -2159,7 +2161,7 @@ static int64_t k_getsid(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *target = (pid == 0) ? self : find_user_pid((uint32_t)pid);
   if (!target)
     return -ESRCH;
-  return (int64_t)gpid_to_user(target->sid);
+  return (int64_t)process_sid_user(target, self);
 }
 
 // ---------- prctl ----------
@@ -2318,18 +2320,25 @@ static int64_t k_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
 }
 
 // ---------- kill ----------
+static uint32_t g_kill_all_gen;
 struct kill_all_ctx {
   process_t *self;
   uint32_t *out;
   int *n;
   int max;
+  uint32_t gen;
 };
 static int kill_all_cb(process_t *p, void *arg) {
   struct kill_all_ctx *c = (struct kill_all_ctx *)arg;
-  if (p == c->self || p->is_zombie || p->pid <= 1 || *c->n >= c->max)
+  if (p == c->self || p->is_zombie || p->pid <= 1 || *c->n >= c->max ||
+      p->kill_seen == c->gen)
     return 0;
   if (process_user_pid(p, c->self) == 0)
     return 0; // fuera de su espacio de PID
+  pidns_t *pn = pidns_of(c->self);
+  if (pn->level > 0 && pn->init_gpid == p->pid)
+    return 0; // el init del espacio no entra en kill(-1)
+  p->kill_seen = c->gen;
   c->out[(*c->n)++] = p->pid;
   return 0;
 }
@@ -2351,7 +2360,7 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
       kpid = (int32_t)g;
     } else if (kpid < -1) {
       // El lider del grupo puede haber salido ya: vale tambien un zombi.
-      uint32_t g = process_gpid_from_user(process_current(), (uint32_t)(-kpid), 1);
+      uint32_t g = process_pgid_from_user(process_current(), (uint32_t)(-kpid));
       if (!g)
         return -ESRCH;
       kpid = -(int32_t)g;
@@ -2361,17 +2370,22 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
     // kill(-1): todos los procesos visibles (los de su espacio de PID), salvo el
     // propio y el pid 1 global.
     process_t *self = process_current();
-    uint32_t vict[256];
-    int nv = 0;
-    struct kill_all_ctx kc = {self, vict, &nv, 256};
-    process_for_each(kill_all_cb, &kc);
     int sent = 0;
-    for (int i = 0; i < nv; i++) {
-      process_t *tp = process_find_by_pid(vict[i]);
-      if (!tp || !process_may_signal(self, tp))
-        continue;
-      if (process_kill(vict[i], ksig) == 0)
-        sent++;
+    uint32_t gen = __atomic_add_fetch(&g_kill_all_gen, 1, __ATOMIC_RELAXED);
+    for (;;) { // por tandas, hasta no dejar a nadie sin avisar
+      uint32_t vict[64];
+      int nv = 0;
+      struct kill_all_ctx kc = {self, vict, &nv, 64, gen};
+      process_for_each(kill_all_cb, &kc);
+      if (nv == 0)
+        break;
+      for (int i = 0; i < nv; i++) {
+        process_t *tp = process_find_by_pid(vict[i]);
+        if (!tp || !process_may_signal(self, tp) || pidns_init_drops(self, tp, ksig))
+          continue;
+        if (process_kill(vict[i], ksig) == 0)
+          sent++;
+      }
     }
     return sent ? 0 : -ESRCH;
   }
@@ -2401,12 +2415,8 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
       // El init de un espacio de PID ignora las senales sin manejador que le
       // llegan desde dentro de su espacio (salvo KILL/STOP desde fuera).
       process_t *self = process_current();
-      if (tp && self && tp != self && ksig != SIGKILL && ksig != SIGSTOP) {
-        pidns_t *tns = pidns_of(tp);
-        if (tns->level > 0 && tns->init_gpid == tp->pid && pidns_of(self) == tns &&
-            tp->sigactions[ksig].handler == SIG_DFL)
-          return 0;
-      }
+      if (tp && self && pidns_init_drops(self, tp, ksig))
+        return 0;
     }
     int r = process_kill((uint32_t)kpid, ksig);
     if (r == -ESRCH) {
@@ -3447,6 +3457,20 @@ static int tid_signal_allowed(uint32_t tid) {
   return target ? process_may_signal(process_current(), target) : 1;
 }
 
+// El init de un espacio de PID descarta lo que no maneja (ver pidns_init_drops).
+static int tid_init_drops(uint32_t gtid, int sig) {
+  process_t *tp = NULL;
+  task_t *t = sched_find_tid_get(gtid);
+  if (t) {
+    tp = t->proc;
+    int d = tp ? pidns_init_drops(process_current(), tp, sig) : 0;
+    task_put(t);
+    return d;
+  }
+  tp = process_find_by_pid(gtid);
+  return tp ? pidns_init_drops(process_current(), tp, sig) : 0;
+}
+
 static int64_t k_tkill(uint64_t tid, uint64_t sig, uint64_t a3, uint64_t a4,
                        uint64_t a5) {
   (void)a3;
@@ -3467,6 +3491,8 @@ static int64_t k_tkill(uint64_t tid, uint64_t sig, uint64_t a3, uint64_t a4,
     return -EINVAL;
   if (!tid_signal_allowed((uint32_t)tid))
     return -EPERM;
+  if (tid_init_drops((uint32_t)tid, (int)sig))
+    return 0;
   return signal_send_tid((uint32_t)tid, (int)sig);
 }
 
@@ -3502,6 +3528,8 @@ static int64_t k_tgkill(uint64_t tgid, uint64_t tid, uint64_t sig, uint64_t a4,
   if (!tid_signal_allowed((uint32_t)tid))
     return -EPERM;
   if (sig == 0)
+    return 0;
+  if (tid_init_drops((uint32_t)tid, (int)sig))
     return 0;
   return signal_send_tid((uint32_t)tid, (int)sig);
 }
@@ -6355,8 +6383,9 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   if (proc->fs && __atomic_load_n(&proc->fs->refs, __ATOMIC_ACQUIRE) > 1) {
     fs_t *nfs = fs_dup(proc->fs);
     if (nfs) {
-      nfs->old = proc->fs; // se suelta con el nuevo (otros hilos pueden leerlo)
+      fs_t *ofs = proc->fs; // en execve ya no quedan otros hilos
       proc->fs = nfs;
+      fs_put(ofs);
     }
   }
 
@@ -6971,14 +7000,18 @@ static int64_t k_unshare(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4, 
   if (!p)
     return -EFAULT;
   // unshare(CLONE_FS): deja de compartir raiz, cwd y umask.
-  if ((flags & CLONE_FS) && p->fs) {
+  // Con un fs que no comparte nadie no hay nada que separar.
+  if ((flags & CLONE_FS) && p->fs &&
+      __atomic_load_n(&p->fs->refs, __ATOMIC_ACQUIRE) > 1) {
     fs_t *nfs = fs_dup(p->fs);
     if (!nfs)
       return -ENOMEM;
     // El fs viejo se queda enlazado hasta que salga el proceso: otro hilo
     // puede estar leyendolo en este momento.
-    nfs->old = p->fs;
+    fs_t *prev = p->fs_retired;
+    p->fs_retired = p->fs;
     p->fs = nfs;
+    fs_put(prev); // el retirado antes ya lleva un cambio entero sin que nadie lo lea
   }
   ns_saved_t sv;
   int rc = ns_enter(p, flags, &sv);

@@ -1035,6 +1035,8 @@ static void test_userns(const char *self) {
           if (getppid() != 1)
             _exit(41);
           kill(1, SIGTERM); // el init del espacio la ignora (sin manejador)
+          if (setsid() != 2 || getpgid(0) != 2 || getsid(0) != 2)
+            _exit(44); // sesion y grupo con los numeros del espacio
           _exit(7);
         }
         if (g != 2)

@@ -408,7 +408,6 @@ fs_t *fs_get(fs_t *fs) {
 void fs_put(fs_t *fs) {
   if (!fs || __atomic_sub_fetch(&fs->refs, 1, __ATOMIC_ACQ_REL) != 0)
     return;
-  fs_put(fs->old);
   if (fs->root)
     kfree(fs->root);
   for (int i = 0; i < FS_RETIRED_MAX; i++)
@@ -1477,6 +1476,8 @@ pidns_t *pidns_new(pidns_t *parent) {
   ns->parent = parent;
   ns->level = parent->level + 1;
   ns->refs = 1;
+  static uint32_t g_pidns_ids = 4026532000u;
+  ns->id = __atomic_add_fetch(&g_pidns_ids, 1, __ATOMIC_RELAXED);
   pidns_get(parent);
   return ns;
 }
@@ -1551,6 +1552,66 @@ uint32_t process_gpid_to_user(process_t *viewer, uint32_t gpid) {
   uint32_t r = process_gpid_to_user_locked(viewer, gpid);
   spin_unlock_irqrestore(&process_lock, flags);
   return r;
+}
+
+uint32_t process_pgid_user(process_t *p, process_t *viewer) {
+  uint32_t l = pidns_of(viewer)->level;
+  return l ? p->pgid_ns[l] : p->pgid;
+}
+
+uint32_t process_sid_user(process_t *p, process_t *viewer) {
+  uint32_t l = pidns_of(viewer)->level;
+  return l ? p->sid_ns[l] : p->sid;
+}
+
+uint32_t process_pgid_from_user(process_t *viewer, uint32_t upgid) {
+  pidns_t *vns = pidns_of(viewer);
+  if (vns->level == 0)
+    return upgid;
+  uint32_t r = 0;
+  unsigned long flags = spin_lock_irqsave(&process_lock);
+  for (process_t *q = process_list; q; q = q->next)
+    if (q->pgid_ns[vns->level] == upgid && pidns_within(pidns_of(q), vns)) {
+      r = q->pgid;
+      break;
+    }
+  spin_unlock_irqrestore(&process_lock, flags);
+  return r;
+}
+
+void process_set_sid_ns(process_t *p) {
+  for (uint32_t l = 1; l <= pidns_of(p)->level; l++)
+    p->sid_ns[l] = p->pgid_ns[l] = p->nspid[l];
+}
+
+void process_set_pgid_ns(process_t *p, uint32_t gpgid) {
+  if (gpgid == p->pid) {
+    for (uint32_t l = 1; l <= pidns_of(p)->level; l++)
+      p->pgid_ns[l] = p->nspid[l];
+    return;
+  }
+  unsigned long flags = spin_lock_irqsave(&process_lock);
+  for (process_t *q = process_list; q; q = q->next)
+    if (q->pgid == gpgid && q != p) {
+      for (uint32_t l = 1; l <= PIDNS_MAX_LEVEL; l++)
+        p->pgid_ns[l] = q->pgid_ns[l];
+      break;
+    }
+  spin_unlock_irqrestore(&process_lock, flags);
+}
+
+// Como Linux, el init de un espacio de PID ignora lo que no tiene manejador:
+// desde dentro del espacio, todo (tambien KILL/STOP); desde un espacio padre,
+// todo salvo KILL/STOP. 1 = descartar la senal.
+int pidns_init_drops(const process_t *sender, process_t *tp, int sig) {
+  pidns_t *tns = pidns_of(tp);
+  if (!sender || tns->level == 0 || tns->init_gpid != tp->pid || sig <= 0 ||
+      sig >= SIG_MAX || sender == tp)
+    return 0;
+  int inside = pidns_within(pidns_of((process_t *)sender), tns);
+  if (sig == SIGKILL || sig == SIGSTOP)
+    return inside;
+  return tp->sigactions[sig].handler == SIG_DFL;
 }
 
 // Deshace pidns_assign (el fork fallo despues de asignar pids).
@@ -1784,6 +1845,8 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
   if (z->uts_host)
     kfree(z->uts_host);
   z->uts_host = NULL;
+  fs_put(z->fs_retired);
+  z->fs_retired = NULL;
   pidns_put(z->pidns);
   pidns_put(z->pidns_kids);
   z->pidns = z->pidns_kids = NULL;
@@ -1913,7 +1976,7 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
         return -ECHILD;
       pid = (int32_t)g;
     } else if (pid < -1) {
-      uint32_t g = process_gpid_from_user(parent, (uint32_t)(-pid), 1);
+      uint32_t g = process_pgid_from_user(parent, (uint32_t)(-pid));
       if (!g)
         return -ECHILD;
       pid = -(int32_t)g;
@@ -2691,6 +2754,8 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   memcpy(child->comm, parent->comm, sizeof(child->comm)); // pdeath_sig no se hereda
   child->pgid = parent->pgid;
   child->sid = parent->sid;
+  memcpy(child->pgid_ns, parent->pgid_ns, sizeof(child->pgid_ns));
+  memcpy(child->sid_ns, parent->sid_ns, sizeof(child->sid_ns));
   child->exit_code = 0;
   child->is_zombie = 0;
   child->nice_val = parent->nice_val; // el nice se hereda
@@ -2863,9 +2928,15 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   unsigned long flags = spin_lock_irqsave(&process_lock);
   child->next = process_list;
   process_list = child;
+  // Si el init de su espacio salio mientras nacia, el hijo muere con los demas
+  // (el recorrido de la salida ya habia pasado por la lista).
+  int ns_gone = child->pidns->level > 0 &&
+                __atomic_load_n(&child->pidns->dead, __ATOMIC_ACQUIRE);
   spin_unlock_irqrestore(&process_lock, flags);
 
   sched_publish_task(child_task);
+  if (ns_gone)
+    signal_send_tid(gpid, SIGKILL);
 
   LOG_INFO("[FORK] '%s' (PID=%u) clonado a PID=%u", parent->name, parent->pid,
            gpid);
@@ -3537,6 +3608,9 @@ static int process_signal_pgrp_as(uint32_t pgid_arg, uint64_t signal_mask,
 
       int resume = 0;
       uint64_t mask = signal_mask;
+      for (int sg = 1; sender && sg < SIG_MAX; sg++)
+        if ((mask & (1ULL << sg)) && pidns_init_drops(sender, p, sg))
+          mask &= ~(1ULL << sg);
       if ((mask & (1ULL << SIGCONT)) && p->stopped) {
         p->stopped = 0;
         p->stop_event_pending = 0;

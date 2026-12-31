@@ -108,6 +108,7 @@ typedef struct {
 #define PIDNS_MAX_LEVEL 7
 typedef struct pidns {
   struct pidns *parent;
+  uint32_t id;        // id de /proc/N/ns/pid
   uint8_t dead;       // su init salio: no se pueden crear mas procesos
   uint32_t level;     // 0 = espacio inicial
   uint32_t next_pid;  // ultimo pid dado en este espacio
@@ -126,7 +127,6 @@ typedef struct fs_struct {
   char *root;           // chroot (NULL = "/")
   char *retired[FS_RETIRED_MAX];
   uint32_t umask;
-  struct fs_struct *old; // fs anterior del proceso (unshare/exec): se suelta al liberar este
   char cwd[VFS_PATH_MAX];
 } fs_t;
 
@@ -221,6 +221,7 @@ typedef struct process {
   struct process *next;
   wait_queue_t child_wq;
   fs_t *fs;             // raiz, cwd y umask (compartidos con CLONE_FS)
+  fs_t *fs_retired;     // fs anterior tras unshare(CLONE_FS): se suelta en el siguiente cambio o al salir
 
   // -------------------------------------------------------------------------
   // [3.4.b] Credenciales POSIX.
@@ -254,6 +255,9 @@ typedef struct process {
   uint8_t netns;          // [S7] espacio de red aislado (sin AF_INET*/PACKET)
   uint8_t in_pidns;       // [S7] dentro de un espacio PID propio (nivel > 0)
   pidns_t *pidns;         // espacio PID en el que vive (NULL = el inicial)
+  // Grupo y sesion tal como los ven los espacios de PID (por nivel); 0 = no visible.
+  uint32_t pgid_ns[PIDNS_MAX_LEVEL + 1], sid_ns[PIDNS_MAX_LEVEL + 1];
+  uint32_t kill_seen;     // generacion del ultimo kill(-1) que lo alcanzo
   uint8_t ns_killed;      // ya se le mando SIGKILL por salir el init de su espacio
   pidns_t *pidns_kids;    // espacio de sus futuros hijos (unshare NEWPID); NULL = el suyo
   uint32_t nspid[PIDNS_MAX_LEVEL + 1]; // pid en cada nivel (nspid[0] = pid global)
@@ -510,6 +514,13 @@ uint32_t process_gpid_to_user(process_t *viewer, uint32_t gpid);
 // Igual, desde un callback de process_for_each (process_lock ya tomado).
 uint32_t process_gpid_to_user_locked(process_t *viewer, uint32_t gpid);
 void pidns_unassign(process_t *child);
+uint32_t process_pgid_user(process_t *p, process_t *viewer);
+uint32_t process_sid_user(process_t *p, process_t *viewer);
+// Pgid global del grupo que `viewer` llama `upgid` (lider ya recogido incluido).
+uint32_t process_pgid_from_user(process_t *viewer, uint32_t upgid);
+void process_set_sid_ns(process_t *p);                   // setsid
+void process_set_pgid_ns(process_t *p, uint32_t gpgid);  // setpgid
+int pidns_init_drops(const process_t *sender, process_t *tp, int sig);
 
 // [SIG] Envía una señal a un PID manteniendo process_lock durante la
 // publicación y devuelve una referencia propia a la tarea destino.
