@@ -3732,9 +3732,13 @@ static uint64_t signal_prep_locked(process_t *p, uint64_t signal_mask,
   return mask;
 }
 
-// kill(-1): todos los procesos visibles para `sender`, una sola pasada bajo
-// process_lock (sin marcas ni topes: el arreglo se dimensiona con el recuento).
-int process_signal_all_visible(process_t *sender, int sig) {
+// Reparte una senal a todos los procesos que cumplan `match` (bajo process_lock):
+// una pasada con el arreglo dimensionado por el recuento, sin topes. Los que
+// nazcan durante la pasada se recogen en otra (la senal es idempotente).
+typedef int (*sig_match_fn)(process_t *p, void *ctx);
+static int signal_matching(const process_t *sender, uint64_t mask, sig_match_fn match,
+                           void *mctx) {
+  int total = 0;
   for (int attempt = 0; attempt < 8; attempt++) {
     unsigned long fl = spin_lock_irqsave(&process_lock);
     int cnt = 0;
@@ -3748,33 +3752,25 @@ int process_signal_all_visible(process_t *sender, int sig) {
     uint8_t *resumes = (uint8_t *)kmalloc(cap);
     if (!tasks || !ppids || !masks || !resumes) {
       kfree(tasks); kfree(ppids); kfree(masks); kfree(resumes);
-      return -ENOMEM;
+      return total ? total : -ENOMEM;
     }
-    int n = 0, overflow = 0, sent = 0;
-    pidns_t *vns = pidns_of(sender);
+    int n = 0, overflow = 0;
     fl = spin_lock_irqsave(&process_lock);
     for (process_t *q = process_list; q; q = q->next) {
-      if (q == sender || q->is_zombie || q->pid <= 1 || !q->task)
-        continue;
-      if (!pidns_within(pidns_of(q), vns))
-        continue; // fuera de su espacio de PID
-      if (vns->level > 0 && vns->init_gpid == q->pid)
-        continue; // el init del espacio no entra en kill(-1)
-      if (!process_may_signal(sender, q))
+      if (!q->task || !match(q, mctx))
         continue;
       if (n >= cap) {
         overflow = 1;
         break;
       }
       int resume = 0;
-      uint64_t m = signal_prep_locked(q, 1ULL << sig, sender, &resume);
+      uint64_t m = signal_prep_locked(q, mask, sender, &resume);
       task_get(q->task);
       tasks[n] = q->task;
       ppids[n] = q->ppid;
       masks[n] = m;
       resumes[n] = (uint8_t)resume;
       n++;
-      sent++;
     }
     spin_unlock_irqrestore(&process_lock, fl);
     for (int i = 0; i < n; i++) {
@@ -3787,59 +3783,51 @@ int process_signal_all_visible(process_t *sender, int sig) {
       task_put(tasks[i]);
     }
     kfree(tasks); kfree(ppids); kfree(masks); kfree(resumes);
+    total += n;
     if (!overflow)
-      return sent ? 0 : -ESRCH;
-    // Nacieron mas procesos durante la pasada: se repite (la senal es
-    // idempotente para los ya avisados).
+      break;
   }
-  return 0;
+  return total > 0 ? total : -ESRCH;
+}
+
+struct all_vis_ctx {
+  process_t *sender;
+  pidns_t *vns;
+};
+static int all_visible_match(process_t *q, void *c) {
+  struct all_vis_ctx *x = (struct all_vis_ctx *)c;
+  if (q == x->sender || q->is_zombie || q->pid <= 1)
+    return 0;
+  if (!pidns_within(pidns_of(q), x->vns))
+    return 0; // fuera de su espacio de PID
+  if (x->vns->level > 0 && x->vns->init_gpid == q->pid)
+    return 0; // el init del espacio no entra en kill(-1)
+  return process_may_signal(x->sender, q);
+}
+
+// kill(-1): todos los procesos visibles para `sender`.
+int process_signal_all_visible(process_t *sender, int sig) {
+  struct all_vis_ctx c = {sender, pidns_of(sender)};
+  int r = signal_matching(sender, 1ULL << sig, all_visible_match, &c);
+  return r > 0 ? 0 : r;
+}
+
+struct pgrp_ctx {
+  uint32_t pgid;
+  const process_t *sender;
+};
+static int pgrp_match(process_t *p, void *c) {
+  struct pgrp_ctx *x = (struct pgrp_ctx *)c;
+  return p->pgid == x->pgid && !p->is_zombie &&
+         (!x->sender || process_may_signal(x->sender, p));
 }
 
 static int process_signal_pgrp_as(uint32_t pgid_arg, uint64_t signal_mask,
                                   const process_t *sender) {
   if (pgid_arg == 0)
     return -ESRCH;
-
-#define SIGPGRP_MAX 32
-  task_t *tasks[SIGPGRP_MAX];
-  uint32_t ppids[SIGPGRP_MAX];
-  int resume_flags[SIGPGRP_MAX];
-  uint64_t intr_masks[SIGPGRP_MAX];
-  int n = 0;
-
-  unsigned long flags = spin_lock_irqsave(&process_lock);
-  process_t *p = process_list;
-  while (p && n < SIGPGRP_MAX) {
-    if (p->pgid == pgid_arg && !p->is_zombie && p->task &&
-        (!sender || process_may_signal(sender, p))) {
-      task_t *t = p->task;
-      task_get(t);
-
-      int resume = 0;
-      uint64_t mask = signal_prep_locked(p, signal_mask, sender, &resume);
-
-      tasks[n] = t;
-      ppids[n] = p->ppid;
-      resume_flags[n] = resume;
-      intr_masks[n] = mask;
-      n++;
-    }
-    p = p->next;
-  }
-  spin_unlock_irqrestore(&process_lock, flags);
-
-  for (int i = 0; i < n; i++) {
-    if (resume_flags[i]) {
-      sched_cont_task(tasks[i]);
-      process_wake_parent(ppids[i]);
-    }
-    // [FIX] Solo interrumpir si quedó una señal entregable, y al hilo
-    // que no la bloquee.
-    if (intr_masks[i])
-      signal_wake_process(tasks[i], intr_masks[i]);
-    task_put(tasks[i]);
-  }
-  return n > 0 ? n : -ESRCH;
+  struct pgrp_ctx c = {pgid_arg, sender};
+  return signal_matching(sender, signal_mask, pgrp_match, &c);
 }
 
 int process_pgrp_exists(uint32_t pgid) {

@@ -1182,6 +1182,37 @@ static void test_userns(const char *self) {
     if (cwd0[0])
       chdir("/");
 
+    // kill(-pgid) alcanza a un grupo de 100 procesos (sin tope de 32)
+    pid = fork();
+    if (pid == 0) {
+      setpgid(0, 0);
+      int ng = 100, up = 0;
+      for (int i = 0; i < ng; i++) {
+        pid_t k = fork();
+        if (k == 0) {
+          for (;;)
+            sleep(1);
+        }
+        if (k > 0)
+          up++;
+      }
+      if (up != ng)
+        _exit(2);
+      signal(SIGTERM, SIG_IGN);
+      usleep(20000);
+      if (kill(-getpgrp(), SIGTERM) != 0)
+        _exit(3);
+      int killed = 0;
+      for (int i = 0; i < ng; i++) {
+        int ws = 0;
+        if (waitpid(-1, &ws, 0) > 0 && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGTERM)
+          killed++;
+      }
+      _exit(killed == ng ? 0 : 4);
+    }
+    rc = wait_child(pid, &sg);
+    CHECK(rc == 0, "kill(-pgid) con 100 procesos en el grupo rc=%d sig=%d", rc, sg);
+
     pid = fork();
     if (pid == 0) {
       if (setgid(1000) != 0 || setuid(1000) != 0)
