@@ -23,7 +23,6 @@
 #include <grp.h>
 #include <pwd.h>
 #include <fcntl.h>
-#include <ftw.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,6 +172,7 @@ static void gpu_env_setup(void) {
 static struct passwd g_sess_pw;
 static char g_sess_buf[512];
 static int g_sess_ok;
+static int g_sess_bad; // usuario de sesion no valido
 static char g_sess_env[8][160];
 static char *g_sess_envp[96];
 
@@ -232,35 +232,63 @@ static int live_default_session(char *name, size_t cap) {
 // no lo puede tocar su duenio. Se corrige una vez. Sin seguir enlaces, sin
 // cruzar montajes y sin tocar ficheros con varios nombres (un enlace duro a
 // /etc/shadow no puede acabar siendo del usuario).
-static uid_t g_fix_uid;
-static gid_t g_fix_gid;
-static int fix_one(const char *p, const struct stat *st, int type, struct FTW *f) {
-  (void)type;
-  (void)f;
-  if (st->st_uid == 0 && (S_ISDIR(st->st_mode) || st->st_nlink == 1))
-    (void)lchown(p, g_fix_uid, g_fix_gid);
-  return 0;
+// Todo por descriptor (fstat + fchown del mismo fichero abierto): cambiar algo
+// por un enlace a mitad del recorrido no sirve. Consume dfd.
+static void fix_tree(int dfd, dev_t dev, uid_t uid, gid_t gid, int depth) {
+  DIR *d = fdopendir(dfd);
+  if (!d) {
+    close(dfd);
+    return;
+  }
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+      continue;
+    int fd = openat(dirfd(d), e->d_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0)
+      continue; // enlaces simbolicos incluidos
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_dev != dev ||
+        !(S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && st.st_nlink == 1))) {
+      close(fd);
+      continue;
+    }
+    if (st.st_uid == 0)
+      (void)fchown(fd, uid, gid);
+    if (S_ISDIR(st.st_mode) && depth < 32)
+      fix_tree(fd, dev, uid, gid, depth + 1);
+    else
+      close(fd);
+  }
+  closedir(d);
 }
 static void fix_home_owner(const struct passwd *pw) {
   if (strncmp(pw->pw_dir, "/home/", 6) && strncmp(pw->pw_dir, "/data/home/", 11))
     return;
-  char mark[300];
-  snprintf(mark, sizeof(mark), "%s/.aurora-owner-v1", pw->pw_dir);
+  // La marca va fuera de la casa: el usuario no puede hacer que se repita.
+  char mark[64];
+  snprintf(mark, sizeof(mark), "/data/.aurora-owner-%u", (unsigned)pw->pw_uid);
   if (access(mark, F_OK) == 0)
     return;
-  g_fix_uid = pw->pw_uid;
-  g_fix_gid = pw->pw_gid;
-  if (nftw(pw->pw_dir, fix_one, 16, FTW_PHYS | FTW_MOUNT) == 0) {
-    int fd = open(mark, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
-    if (fd >= 0) {
-      (void)fchown(fd, pw->pw_uid, pw->pw_gid);
+  int mfd = open(mark, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  if (mfd < 0)
+    return; // sin donde anotarlo no se repite en cada arranque
+  close(mfd);
+  int fd = open(pw->pw_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0) {
+    if (fd >= 0)
       close(fd);
-    }
+    return;
   }
+  if (st.st_uid == 0)
+    (void)fchown(fd, pw->pw_uid, pw->pw_gid);
+  fix_tree(fd, st.st_dev, pw->pw_uid, pw->pw_gid, 0);
 }
 
 static void session_init(const char *name) {
   g_sess_ok = 0;
+  g_sess_bad = 0;
   if (!name || !*name || !strcmp(name, "root")) {
     write_session_file("root");
     return;
@@ -268,8 +296,12 @@ static void session_init(const char *name) {
   struct passwd *res = NULL;
   if (getpwnam_r(name, &g_sess_pw, g_sess_buf, sizeof(g_sess_buf), &res) != 0 ||
       !res || res->pw_uid == 0) {
-    fprintf(stderr, "init: sesion '%s': usuario no valido, sigo como root\n", name);
-    write_session_file("root");
+    // No es una sesion root elegida: se anota el nombre tal cual (aurora-run no
+    // abrira nada como root) y no se lanza la terminal. Se elige otro usuario
+    // en la pantalla de acceso.
+    fprintf(stderr, "init: sesion '%s': usuario no valido, no abro nada como root\n", name);
+    g_sess_bad = 1;
+    write_session_file(name);
     return;
   }
   g_sess_ok = 1;
@@ -383,6 +415,8 @@ static pid_t spawn_terminal(void) {
   }
   if (pid == 0) {
     char *argv[] = {(char *)g_term_path, NULL};
+    if (g_sess_bad && !g_installer_mode)
+      _exit(0); // salida limpia: init no la relanza
     if (g_sess_ok && !g_installer_mode &&
         (initgroups(g_sess_pw.pw_name, g_sess_pw.pw_gid) != 0 ||
          setgid(g_sess_pw.pw_gid) != 0 || setuid(g_sess_pw.pw_uid) != 0))
