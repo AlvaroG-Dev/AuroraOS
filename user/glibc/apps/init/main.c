@@ -171,7 +171,7 @@ static void gpu_env_setup(void) {
 static struct passwd g_sess_pw;
 static char g_sess_buf[512];
 static int g_sess_ok;
-static char g_sess_env[5][160];
+static char g_sess_env[8][160];
 static char *g_sess_envp[96];
 
 static void write_session_file(const char *name) {
@@ -251,11 +251,17 @@ static void session_init(const char *name) {
   for (int i = 0; default_envp[i] && j < 90; i++) {
     const char *e = default_envp[i];
     if (!strncmp(e, "XDG_RUNTIME_DIR=", 16) || !strncmp(e, "HOME=", 5) ||
-        !strncmp(e, "USER=", 5) || !strncmp(e, "LOGNAME=", 8))
+        !strncmp(e, "USER=", 5) || !strncmp(e, "LOGNAME=", 8) ||
+        !strncmp(e, "XDG_CONFIG_HOME=", 16) || !strncmp(e, "XDG_DATA_HOME=", 14) ||
+        !strncmp(e, "XDG_CACHE_HOME=", 15))
       continue;
     g_sess_envp[j++] = default_envp[i];
   }
-  for (int i = 0; i < 5; i++)
+  // Ajustes y datos de las apps en la casa del usuario (duran tras reiniciar).
+  snprintf(g_sess_env[5], 160, "XDG_CONFIG_HOME=%s/.config", res->pw_dir);
+  snprintf(g_sess_env[6], 160, "XDG_DATA_HOME=%s/.local/share", res->pw_dir);
+  snprintf(g_sess_env[7], 160, "XDG_CACHE_HOME=%s/.cache", res->pw_dir);
+  for (int i = 0; i < 8; i++)
     g_sess_envp[j++] = g_sess_env[i];
   g_sess_envp[j] = NULL;
 
@@ -343,6 +349,10 @@ static pid_t spawn_terminal(void) {
   }
   if (pid == 0) {
     char *argv[] = {(char *)g_term_path, NULL};
+    if (g_sess_ok && !g_installer_mode &&
+        (initgroups(g_sess_pw.pw_name, g_sess_pw.pw_gid) != 0 ||
+         setgid(g_sess_pw.pw_gid) != 0 || setuid(g_sess_pw.pw_uid) != 0))
+      _exit(127);
     execve(g_term_path, argv, session_envp());
     perror("init: execve terminal");
     _exit(127);
@@ -599,7 +609,7 @@ static struct svc g_svcs[] = {
     // Servicio Wi-Fi: reconecta a las redes guardadas (/data/aurora-wifi/known).
     {"/usr/bin/aurora-wifi", "exec /usr/bin/aurora-wifi daemon > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Iconos del escritorio (~/Escritorio): capa bajo las ventanas.
-    {"/usr/bin/escritorio", "exec /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
+    {"/usr/bin/escritorio", "exec /usr/bin/aurora-run --sesion /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Bus de sistema D-Bus (Flatpak, polkit...). Puede instalarse con apt sin reiniciar.
     {"/usr/sbin/aurora-dbus", "exec /usr/sbin/aurora-dbus > /dev/kmsg 2>&1", 0, 0, 0, 0,
      "/usr/bin/dbus-daemon", 0},

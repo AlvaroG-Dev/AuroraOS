@@ -26,6 +26,8 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <stdint.h>
+#include <pwd.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -674,7 +676,47 @@ static void gpu_log(const char *path, int st, long secs) {
   fclose(f);
 }
 
+// --sesion PROG [args]: el Dock (kernel) lanza como root y sin entorno. Baja al
+// usuario de la sesion grafica (/run/aurora-session, lo escribe init) y ejecuta.
+static void enter_session(void) {
+  char name[64] = "";
+  FILE *f = fopen("/run/aurora-session", "r");
+  if (f) {
+    if (fscanf(f, "%63s", name) != 1)
+      name[0] = 0;
+    fclose(f);
+  }
+  struct passwd *pw = name[0] ? getpwnam(name) : NULL;
+  if (getuid() != 0 || !pw || pw->pw_uid == 0)
+    return;
+  if (initgroups(pw->pw_name, pw->pw_gid) || setgid(pw->pw_gid) || setuid(pw->pw_uid)) {
+    perror("aurora-run: no pude cambiar al usuario de la sesion");
+    _exit(126); // nunca seguir como root a medias
+  }
+  char b[512];
+  setenv("HOME", pw->pw_dir, 1);
+  setenv("USER", pw->pw_name, 1);
+  setenv("LOGNAME", pw->pw_name, 1);
+  snprintf(b, sizeof(b), "/run/user/%u", pw->pw_uid);
+  setenv("XDG_RUNTIME_DIR", b, 1);
+  snprintf(b, sizeof(b), "%s/.config", pw->pw_dir);
+  setenv("XDG_CONFIG_HOME", b, 1);
+  snprintf(b, sizeof(b), "%s/.cache", pw->pw_dir);
+  setenv("XDG_CACHE_HOME", b, 1);
+  snprintf(b, sizeof(b), "%s/.local/share", pw->pw_dir);
+  setenv("XDG_DATA_HOME", b, 1);
+  if (chdir(pw->pw_dir))
+    (void)chdir("/");
+}
+
 int main(int argc, char **argv) {
+  if (argc > 2 && !strcmp(argv[1], "--sesion")) {
+    enter_session();
+    desktop_env();
+    execv(argv[2], argv + 2);
+    perror(argv[2]);
+    return 127;
+  }
   int que = 0, terminal = 0, binfmt = 0, directo = 0;
   enum kind force = K_NONE;
   int i = 1;
