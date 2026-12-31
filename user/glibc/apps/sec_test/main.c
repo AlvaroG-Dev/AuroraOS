@@ -1034,6 +1034,7 @@ static void test_userns(const char *self) {
             _exit(40);
           if (getppid() != 1)
             _exit(41);
+          kill(1, SIGTERM); // el init del espacio la ignora (sin manejador)
           _exit(7);
         }
         if (g != 2)
@@ -1050,6 +1051,18 @@ static void test_userns(const char *self) {
           _exit(34);
         if (kill(1, 0) != 0)
           _exit(35);
+        {
+          char st[512];
+          int sfd = open("/proc/1/status", O_RDONLY);
+          ssize_t sn = sfd >= 0 ? read(sfd, st, sizeof(st) - 1) : -1;
+          if (sfd >= 0)
+            close(sfd);
+          if (sn <= 0)
+            _exit(42);
+          st[sn] = 0;
+          if (!strstr(st, "\nPid:\t1\n"))
+            _exit(43); // /proc/N/status con los pids del espacio
+        }
         if (kill(99, 0) == 0 || errno != ESRCH)
           _exit(36);
         if (getpgid(0) != 0 && getpgid(0) != 1)

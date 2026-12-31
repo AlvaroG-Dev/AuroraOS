@@ -108,6 +108,7 @@ typedef struct {
 #define PIDNS_MAX_LEVEL 7
 typedef struct pidns {
   struct pidns *parent;
+  uint8_t dead;       // su init salio: no se pueden crear mas procesos
   uint32_t level;     // 0 = espacio inicial
   uint32_t next_pid;  // ultimo pid dado en este espacio
   uint32_t init_gpid; // pid global del "init" (pid 1) del espacio; 0 = nadie
@@ -125,6 +126,7 @@ typedef struct fs_struct {
   char *root;           // chroot (NULL = "/")
   char *retired[FS_RETIRED_MAX];
   uint32_t umask;
+  struct fs_struct *old; // fs anterior del proceso (unshare/exec): se suelta al liberar este
   char cwd[VFS_PATH_MAX];
 } fs_t;
 
@@ -252,6 +254,7 @@ typedef struct process {
   uint8_t netns;          // [S7] espacio de red aislado (sin AF_INET*/PACKET)
   uint8_t in_pidns;       // [S7] dentro de un espacio PID propio (nivel > 0)
   pidns_t *pidns;         // espacio PID en el que vive (NULL = el inicial)
+  uint8_t ns_killed;      // ya se le mando SIGKILL por salir el init de su espacio
   pidns_t *pidns_kids;    // espacio de sus futuros hijos (unshare NEWPID); NULL = el suyo
   uint32_t nspid[PIDNS_MAX_LEVEL + 1]; // pid en cada nivel (nspid[0] = pid global)
   struct { uint8_t valid; uint32_t data; int32_t nr; uint64_t addr; } sigsys; // siginfo del SIGSYS de seccomp
@@ -504,6 +507,9 @@ uint32_t process_user_pid(process_t *target, process_t *viewer);
 uint32_t process_gpid_from_user(process_t *viewer, uint32_t upid, int with_zombies);
 // Pid que `viewer` ve del proceso de pid global `gpid` (0 si no lo ve).
 uint32_t process_gpid_to_user(process_t *viewer, uint32_t gpid);
+// Igual, desde un callback de process_for_each (process_lock ya tomado).
+uint32_t process_gpid_to_user_locked(process_t *viewer, uint32_t gpid);
+void pidns_unassign(process_t *child);
 
 // [SIG] Envía una señal a un PID manteniendo process_lock durante la
 // publicación y devuelve una referencia propia a la tarea destino.

@@ -2318,6 +2318,22 @@ static int64_t k_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
 }
 
 // ---------- kill ----------
+struct kill_all_ctx {
+  process_t *self;
+  uint32_t *out;
+  int *n;
+  int max;
+};
+static int kill_all_cb(process_t *p, void *arg) {
+  struct kill_all_ctx *c = (struct kill_all_ctx *)arg;
+  if (p == c->self || p->is_zombie || p->pid <= 1 || *c->n >= c->max)
+    return 0;
+  if (process_user_pid(p, c->self) == 0)
+    return 0; // fuera de su espacio de PID
+  c->out[(*c->n)++] = p->pid;
+  return 0;
+}
+
 static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
                       uint64_t a5) {
   (void)a3;
@@ -2334,11 +2350,30 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
         return -ESRCH;
       kpid = (int32_t)g;
     } else if (kpid < -1) {
-      uint32_t g = user_to_gpid((uint32_t)(-kpid));
+      // El lider del grupo puede haber salido ya: vale tambien un zombi.
+      uint32_t g = process_gpid_from_user(process_current(), (uint32_t)(-kpid), 1);
       if (!g)
         return -ESRCH;
       kpid = -(int32_t)g;
     }
+  }
+  if (kpid == -1 && ksig != 0 && ksig > 0 && ksig < SIG_MAX) {
+    // kill(-1): todos los procesos visibles (los de su espacio de PID), salvo el
+    // propio y el pid 1 global.
+    process_t *self = process_current();
+    uint32_t vict[256];
+    int nv = 0;
+    struct kill_all_ctx kc = {self, vict, &nv, 256};
+    process_for_each(kill_all_cb, &kc);
+    int sent = 0;
+    for (int i = 0; i < nv; i++) {
+      process_t *tp = process_find_by_pid(vict[i]);
+      if (!tp || !process_may_signal(self, tp))
+        continue;
+      if (process_kill(vict[i], ksig) == 0)
+        sent++;
+    }
+    return sent ? 0 : -ESRCH;
   }
 
   // Señal 0 = comprobar existencia, sin enviar. Linux la acepta.
@@ -2362,6 +2397,17 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
     process_t *tp = process_find_by_pid((uint32_t)kpid);
     if (tp && !process_may_signal(process_current(), tp))
       return -EPERM;
+    {
+      // El init de un espacio de PID ignora las senales sin manejador que le
+      // llegan desde dentro de su espacio (salvo KILL/STOP desde fuera).
+      process_t *self = process_current();
+      if (tp && self && tp != self && ksig != SIGKILL && ksig != SIGSTOP) {
+        pidns_t *tns = pidns_of(tp);
+        if (tns->level > 0 && tns->init_gpid == tp->pid && pidns_of(self) == tns &&
+            tp->sigactions[ksig].handler == SIG_DFL)
+          return 0;
+      }
+    }
     int r = process_kill((uint32_t)kpid, ksig);
     if (r == -ESRCH) {
       // Como Linux, kill() con el tid de un hilo secundario va a su proceso.
@@ -6309,9 +6355,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   if (proc->fs && __atomic_load_n(&proc->fs->refs, __ATOMIC_ACQUIRE) > 1) {
     fs_t *nfs = fs_dup(proc->fs);
     if (nfs) {
-      fs_t *ofs = proc->fs;
+      nfs->old = proc->fs; // se suelta con el nuevo (otros hilos pueden leerlo)
       proc->fs = nfs;
-      fs_put(ofs);
     }
   }
 
@@ -6930,9 +6975,10 @@ static int64_t k_unshare(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4, 
     fs_t *nfs = fs_dup(p->fs);
     if (!nfs)
       return -ENOMEM;
-    fs_t *ofs = p->fs;
+    // El fs viejo se queda enlazado hasta que salga el proceso: otro hilo
+    // puede estar leyendolo en este momento.
+    nfs->old = p->fs;
     p->fs = nfs;
-    fs_put(ofs);
   }
   ns_saved_t sv;
   int rc = ns_enter(p, flags, &sv);

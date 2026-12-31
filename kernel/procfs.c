@@ -915,7 +915,7 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   int64_t tpgid = -1;
 
   // ---- 1. pid ----
-  o += kfmt_u64(buf + o, cap - o, c->tid ? c->tid : p->pid);
+  o += kfmt_u64(buf + o, cap - o, c->tid ? c->tid : process_user_pid(p, process_current()));
   o = kappend(buf, o, cap, " ");
 
   // ---- 2. comm ----
@@ -935,15 +935,15 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, " ");
 
   // ---- 4. ppid ----
-  o += kfmt_u64(buf + o, cap - o, p->ppid);
+  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(process_current(), p->ppid));
   o = kappend(buf, o, cap, " ");
 
   // ---- 5. pgrp ----
-  o += kfmt_u64(buf + o, cap - o, p->pgid);
+  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(process_current(), p->pgid));
   o = kappend(buf, o, cap, " ");
 
   // ---- 6. session ----
-  o += kfmt_u64(buf + o, cap - o, p->sid);
+  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(process_current(), p->sid));
   o = kappend(buf, o, cap, " ");
 
   // ---- 7. tty_nr ----
@@ -1400,16 +1400,18 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, desc);
   o = kappend(buf, o, cap, ")\n");
 
+  // Los numeros son los del espacio de PID de quien lee (en el inicial, los globales).
+  process_t *viewer = process_current();
   o = kappend(buf, o, cap, "Tgid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->pid);
+  o += kfmt_u64(buf + o, cap - o, process_user_pid(p, viewer));
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "Pid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->pid);
+  o += kfmt_u64(buf + o, cap - o, process_user_pid(p, viewer));
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "PPid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->ppid);
+  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(viewer, p->ppid));
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "TracerPid:\t0\n");
@@ -3787,9 +3789,28 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
         char *nb = proc ? (char *)kmalloc(48) : NULL;
         if (!nb)
           return NULL;
+        // Cada espacio propio tiene su id; el inicial conserva los de Linux.
         unsigned id = 4026531837u;
         if (strcmp(name, "mnt") == 0)
           id = proc->mntns ? (unsigned)((uintptr_t)proc->mntns >> 6) : 4026531840u;
+        else if (strcmp(name, "pid") == 0 || strcmp(name, "pid_for_children") == 0) {
+          pidns_t *pn = (name[3] ? proc->pidns_kids : NULL);
+          pn = pn ? pn : pidns_of(proc);
+          if (pn->level > 0)
+            id = (unsigned)((uintptr_t)pn >> 6);
+        } else if (strcmp(name, "user") == 0) {
+          if (proc->userns)
+            id = (unsigned)((uintptr_t)proc->userns >> 6);
+        } else if (strcmp(name, "uts") == 0) {
+          if (proc->uts_host)
+            id = (unsigned)((uintptr_t)proc->uts_host >> 6);
+        } else if (strcmp(name, "ipc") == 0) {
+          if (proc->ipcns)
+            id = 4026532000u + proc->ipcns;
+        } else if (strcmp(name, "net") == 0) {
+          if (proc->netns)
+            id = 4026532100u;
+        }
         int n = snprintf(nb, 48, "%s:[%u]\n", name, id);
         return make_file_node(name, nb, (size_t)n);
       }

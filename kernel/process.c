@@ -408,6 +408,7 @@ fs_t *fs_get(fs_t *fs) {
 void fs_put(fs_t *fs) {
   if (!fs || __atomic_sub_fetch(&fs->refs, 1, __ATOMIC_ACQ_REL) != 0)
     return;
+  fs_put(fs->old);
   if (fs->root)
     kfree(fs->root);
   for (int i = 0; i < FS_RETIRED_MAX; i++)
@@ -1533,20 +1534,37 @@ uint32_t process_gpid_from_user(process_t *viewer, uint32_t upid, int with_zombi
   return found;
 }
 
-uint32_t process_gpid_to_user(process_t *viewer, uint32_t gpid) {
+uint32_t process_gpid_to_user_locked(process_t *viewer, uint32_t gpid) {
   pidns_t *vns = pidns_of(viewer);
   if (vns->level == 0)
     return gpid;
-  uint32_t r = 0;
+  for (process_t *p = process_list; p; p = p->next)
+    if (p->pid == gpid)
+      return process_user_pid(p, viewer);
+  return 0;
+}
+
+uint32_t process_gpid_to_user(process_t *viewer, uint32_t gpid) {
+  if (pidns_of(viewer)->level == 0)
+    return gpid;
   unsigned long flags = spin_lock_irqsave(&process_lock);
-  for (process_t *p = process_list; p; p = p->next) {
-    if (p->pid == gpid) {
-      r = process_user_pid(p, viewer);
-      break;
-    }
-  }
+  uint32_t r = process_gpid_to_user_locked(viewer, gpid);
   spin_unlock_irqrestore(&process_lock, flags);
   return r;
+}
+
+// Deshace pidns_assign (el fork fallo despues de asignar pids).
+void pidns_unassign(process_t *child) {
+  pidns_t *ns = child->pidns;
+  if (!ns)
+    return;
+  if (ns->level > 0) {
+    uint32_t me = child->pid;
+    __atomic_compare_exchange_n(&ns->init_gpid, &me, 0, 0, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
+  }
+  pidns_put(ns);
+  child->pidns = NULL;
 }
 
 // Da al hijo un pid en cada espacio de la cadena de `ns` (el global ya esta).
@@ -2112,9 +2130,6 @@ void process_exit(process_t *proc, int exit_code) {
   const int i_am_ns_init = my_ns->level > 0 && my_ns->init_gpid == my_pid;
   const uint32_t new_parent =
       (my_ns->level > 0 && !i_am_ns_init && my_ns->init_gpid) ? my_ns->init_gpid : 1;
-  // Si sale el init de un espacio, mueren todos los de ese espacio (como Linux).
-  uint32_t ns_victims[128];
-  int nvictims = 0;
   // prctl(PR_SET_PDEATHSIG): hijos a avisar, fuera del cerrojo.
   uint32_t pdeath_pid[16];
   int pdeath_sig[16], npdeath = 0;
@@ -2128,9 +2143,6 @@ void process_exit(process_t *proc, int exit_code) {
       // Que no se libere mientras despertamos su child_wq (abajo).
       __atomic_fetch_add(&p->pin_count, 1, __ATOMIC_ACQ_REL);
     }
-    if (i_am_ns_init && p != proc && !p->is_zombie && nvictims < 128 &&
-        pidns_within(pidns_of(p), my_ns))
-      ns_victims[nvictims++] = p->pid;
     if (my_pid != 1 && p->ppid == my_pid && p->pid != my_pid) {
       p->ppid = new_parent;
       reparented = 1;
@@ -2162,8 +2174,27 @@ void process_exit(process_t *proc, int exit_code) {
 
   for (int i = 0; i < npdeath; i++)
     signal_send_tid(pdeath_pid[i], pdeath_sig[i]);
-  for (int i = 0; i < nvictims; i++)
-    signal_send_tid(ns_victims[i], SIGKILL);
+  if (i_am_ns_init) {
+    // Sale el init del espacio: nadie mas puede nacer en el y mueren todos los
+    // que queden (como Linux). Se repite hasta que no quede ninguno sin avisar.
+    __atomic_store_n(&my_ns->dead, 1, __ATOMIC_RELEASE);
+    for (;;) {
+      uint32_t victims[64];
+      int nv = 0;
+      unsigned long vf = spin_lock_irqsave(&process_lock);
+      for (process_t *q = process_list; q && nv < 64; q = q->next) {
+        if (q == proc || q->is_zombie || q->ns_killed || !pidns_within(pidns_of(q), my_ns))
+          continue;
+        q->ns_killed = 1;
+        victims[nv++] = q->pid;
+      }
+      spin_unlock_irqrestore(&process_lock, vf);
+      if (nv == 0)
+        break;
+      for (int i = 0; i < nv; i++)
+        signal_send_tid(victims[i], SIGKILL);
+    }
+  }
 
   pidfd_notify_exit();
 
@@ -2544,6 +2575,12 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     LOG_ERR("[FORK] sin proceso actual");
     return -EINVAL;
   }
+  {
+    // Como Linux: en un espacio de PID cuyo init ya salio no se crean procesos.
+    pidns_t *kns = parent->pidns_kids ? parent->pidns_kids : pidns_of(parent);
+    if (kns->level > 0 && __atomic_load_n(&kns->dead, __ATOMIC_ACQUIRE))
+      return -ENOMEM;
+  }
 
   // [U7.2] RLIMIT_NPROC por usuario (anti fork-bomb). Root y CAP_SYS_RESOURCE
   // quedan exentos, como en Linux.
@@ -2758,6 +2795,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
+    pidns_unassign(child);
     fs_put(child->fs);
     kfree(child);
     mm_unlock(parent);
@@ -2771,6 +2809,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
+    pidns_unassign(child);
     fs_put(child->fs);
     kfree(child);
     mm_unlock(parent);
@@ -2786,6 +2825,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
+    pidns_unassign(child);
     fs_put(child->fs);
     kfree(child);
     mm_unlock(parent);
