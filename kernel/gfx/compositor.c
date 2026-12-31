@@ -883,8 +883,8 @@ static void launch_in_session(int argc, const char *const *argv) {
   int n = 2;
   for (int i = 0; i < argc && n < 8; i++)
     a[n++] = argv[i];
-  if (!process_load_args(a[0], n, a))
-    process_load_args(argv[0], argc, argv);
+  if (!process_load_args(a[0], n, a)) /* nunca repetir como root */
+    LOG_ERR("[GUI] no se pudo abrir %s en la sesion", argv[0]);
 }
 static int launch_thread(void *arg) {
   const char *argv[] = {(const char *)arg};

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // user/glibc/apps/init/main.c
 //
 // init (PID 1) de Aurora OS.
@@ -22,6 +23,7 @@
 #include <grp.h>
 #include <pwd.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -226,6 +228,37 @@ static int live_default_session(char *name, size_t cap) {
   return 1;
 }
 
+// Antes las apps del escritorio corrian como root: lo que crearon en la casa
+// no lo puede tocar su duenio. Se corrige una vez. Sin seguir enlaces, sin
+// cruzar montajes y sin tocar ficheros con varios nombres (un enlace duro a
+// /etc/shadow no puede acabar siendo del usuario).
+static uid_t g_fix_uid;
+static gid_t g_fix_gid;
+static int fix_one(const char *p, const struct stat *st, int type, struct FTW *f) {
+  (void)type;
+  (void)f;
+  if (st->st_uid == 0 && (S_ISDIR(st->st_mode) || st->st_nlink == 1))
+    (void)lchown(p, g_fix_uid, g_fix_gid);
+  return 0;
+}
+static void fix_home_owner(const struct passwd *pw) {
+  if (strncmp(pw->pw_dir, "/home/", 6) && strncmp(pw->pw_dir, "/data/home/", 11))
+    return;
+  char mark[300];
+  snprintf(mark, sizeof(mark), "%s/.aurora-owner-v1", pw->pw_dir);
+  if (access(mark, F_OK) == 0)
+    return;
+  g_fix_uid = pw->pw_uid;
+  g_fix_gid = pw->pw_gid;
+  if (nftw(pw->pw_dir, fix_one, 16, FTW_PHYS | FTW_MOUNT) == 0) {
+    int fd = open(mark, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (fd >= 0) {
+      (void)fchown(fd, pw->pw_uid, pw->pw_gid);
+      close(fd);
+    }
+  }
+}
+
 static void session_init(const char *name) {
   g_sess_ok = 0;
   if (!name || !*name || !strcmp(name, "root")) {
@@ -290,6 +323,7 @@ static void session_init(const char *name) {
     mkdir(res->pw_dir, 0700);
     chown(res->pw_dir, res->pw_uid, res->pw_gid);
   }
+  fix_home_owner(res);
   write_session_file(res->pw_name);
   printf("init: sesion de usuario %s (uid %u)\n", res->pw_name, res->pw_uid);
 }

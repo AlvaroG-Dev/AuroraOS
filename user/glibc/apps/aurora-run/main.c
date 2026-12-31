@@ -258,6 +258,18 @@ static void desktop_env(void) {
       {"XDG_CONFIG_HOME", "/tmp/.config"}, {"XDG_CONFIG_DIRS", "/usr/share/aurora/xdg"},
       {"XDG_CACHE_HOME", "/tmp/.cache"}, {"XDG_DATA_HOME", "/tmp/.local/share"},
   };
+  // Un usuario guarda sus ajustes en su casa, no en /tmp.
+  const char *home = getenv("HOME");
+  if (getuid() != 0 && home && *home) {
+    static const char *const xdg[][2] = {{"XDG_CONFIG_HOME", "/.config"},
+                                         {"XDG_CACHE_HOME", "/.cache"},
+                                         {"XDG_DATA_HOME", "/.local/share"}};
+    for (int i = 0; i < 3; i++) {
+      char b[512];
+      snprintf(b, sizeof(b), "%s%s", home, xdg[i][1]);
+      setenv(xdg[i][0], b, 0);
+    }
+  }
   for (size_t i = 0; i < sizeof(tk) / sizeof(tk[0]); i++)
     setenv(tk[i][0], tk[i][1], 0);
   long t = syscall(ASYS_THEME_GET, 0, 0, 0, 0, 0);
@@ -679,6 +691,8 @@ static void gpu_log(const char *path, int st, long secs) {
 // --sesion PROG [args]: el Dock (kernel) lanza como root y sin entorno. Baja al
 // usuario de la sesion grafica (/run/aurora-session, lo escribe init) y ejecuta.
 static void enter_session(void) {
+  if (getuid() != 0)
+    return; // ya es un usuario
   char name[64] = "";
   FILE *f = fopen("/run/aurora-session", "r");
   if (f) {
@@ -686,12 +700,17 @@ static void enter_session(void) {
       name[0] = 0;
     fclose(f);
   }
+  if (!strcmp(name, "root"))
+    return; // sesion root explicita (init la anota)
   struct passwd *pw = name[0] ? getpwnam(name) : NULL;
-  if (getuid() != 0 || !pw || pw->pw_uid == 0)
-    return;
-  if (initgroups(pw->pw_name, pw->pw_gid) || setgid(pw->pw_gid) || setuid(pw->pw_uid)) {
-    perror("aurora-run: no pude cambiar al usuario de la sesion");
-    _exit(126); // nunca seguir como root a medias
+  if (!pw || pw->pw_uid == 0 || initgroups(pw->pw_name, pw->pw_gid) || setgid(pw->pw_gid) ||
+      setuid(pw->pw_uid)) {
+    FILE *k = fopen("/dev/kmsg", "w");
+    if (k) {
+      fprintf(k, "aurora-run: no puedo entrar en la sesion '%s'; no lo abro como root\n", name);
+      fclose(k);
+    }
+    _exit(126);
   }
   char b[512];
   setenv("HOME", pw->pw_dir, 1);
