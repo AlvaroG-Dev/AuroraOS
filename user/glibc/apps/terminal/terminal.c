@@ -172,6 +172,7 @@ static inline cell_t *cell_at(screen_t *s, int x, int y) {
 static void cell_clear(screen_t *s, int x, int y, uint32_t bg) {
   cell_t *c = cell_at(s, x, y);
   c->codepoint = ' ';
+  c->wrapped = 0;
   c->fg = DEF_FG;
   c->bg = bg;
   c->attrs = 0;
@@ -336,6 +337,7 @@ static void put_cell(terminal_t *t, uint32_t cp) {
   c->fg = t->cur_fg;
   c->bg = t->cur_bg;
   c->attrs = t->cur_attrs;
+  c->wrapped = t->cx + 1 >= s->cols && t->mode_autowrap;
   dirty_mark(t, t->cx, t->cy);
 
   if (t->cx + 1 >= s->cols) {
@@ -1216,6 +1218,33 @@ static void parser_execute_control(terminal_t *t, uint8_t c) {
   }
 }
 
+// UTF-8: junta los bytes de un carácter. Lo mal formado sale como U+FFFD.
+static void ground_utf8(terminal_t *t, uint8_t c) {
+  if (t->utf8_left && (c & 0xC0) == 0x80) {
+    t->utf8_cp = t->utf8_cp << 6 | (c & 0x3F);
+    if (--t->utf8_left)
+      return;
+    uint32_t cp = t->utf8_cp;
+    // Sin ancho propio (acentos sueltos, uniones, selectores): no ocupan celda.
+    if ((cp >= 0x300 && cp <= 0x36F) || (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0xFE00 && cp <= 0xFE0F) || cp == 0xFEFF)
+      return;
+    put_cell(t, cp >= 0xA0 ? cp : 0xFFFD);
+    return;
+  }
+  if (t->utf8_left) { // cortado por otro carácter
+    t->utf8_left = 0;
+    put_cell(t, 0xFFFD);
+  }
+  if (c < 0x80)
+    put_cell(t, translate_charset(t, c));
+  else if (c >= 0xC2 && c <= 0xF4) {
+    t->utf8_left = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : 1;
+    t->utf8_cp = c & (0x3F >> t->utf8_left);
+  } else
+    put_cell(t, 0xFFFD);
+}
+
 static void parser_feed_one(terminal_t *t, uint8_t c) {
   switch (t->parser_state) {
   case PS_GROUND:
@@ -1229,7 +1258,7 @@ static void parser_feed_one(terminal_t *t, uint8_t c) {
     }
     if (c == 0x7F)
       return;
-    put_cell(t, translate_charset(t, c));
+    ground_utf8(t, c);
     return;
 
   case PS_ESCAPE:
@@ -1736,7 +1765,11 @@ int terminal_sel_text(terminal_t *t, char *out, int cap) {
     if (x1 >= cols)
       x1 = cols - 1;
     int last = x1;
-    if (row)
+    // Una línea larga partida al borde de la ventana se copia entera.
+    int joined = row && x1 == cols - 1 && row[x1].wrapped;
+    if (joined)
+      ;
+    else if (row)
       while (last >= x0 && (row[last].codepoint == ' ' || row[last].codepoint == 0))
         last--;
     else
@@ -1761,7 +1794,7 @@ int terminal_sel_text(terminal_t *t, char *out, int cap) {
         out[n++] = (char)(0x80 | (cp & 0x3F));
       }
     }
-    if (y < ey && n + 1 < cap)
+    if (y < ey && !joined && n + 1 < cap)
       out[n++] = '\n';
   }
 done:

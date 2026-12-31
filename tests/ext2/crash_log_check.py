@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cortes de luz sobre un registro de escrituras de QEMU (blklogwrites).
 
-crash_log_check.py base.img registro N [semilla]
+crash_log_check.py base.img registro N [semilla]    (TODOS=a:b: y todas las de ese tramo)
 
 Para N instantes al azar reconstruye el disco como podria haber quedado: todo lo
 escrito antes del ultimo vaciado de cache y, de lo posterior, un subconjunto
@@ -71,16 +71,28 @@ def prueba(img, k, desc):
             ok = False
         if not ok:
             bad.append(f'guarda a medias ({len(g)} bytes, {g[:24]!r})')
+    v = cat(img, '/vuelta')
+    if v[:10].strip(b'\0'): # carga BURST
+        n = int(v[:10])
+        o = subprocess.run(['debugfs', '-f', '-', img], capture_output=True, text=True, errors='replace',
+                           input=''.join(f'ls -p /raf/{d:04d}\n' for d in range(2600))).stdout
+        vs = [int(x) for x in re.findall(r'/v(\d+)/', o)]
+        if len(vs) != 2600 or not set(vs) <= {n, n + 1}:
+            bad.append(f'vuelta {n}: {len(vs)} ficheros, vueltas {sorted(set(vs))}')
     if bad:
         keep = f'{logf}.fallo{k}.img'
         shutil.copy(img, keep)
         return f'corte {k} ({desc}): ' + '; '.join(bad) + f' -> {keep}'
 
 rnd = random.Random(seed)
-cuts = sorted(rnd.randrange(len(ents)) for _ in range(N))
+cuts = [rnd.randrange(len(ents)) for _ in range(N)]
+if os.environ.get('TODOS'): # TODOS=a:b  ademas, cada escritura de ese tramo
+    a, b = map(int, os.environ['TODOS'].split(':'))
+    cuts += range(a, min(b, len(ents)))
+cuts.sort()
 work = tempfile.mkdtemp(prefix='corte.', dir=os.path.dirname(os.path.abspath(logf)))
 cur = os.path.join(work, 'cur.img')
-shutil.copy(base, cur)
+subprocess.run(['cp', '--sparse=always', base, cur], check=True)
 fd, done, res = os.open(cur, os.O_RDWR), 0, []
 with cf.ThreadPoolExecutor(int(os.environ.get('JOBS', '3'))) as ex:
     pend = []
@@ -89,7 +101,7 @@ with cf.ThreadPoolExecutor(int(os.environ.get('JOBS', '3'))) as ex:
         while done <= last: # hasta el vaciado: todo esta en el disco
             put(fd, ents[done]); done += 1
         img = os.path.join(work, f'{n}.img')
-        subprocess.run(['cp', '--sparse=always', cur, img], check=True)
+        subprocess.run(['cp', '--sparse=auto', cur, img], check=True)
         p = rnd.choice([0, .3, .5, .9, 1])
         extra = [e for e in ents[last + 1:k + 1] if rnd.random() < p]
         f2 = os.open(img, os.O_RDWR)

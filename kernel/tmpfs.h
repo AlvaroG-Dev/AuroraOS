@@ -49,6 +49,11 @@ void tmpfs_init(void);
 // Fault-around: paginas [pgoff, pgoff+n) del fichero (0 = fuera). -ENODEV si no es
 // de tmpfs.
 struct vfs_node;
+// Para el bind de un fichero (vfs.c): si `vn` es un no-directorio de tmpfs, y
+// otro nodo para su mismo inodo.
+int tmpfs_is_file_node(const struct vfs_node *vn);
+struct vfs_node *tmpfs_rewrap(struct vfs_node *vn);
+
 int tmpfs_get_pages(struct vfs_node *vn, uint64_t pgoff, uint32_t n,
                     uint64_t *phys);
 

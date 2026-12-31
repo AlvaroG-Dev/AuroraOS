@@ -616,6 +616,27 @@ static int in_group(const struct passwd *pw, const char *grp) {
   return 0;
 }
 
+// Lo unico que wheel puede hacer sin clave: estas ordenes exactas de Wi-Fi y
+// Bluetooth (sin "daemon" ni opciones como -d).
+static int orden_de_red(int n, char **a) {
+  static const char *const wifi[] = {"scan", "list", "status", "connect", "disconnect",
+                                     "known", "reconnect", "forget", NULL};
+  static const char *const bt[] = {"info", "scan", "list", "connect", "forget", NULL};
+  if (n < 2)
+    return 0;
+  const char *const *ok = !strcmp(a[0], "/usr/bin/aurora-wifi") ? wifi
+                          : !strcmp(a[0], "/usr/bin/aurora-bt") ? bt : NULL;
+  if (!ok)
+    return 0;
+  for (int k = 2; k < n; k++) // aurora-bt: ninguna opcion despues de la orden
+    if (ok == bt && a[k][0] == '-')
+      return 0;
+  for (; *ok; ok++)
+    if (!strcmp(a[1], *ok))
+      return 1;
+  return 0;
+}
+
 static int cmd_sudo(int argc, char **argv) {
   const char *target = "root";
   int i = 1, nonint = 0, validate = 0;
@@ -682,7 +703,14 @@ static int cmd_sudo(int argc, char **argv) {
     struct stat tst;
     int fresh = geteuid() == 0 && stat(ts, &tst) == 0 && tst.st_uid == 0 &&
                 time(NULL) - tst.st_mtime >= 0 && time(NULL) - tst.st_mtime < 300;
-    if (!fresh && access("/etc/sudo-nopasswd", F_OK) != 0) {
+    int red = !strcmp(target, "root") && orden_de_red(argc - i, argv + i);
+    // Sin clave no puede pasar NADA del entorno del que llama: aurora-wifi es un
+    // script y bash importa funciones (BASH_FUNC_sed%%=...) que correrian como root.
+    if (red && clearenv() == 0)
+      setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    else if (red)
+      die("sudo: no se pudo limpiar el entorno");
+    if (!red && !fresh && access("/etc/sudo-nopasswd", F_OK) != 0) {
       if (nonint)
         die("sudo: hace falta una contrasena");
       if (geteuid() != 0)

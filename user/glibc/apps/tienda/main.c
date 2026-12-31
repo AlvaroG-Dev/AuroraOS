@@ -34,6 +34,7 @@ extern unsigned int getuid(void);
 #include "../../../lib/font_system.c"
 #include "../../../lib/aurora_ui.h"
 #include "../../../lib/aurora_dialogs.h"
+#include "../../../lib/aurora_sudo.h"
 #include "../../../lib/image_dec.h"
 
 // Las cabeceras de userlib definen su propio open/read/...: de glibc solo se
@@ -861,7 +862,7 @@ static void draw_store(void) {
 }
 
 static void start_install(item_t *it) {
-  if (g_op.active)
+  if (g_op.active || !aus_get_root("Escribe tu contraseña para instalar", "Instalar"))
     return;
   g_msg[0] = 0;
   snprintf(g_cur_pkg, sizeof(g_cur_pkg), "%s", it->pkg);
@@ -870,7 +871,7 @@ static void start_install(item_t *it) {
 }
 
 static void start_remove(item_t *it) {
-  if (g_op.active)
+  if (g_op.active || !aus_get_root("Escribe tu contraseña para quitarla", "Quitar"))
     return;
   g_msg[0] = 0;
   snprintf(g_cur_pkg, sizeof(g_cur_pkg), "%s", it->pkg);
@@ -1007,8 +1008,10 @@ static int run_store(void) {
         }
         sys_win_destroy(g_win);
         _exit(0);
-      } else if (ev.type == WINSRV_EV_TTY_INPUT && g_focus_search) {
-        int c = (int)(ev.x & 0xFF);
+      } else if ((ev.type == WINSRV_EV_TTY_INPUT ||
+                  (ev.type == WINSRV_EV_MENU && aui_menu_key(ev.x))) &&
+                 g_focus_search) {
+        int c = ev.type == WINSRV_EV_MENU ? aui_menu_key(ev.x) : (int)(ev.x & 0xFF);
         if (c == '\r' || c == '\n')
           do_search_or_catalog();
         else if (c == 0x1B) {
@@ -1016,7 +1019,7 @@ static int run_store(void) {
           g_qf.len = 0;
           do_search_or_catalog();
         } else if (c != '\t') {
-          aui_field_key(&g_qf, (int)ev.x);
+          aui_field_key(&g_qf, c);
           g_scroll = 0;
           g_cat = 0;
           if (g_searching)
@@ -1139,7 +1142,14 @@ static int run_package(const char *file) {
       snprintf(abs, sizeof(abs), "./%s", file);
       argv[2] = abs;
     }
-    op_start("Instalando", pkg, argv);
+    // Como usuario, apt pide root: la contraseña se pide aqui (no hay terminal).
+    if (aus_get_root("Escribe tu contraseña para instalar", "Instalar"))
+      op_start("Instalando", pkg, argv);
+    else {
+      g_op.done = 1;
+      g_op.status = 1;
+      snprintf(g_op.line, sizeof(g_op.line), "Instalación cancelada");
+    }
   } else {
     g_op.done = 1;
     g_op.status = 1;
@@ -1322,51 +1332,8 @@ static void wait_window(const char *base, const char *what, int pct, int indeter
   poll(&pfd, 1, 30);
 }
 
-static int sudo_with_password(const char *pass) {
-  int p[2];
-  if (pipe(p) < 0)
-    return 0;
-  int c = fork();
-  if (c == 0) {
-    dup2(p[0], 0);
-    close(p[0]);
-    close(p[1]);
-    execl("/usr/bin/sudo", "sudo", "-S", "-v", (char *)NULL);
-    _exit(127);
-  }
-  close(p[0]);
-  if (write(p[1], pass, strlen(pass)) >= 0 && write(p[1], "\n", 1) < 0) {
-  }
-  close(p[1]);
-  int st = 0;
-  if (c < 0 || waitpid(c, &st, 0) != c)
-    return 0;
-  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-}
-
-// Deja sudo listo para aurora-pkg. 0 = el usuario canceló o no puede.
 static int get_root(void) {
-  if (getuid() == 0)
-    return 1;
-  static char out[256];
-  char *argv[] = {"sudo", "-n", "true", NULL};
-  if (run_capture(argv, out, sizeof(out)) == 0)
-    return 1;
-  const char *label = "Escribe tu contraseña para instalarlas";
-  for (int i = 0; i < 3; i++) {
-    char pass[128] = "";
-    aui_prompt_secret = 1;
-    int ok = aui_prompt("Contraseña", label, "", "Instalar", pass, sizeof(pass));
-    aui_prompt_secret = 0;
-    if (!ok)
-      return 0;
-    ok = sudo_with_password(pass);
-    memset(pass, 0, sizeof(pass));
-    if (ok)
-      return 1;
-    label = "Contraseña incorrecta, prueba otra vez";
-  }
-  return 0;
+  return aus_get_root("Escribe tu contraseña para instalarlas", "Instalar");
 }
 
 #define MAX_DEPS 16
@@ -1489,12 +1456,45 @@ static int fix_deps(const char *file, const char *base) {
   return 1;
 }
 
+// La línea del registro que explica el fallo. Los avisos de GLib/GTK
+// (CRITICAL, WARNING) salen aunque todo vaya bien y no dicen nada.
+static const char *cause_line(char *tail) {
+  static const char *const keys[] = {"rror", "ailed", "BadDrawable", "BadMatch", "BadValue",
+                                     "Segmentation", "Aborted", "annot ", "terminate called"};
+  const char *found = NULL;
+  for (char *s = NULL, *l = strtok_r(tail, "\n", &s); l; l = strtok_r(NULL, "\n", &s)) {
+    if (strstr(l, "CRITICAL") || strstr(l, "WARNING"))
+      continue;
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+      if (strstr(l, keys[i])) {
+        found = l;
+        break;
+      }
+  }
+  return found;
+}
+
+// Cómo terminó ("señal 11" o "código 1"), para el aviso y para el registro.
+static char g_how[32];
+static void note_exit(int st) {
+  if (WIFEXITED(st))
+    snprintf(g_how, sizeof(g_how), "código %d", WEXITSTATUS(st));
+  else
+    snprintf(g_how, sizeof(g_how), "señal %d", st & 0x7f);
+  FILE *f = fopen(g_run_log, "a");
+  if (f) {
+    fprintf(f, "\n[aurora] el programa terminó con %s\n", g_how);
+    fclose(f);
+  }
+}
+
 static void run_failed(const char *file, const char *base) {
   if (is_appimage(file) && log_wants_deps() && fix_deps(file, base))
     return;
-  // Del registro: la biblioteca que falta o, si no, la última línea.
+  // Del registro: la biblioteca que falta o, si no, la línea que explica el fallo.
   static char tail[4096];
-  char why[220] = "El programa terminó con un error al arrancar.";
+  char why[220];
+  snprintf(why, sizeof(why), "El programa terminó al arrancar (%s).\nRegistro: %s", g_how, g_run_log);
   FILE *f = fopen(g_run_log, "r");
   if (f) {
     fseek(f, 0, SEEK_END);
@@ -1504,20 +1504,15 @@ static void run_failed(const char *file, const char *base) {
     fclose(f);
     tail[n] = 0;
     char *lib = strstr(tail, "error while loading shared libraries: ");
+    const char *cause;
     if (lib) {
       lib += strlen("error while loading shared libraries: ");
       char *end = strchr(lib, ':');
       if (end)
         *end = 0;
       snprintf(why, sizeof(why), "Falta la biblioteca %s.\nRegistro: %s", lib, g_run_log);
-    } else if (n > 0) {
-      while (n && (tail[n - 1] == '\n' || tail[n - 1] == '\r'))
-        tail[--n] = 0;
-      char *last = strrchr(tail, '\n');
-      last = last ? last + 1 : tail;
-      if (strlen(last) > 120)
-        last[120] = 0;
-      snprintf(why, sizeof(why), "%s\nRegistro: %s", last, g_run_log);
+    } else if ((cause = cause_line(tail)) != NULL) {
+      snprintf(why, sizeof(why), "Terminó con %s: %.100s\nRegistro: %s", g_how, cause, g_run_log);
     }
   }
   char h[160];
@@ -1575,6 +1570,7 @@ static int run_exec(const char *file) {
     if (waitpid(pid, &st, WNOHANG) == pid) {
       sys_win_destroy(g_win);
       if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        note_exit(st);
         run_failed(file, base);
         _exit(1);
       }
@@ -1607,8 +1603,11 @@ static int run_exec(const char *file) {
     if (errno != EINTR)
       _exit(0);
   }
-  if ((!WIFEXITED(st) || WEXITSTATUS(st) != 0) && aui__now_ms() - t0 < 120000)
-    run_failed(file, base);
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    note_exit(st); // aunque haya pasado mucho rato, que quede en el registro
+    if (aui__now_ms() - t0 < 120000)
+      run_failed(file, base);
+  }
   _exit(0);
 }
 

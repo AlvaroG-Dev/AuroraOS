@@ -20,6 +20,10 @@ done
 # teclado: Xwayland compila el keymap con xkbcomp contra /usr/share/X11/xkb
 rm -rf "$PRE/usr/share/X11/xkb"
 cp -a /usr/share/X11/xkb "$PRE/usr/share/X11/xkb"
+# Datos de idioma de Xlib: sin ellos ninguna app X11 reconoce UTF-8 (xterm pegaba
+# "ñ" en Latin-1 y "€" como "?") ni las teclas muertas.
+rm -rf "$PRE/usr/share/X11/locale"
+cp -a /usr/share/X11/locale "$PRE/usr/share/X11/locale"
 # xkeyboard-config puede ser mas nuevo que el xkbcomp copiado y nombrar keysyms
 # que este no conoce (XF86CameraAccess*, XF86NavChart...): xkbcomp avisa de cada
 # uno en el arranque de Xwayland. Se compila un keymap con el xkbcomp copiado y
@@ -37,6 +41,8 @@ mkdesktop() { # id Nombre ejecutable
         > "$PRE/usr/share/applications/$1.desktop"
 }
 mkdesktop xterm "XTerm" xterm
+# Copiar/Pegar de la barra de menus: en un terminal es Ctrl+Mayus+C/V.
+echo 'Categories=System;TerminalEmulator;' >> "$PRE/usr/share/applications/xterm.desktop"
 mkdesktop xeyes "XEyes" xeyes
 mkdesktop xclock "XClock" xclock
 

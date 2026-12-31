@@ -47,6 +47,9 @@ int64_t unix_sys_setsockopt(struct process *proc, int fd, uint64_t level,
 int64_t unix_sys_getsockopt(struct process *proc, int fd, uint64_t level,
                             uint64_t optname, uint64_t optval,
                             uint64_t optlen_ptr);
+// DGRAM o SEQPACKET: cada write/read es un mensaje entero.
+struct vfs_node;
+bool unix_node_is_msg(const struct vfs_node *node);
 // fcntl(F_SETFL): propaga O_NONBLOCK al socket.
 void unix_set_nonblock(struct process *proc, int fd, bool nb);
 

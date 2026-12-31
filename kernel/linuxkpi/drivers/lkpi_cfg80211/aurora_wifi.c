@@ -827,6 +827,7 @@ static struct miscdevice aw_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "aurora-wifi",
 	.fops = &aw_fops,
+	.mode = 0644, /* leer el estado sin root (Configuracion) */
 };
 
 /* Barra de menús de Aurora (kernel/gfx/sysstatus.c): estado publicado y

@@ -78,12 +78,21 @@ void pty_release_slave(void *pty_ptr);
 // Devuelve el número de bytes consumidos.
 int64_t pty_master_write(tty_pty_t *pty, const void *buf, size_t size);
 
+// Aviso de tty.c: el slave ha leído o vaciado su entrada.
+void pty_input_drained(struct tty_pty *pty);
+
 // Lee bytes que el slave escribió (stdout). Bloquea hasta que haya algo.
 int64_t pty_master_read(tty_pty_t *pty, void *buf, size_t size);
 
 // Llamado desde tty_write() cuando el slave escribe. Copia los bytes
 // al buffer slave→master y despierta a quien lea del master.
 void pty_slave_emit(struct tty_pty *pty, const void *buf, size_t size);
+
+// Mete en el buffer del master lo que quepa (con "\n" -> "\r\n"); bytes consumidos.
+size_t pty_slave_push(tty_pty_t *pty, const uint8_t *src, size_t size);
+// write() de un programa: espera a que haya sitio, o -EAGAIN si `nonblock`.
+int64_t pty_slave_write_user(tty_pty_t *pty, const void *ubuf, size_t n, int nonblock);
+bool pty_slave_writable(tty_pty_t *pty);
 
 // Condiciones para poll/wait_event.
 bool pty_master_readable(tty_pty_t *pty);

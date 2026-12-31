@@ -1184,6 +1184,11 @@ static void on_click(int x, int y) {
 }
 
 int main(void) {
+  extern int execl(const char *, const char *, ...);
+  if (getuid() != 0) { // instalar es de root (en el LiveUSB sudo no pide clave)
+    execl("/usr/bin/sudo", "sudo", "-n", "/usr/bin/aurora-installer", (char *)NULL);
+    perror("sudo");
+  }
   uint32_t sz = sys_screen_size();
   W = (int)(sz >> 16); H = (int)(sz & 0xFFFF);
   if (W < 640 || H < 480) { W = 1024; H = 768; }

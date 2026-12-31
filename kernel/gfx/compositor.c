@@ -876,8 +876,19 @@ static int power_thread(void *arg) {
   power_request((power_action_t)(uintptr_t)arg, "menu Aurora");
 }
 
+/* Lo que se abre desde el escritorio corre como el usuario de la sesion, no
+ * como root: aurora-run --sesion baja privilegios y pone su entorno. */
+static void launch_in_session(int argc, const char *const *argv) {
+  const char *a[8] = {"/usr/bin/aurora-run", "--sesion"};
+  int n = 2;
+  for (int i = 0; i < argc && n < 8; i++)
+    a[n++] = argv[i];
+  if (!process_load_args(a[0], n, a)) /* nunca repetir como root */
+    LOG_ERR("[GUI] no se pudo abrir %s en la sesion", argv[0]);
+}
 static int launch_thread(void *arg) {
-  process_load((const char *)arg);
+  const char *argv[] = {(const char *)arg};
+  launch_in_session(1, argv);
   return 0;
 }
 
@@ -892,13 +903,13 @@ static int wifi_launch_thread(void *arg) {
   (void)arg;
   const char *argv[] = {"/usr/bin/configuracion", "Wi-Fi", "--ssid",
                         wifi_ssid_arg};
-  process_load_args("/usr/bin/configuracion", 4, argv);
+  launch_in_session(4, argv);
   return 0;
 }
 static int sound_launch_thread(void *arg) {
   (void)arg;
   const char *argv[] = {"/usr/bin/configuracion", "Sonido"};
-  process_load_args("/usr/bin/configuracion", 2, argv);
+  launch_in_session(2, argv);
   return 0;
 }
 static void launch_wifi_password(const char *ssid) {

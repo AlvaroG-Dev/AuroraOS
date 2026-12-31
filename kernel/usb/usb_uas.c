@@ -602,16 +602,11 @@ static void uas_worker(void) {
     return;
   }
   LOG_INFO("[UAS] %s: worker iniciado", u->name);
+  int rd_ahead = 0;
   while (1) {
     wait_event(&u->queue_wq, uas_queue_not_empty, u);
     unsigned long flags = spin_lock_irqsave(&u->lock);
-    bio_t *bio = u->queue_head;
-    if (bio) {
-      u->queue_head = bio->next;
-      if (!u->queue_head)
-        u->queue_tail = NULL;
-      bio->next = NULL;
-    }
+    bio_t *bio = bio_queue_take(&u->queue_head, &u->queue_tail, &rd_ahead);
     spin_unlock_irqrestore(&u->lock, flags);
     if (!bio)
       continue;

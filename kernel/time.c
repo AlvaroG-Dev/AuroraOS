@@ -118,12 +118,15 @@ void time_tick(void) {
     }
     // [DIAG] Dump periódico cada 5 s.
     if (tick_count / (5 * KERNEL_HZ) != prev / (5 * KERNEL_HZ)) {
-      LOG_INFO("[TICKS] cpu0=%lu cpu1=%lu cpu2=%lu cpu3=%lu | reloj=%lu ms",
+      LOG_INFO("[TICKS] cpu0=%lu cpu1=%lu cpu2=%lu cpu3=%lu | reloj=%lu ms | "
+               "MHz %u %u %u %u",
                lapic_ticks_per_cpu[0], lapic_ticks_per_cpu[1],
-               lapic_ticks_per_cpu[2], lapic_ticks_per_cpu[3], tick_count);
+               lapic_ticks_per_cpu[2], lapic_ticks_per_cpu[3], tick_count,
+               cpu_cur_mhz(0), cpu_cur_mhz(1), cpu_cur_mhz(2), cpu_cur_mhz(3));
     }
   }
 
+  cpu_perf_tick(cpu);
   extern void sched_prof_tick(void);
   sched_prof_tick();
   sched_tick();

@@ -581,7 +581,17 @@ static void tests_thread(void) {
   extern void __sched_canary_check(void);
   __sched_canary_arm();
 
-  int failed = run_all_tests();
+  // En un PC de verdad la bateria (~1,5 s de CPU y disco en pleno arranque) solo
+  // se pasa si se pide con ktest=1. En una maquina virtual, siempre (ktest=0 no).
+  char kt[4];
+  int want = cpu_running_in_vm();
+  if (cmdline_get("ktest", kt, sizeof(kt)))
+    want = kt[0] == '1';
+  int failed = 0;
+  if (want)
+    failed = run_all_tests();
+  else
+    LOG_INFO("[TEST] bateria del kernel omitida (ktest=1 la activa)");
   if (failed > 0)
     LOG_ERR("[TEST] %d tests fallaron", failed);
 
@@ -1023,6 +1033,19 @@ static int panic_test_task(void *arg) {
   return (int)*bad;
 }
 
+// Arranque de prueba: hasta cuando se escribe el log a ritmo rapido.
+#define KLOG_TRIAL_FAST_MS 45000
+
+// Si hay /data, guarda el log anterior como `prev` y crea el nuevo. 1 si se pudo.
+static int klog_file_begin(const char *prev) {
+  vfs_node_t *dn = vfs_lookup("/data");
+  if (!dn)
+    return 0;
+  vfs_node_free(dn);
+  vfs_rename(g_klog_file_path, prev);
+  return vfs_create(g_klog_file_path, 0644) == 0;
+}
+
 static int klog_file_task(void *arg) {
   (void)arg;
   // Esperar a /data: el USB puede enumerarse tarde. Solo se reintenta el
@@ -1065,28 +1088,30 @@ static int klog_file_task(void *arg) {
   snprintf(prev, sizeof(prev), "%s.anterior", g_klog_file_path);
   // Arranque de prueba de aurora-update (aur.trial=1): si el kernel nuevo se
   // reinicia a los pocos segundos tiene que quedar rastro. Se escribe desde el
-  // principio, con fsync en cada pasada, en un fichero aparte que los arranques
-  // normales no pisan.
+  // principio en un fichero aparte que los arranques normales no pisan, cada
+  // 200 ms y con fsync cada 2 s; pasados KLOG_TRIAL_FAST_MS va al ritmo normal
+  // (un fsync cada 200 ms toda la sesion tenia el disco duro siempre ocupado).
   int trial = cmdline_get("aur.trial", prev, sizeof(prev)) && prev[0] == '1';
   if (trial)
     strcpy(g_klog_file_path, "/data/aurora-trial.log");
   snprintf(prev, sizeof(prev), "%s.anterior", g_klog_file_path);
   int data_ok = 0;
   for (int i = 1; !g_data_mounted; i++) {
-    klog_file_sleep(trial ? 200 : 1000);
-    // Se empieza a los 30 s: el arranque no compite con el fichero (el spool
-    // de 4 MiB guarda todo hasta entonces).
-    if (i >= 30 || trial) {
-      vfs_node_t *dn = vfs_lookup("/data");
-      if (dn) {
-        vfs_node_free(dn);
-        vfs_rename(g_klog_file_path, prev);
-        if (vfs_create(g_klog_file_path, 0644) == 0) {
-          data_ok = 1;
-          break;
-        }
-      }
+    // `i` cuenta segundos. El arranque de prueba mira ademas cada 200 ms si ya se
+    // puede escribir en /data.
+    for (int k = 0; k < 5 && trial && !data_ok && !g_data_mounted; k++) {
+      klog_file_sleep(200);
+      data_ok = klog_file_begin(prev);
     }
+    if (!trial) {
+      klog_file_sleep(1000);
+      // Se empieza a los 30 s: el arranque no compite con el fichero (el spool
+      // de 4 MiB guarda todo hasta entonces).
+      if (i >= 30)
+        data_ok = klog_file_begin(prev);
+    }
+    if (data_ok)
+      break;
     if (i > 120)
       continue;
     int n = blk_count();
@@ -1122,11 +1147,10 @@ static int klog_file_task(void *arg) {
   LOG_INFO("[KLOG] log en vivo -> %s", g_klog_file_path);
   uint64_t pos = 0, off = 0;
   static char chunk[65536];
-  unsigned loops = 0;
+  uint64_t last_sync = 0;
   for (;;) {
-    loops++;
+    int fast = trial && sched_get_ticks() < KLOG_TRIAL_FAST_MS;
     size_t n;
-    int wrote = 0;
     klog_io_init();
     mutex_lock(&g_klog_io);
     while (!g_klog_paused && (n = plog_spool_read(&pos, chunk, sizeof(chunk))) > 0) {
@@ -1142,17 +1166,19 @@ static int klog_file_task(void *arg) {
       if (node->ops && node->ops->write)
         node->ops->write(node, off, n, chunk);
       off += n;
-      wrote = 1;
-      // fsync como mucho cada 10 s: antes iba en cada escritura (cada 100 ms) y
-      // el disco no paraba (arranque ~10 s mas lento en el Portege).
+      // fsync como mucho cada 10 s (2 s al principio de un arranque de prueba):
+      // antes iba en cada escritura y el disco no paraba (arranque ~10 s mas
+      // lento en el Portege).
+      uint64_t now = sched_get_ticks();
       if (n < sizeof(chunk) && node->ops && node->ops->fsync &&
-          (trial || loops % 5 == 0))
+          now - last_sync >= (fast ? 2000 : 10000)) {
+        last_sync = now;
         node->ops->fsync(node);
+      }
       vfs_node_free(node);
     }
     mutex_unlock(&g_klog_io);
-    (void)wrote;
-    klog_file_sleep(trial ? 200 : 2000);
+    klog_file_sleep(fast ? 200 : 2000);
   }
   return 0;
 }

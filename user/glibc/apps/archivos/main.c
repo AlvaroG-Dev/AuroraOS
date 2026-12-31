@@ -1705,7 +1705,15 @@ static void on_byte(unsigned char c) {
     return;
   }
   if (g_search_focus) {
-    if (c == '\r' || c == '\n') {
+    if (c == 0x16) { // Ctrl+V
+      char t[256];
+      int k = aui_clip_line(t, (int)sizeof(t));
+      for (int i = 0; i < k; i++)
+        on_byte((unsigned char)t[i]);
+    } else if (c == 0x03) {
+      if (g_filter_len > 0)
+        sys_clip_set(g_filter, g_filter_len);
+    } else if (c == '\r' || c == '\n') {
       g_search_focus = 0;
     } else if (c == 0x7F || c == 0x08) {
       while (g_filter_len > 0 && ((unsigned char)g_filter[g_filter_len - 1] & 0xC0) == 0x80)

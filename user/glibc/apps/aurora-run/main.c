@@ -26,6 +26,8 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <stdint.h>
+#include <pwd.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -239,7 +241,7 @@ static void desktop_env(void) {
   // El Dock/Aplicaciones lanzan sin el entorno de init: sin esto Qt buscaria
   // el plugin xcb (que no existe) y abortaria. Mismos valores que user/glibc/apps/init.
   static const char *const tk[][2] = {
-      {"LANG", "C.UTF-8"}, {"FONTCONFIG_FILE", "/usr/share/fontconfig/fonts.conf"},
+      {"LANG", "C.UTF-8"},
       {"XDG_DATA_DIRS", "/usr/share"}, {"GTK_CSD", "0"}, {"GDK_BACKEND", "wayland"},
       {"QT_QPA_PLATFORM", "wayland"}, {"QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"},
       {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},
@@ -256,6 +258,18 @@ static void desktop_env(void) {
       {"XDG_CONFIG_HOME", "/tmp/.config"}, {"XDG_CONFIG_DIRS", "/usr/share/aurora/xdg"},
       {"XDG_CACHE_HOME", "/tmp/.cache"}, {"XDG_DATA_HOME", "/tmp/.local/share"},
   };
+  // Un usuario guarda sus ajustes en su casa, no en /tmp.
+  const char *home = getenv("HOME");
+  if (getuid() != 0 && home && *home) {
+    static const char *const xdg[][2] = {{"XDG_CONFIG_HOME", "/.config"},
+                                         {"XDG_CACHE_HOME", "/.cache"},
+                                         {"XDG_DATA_HOME", "/.local/share"}};
+    for (int i = 0; i < 3; i++) {
+      char b[512];
+      snprintf(b, sizeof(b), "%s%s", home, xdg[i][1]);
+      setenv(xdg[i][0], b, 0);
+    }
+  }
   for (size_t i = 0; i < sizeof(tk) / sizeof(tk[0]); i++)
     setenv(tk[i][0], tk[i][1], 0);
   long t = syscall(ASYS_THEME_GET, 0, 0, 0, 0, 0);
@@ -674,7 +688,54 @@ static void gpu_log(const char *path, int st, long secs) {
   fclose(f);
 }
 
+// --sesion PROG [args]: el Dock (kernel) lanza como root y sin entorno. Baja al
+// usuario de la sesion grafica (/run/aurora-session, lo escribe init) y ejecuta.
+static void enter_session(void) {
+  if (getuid() != 0)
+    return; // ya es un usuario
+  char name[64] = "";
+  FILE *f = fopen("/run/aurora-session", "r");
+  if (f) {
+    if (fscanf(f, "%63s", name) != 1)
+      name[0] = 0;
+    fclose(f);
+  }
+  if (!strcmp(name, "root"))
+    return; // sesion root explicita (init la anota)
+  struct passwd *pw = name[0] ? getpwnam(name) : NULL;
+  if (!pw || pw->pw_uid == 0 || initgroups(pw->pw_name, pw->pw_gid) || setgid(pw->pw_gid) ||
+      setuid(pw->pw_uid)) {
+    FILE *k = fopen("/dev/kmsg", "w");
+    if (k) {
+      fprintf(k, "aurora-run: no puedo entrar en la sesion '%s'; no lo abro como root\n", name);
+      fclose(k);
+    }
+    _exit(126);
+  }
+  char b[512];
+  setenv("HOME", pw->pw_dir, 1);
+  setenv("USER", pw->pw_name, 1);
+  setenv("LOGNAME", pw->pw_name, 1);
+  snprintf(b, sizeof(b), "/run/user/%u", pw->pw_uid);
+  setenv("XDG_RUNTIME_DIR", b, 1);
+  snprintf(b, sizeof(b), "%s/.config", pw->pw_dir);
+  setenv("XDG_CONFIG_HOME", b, 1);
+  snprintf(b, sizeof(b), "%s/.cache", pw->pw_dir);
+  setenv("XDG_CACHE_HOME", b, 1);
+  snprintf(b, sizeof(b), "%s/.local/share", pw->pw_dir);
+  setenv("XDG_DATA_HOME", b, 1);
+  if (chdir(pw->pw_dir))
+    (void)chdir("/");
+}
+
 int main(int argc, char **argv) {
+  if (argc > 2 && !strcmp(argv[1], "--sesion")) {
+    enter_session();
+    desktop_env();
+    execv(argv[2], argv + 2);
+    perror(argv[2]);
+    return 127;
+  }
   int que = 0, terminal = 0, binfmt = 0, directo = 0;
   enum kind force = K_NONE;
   int i = 1;
