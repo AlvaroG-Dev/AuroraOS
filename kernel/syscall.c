@@ -317,9 +317,9 @@ typedef struct {
 // ---------------------------------------------------------------------------
 static int jail_resolve(process_t *proc, int user_abs, const char *full,
                         char *out, size_t outlen) {
-  if (!proc || !proc->fs->root)
+  char root[VFS_PATH_MAX];
+  if (!proc || !process_fs_snapshot(proc, NULL, 0, root, sizeof(root)))
     return vfs_resolve_path("/", full, out, outlen);
-  const char *root = proc->fs->root;
   size_t rl = strlen(root);
   const char *v = full;
   if (!user_abs) {
@@ -357,8 +357,13 @@ static int resolve_user_path(process_t *proc, const char *uptr, char *out,
     return -EFAULT;
   if (n == 0)
     return -EINVAL;
-  const char *cwd = (proc && proc->fs->cwd[0]) ? proc->fs->cwd : "/";
-  if (proc && proc->fs->root) {
+  char cwd[VFS_PATH_MAX], rootb[VFS_PATH_MAX];
+  int has_root = 0;
+  if (proc)
+    has_root = process_fs_snapshot(proc, cwd, sizeof(cwd), rootb, sizeof(rootb));
+  else
+    strcpy(cwd, "/");
+  if (proc && has_root) {
     char full[VFS_PATH_MAX];
     if (raw[0] == '/') {
       memcpy(full, raw, strlen(raw) + 1);
@@ -630,7 +635,7 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
       return -EEXIST;
     }
     if (!node && lerr == -ENOENT && (linux_flags & LINUX_O_CREAT) && !want_dir) {
-      uint32_t cm = mode & 07777 & ~proc->fs->umask;
+      uint32_t cm = mode & 07777 & ~process_umask(proc);
       int crc = vfs_create(kpath, cm);
       if (crc == -EEXIST) { // otro se ha adelantado, o un enlace que cuelga
         if (excl)
@@ -1053,7 +1058,7 @@ static int64_t k_mkdir(uint64_t path, uint64_t mode, uint64_t a3, uint64_t a4,
   uint32_t m = (uint32_t)mode;
   if (m == 0)
     m = 0777;
-  m &= ~proc->fs->umask;
+  m &= ~process_umask(proc);
   return vfs_mkdir(p, m);
 }
 
@@ -1106,7 +1111,7 @@ static int64_t k_mkdirat(uint64_t dfd, uint64_t path, uint64_t mode,
   if (rc != 0)
     return rc;
   uint32_t m = (uint32_t)mode ? (uint32_t)mode : 0777;
-  return vfs_mkdir(p, m & ~proc->fs->umask);
+  return vfs_mkdir(p, m & ~process_umask(proc));
 }
 
 static int64_t k_unlinkat(uint64_t dfd, uint64_t path, uint64_t flags,
@@ -1212,13 +1217,7 @@ static int64_t k_chdir(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4,
 
   vfs_node_free(node);
 
-  size_t plen = strlen(p);
-  if (plen >= sizeof(proc->fs->cwd))
-    return -ENAMETOOLONG;
-  for (size_t i = 0; i < plen; i++)
-    proc->fs->cwd[i] = p[i];
-  proc->fs->cwd[plen] = '\0';
-  return 0;
+  return process_fs_set_cwd(proc, p);
 }
 
 static int64_t k_fchdir(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1238,11 +1237,7 @@ static int64_t k_fchdir(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
     return -ENOTDIR;
 
   // Copiamos node->name (path completo del directorio) a proc->fs->cwd.
-  size_t len = strlen(node->name);
-  if (len >= sizeof(proc->fs->cwd))
-    return -ENAMETOOLONG;
-  memcpy(proc->fs->cwd, node->name, len + 1);
-  return 0;
+  return process_fs_set_cwd(proc, node->name);
 }
 
 static int64_t k_getcwd(uint64_t buf, uint64_t size, uint64_t a3, uint64_t a4,
@@ -1255,10 +1250,11 @@ static int64_t k_getcwd(uint64_t buf, uint64_t size, uint64_t a3, uint64_t a4,
     return -EFAULT;
   if (!buf || size == 0)
     return -EINVAL;
-  const char *cw = proc->fs->cwd;
-  if (proc->fs->root) {
-    size_t rl = strlen(proc->fs->root);
-    if (strncmp(cw, proc->fs->root, rl) == 0 && (cw[rl] == '/' || cw[rl] == '\0'))
+  char cwb[VFS_PATH_MAX], rtb[VFS_PATH_MAX];
+  const char *cw = cwb;
+  if (process_fs_snapshot(proc, cwb, sizeof(cwb), rtb, sizeof(rtb))) {
+    size_t rl = strlen(rtb);
+    if (strncmp(cw, rtb, rl) == 0 && (cw[rl] == '/' || cw[rl] == '\0'))
       cw = cw[rl] ? cw + rl : "/";
     else
       cw = "/";
@@ -2033,9 +2029,7 @@ static int64_t k_umask(uint64_t mask, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t old = p->fs->umask;
-  p->fs->umask = (uint32_t)mask & 0777;
-  return (int64_t)old;
+  return (int64_t)process_umask_set(p, (uint32_t)mask & 0777);
 }
 
 // ---------- getppid ----------
@@ -2320,29 +2314,6 @@ static int64_t k_prctl(uint64_t option, uint64_t arg2, uint64_t arg3,
 }
 
 // ---------- kill ----------
-static uint32_t g_kill_all_gen;
-struct kill_all_ctx {
-  process_t *self;
-  uint32_t *out;
-  int *n;
-  int max;
-  uint32_t gen;
-};
-static int kill_all_cb(process_t *p, void *arg) {
-  struct kill_all_ctx *c = (struct kill_all_ctx *)arg;
-  if (p == c->self || p->is_zombie || p->pid <= 1 || *c->n >= c->max ||
-      p->kill_seen == c->gen)
-    return 0;
-  if (process_user_pid(p, c->self) == 0)
-    return 0; // fuera de su espacio de PID
-  pidns_t *pn = pidns_of(c->self);
-  if (pn->level > 0 && pn->init_gpid == p->pid)
-    return 0; // el init del espacio no entra en kill(-1)
-  p->kill_seen = c->gen;
-  c->out[(*c->n)++] = p->pid;
-  return 0;
-}
-
 static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
                       uint64_t a5) {
   (void)a3;
@@ -2369,25 +2340,7 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
   if (kpid == -1 && ksig != 0 && ksig > 0 && ksig < SIG_MAX) {
     // kill(-1): todos los procesos visibles (los de su espacio de PID), salvo el
     // propio y el pid 1 global.
-    process_t *self = process_current();
-    int sent = 0;
-    uint32_t gen = __atomic_add_fetch(&g_kill_all_gen, 1, __ATOMIC_RELAXED);
-    for (;;) { // por tandas, hasta no dejar a nadie sin avisar
-      uint32_t vict[64];
-      int nv = 0;
-      struct kill_all_ctx kc = {self, vict, &nv, 64, gen};
-      process_for_each(kill_all_cb, &kc);
-      if (nv == 0)
-        break;
-      for (int i = 0; i < nv; i++) {
-        process_t *tp = process_find_by_pid(vict[i]);
-        if (!tp || !process_may_signal(self, tp) || pidns_init_drops(self, tp, ksig))
-          continue;
-        if (process_kill(vict[i], ksig) == 0)
-          sent++;
-      }
-    }
-    return sent ? 0 : -ESRCH;
+    return process_signal_all_visible(process_current(), ksig);
   }
 
   // Señal 0 = comprobar existencia, sin enviar. Linux la acepta.
@@ -5616,7 +5569,7 @@ static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
       LOG_INFO("[SEC] userns denegado (sec.userns=0) pid=%u", (unsigned)p->pid);
       return -EPERM;
     }
-    if (p->fs->root)
+    if (process_fs_has_root(p))
       return -EPERM; // Linux: no se crea userns desde un chroot
     struct user_ns *ns = userns_create(p);
     if (!ns)
@@ -6382,11 +6335,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   // execve deja de compartir raiz, cwd y umask (como Linux: unshare_fs).
   if (proc->fs && __atomic_load_n(&proc->fs->refs, __ATOMIC_ACQUIRE) > 1) {
     fs_t *nfs = fs_dup(proc->fs);
-    if (nfs) {
-      fs_t *ofs = proc->fs; // en execve ya no quedan otros hilos
-      proc->fs = nfs;
-      fs_put(ofs);
-    }
+    if (nfs)
+      process_fs_swap(proc, nfs);
   }
 
   // execve descarta el registro rseq: el area vivia en la imagen anterior y la
@@ -7006,12 +6956,7 @@ static int64_t k_unshare(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4, 
     fs_t *nfs = fs_dup(p->fs);
     if (!nfs)
       return -ENOMEM;
-    // El fs viejo se queda enlazado hasta que salga el proceso: otro hilo
-    // puede estar leyendolo en este momento.
-    fs_t *prev = p->fs_retired;
-    p->fs_retired = p->fs;
-    p->fs = nfs;
-    fs_put(prev); // el retirado antes ya lleva un cambio entero sin que nadie lo lea
+    process_fs_swap(p, nfs);
   }
   ns_saved_t sv;
   int rc = ns_enter(p, flags, &sv);
@@ -7225,7 +7170,7 @@ static int64_t do_mknod(process_t *proc, int dfd, uint64_t path_uptr,
                            sizeof(path));
   if (rc != 0)
     return rc;
-  uint32_t perm = ((uint32_t)mode & 0777) & ~proc->fs->umask;
+  uint32_t perm = ((uint32_t)mode & 0777) & ~process_umask(proc);
 
   if (type == S_IFCHR) {
     if (!cap_raised(proc, CAP_MKNOD))
@@ -7240,7 +7185,7 @@ static int64_t do_mknod(process_t *proc, int dfd, uint64_t path_uptr,
     return vfs_mknod_raw(path, (uint32_t)type | perm, 0);
   // [3.4.c] mknod(PATH, mode) usa `mode & 0777` filtrado por umask.
   if (perm == 0)
-    perm = 0666 & ~proc->fs->umask;
+    perm = 0666 & ~process_umask(proc);
   return vfs_create(path, perm);
 }
 

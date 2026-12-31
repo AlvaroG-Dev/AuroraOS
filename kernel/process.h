@@ -119,13 +119,10 @@ typedef struct pidns {
 // Raiz (chroot), directorio actual y umask de un proceso. Es una estructura
 // con contador de referencias para que clone(CLONE_FS) comparta de verdad lo
 // que uno cambie con chdir/chroot/umask, y unshare(CLONE_FS) o execve la
-// separen. La raiz vieja no se libera al cambiarla (otro hilo puede estar
-// leyendola): se aparca en `retired` y se libera con la estructura.
-#define FS_RETIRED_MAX 4
+// separen. Lo protege g_fs_lock: se lee copiando bajo el cerrojo.
 typedef struct fs_struct {
   int refs;
   char *root;           // chroot (NULL = "/")
-  char *retired[FS_RETIRED_MAX];
   uint32_t umask;
   char cwd[VFS_PATH_MAX];
 } fs_t;
@@ -221,7 +218,6 @@ typedef struct process {
   struct process *next;
   wait_queue_t child_wq;
   fs_t *fs;             // raiz, cwd y umask (compartidos con CLONE_FS)
-  fs_t *fs_retired;     // fs anterior tras unshare(CLONE_FS): se suelta en el siguiente cambio o al salir
 
   // -------------------------------------------------------------------------
   // [3.4.b] Credenciales POSIX.
@@ -257,7 +253,6 @@ typedef struct process {
   pidns_t *pidns;         // espacio PID en el que vive (NULL = el inicial)
   // Grupo y sesion tal como los ven los espacios de PID (por nivel); 0 = no visible.
   uint32_t pgid_ns[PIDNS_MAX_LEVEL + 1], sid_ns[PIDNS_MAX_LEVEL + 1];
-  uint32_t kill_seen;     // generacion del ultimo kill(-1) que lo alcanzo
   uint8_t ns_killed;      // ya se le mando SIGKILL por salir el init de su espacio
   pidns_t *pidns_kids;    // espacio de sus futuros hijos (unshare NEWPID); NULL = el suyo
   uint32_t nspid[PIDNS_MAX_LEVEL + 1]; // pid en cada nivel (nspid[0] = pid global)
@@ -501,6 +496,17 @@ fs_t *fs_dup(const fs_t *src);
 fs_t *fs_get(fs_t *fs);
 void fs_put(fs_t *fs);
 void fs_set_root(fs_t *fs, char *newroot); // toma la propiedad de newroot
+// Todo acceso a proc->fs desde fuera del propio hilo pasa por g_fs_lock: se
+// copia bajo el cerrojo y se usa la copia (nunca se retiene el puntero).
+// Devuelve 1 si hay chroot (y copia la raiz en root).
+int process_fs_snapshot(process_t *p, char *cwd, size_t cn, char *root, size_t rn);
+int process_fs_has_root(process_t *p);
+int process_fs_set_cwd(process_t *p, const char *path); // -ENAMETOOLONG
+uint32_t process_umask(process_t *p);
+uint32_t process_umask_set(process_t *p, uint32_t m);   // devuelve el anterior
+void process_fs_swap(process_t *p, fs_t *nfs);          // cambia p->fs y suelta el viejo
+unsigned long process_fs_lock(void);                    // para recorridos que reescriben cwd
+void process_fs_unlock(unsigned long flags);
 pidns_t *pidns_of(process_t *p);
 pidns_t *pidns_new(pidns_t *parent);
 void pidns_get(pidns_t *ns);
@@ -521,6 +527,7 @@ uint32_t process_pgid_from_user(process_t *viewer, uint32_t upgid);
 void process_set_sid_ns(process_t *p);                   // setsid
 void process_set_pgid_ns(process_t *p, uint32_t gpgid);  // setpgid
 int pidns_init_drops(const process_t *sender, process_t *tp, int sig);
+int process_signal_all_visible(process_t *sender, int sig); // kill(-1)
 
 // [SIG] Envía una señal a un PID manteniendo process_lock durante la
 // publicación y devuelve una referencia propia a la tarea destino.

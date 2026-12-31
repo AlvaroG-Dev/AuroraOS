@@ -1094,6 +1094,159 @@ static void test_userns(const char *self) {
     close(lk[0]);
   }
 
+  // 3d) fs compartido: unshare(CLONE_FS) repetido, kill(-1) sin tope, senales al
+  // init (tgkill, bloqueadas) y grupos cuyo lider ya se recogio.
+  {
+    char cwd0[256] = "";
+    if (chdir("/tmp") == 0)
+      getcwd(cwd0, sizeof(cwd0));
+    int fsok = 1;
+    for (int it = 0; it < 40 && fsok; it++) {
+      pid = fork();
+      if (pid == 0) {
+        long c = syscall(SYS_clone, CLONE_FS | SIGCHLD, 0, 0, 0, 0);
+        if (c < 0)
+          _exit(1);
+        if (c == 0) {
+          for (int k = 0; k < 3; k++)
+            if (unshare(CLONE_FS) != 0)
+              _exit(2);
+          if (chdir("/") != 0)
+            _exit(3);
+          _exit(0);
+        }
+        int st2 = 0;
+        waitpid((pid_t)c, &st2, 0);
+        char cw[256] = "";
+        getcwd(cw, sizeof(cw));
+        _exit(WIFEXITED(st2) && WEXITSTATUS(st2) == 0 && strcmp(cw, "/tmp") == 0 ? 0 : 4);
+      }
+      fsok = wait_child(pid, &sg) == 0;
+    }
+    CHECK(fsok, "unshare(CLONE_FS) repetido no toca el cwd del padre ni se acumula");
+    pid = fork();
+    if (pid == 0) {
+      long c = syscall(SYS_clone, CLONE_FS | SIGCHLD, 0, 0, 0, 0);
+      if (c == 0) {
+        chdir("/");
+        _exit(0);
+      }
+      int st2 = 0;
+      waitpid((pid_t)c, &st2, 0);
+      char cw[256] = "";
+      getcwd(cw, sizeof(cw));
+      _exit(strcmp(cw, "/") == 0 ? 0 : 5); // sin unshare, CLONE_FS comparte el cwd
+    }
+    CHECK(wait_child(pid, &sg) == 0, "CLONE_FS comparte el cwd");
+    if (cwd0[0])
+      chdir("/");
+
+    pid = fork();
+    if (pid == 0) {
+      if (setgid(1000) != 0 || setuid(1000) != 0)
+        _exit(10);
+      long c = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+      if (c < 0)
+        _exit(12);
+      if (c == 0) {
+        // (a) kill(-1) alcanza a mas de 64 procesos
+        int pp[2];
+        if (pipe(pp) != 0)
+          _exit(20);
+        int nk = 100, started = 0;
+        for (int i = 0; i < nk; i++) {
+          pid_t k = fork();
+          if (k == 0) {
+            close(pp[0]);
+            for (;;)
+              sleep(1);
+          }
+          if (k > 0)
+            started++;
+        }
+        if (started != nk)
+          _exit(21);
+        close(pp[0]);
+        close(pp[1]);
+        usleep(20000);
+        if (kill(-1, SIGTERM) != 0)
+          _exit(22);
+        int killed = 0;
+        for (int i = 0; i < nk; i++) {
+          int ws = 0;
+          if (waitpid(-1, &ws, 0) > 0 && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGTERM)
+            killed++;
+        }
+        if (killed != nk)
+          _exit(23);
+        // (b) tgkill y kill de un hijo al init: se ignoran (sin manejador)
+        pid_t t = fork();
+        if (t == 0) {
+          syscall(SYS_tgkill, 1, 1, SIGTERM);
+          kill(1, SIGTERM);
+          _exit(0);
+        }
+        waitpid(t, NULL, 0);
+        // (c) bloqueada: no se descarta, queda pendiente
+        sigset_t bs, ps;
+        sigemptyset(&bs);
+        sigaddset(&bs, SIGUSR1);
+        sigprocmask(SIG_BLOCK, &bs, NULL);
+        t = fork();
+        if (t == 0) {
+          kill(1, SIGUSR1);
+          _exit(0);
+        }
+        waitpid(t, NULL, 0);
+        sigemptyset(&ps);
+        sigpending(&ps);
+        if (!sigismember(&ps, SIGUSR1))
+          _exit(24);
+        // (d) grupo con el lider ya recogido
+        int gp[2];
+        if (pipe(gp) != 0)
+          _exit(25);
+        pid_t a = fork();
+        if (a == 0) {
+          close(gp[0]);
+          setpgid(0, 0);
+          pid_t b = fork();
+          if (b == 0) {
+            write(gp[1], "x", 1);
+            for (;;)
+              sleep(1);
+          }
+          usleep(50000);
+          _exit(b > 0 ? 0 : 1);
+        }
+        close(gp[1]);
+        char c2;
+        read(gp[0], &c2, 1);
+        waitpid(a, NULL, 0); // el lider se recoge; queda su hijo en el grupo
+        pid_t bb = -1;
+        for (pid_t q = a + 1; q < a + 4 && bb < 0; q++)
+          if (kill(q, 0) == 0)
+            bb = q;
+        if (bb < 0 || getpgid(bb) != a)
+          _exit(26);
+        if (kill(-a, 0) != 0)
+          _exit(27);
+        if (kill(-a, SIGKILL) != 0)
+          _exit(28);
+        int ws = 0;
+        if (waitpid(-a, &ws, 0) != bb || !WIFSIGNALED(ws))
+          _exit(29);
+        _exit(0);
+      }
+      int cst = 0;
+      if (waitpid((pid_t)c, &cst, 0) != (pid_t)c)
+        _exit(50);
+      _exit(WIFEXITED(cst) ? WEXITSTATUS(cst) : 99);
+    }
+    rc = wait_child(pid, &sg);
+    CHECK(rc == 0, "espacio de PID: kill(-1) >64, init ignora tgkill, bloqueadas pendientes, grupo sin lider rc=%d sig=%d", rc, sg);
+  }
+
   // 4) UTS: el nombre de host del espacio no se filtra al host.
   char host0[64] = "", host1[64] = "";
   gethostname(host0, sizeof(host0));

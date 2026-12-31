@@ -577,7 +577,11 @@ static int parse_addr(process_t *proc, uint64_t uaddr, uint64_t addrlen,
   memcpy(path, p, pl);
   path[pl] = '\0';
   char abs[UNIX_NAME_MAX];
-  const char *cwd = (proc && proc->fs->cwd[0]) ? proc->fs->cwd : "/";
+  char cwd[VFS_PATH_MAX];
+  if (proc)
+    process_fs_snapshot(proc, cwd, sizeof(cwd), NULL, 0);
+  else
+    strcpy(cwd, "/");
   int rc = vfs_resolve_path(cwd, path, abs, sizeof(abs));
   if (rc < 0)
     return rc;

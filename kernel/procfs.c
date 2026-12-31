@@ -1385,9 +1385,9 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
   {
     char tmp[8];
     tmp[0] = '0';
-    tmp[1] = '0' + ((p->fs->umask >> 6) & 7);
-    tmp[2] = '0' + ((p->fs->umask >> 3) & 7);
-    tmp[3] = '0' + (p->fs->umask & 7);
+    tmp[1] = '0' + ((process_umask(p) >> 6) & 7);
+    tmp[2] = '0' + ((process_umask(p) >> 3) & 7);
+    tmp[3] = '0' + (process_umask(p) & 7);
     tmp[4] = '\0';
     o = kappend(buf, o, cap, tmp);
     buf[o++] = '\n';
@@ -3626,9 +3626,11 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
       if (!p)
         return NULL;
       const char *target = "/";
-      if (strcmp(rest, "cwd") == 0 && p->fs->cwd[0])
-        target = p->fs->cwd;
-      else if (strcmp(rest, "exe") == 0) {
+      char pcwd[VFS_PATH_MAX];
+      if (strcmp(rest, "cwd") == 0) {
+        process_fs_snapshot(p, pcwd, sizeof(pcwd), NULL, 0);
+        target = pcwd;
+      } else if (strcmp(rest, "exe") == 0) {
         if (p->exe_path[0])
           target = p->exe_path;
         else if (p->name[0])
