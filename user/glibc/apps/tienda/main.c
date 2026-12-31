@@ -1393,12 +1393,45 @@ static int fix_deps(const char *file, const char *base) {
   return 1;
 }
 
+// La línea del registro que explica el fallo. Los avisos de GLib/GTK
+// (CRITICAL, WARNING) salen aunque todo vaya bien y no dicen nada.
+static const char *cause_line(char *tail) {
+  static const char *const keys[] = {"rror", "ailed", "BadDrawable", "BadMatch", "BadValue",
+                                     "Segmentation", "Aborted", "annot ", "terminate called"};
+  const char *found = NULL;
+  for (char *s = NULL, *l = strtok_r(tail, "\n", &s); l; l = strtok_r(NULL, "\n", &s)) {
+    if (strstr(l, "CRITICAL") || strstr(l, "WARNING"))
+      continue;
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+      if (strstr(l, keys[i])) {
+        found = l;
+        break;
+      }
+  }
+  return found;
+}
+
+// Cómo terminó ("señal 11" o "código 1"), para el aviso y para el registro.
+static char g_how[32];
+static void note_exit(int st) {
+  if (WIFEXITED(st))
+    snprintf(g_how, sizeof(g_how), "código %d", WEXITSTATUS(st));
+  else
+    snprintf(g_how, sizeof(g_how), "señal %d", st & 0x7f);
+  FILE *f = fopen(g_run_log, "a");
+  if (f) {
+    fprintf(f, "\n[aurora] el programa terminó con %s\n", g_how);
+    fclose(f);
+  }
+}
+
 static void run_failed(const char *file, const char *base) {
   if (is_appimage(file) && log_wants_deps() && fix_deps(file, base))
     return;
-  // Del registro: la biblioteca que falta o, si no, la última línea.
+  // Del registro: la biblioteca que falta o, si no, la línea que explica el fallo.
   static char tail[4096];
-  char why[220] = "El programa terminó con un error al arrancar.";
+  char why[220];
+  snprintf(why, sizeof(why), "El programa terminó al arrancar (%s).\nRegistro: %s", g_how, g_run_log);
   FILE *f = fopen(g_run_log, "r");
   if (f) {
     fseek(f, 0, SEEK_END);
@@ -1408,20 +1441,15 @@ static void run_failed(const char *file, const char *base) {
     fclose(f);
     tail[n] = 0;
     char *lib = strstr(tail, "error while loading shared libraries: ");
+    const char *cause;
     if (lib) {
       lib += strlen("error while loading shared libraries: ");
       char *end = strchr(lib, ':');
       if (end)
         *end = 0;
       snprintf(why, sizeof(why), "Falta la biblioteca %s.\nRegistro: %s", lib, g_run_log);
-    } else if (n > 0) {
-      while (n && (tail[n - 1] == '\n' || tail[n - 1] == '\r'))
-        tail[--n] = 0;
-      char *last = strrchr(tail, '\n');
-      last = last ? last + 1 : tail;
-      if (strlen(last) > 120)
-        last[120] = 0;
-      snprintf(why, sizeof(why), "%s\nRegistro: %s", last, g_run_log);
+    } else if ((cause = cause_line(tail)) != NULL) {
+      snprintf(why, sizeof(why), "Terminó con %s: %.100s\nRegistro: %s", g_how, cause, g_run_log);
     }
   }
   char h[160];
@@ -1479,6 +1507,7 @@ static int run_exec(const char *file) {
     if (waitpid(pid, &st, WNOHANG) == pid) {
       sys_win_destroy(g_win);
       if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        note_exit(st);
         run_failed(file, base);
         _exit(1);
       }
@@ -1511,8 +1540,11 @@ static int run_exec(const char *file) {
     if (errno != EINTR)
       _exit(0);
   }
-  if ((!WIFEXITED(st) || WEXITSTATUS(st) != 0) && aui__now_ms() - t0 < 120000)
-    run_failed(file, base);
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+    note_exit(st); // aunque haya pasado mucho rato, que quede en el registro
+    if (aui__now_ms() - t0 < 120000)
+      run_failed(file, base);
+  }
   _exit(0);
 }
 
