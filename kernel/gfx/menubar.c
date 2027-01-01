@@ -15,17 +15,18 @@
 #include "../sched.h"
 #include "../pmm.h"
 #include "../smp_boot.h"
+#include "../string.h"
 #include <stddef.h>
 
 extern int snprintf(char *buf, size_t size, const char *fmt, ...);
 
 #define ORB_X 16
-#define ORB_D 14
-#define TITLE_GAP 24   /* separación entre títulos de menú */
+#define ORB_D 15
+#define TITLE_GAP 22   /* separación entre títulos de menú */
 #define PILL_PAD 9     /* relleno del resaltado alrededor del título */
 #define MENU_MIN_W 210
 #define MENU_PAD 7
-#define ITEM_H 26
+#define ITEM_H 28
 #define SEP_H 11
 #define MAX_DYN 16
 
@@ -112,6 +113,7 @@ static struct {
   int sw, sh;
   int open;  /* índice de menú abierto o -1 */
   int hover; /* fila resaltada o -1 */
+  int hover_t; /* título bajo el cursor + 1 (0 = ninguno) */
   char app[64];
   int dirty;
   rect_t pending;
@@ -195,7 +197,7 @@ enum { IT_NONE = -1, IT_CLOCK, IT_CC, IT_DND, IT_NET, IT_BAT, IT_VOL, IT_CPU, IT
 enum { POP_NONE = 0, POP_NET, POP_CC, POP_CAL, POP_BAT, POP_VOL };
 
 #define SLOT_W 30
-#define ITEM_GAP 6   /* hueco entre iconos de la zona de estado */
+#define ITEM_GAP 2   /* hueco entre iconos de la zona de estado */
 #define BAT_PAD 9    /* margen del texto y la pila dentro de su baldosa */
 #define BAT_TXT_GAP 6
 #define BAT_ICON_W 26 /* cuerpo 23 px + punta 2 + 1 de aire */
@@ -275,16 +277,15 @@ static void icon_wifi(uint32_t *d, int st, rect_t c, int x, int y, int bars,
   draw_arc(d, st, c, cx, cy, 10.8f, 1.2f, 0, bars >= 3 ? col : dim);
 }
 
-/* Icono de red cableada: tres nodos unidos. */
+/* Icono de red cableada: pantalla con su pie, en trazo fino. */
 static void icon_ethernet(uint32_t *d, int st, rect_t c, int x, int y,
                           uint32_t col) {
-  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 5, y + 1, 6, 5}, 1, col);
-  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 1, y + 10, 6, 5}, 1, col);
-  gfx_fill_rounded_rect(d, st, c, (rect_t){x + 9, y + 10, 6, 5}, 1, col);
-  gfx_draw_capsule(d, st, c, x + 8.0f, y + 6.0f, x + 8.0f, y + 8.0f, 0.7f, col);
-  gfx_draw_capsule(d, st, c, x + 4.0f, y + 8.0f, x + 12.0f, y + 8.0f, 0.7f, col);
-  gfx_draw_capsule(d, st, c, x + 4.0f, y + 8.0f, x + 4.0f, y + 10.0f, 0.7f, col);
-  gfx_draw_capsule(d, st, c, x + 12.0f, y + 8.0f, x + 12.0f, y + 10.0f, 0.7f, col);
+  gfx_draw_capsule(d, st, c, x + 2.0f, y + 3.0f, x + 14.0f, y + 3.0f, 0.65f, col);
+  gfx_draw_capsule(d, st, c, x + 2.0f, y + 10.5f, x + 14.0f, y + 10.5f, 0.65f, col);
+  gfx_draw_capsule(d, st, c, x + 1.5f, y + 3.5f, x + 1.5f, y + 10.0f, 0.65f, col);
+  gfx_draw_capsule(d, st, c, x + 14.5f, y + 3.5f, x + 14.5f, y + 10.0f, 0.65f, col);
+  gfx_draw_capsule(d, st, c, x + 8.0f, y + 11.0f, x + 8.0f, y + 13.5f, 0.65f, col);
+  gfx_draw_capsule(d, st, c, x + 5.0f, y + 13.8f, x + 11.0f, y + 13.8f, 0.65f, col);
 }
 
 /* Altavoz con 0..2 ondas (o tachado si mute). */
@@ -323,13 +324,12 @@ void menubar_draw_sun(uint32_t *d, int st, rect_t c, float cx, float cy, float k
     gfx_fill_circle(d, st, c, cx + ox[i] * k, cy + oy[i] * k, 1.0f * k, col);
 }
 
-/* Centro de control: dos interruptores. */
+/* Centro de control: dos reguladores en trazo fino. */
 static void icon_cc(uint32_t *d, int st, rect_t c, int x, int y, uint32_t col) {
-  uint32_t track = with_alpha(col, (col >> 24) * 45 / 100);
-  gfx_draw_capsule(d, st, c, x + 4.5f, y + 4.5f, x + 11.5f, y + 4.5f, 3.0f, track);
-  gfx_draw_capsule(d, st, c, x + 4.5f, y + 11.5f, x + 11.5f, y + 11.5f, 3.0f, track);
-  gfx_fill_circle(d, st, c, x + 4.5f, y + 4.5f, 3.0f, col);
-  gfx_fill_circle(d, st, c, x + 11.5f, y + 11.5f, 3.0f, col);
+  gfx_draw_capsule(d, st, c, x + 1.5f, y + 5.0f, x + 14.5f, y + 5.0f, 0.65f, col);
+  gfx_draw_capsule(d, st, c, x + 1.5f, y + 11.0f, x + 14.5f, y + 11.0f, 0.65f, col);
+  gfx_fill_circle(d, st, c, x + 10.5f, y + 5.0f, 2.5f, col);
+  gfx_fill_circle(d, st, c, x + 5.5f, y + 11.0f, 2.5f, col);
 }
 
 /* Luna (No molestar): disco menos un disco desplazado. */
@@ -510,19 +510,19 @@ static void status_layout(void) {
     S.item_r[i] = (rect_t){0, 0, 0, 0};
   char buf[48];
   join_datetime(buf, sizeof(buf));
-  int x = M.sw - 10;
+  int x = M.sw - 8;
   int w = gfx_text_width(buf, FONT_ID_MENUBAR) + 16;
   x -= w;
-  S.item_r[IT_CLOCK] = (rect_t){x, 3, w, MENUBAR_H - 6};
+  S.item_r[IT_CLOCK] = (rect_t){x, 4, w, MENUBAR_H - 8};
   x -= ITEM_GAP + SLOT_W;
-  S.item_r[IT_CC] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+  S.item_r[IT_CC] = (rect_t){x, 4, SLOT_W, MENUBAR_H - 8};
   if (S.dnd) {
     x -= ITEM_GAP + SLOT_W;
-    S.item_r[IT_DND] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+    S.item_r[IT_DND] = (rect_t){x, 4, SLOT_W, MENUBAR_H - 8};
   }
   if (fl & UIP_BAR_NET) {
     x -= ITEM_GAP + SLOT_W;
-    S.item_r[IT_NET] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+    S.item_r[IT_NET] = (rect_t){x, 4, SLOT_W, MENUBAR_H - 8};
   }
   if (S.st.bat_present && (fl & UIP_BAR_BAT)) {
     char tmp[12];
@@ -530,21 +530,21 @@ static void status_layout(void) {
     if (fl & UIP_BAR_BATPCT)
       bw += bat_text(tmp) + BAT_TXT_GAP;
     x -= ITEM_GAP + bw;
-    S.item_r[IT_BAT] = (rect_t){x, 3, bw, MENUBAR_H - 6};
+    S.item_r[IT_BAT] = (rect_t){x, 4, bw, MENUBAR_H - 8};
   }
   if (S.st.audio_present && (fl & UIP_BAR_VOL)) {
     x -= ITEM_GAP + SLOT_W;
-    S.item_r[IT_VOL] = (rect_t){x, 3, SLOT_W, MENUBAR_H - 6};
+    S.item_r[IT_VOL] = (rect_t){x, 4, SLOT_W, MENUBAR_H - 8};
   }
   if (fl & UIP_BAR_RAM) {
     int w2 = gfx_text_width(g_ram_txt, FONT_ID_MENUBAR) + 16;
     x -= ITEM_GAP + w2;
-    S.item_r[IT_RAM] = (rect_t){x, 3, w2, MENUBAR_H - 6};
+    S.item_r[IT_RAM] = (rect_t){x, 4, w2, MENUBAR_H - 8};
   }
   if (fl & UIP_BAR_CPU) {
     int w2 = gfx_text_width("CPU 100%", FONT_ID_MENUBAR) + 16; /* ancho fijo: no baila */
     x -= ITEM_GAP + w2;
-    S.item_r[IT_CPU] = (rect_t){x, 3, w2, MENUBAR_H - 6};
+    S.item_r[IT_CPU] = (rect_t){x, 4, w2, MENUBAR_H - 8};
   }
 }
 
@@ -1019,7 +1019,7 @@ static void status_render(uint32_t *d, int st, rect_t c) {
     int active = (S.pop != POP_NONE && pop_anchor(S.pop) == i) ||
                  (S.hover_item == i && M.open < 0);
     if (active)
-      gfx_fill_rounded_rect(d, st, c, r, 7,
+      gfx_fill_rounded_rect(d, st, c, r, 6,
                             S.pop != POP_NONE && pop_anchor(S.pop) == i
                                 ? AURORA_MENUBAR_PILL
                                 : with_alpha(AURORA_MENUBAR_PILL,
@@ -1029,8 +1029,18 @@ static void status_render(uint32_t *d, int st, rect_t c) {
     case IT_CLOCK: {
       char buf[48];
       join_datetime(buf, sizeof(buf));
-      text_at(d, st, c, r.x + 8, 0, MENUBAR_H, buf, AURORA_TEXT_PRIMARY,
+      const char *t = taskbar_clock_time_str();
+      int tw = t ? gfx_text_width(t, FONT_ID_MENUBAR) : 0;
+      size_t n = strlen(buf), tn = t ? strlen(t) : 0;
+      if (tn < n)
+        buf[n - tn] = '\0'; /* fecha aparte, en tono secundario */
+      else
+        buf[0] = '\0';
+      text_at(d, st, c, r.x + 8, 0, MENUBAR_H, buf, AURORA_TEXT_SECONDARY,
               FONT_ID_MENUBAR);
+      if (t)
+        text_at(d, st, c, r.x + r.w - 8 - tw, 0, MENUBAR_H, t, AURORA_TEXT_PRIMARY,
+                FONT_ID_MENUBAR);
       break;
     }
     case IT_CC:
@@ -1794,6 +1804,11 @@ int menubar_mouse_move(int x, int y) {
     S.hover_item = it;
     mark(bar_rect());
   }
+  int ht = M.open < 0 ? title_at(x, y) + 1 : 0;
+  if (ht != M.hover_t) {
+    M.hover_t = ht;
+    mark(bar_rect());
+  }
   if (S.pop != POP_NONE) {
     rect_t pr = pop_rect();
     int hr = in_rect(pr, x, y) ? pop_hit_at(x, y) : -1;
@@ -1915,35 +1930,29 @@ static void join_datetime(char *out, size_t cap) {
   out[n] = '\0';
 }
 
-/* Texto con sombra suave: lo que mantiene legible la barra transparente. */
-static void shadowed_text(uint32_t *dst, int stride, rect_t clip, int x, int y,
-                          const char *s, uint32_t color, font_id_t f) {
-  gfx_draw_string(dst, stride, clip, x, y + 1, s, AURORA_MENUBAR_TEXT_SHADOW,
-                  f);
-  gfx_draw_string(dst, stride, clip, x, y, s, color, f);
-}
-
 void menubar_render(uint32_t *dst, int stride, rect_t clip) {
   rect_t bar = bar_rect();
   if (!rect_intersects(clip, menubar_get_damage_rect()))
     return;
 
-  /* Barra de cristal: el compositor ya ha desenfocado lo que hay debajo;
-   * aquí van el tinte y un filo inferior muy fino. */
+  /* Barra de cristal, del mismo material que el Dock: el compositor ya ha
+   * desenfocado lo que hay debajo; aquí van el tinte y un filo casi invisible. */
   gfx_blend_rect(dst, stride, clip, bar, g_theme->bar_tint);
   gfx_blend_rect(dst, stride, clip, (rect_t){bar.x, bar.y + bar.h - 1, bar.w, 1},
-                 g_theme->light ? 0x22000000 : 0x26FFFFFF);
+                 g_theme->light ? 0x14101830 : 0x12FFFFFF);
 
   int tx[NMENUS], tw[NMENUS];
   layout(tx, tw);
 
-  /* Píldora del título abierto. */
-  if (M.open >= 0) {
-    int pw = tw[M.open] + PILL_PAD * 2;
+  /* Realce del título abierto o, más tenue, del señalado. */
+  int hl = M.open >= 0 ? M.open : M.hover_t - 1;
+  if (hl >= 0) {
+    int pw = tw[hl] + PILL_PAD * 2;
     gfx_fill_rounded_rect(
         dst, stride, clip,
-        (rect_t){tx[M.open] - PILL_PAD, 3, pw, MENUBAR_H - 6}, 7,
-        AURORA_MENUBAR_PILL);
+        (rect_t){tx[hl] - PILL_PAD, 4, pw, MENUBAR_H - 8}, 6,
+        M.open >= 0 ? AURORA_MENUBAR_PILL
+                    : with_alpha(AURORA_MENUBAR_PILL, (AURORA_MENUBAR_PILL >> 24) * 2 / 3));
   }
 
   /* Emblema de Aurora. */
@@ -1951,9 +1960,10 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
 
   /* Títulos. */
   for (int m = 1; m < NMENUS; m++) {
-    shadowed_text(dst, stride, clip, tx[m],
-                  gfx_text_center_y(menu_font(m), 0, MENUBAR_H), menu_title(m),
-                  AURORA_TEXT_PRIMARY, menu_font(m));
+    gfx_draw_string(dst, stride, clip, tx[m],
+                    gfx_text_center_y(menu_font(m), 0, MENUBAR_H), menu_title(m),
+                    m == 1 || m == M.open ? AURORA_TEXT_PRIMARY : AURORA_TEXT_SECONDARY,
+                    menu_font(m));
   }
 
   /* Zona de estado a la derecha (red, batería, centro de control, hora). */
@@ -1973,7 +1983,7 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
   int m = M.open;
   rect_t mr = menu_rect(m);
   int faded = fade_save(dst, stride, clip, mr);
-  gfx_glass_panel(dst, stride, clip, mr, 14, AURORA_MENU_TINT,
+  gfx_glass_panel(dst, stride, clip, mr, 12, AURORA_MENU_TINT,
                   AURORA_GLASS_BLUR,
                   AURORA_GLASS_SAT,
                   ((size_t)mr.w * mr.h <= M.scratch_px) ? M.scratch : NULL,
@@ -1992,21 +2002,19 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
     int enabled = item_enabled(it);
     rect_t ir = {mr.x + 6, cy, mr.w - 12, ITEM_H};
     if (row == M.hover && enabled)
-      gfx_fill_rounded_rect(dst, stride, clip, ir, 8, AURORA_MENU_HILITE);
+      gfx_fill_rounded_rect(dst, stride, clip, ir, 6, AURORA_MENU_HILITE);
     gfx_draw_string(dst, stride, clip, mr.x + 18,
                     gfx_text_center_y(FONT_ID_MENUBAR, cy, ITEM_H),
                     it->label,
                     !enabled ? AURORA_TEXT_DISABLED
-                    : (row == M.hover ? g_theme->accent_text
-                                      : AURORA_TEXT_PRIMARY),
+                             : AURORA_TEXT_PRIMARY,
                     FONT_ID_MENUBAR);
     if (it->keys) { /* atajo alineado a la derecha, en tono secundario */
       int kw = gfx_text_width(it->keys, FONT_ID_MENUBAR);
       gfx_draw_string(dst, stride, clip, mr.x + mr.w - 18 - kw,
                       gfx_text_center_y(FONT_ID_MENUBAR, cy, ITEM_H), it->keys,
                       !enabled ? AURORA_TEXT_DISABLED
-                      : (row == M.hover ? g_theme->accent_text
-                                        : AURORA_TEXT_SECONDARY),
+                               : AURORA_TEXT_TERTIARY,
                       FONT_ID_MENUBAR);
     }
     cy += ITEM_H;
@@ -2021,10 +2029,10 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
     for (int i = 0; i < M.dyn_n; i++, row++) {
       rect_t ir = {mr.x + 6, cy, mr.w - 12, ITEM_H};
       if (row == M.hover)
-        gfx_fill_rounded_rect(dst, stride, clip, ir, 8, AURORA_MENU_HILITE);
+        gfx_fill_rounded_rect(dst, stride, clip, ir, 6, AURORA_MENU_HILITE);
       if (M.dyn_focus[i]) { /* marca de verificación de la ventana activa */
         float kx = mr.x + 15.0f, ky = cy + ITEM_H / 2.0f;
-        uint32_t kc = row == M.hover ? g_theme->accent_text : ic_color();
+        uint32_t kc = ic_color();
         gfx_draw_capsule(dst, stride, clip, kx, ky, kx + 3.0f, ky + 3.0f, 0.9f, kc);
         gfx_draw_capsule(dst, stride, clip, kx + 3.0f, ky + 3.0f, kx + 9.0f,
                          ky - 4.0f, 0.9f, kc);
@@ -2032,8 +2040,7 @@ void menubar_render(uint32_t *dst, int stride, rect_t clip) {
       gfx_draw_string(dst, stride, clip, mr.x + 32,
                       gfx_text_center_y(FONT_ID_MENUBAR, cy, ITEM_H),
                       M.dyn_title[i],
-                      row == M.hover ? g_theme->accent_text
-                                     : AURORA_TEXT_PRIMARY,
+                      AURORA_TEXT_PRIMARY,
                       FONT_ID_MENUBAR);
       cy += ITEM_H;
     }

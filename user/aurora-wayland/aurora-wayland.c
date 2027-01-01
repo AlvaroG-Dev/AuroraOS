@@ -287,7 +287,7 @@ static int win_blit(int id, int dx, int dy, int sx, int sy, int w, int h,
 static int g_out_w = 1280, g_out_h = 800;
 #define OUT_W g_out_w
 #define OUT_H g_out_h
-#define BAR_TOP 28    /* barra de menus de Aurora */
+#define BAR_TOP 32    /* barra de menus de Aurora */
 #define DOCK_RESERVE 96 /* Dock: no se colocan ventanas debajo */
 
 struct surface;

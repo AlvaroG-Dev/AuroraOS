@@ -85,7 +85,11 @@ rect_t dock_get_damage_rect(void) { return D.damage; }
 
 #define TIP_BLUR 6
 #define TIP_H 28
-#define DOCK_GLASS_SAT 290 /* deja pasar el color del fondo */
+#define DOCK_GLASS_SAT AURORA_GLASS_SAT /* mismo material que la barra y los menus */
+#define DOCK_SHADOW 20   /* alcance visible de la sombra del panel */
+#define CELL_PAD 6       /* lo que el realce sobresale del icono por cada lado */
+#define CELL_INSET 5     /* margen del realce dentro del panel */
+#define CELL_RADIUS 11   /* concentrico con el panel (DOCK_RADIUS - CELL_INSET) */
 
 int dock_glass_rects(glass_rect_t *out, int max) {
   int n = 0;
@@ -314,7 +318,7 @@ int dock_update(int dt_ms) {
   if (n == 0) {
     D.damage = (rect_t){0, 0, 0, 0};
   } else {
-    rect_t u = D.panel;
+    rect_t u = rect_grow(D.panel, DOCK_SHADOW);
     for (int i = 0; i < n; i++)
       u = rect_bounding_box(u, rect_grow(D.slots[i].r, 2));
     if (D.tip.w > 0)
@@ -635,19 +639,48 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
 
   rect_t p = D.panel;
 
-  /* Cristal líquido: fondo desenfocado y saturado + tinte + borde especular. */
+  /* Sombra corta solo por fuera: lo de dentro lo desenfoca el cristal. */
+  {
+    const int R = DOCK_RADIUS, B = DOCK_SHADOW;
+    const int str = g_theme->light ? 90 : 150;
+    const rect_t z[4] = {{p.x - B, p.y - B, p.w + 2 * B, B},
+                         {p.x - B, p.y + p.h, p.w + 2 * B, B},
+                         {p.x - B, p.y, B, p.h},
+                         {p.x + p.w, p.y, B, p.h}};
+    for (int i = 0; i < 4; i++) {
+      rect_t sc = rect_clip(clip, z[i]);
+      if (sc.w > 0 && sc.h > 0)
+        gfx_draw_shadow_aurora_ex(dst, stride, sc, p, R, str);
+    }
+    /* Lo que cada fila de las esquinas deja fuera de la curva. */
+    for (int y = 0, in = R; y < R; y++) {
+      int dy = 2 * (R - y) - 1; /* en medios pixeles */
+      while (in > 0) {
+        int dx = 2 * (R - in) + 1;
+        if (dx * dx + dy * dy > 4 * R * R)
+          break;
+        in--;
+      }
+      const rect_t e[4] = {{p.x, p.y + y, in, 1},
+                           {p.x + p.w - in, p.y + y, in, 1},
+                           {p.x, p.y + p.h - 1 - y, in, 1},
+                           {p.x + p.w - in, p.y + p.h - 1 - y, in, 1}};
+      for (int i = 0; i < 4; i++) {
+        rect_t sc = rect_clip(clip, e[i]);
+        if (sc.w > 0 && sc.h > 0)
+          gfx_draw_shadow_aurora_ex(dst, stride, sc, p, R, str);
+      }
+    }
+  }
+
+  /* Cristal: fondo desenfocado + tinte + filo fino. */
   gfx_glass_panel(dst, stride, clip, p, DOCK_RADIUS, AURORA_DOCK_TINT,
                   AURORA_GLASS_BLUR, DOCK_GLASS_SAT, D.scratch, D.scratch_px);
 
   /* Separador entre lanzadores fijados y ventanas sueltas. */
   if (D.sep_x >= 0) {
-    int y0 = p.y + 12, y1 = p.y + p.h - 14;
-    for (int y = y0; y < y1; y++) {
-      int t = (y - y0) * 256 / (y1 - y0);
-      int e = t < 128 ? t : 256 - t;
-      gfx_blend_rect(dst, stride, clip, (rect_t){D.sep_x, y, 1, 1},
-                     ((uint32_t)(0x4A * e / 128) << 24) | 0x00FFFFFF);
-    }
+    gfx_blend_rect(dst, stride, clip, (rect_t){D.sep_x, p.y + 18, 1, p.h - 36},
+                   g_theme->light ? 0x24101830 : 0x2CFFFFFF);
   }
 
   const int S = DOCK_ICON_SRC;
@@ -656,6 +689,16 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
     rect_t r = D.slots[i].r;
     if (!ensure_icon(it))
       continue;
+
+    /* Realce de la app activa y de la señalada: una celda dentro del panel. */
+    if (it->is_active || (i == D.hover && D.mag > 0)) {
+      uint32_t a = it->is_active ? (g_theme->light ? 0x90 : 0x22)
+                                 : (g_theme->light ? 0x60 : 0x14);
+      gfx_fill_rounded_rect(dst, stride, clip,
+                            (rect_t){r.x - CELL_PAD, p.y + CELL_INSET,
+                                     r.w + 2 * CELL_PAD, p.h - 2 * CELL_INSET},
+                            CELL_RADIUS, (a << 24) | 0x00FFFFFF);
+    }
 
     /* Un único blit: el icono ya lleva su sombra y el alfa premultiplicado. */
     gfx_blit_scaled_premul(dst, stride, clip, r.x, r.y, r.w, r.h,
@@ -666,24 +709,25 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
       gfx_blit_scaled_premul(dst, stride, clip, r.x, r.y, r.w, r.h,
                              silhouette(it, 0x60), S, S);
 
-    /* Indicador de app abierta: punto (blanco; oscuro en modo claro) bajo el icono (más brillante si
-     * es la activa; tenue mientras un lanzador se está abriendo). Un lanzador
-     * sin ventanas no lleva punto. */
+    /* Indicador de app abierta: barrita bajo el icono, larga en la activa y
+     * corta en las demás (tenue mientras un lanzador se está abriendo). Un
+     * lanzador sin ventanas no lleva. */
     if ((!it->pinned && !it->recent) || it->win_count > 0 || it->launching > 0) {
       const uint32_t ink = AURORA_TEXT_PRIMARY & 0x00FFFFFF;
       uint32_t col = (it->is_active ? 0xFF000000 : 0x90000000) | ink;
       if ((it->pinned || it->recent) && it->win_count == 0)
         col = 0x50000000 | ink;
-      gfx_fill_circle(dst, stride, clip, (float)r.x + r.w / 2.0f,
-                      (float)(p.y + p.h) - 5.0f, 2.0f, col);
+      float cx = (float)r.x + r.w / 2.0f, cy = (float)(p.y + p.h) - 9.5f;
+      float half = it->is_active ? 7.0f : 2.0f;
+      gfx_draw_capsule(dst, stride, clip, cx - half, cy, cx + half, cy, 1.5f, col);
     }
   }
 
   /* Tooltip sobre el icono bajo el cursor (geometría de dock_update). */
   if (D.tip.w > 0 && D.hover >= 0) {
     rect_t tr = D.tip;
-    gfx_glass_panel(dst, stride, clip, tr, 9, AURORA_TOOLTIP_TINT,
-                    TIP_BLUR, 280, D.scratch, D.scratch_px);
+    gfx_glass_panel(dst, stride, clip, tr, 8, AURORA_TOOLTIP_TINT,
+                    TIP_BLUR, AURORA_GLASS_SAT, D.scratch, D.scratch_px);
     gfx_draw_string(dst, stride, clip, tr.x + 11,
                     gfx_text_center_y(FONT_ID_MAIN_REGULAR, tr.y, tr.h),
                     D.slots[D.hover].item->label, AURORA_TEXT_PRIMARY,

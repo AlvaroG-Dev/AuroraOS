@@ -2594,14 +2594,14 @@ static rect_t glass_win_rect(const window_t *w) {
                    screen_rect());
 }
 
-static void glass_blur(rect_t clip, rect_t r, int radius) {
+static void glass_blur(rect_t clip, rect_t r, int radius, int sat) {
   if (!glass_tmp || r.w <= 0 || r.h <= 0 || !rect_intersects(clip, r))
     return;
   /* Tres pasadas: el box blur triple se parece a una gaussiana (sin los
    * cuadrados que deja una sola pasada sobre puntos brillantes). */
   for (int i = 0; i < GLASS_WIN_PASSES; i++)
     gfx_backdrop_blur_sat(backbuffer, fb_width, clip, r, radius, GLASS_WIN_BLUR,
-                          i == 0 ? GLASS_WIN_SAT : 256, glass_tmp,
+                          i == 0 ? sat : 256, glass_tmp,
                           glass_tmp_px);
 }
 
@@ -2669,7 +2669,7 @@ static void compose_scene(rect_t e) {
     if (!(curr->flags & WIN_FLAGS_HIDDEN) &&
         rect_intersects(e, window_visual_rect(curr))) {
       glass_blur(e, glass_win_rect(curr),
-                 (curr->flags & WIN_FLAGS_OVERLAY) ? 0 : AURORA_CORNER_RADIUS);
+                 (curr->flags & WIN_FLAGS_OVERLAY) ? 0 : AURORA_CORNER_RADIUS, GLASS_WIN_SAT);
       window_render_frame(curr, backbuffer, fb_width, e);
     }
   }
@@ -2879,7 +2879,7 @@ static void render_rect(rect_t clip) {
 
   /* 3. Dock, barra de menús y marco de resize */
   if (!aurora_kiosk() && !g_lock_win && !g_curtain) {
-    glass_blur(clip, (rect_t){0, 0, (int)fb_width, MBAR_H}, 0);
+    glass_blur(clip, (rect_t){0, 0, (int)fb_width, MBAR_H}, 0, AURORA_GLASS_SAT);
     dock_render(backbuffer, fb_width, clip);
     menubar_render(backbuffer, fb_width, clip);
     notify_render(backbuffer, fb_width, clip);
