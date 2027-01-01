@@ -117,6 +117,8 @@ regen-font:
 	$(CONV) $(OTF)/Inter-SemiBold.otf 14 font_inter_bold_14 > $(FDIR)/font_inter_bold14.h
 	$(CONV) $(OTF)/Inter-Medium.otf 13 font_inter_medium_regular_13 > $(FDIR)/font_inter_medium13.h
 	$(CONV) $(OTF)/Inter-Bold.otf 13 font_inter_bold_bold_13 > $(FDIR)/font_inter_bold13.h
+	$(CONV) $(OTF)/Inter-Medium.otf 15 font_inter_medium_regular_15 > $(FDIR)/font_inter_medium15.h
+	$(CONV) $(OTF)/Inter-Bold.otf 15 font_inter_bold_bold_15 > $(FDIR)/font_inter_bold15.h
 	$(CONV) $(OTF)/Inter-SemiBold.otf 22 font_inter_semibold_bold_22 > $(FDIR)/font_inter_semibold22.h
 	$(CONV) $(JBM)/JetBrainsMono-Regular.ttf 14 font_jetbrainsmono_regular_regular_14 --mono > $(FDIR)/font_jetbrains_regular14.h
 	$(CONV) $(JBM)/JetBrainsMono-Bold.ttf 14 font_jetbrainsmono_bold_bold_14 --mono > $(FDIR)/font_jetbrains_bold14.h

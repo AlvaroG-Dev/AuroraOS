@@ -15,10 +15,10 @@ int dock_icon_base(void); /* 48 px o menos segun el pre-ajuste */
 /* Proporciones: el hueco entre iconos es un tercio de su lado, para que cada
  * silueta respire (los iconos no llevan baldosa que los separe). El relleno lateral es
  * parecido al superior y el inferior deja sitio al indicador de app abierta. */
-#define DOCK_PAD_X 14
+#define DOCK_PAD_X 16
 #define DOCK_PAD_TOP 10
 #define DOCK_PAD_BOTTOM 14
-#define DOCK_GAP 16
+#define DOCK_GAP 30
 #define DOCK_MARGIN_BOTTOM 8
 #define DOCK_RADIUS 16
 #define DOCK_HEIGHT (DOCK_PAD_TOP + DOCK_ICON_BASE + DOCK_PAD_BOTTOM)

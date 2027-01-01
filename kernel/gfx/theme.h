@@ -106,7 +106,7 @@ uint32_t theme_generation(void); /* sube con cada cambio de modo */
 
 // --- Barra de menús: transparente (Tahoe). Solo un velo muy tenue arriba para
 // que el texto blanco se lea sobre fondos claros. ---
-#define AURORA_MENUBAR_H 32
+#define AURORA_MENUBAR_H 40
 
 /* Modo quiosco (cmdline aur.kiosk=1): instalador a pantalla completa, sin Dock
  * ni barra de menus y con las ventanas sin decoracion y centradas. */

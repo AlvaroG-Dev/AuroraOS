@@ -56,7 +56,7 @@
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
 
-#define MENUBAR_H 32 // = AURORA_MENUBAR_H (kernel/gfx/theme.h): el panel empieza debajo
+#define MENUBAR_H 40 // = AURORA_MENUBAR_H (kernel/gfx/theme.h): el panel empieza debajo
 #define WIN_FLAGS_OVERLAY (1u << 9) // kernel/gfx/window.h
 #define TOP_H 112   // zona del campo de búsqueda
 #define FOOT_H 128  // descripción + hueco del Dock (se dibuja encima del panel)
