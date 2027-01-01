@@ -78,6 +78,12 @@ case "$n" in apt|apt-get)
   fi ;;
 esac
 export DPKG_ADMINDIR=$S/dpkg
+# Los paquetes que declara AuroraOS no tienen ficheros: su lista en dpkg/info es vacia. Si
+# falta alguna, dpkg avisa ("files list file ... missing") en cada instalacion: se repone.
+if [ -f $S/dpkg/status ] && [ -w $S/dpkg/info ]; then
+  awk '/^Package: / {p=substr($0,10)} /^Maintainer: AuroraOS / {print p}' $S/dpkg/status |
+  while read -r p; do [ -e "$S/dpkg/info/$p.list" ] || : > "$S/dpkg/info/$p.list"; done
+fi
 case "$n" in dpkg-query|dpkg-divert|dpkg-statoverride|dpkg-trigger)
   set -- "--admindir=$S/dpkg" "$@" ;; esac
 
