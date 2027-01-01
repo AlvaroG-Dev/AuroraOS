@@ -87,7 +87,7 @@ rect_t dock_get_damage_rect(void) { return D.damage; }
 #define TIP_H 28
 #define DOCK_GLASS_SAT AURORA_GLASS_SAT /* mismo material que la barra y los menus */
 #define DOCK_SHADOW 20   /* alcance visible de la sombra del panel */
-#define CELL_PAD 8       /* lo que el realce sobresale del icono por cada lado */
+#define CELL_PAD 7       /* lo que el realce sobresale del icono por cada lado */
 #define CELL_INSET 5     /* margen del realce dentro del panel */
 #define CELL_RADIUS 11   /* concentrico con el panel (DOCK_RADIUS - CELL_INSET) */
 

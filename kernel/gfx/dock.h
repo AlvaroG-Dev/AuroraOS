@@ -18,7 +18,7 @@ int dock_icon_base(void); /* 48 px o menos segun el pre-ajuste */
 #define DOCK_PAD_X 16
 #define DOCK_PAD_TOP 10
 #define DOCK_PAD_BOTTOM 14
-#define DOCK_GAP 30
+#define DOCK_GAP 22
 #define DOCK_MARGIN_BOTTOM 8
 #define DOCK_RADIUS 16
 #define DOCK_HEIGHT (DOCK_PAD_TOP + DOCK_ICON_BASE + DOCK_PAD_BOTTOM)
