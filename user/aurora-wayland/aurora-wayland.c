@@ -337,6 +337,11 @@ static int g_out_w = 1280, g_out_h = 800;
 #define OUT_H g_out_h
 #define BAR_TOP 28    /* barra de menus de Aurora */
 #define DOCK_RESERVE 96 /* Dock: no se colocan ventanas debajo */
+// Zona util para el contenido de una ventana con barra de titulo.
+#define AREA_W (OUT_W)
+#define AREA_H (OUT_H - BAR_TOP - DOCK_RESERVE - TITLEBAR_H)
+static int g_mock_screen; /* mock con pantalla (AW_MOCK_SCREEN=1366x768): se encaja como en Aurora */
+#define NO_SCREEN (g_mock && !g_mock_screen)
 
 struct surface;
 struct toplevel;
@@ -500,6 +505,10 @@ struct xsurf {
   int last_gw, last_gh;       /* tamano visible del ultimo commit */
   int fill_w, fill_h, fill_gw, fill_gh; /* con que tamanos se relleno el borde */
   int grow_n;       /* respuestas seguidas mas grandes de lo pedido */
+  // El cliente no puede hacerse tan pequeno como la zona util (su minimo es mayor):
+  // se ensena reducido para que se vea entero (ver xs_fit). 0 = a su tamano.
+  float fit;
+  int fit_gw, fit_gh, fit_cw, fit_ch; /* cliente y ventana con los que se calculo */
   int wx, wy; /* origen del contenido en pantalla */
   int last_buttons;
   // Popups
@@ -656,12 +665,28 @@ static void xwm_toplevel_configure(struct toplevel *tl, int w, int h);
 static void xwm_close(struct toplevel *tl);
 static void xwm_sync_pos(struct xsurf *xs);
 static void xwm_raise(struct toplevel *tl);
+static void xwm_reach(struct xsurf *xs, int rx, int ry);
 
 static int tl_is_ssd(const struct toplevel *tl) {
   return tl->ssd || tl->is_x || (tl->xs && tl->xs->surface && tl->xs->surface->kde_ssd);
 }
 
+// Tamano que le toca al cliente cuando su ventana mide w x h.
+static void xs_client_for(const struct xsurf *xs, int *w, int *h) {
+  if (xs->fit <= 0)
+    return;
+  if (*w == xs->fit_cw && *h == xs->fit_ch) {
+    *w = xs->fit_gw;
+    *h = xs->fit_gh;
+  } else {
+    *w = (int)(*w / xs->fit + 0.5f);
+    *h = (int)(*h / xs->fit + 0.5f);
+  }
+}
+
 static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
+  if (w > 0 && h > 0 && tl->xs)
+    xs_client_for(tl->xs, &w, &h);
   if (tl->is_x) { /* X11: se traduce a ConfigureWindow / SetInputFocus */
     xwm_toplevel_configure(tl, w, h);
     return;
@@ -703,6 +728,9 @@ static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
     uint32_t *s = wl_array_add(&states, sizeof(uint32_t));
     *s = XDG_TOPLEVEL_STATE_FULLSCREEN;
   }
+  // Limite para las ventanas que aun no han elegido tamano (GTK4, Qt6...).
+  if (!NO_SCREEN && wl_resource_get_version(tl->res) >= XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION)
+    xdg_toplevel_send_configure_bounds(tl->res, AREA_W, AREA_H);
   xdg_toplevel_send_configure(tl->res, w, h, &states);
   wl_array_release(&states);
   uint32_t serial = wl_display_next_serial(g_display);
@@ -1308,7 +1336,9 @@ static void xs_configure_now(struct xsurf *xs) {
   xs->pend = 0;
   // Si ya tiene ese tamano (lo ha pedido el) no va a pintar nada nuevo: esperar
   // haria pasar por respuesta su siguiente cambio de tamano propio.
-  xs->waiting = xs->last_gw != xs->cw || xs->last_gh != xs->ch;
+  int w = xs->cw, h = xs->ch;
+  xs_client_for(xs, &w, &h);
+  xs->waiting = xs->last_gw != w || xs->last_gh != h;
   xs->conf_ms = now_ms();
   toplevel_send_configure(xs->tl, xs->cw, xs->ch);
 }
@@ -1346,9 +1376,21 @@ static void xs_resized(struct xsurf *xs, int w, int h, int live) {
 // cambiado de tamano por su cuenta (un dialogo que se despliega)?
 static void xs_client_size(struct xsurf *xs, int gw, int gh) {
   struct toplevel *tl = xs->tl;
-  int reply = xs->waiting;
-  if (tl->is_x ? (gw == xs->cw && gh == xs->ch) : xs->acked)
+  int reply = xs->waiting, ew = xs->cw, eh = xs->ch;
+  xs_client_for(xs, &ew, &eh);
+  if (tl->is_x ? (gw == ew && gh == eh) : xs->acked)
     xs->waiting = 0;
+  if (xs->fit > 0) {
+    // Ya ha contestado y sigue sin caber: la ventana toma su proporcion.
+    if (!xs->waiting && !xs->pend && !xs->resizing && !tl->maximized && !tl->fullscreen &&
+        (xs->fit_cw != xs->cw || xs->fit_ch != xs->ch))
+      win_request_resize(xs->win_id, xs->fit_cw, xs->fit_ch + TITLEBAR_H);
+    if (xs->pend && !xs->waiting)
+      xs_configure_now(xs);
+    xs->last_gw = gw;
+    xs->last_gh = gh;
+    return;
+  }
   if (xs->pend && !xs->waiting) {
     xs_configure_now(xs);
   } else if (!tl->is_x && !xs->waiting && !xs->pend && !xs->resizing &&
@@ -1361,7 +1403,7 @@ static void xs_client_size(struct xsurf *xs, int gw, int gh) {
     if (own)
       xs->grow_n = 0;
     if (own || (reply && grow && xs->grow_n++ < 3)) {
-      int mw = OUT_W, mh = OUT_H - BAR_TOP - DOCK_RESERVE - TITLEBAR_H;
+      int mw = AREA_W, mh = AREA_H;
       int nw = gw < mw ? gw : mw, nh = gh < mh ? gh : mh;
       if (nw < WIN_MIN) nw = WIN_MIN;
       if (nh < WIN_MIN - TITLEBAR_H) nh = WIN_MIN - TITLEBAR_H;
@@ -1403,6 +1445,97 @@ static void xs_fill_rest(struct xsurf *xs, const uint32_t *px, int stride, int g
   }
 }
 
+// ---------------------------------------------------------------------------
+// Ventanas que no caben en la pantalla
+//
+// Primero se le pide al cliente que se encoja (configure). Si su minimo es mayor
+// que la zona util (dialogos altos en un portatil de 1366x768, ventanas de tamano
+// fijo), antes se cortaba por abajo, justo donde estan los botones. Ahora se
+// ensena entero, reducido lo justo, y el raton se traduce a sus coordenadas.
+// ---------------------------------------------------------------------------
+static float fit_scale(int gw, int gh, int w, int h) {
+  float sx = (float)w / gw, sy = (float)h / gh, f = sx < sy ? sx : sy;
+  return f < 1 ? f : 1;
+}
+
+// Decide si el contenido gw x gh hay que reducirlo y calcula la escala.
+static void xs_fit(struct xsurf *xs, int gw, int gh) {
+  struct toplevel *tl = xs->tl;
+  int full = tl && (tl->maximized || tl->fullscreen);
+  int lw = full ? xs->cw : AREA_W, lh = full ? xs->ch : AREA_H;
+  if (!tl || NO_SCREEN || (gw <= lw && gh <= lh)) {
+    xs->fit = 0;
+    return;
+  }
+  // La ventana toma la proporcion del cliente, sin pasar de lo que mide ahora mas
+  // de lo que pida la zona util.
+  float area = fit_scale(gw, gh, lw, lh);
+  float f = full || xs->resizing ? fit_scale(gw, gh, xs->cw, xs->ch) : area;
+  if (xs->fit > 0 && !full && !xs->resizing && gw == xs->fit_gw && gh == xs->fit_gh &&
+      xs->cw == xs->fit_cw && xs->ch == xs->fit_ch)
+    return; /* ya esta ajustada */
+  if (!full && !xs->resizing) { /* el usuario la dejo mas pequena: se respeta */
+    float now = fit_scale(gw, gh, xs->cw, xs->ch);
+    if (xs->fit > 0 && now < f)
+      f = now;
+  }
+  if (f < 0.25f)
+    f = 0.25f;
+  xs->fit = f;
+  xs->fit_gw = gw;
+  xs->fit_gh = gh;
+  xs->fit_cw = (int)(gw * f + 0.5f);
+  xs->fit_ch = (int)(gh * f + 0.5f);
+  if (xs->fit_cw < WIN_MIN) xs->fit_cw = WIN_MIN;
+  if (xs->fit_ch < WIN_MIN - TITLEBAR_H) xs->fit_ch = WIN_MIN - TITLEBAR_H;
+}
+
+// Vuelca reducido (bilineal) lo que cambia con el dano `r` (relativo al contenido
+// gw x gh que empieza en `px`). Lo que sobre de la ventana repite el borde.
+static void xs_blit_fit(struct xsurf *xs, const uint32_t *px, int stride, int gw, int gh, rc_t r) {
+  float f = xs->fit;
+  rc_t d = {(int)(r.x0 * f) - 1, (int)(r.y0 * f) - 1, (int)(r.x1 * f) + 2, (int)(r.y1 * f) + 2};
+  if (r.x1 >= gw) d.x1 = xs->cw;
+  if (r.y1 >= gh) d.y1 = xs->ch;
+  d = rc_clip(d, (rc_t){0, 0, xs->cw, xs->ch});
+  if (rc_empty(d))
+    return;
+  int w = d.x1 - d.x0, h = d.y1 - d.y0;
+  uint32_t *out = malloc((size_t)w * h * 4);
+  int *sx = malloc((size_t)w * 2 * sizeof(int));
+  if (out && sx) {
+    for (int x = 0; x < w; x++) {
+      float u = (d.x0 + x + 0.5f) / f - 0.5f;
+      if (u < 0) u = 0;
+      if (u > gw - 1) u = (float)(gw - 1);
+      sx[x * 2] = (int)u;
+      sx[x * 2 + 1] = (int)((u - (int)u) * 256);
+    }
+    for (int y = 0; y < h; y++) {
+      float v = (d.y0 + y + 0.5f) / f - 0.5f;
+      if (v < 0) v = 0;
+      if (v > gh - 1) v = (float)(gh - 1);
+      int y0 = (int)v, y1 = y0 + 1 < gh ? y0 + 1 : y0;
+      uint32_t fy = (uint32_t)((v - y0) * 256);
+      const uint32_t *a = px + (size_t)y0 * stride, *b = px + (size_t)y1 * stride;
+      for (int x = 0; x < w; x++) {
+        int x0 = sx[x * 2], x1 = x0 + 1 < gw ? x0 + 1 : x0;
+        uint32_t fx = (uint32_t)sx[x * 2 + 1];
+        uint32_t w00 = (256 - fx) * (256 - fy), w10 = fx * (256 - fy);
+        uint32_t w01 = (256 - fx) * fy, w11 = fx * fy;
+        uint32_t p = a[x0], q = a[x1], s = b[x0], t = b[x1], o = 0xFF000000u;
+        for (int c = 0; c < 24; c += 8)
+          o |= ((((p >> c) & 255) * w00 + ((q >> c) & 255) * w10 + ((s >> c) & 255) * w01 +
+                 ((t >> c) & 255) * w11) >> 16) << c;
+        out[(size_t)y * w + x] = o;
+      }
+    }
+    win_blit(xs->win_id, d.x0, d.y0, 0, 0, w, h, w, out);
+  }
+  free(sx);
+  free(out);
+}
+
 // Minimo del cliente (en contenido de la ventana de Aurora) para el kernel: el
 // borde se para ahi al arrastrar.
 static void tl_push_min(struct toplevel *tl) {
@@ -1416,8 +1549,13 @@ static void tl_push_min(struct toplevel *tl) {
   }
   if (w < 0) w = 0;
   if (h < 0) h = 0;
-  if (w > OUT_W) w = OUT_W;
-  if (h > OUT_H) h = OUT_H;
+  if (w > 0 && h > 0 && (w > AREA_W || h > AREA_H)) { /* se ensenara reducida */
+    float f = fit_scale(w, h, AREA_W, AREA_H);
+    w = (int)(w * f);
+    h = (int)(h * f);
+  }
+  if (w > AREA_W) w = AREA_W;
+  if (h > AREA_H) h = AREA_H;
   win_set_state(xs->win_id, WINSRV_STATE_MIN_SIZE | (w << 14) | h);
 }
 
@@ -1452,6 +1590,22 @@ static void tl_forget(struct toplevel *tl) {
     wl_resource_set_user_data(tl->dialog_res, NULL);
 }
 
+// ¿Un contenido de w x h no cabe y se sabe que no puede encogerse? Los limites de
+// Wayland y de GTK/Qt en X11 son de fiar; un dialogo X11 que no dice su minimo
+// (Tk, Motif...) tampoco: si se encoge, simplemente se corta.
+static int xs_rigid(const struct toplevel *tl, int w, int h) {
+  if (!tl || (w <= AREA_W && h <= AREA_H))
+    return 0;
+  if (tl->is_x && tl->min_w <= 1 && tl->min_h <= 1 && (tl->parent || tl->modal))
+    return 1;
+  int mw = tl->min_w, mh = tl->min_h;
+  if (tl->inset_state == 1) {
+    mw -= tl->in_l + tl->in_r;
+    mh -= tl->in_t + tl->in_b;
+  }
+  return mw > AREA_W || mh > AREA_H;
+}
+
 // Crea la ventana de Aurora de un toplevel (ventana normal con barra de
 // titulo) o de un popup (sin decoracion, sin Dock, sin foco).
 static void xs_map(struct xsurf *xs, int w, int h) {
@@ -1464,8 +1618,9 @@ static void xs_map(struct xsurf *xs, int w, int h) {
     } else if (!xs->parent || xs->parent->win_id < 0) {
       return;
     } else {
-      xs->wx = xs->parent->wx + xs->px;
-      xs->wy = xs->parent->wy + xs->py;
+      float f = xs->parent->fit > 0 ? xs->parent->fit : 1;
+      xs->wx = xs->parent->wx + (int)(xs->px * f);
+      xs->wy = xs->parent->wy + (int)(xs->py * f);
     }
     // La posicion del popup se limita a la pantalla (slide).
     if (xs->wx + w > OUT_W) xs->wx = OUT_W - w;
@@ -1479,10 +1634,8 @@ static void xs_map(struct xsurf *xs, int w, int h) {
                            (xs->own_margins ? WIN_FLAGS_NOSHADOW : 0) |
                            (xs->remap ? WIN_FLAGS_NOANIM : 0));
   } else {
-    if (xs->tl && !xs->tl->is_x) { /* respeta set_min_size */
-      if (xs->tl->min_w > w) w = xs->tl->min_w;
-      if (xs->tl->min_h > h) h = xs->tl->min_h;
-    }
+    if (xs->tl && !xs->tl->is_x && w < xs->tl->min_w) w = xs->tl->min_w;
+    if (xs->tl && !xs->tl->is_x && h < xs->tl->min_h) h = xs->tl->min_h;
     if (w < WIN_MIN) w = WIN_MIN;
     if (h < WIN_MIN - TITLEBAR_H) h = WIN_MIN - TITLEBAR_H;
     if (w > WIN_MAX || h + TITLEBAR_H > WIN_MAX) {
@@ -1490,13 +1643,18 @@ static void xs_map(struct xsurf *xs, int w, int h) {
       return;
     }
     // Mas grande que la zona util (pantalla menos barra de menus y Dock): se
-    // reduce y, tras crearla, se le manda un configure para que se redibuje.
-    int max_w = OUT_W, max_h = OUT_H - BAR_TOP - DOCK_RESERVE - TITLEBAR_H;
-    if (!g_mock && !(xs->tl && xs->tl->is_x)) {
-      if (max_w < WIN_MIN) max_w = WIN_MIN;
-      if (max_h < WIN_MIN) max_h = WIN_MIN;
-      if (w > max_w) { w = max_w; shrunk = 1; }
-      if (h > max_h) { h = max_h; shrunk = 1; }
+    // reduce y, tras crearla, se le manda un configure para que se redibuje. Si se
+    // sabe que no puede (su minimo es mayor), ya nace reducida a escala.
+    if (!NO_SCREEN) {
+      if (xs_rigid(xs->tl, w, h)) {
+        xs_fit(xs, w, h);
+        w = xs->fit_cw;
+        h = xs->fit_ch;
+      } else if (w > AREA_W || h > AREA_H) {
+        if (w > AREA_W) w = AREA_W;
+        if (h > AREA_H) h = AREA_H;
+        shrunk = 1;
+      }
     }
     // Cascada ancha: las barras de titulo de las ventanas que se van abriendo
     // quedan a la vista (y se distingue cada app).
@@ -1509,7 +1667,7 @@ static void xs_map(struct xsurf *xs, int w, int h) {
       xs->wx = px->wx + (px->cw - w) / 2;
       xs->wy = px->wy + (px->ch - h) / 2;
     }
-    if (!g_mock && (child || !(xs->tl && xs->tl->is_x))) {
+    if (!NO_SCREEN) {
       // Entera dentro de la pantalla y por encima del Dock.
       if (xs->wx + w > OUT_W) xs->wx = OUT_W - w;
       if (xs->wx < 0) xs->wx = 0;
@@ -1574,8 +1732,8 @@ static void xs_map(struct xsurf *xs, int w, int h) {
   xs->cw = w;
   xs->ch = h;
   xs->resizing = xs->waiting = xs->pend = xs->grow_n = 0;
-  xs->last_gw = w;
-  xs->last_gh = h;
+  xs->last_gw = xs->fit > 0 ? xs->fit_gw : w;
+  xs->last_gh = xs->fit > 0 ? xs->fit_gh : h;
   xs->fill_w = xs->fill_h = 0;
   wl_list_insert(&g_wins, &xs->wlink);
   if (xs->tl) {
@@ -1859,6 +2017,22 @@ static void present(struct surface *s, const uint32_t *px, int w, int h, rc_t d)
     }
     return;
   }
+  float was = xs->fit;
+  int was_w = xs->fit_cw, was_h = xs->fit_ch;
+  xs_fit(xs, gw, gh);
+  if (xs->fit > 0) {
+    if (xs->fit != was || xs->fit_cw != was_w || xs->fit_ch != was_h || xs->fill_w != xs->cw ||
+        xs->fill_h != xs->ch)
+      r = (rc_t){gx, gy, gx + gw, gy + gh};
+    xs->fill_w = xs->cw;
+    xs->fill_h = xs->ch;
+    xs_blit_fit(xs, px + (size_t)gy * w + gx, w, gw, gh, rc_move(r, -gx, -gy));
+    if (!fresh)
+      xs_client_size(xs, gw, gh);
+    return;
+  }
+  if (was > 0) /* vuelve a su tamano real: entero */
+    r = (rc_t){gx, gy, gx + gw, gy + gh};
   win_blit(xs->win_id, r.x0 - gx, r.y0 - gy, r.x0, r.y0, r.x1 - r.x0,
            r.y1 - r.y0, w, (uint32_t *)px);
   if (!tl)
@@ -3467,7 +3641,10 @@ static void tl_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t 
     }
     if (mw > xs->cw || mh > xs->ch) {
       int nw = mw > xs->cw ? mw : xs->cw, nh = mh > xs->ch ? mh : xs->ch;
-      win_request_resize(xs->win_id, nw, nh + TITLEBAR_H);
+      if (!NO_SCREEN && nw > AREA_W) nw = AREA_W;
+      if (!NO_SCREEN && nh > AREA_H) nh = AREA_H;
+      if (xs->fit <= 0 && (nw != xs->cw || nh != xs->ch))
+        win_request_resize(xs->win_id, nw, nh + TITLEBAR_H);
     }
   }
 }
@@ -4412,6 +4589,12 @@ static void popups_dismiss(struct xsurf *root, struct xsurf *except) {
 
 static void pointer_event(struct xsurf *xs, int x, int y, uint32_t buttons) {
   // Aurora da coordenadas de la ventana (= geometria); Wayland, de la superficie.
+  if (xs->fit > 0) { /* ventana reducida: se deshace la escala */
+    x = (int)(x / xs->fit);
+    y = (int)(y / xs->fit);
+    if (xs->tl && xs->tl->is_x)
+      xwm_reach(xs, x, y);
+  }
   int rx = x + xs->vx, ry = y + xs->vy;
   struct ptr_ev e = {.time = now_ms()};
   if (g_debug)
@@ -4883,6 +5066,39 @@ static void xwm_resize_tick(void) {
       xwin_release(w);
 }
 
+// Posicion en pantalla de un menu X11. Si su ventana se ve reducida, el menu
+// cuelga del punto que se ve, no del que cree la app.
+static void xwin_or_pos(struct xwin *xw) {
+  struct xsurf *xs = xw->xs, *o = g_kbd_focus && g_kbd_focus->is_x ? g_kbd_focus->xs : NULL;
+  xs->wx = xw->x;
+  xs->wy = xw->y;
+  struct xwin *ow = o && o->fit > 0 ? xwin_find(o->tl->xwin) : NULL;
+  if (ow) {
+    xs->wx = o->wx + (int)((xw->x - ow->x) * o->fit);
+    xs->wy = o->wy + (int)((xw->y - ow->y) * o->fit);
+  }
+}
+
+// X11 no deja que el puntero salga de la pantalla, y una ventana que se ensena
+// reducida mide mas que ella: se corre la ventana X (no la que se ve) hasta que
+// el punto `rx, ry` de su contenido quede dentro.
+static void xwm_reach(struct xsurf *xs, int rx, int ry) {
+  struct xwin *xw = g_xc ? xwin_find(xs->tl->xwin) : NULL;
+  if (!xw)
+    return;
+  int x = xw->x, y = xw->y;
+  if (x + rx < 0 || x + rx >= OUT_W) x = OUT_W / 2 - rx;
+  if (y + ry < 0 || y + ry >= OUT_H) y = OUT_H / 2 - ry;
+  if (x == xw->x && y == xw->y)
+    return;
+  uint32_t v[2] = {(uint32_t)x, (uint32_t)y};
+  xcb_configure_window(g_xc, xw->id, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, v);
+  xw->x = x;
+  xw->y = y;
+  // Que este movida antes de que le llegue el puntero (van por sockets distintos).
+  free(xcb_get_input_focus_reply(g_xc, xcb_get_input_focus(g_xc), NULL));
+}
+
 // Une la ventana X con su superficie Wayland (WL_SURFACE_ID).
 static void xwin_bind(struct xwin *xw) {
   if (!xw->surf_id)
@@ -4926,10 +5142,8 @@ static void xwin_bind(struct xwin *xw) {
   }
   xs->surface = s;
   s->xs = xs;
-  if (xw->or_) {
-    xs->wx = xw->x;
-    xs->wy = xw->y;
-  }
+  if (xw->or_)
+    xwin_or_pos(xw);
   fprintf(stderr, "[aurora-wayland] X11 0x%x -> superficie %u (%s)\n", xw->id,
           xw->surf_id, xw->or_ ? "override-redirect" : "ventana");
   xwin_read_props(xw);
@@ -5827,6 +6041,15 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
           xcb_send_event(g_xc, 0, xw->id, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char *)&cn);
         }
       }
+      // No mas grande que la pantalla, salvo que no pueda ser menor (se reduce).
+      if (managed && !NO_SCREEN && (mask & (XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT))) {
+        int w = mask & XCB_CONFIG_WINDOW_WIDTH ? e->width : xw->w;
+        int h = mask & XCB_CONFIG_WINDOW_HEIGHT ? e->height : xw->h;
+        if (!xs_rigid(xw->xs->tl, w, h)) {
+          if (e->width > AREA_W) e->width = (uint16_t)AREA_W;
+          if (e->height > AREA_H) e->height = (uint16_t)AREA_H;
+        }
+      }
       if (mask & XCB_CONFIG_WINDOW_X) v[n++] = (uint32_t)(int32_t)e->x;
       if (mask & XCB_CONFIG_WINDOW_Y) v[n++] = (uint32_t)(int32_t)e->y;
       if (mask & XCB_CONFIG_WINDOW_WIDTH) v[n++] = e->width;
@@ -5841,13 +6064,19 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
         if (mask & (XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT)) {
           if (mask & XCB_CONFIG_WINDOW_WIDTH) xw->w = e->width;
           if (mask & XCB_CONFIG_WINDOW_HEIGHT) xw->h = e->height;
-          if (managed && (xw->w != xw->xs->cw || xw->h != xw->xs->ch))
-            win_request_resize(xw->xs->win_id, xw->w, xw->h + TITLEBAR_H);
+          struct xsurf *ms = managed ? xw->xs : NULL;
+          int cw = ms ? ms->cw : 0, ch = ms ? ms->ch : 0;
+          if (ms)
+            xs_client_for(ms, &cw, &ch);
+          if (ms && (xw->w != cw || xw->h != ch)) {
+            ms->fit = 0;
+            xs_fit(ms, xw->w, xw->h);
+            win_request_resize(ms->win_id, ms->fit > 0 ? ms->fit_cw : xw->w,
+                               (ms->fit > 0 ? ms->fit_ch : xw->h) + TITLEBAR_H);
+          }
         }
-        if (xw->or_ && xw->xs) {
-          xw->xs->wx = xw->x;
-          xw->xs->wy = xw->y;
-        }
+        if (xw->or_ && xw->xs)
+          xwin_or_pos(xw);
       }
       break;
     }
@@ -5867,8 +6096,7 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
       xw->h = e->height;
       struct xsurf *xs = xw->xs;
       if (xs && moved) {
-        xs->wx = xw->x;
-        xs->wy = xw->y;
+        xwin_or_pos(xw);
         // Ya en pantalla: se vuelve a crear en la posicion nueva.
         if (xs->win_id >= 0 && xs->surface && xs->surface->has_content) {
           xs_unmap(xs);
@@ -6907,6 +7135,8 @@ int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
   g_debug = getenv("AW_DEBUG") != NULL;
   g_mock = getenv("AW_MOCK") != NULL;
+  if (g_mock && getenv("AW_MOCK_SCREEN"))
+    g_mock_screen = sscanf(getenv("AW_MOCK_SCREEN"), "%dx%d", &g_out_w, &g_out_h) == 2;
   if (!g_mock) {
     uint32_t sz = (uint32_t)syscall(ASYS_SCREEN_SIZE, 0, 0, 0, 0, 0);
     if ((sz >> 16) >= 640 && (sz & 0xFFFF) >= 480) {
@@ -6940,7 +7170,7 @@ int main(int argc, char **argv) {
   wl_global_create(g_display, &wl_output_interface, 3, NULL, output_bind);
   wl_global_create(g_display, &wl_seat_interface, 5, NULL, seat_bind);
   wl_global_create(g_display, &wl_data_device_manager_interface, 3, NULL, dm_bind);
-  wl_global_create(g_display, &xdg_wm_base_interface, 3, NULL, wm_bind);
+  wl_global_create(g_display, &xdg_wm_base_interface, 4, NULL, wm_bind);
   wl_global_create(g_display, &zwp_primary_selection_device_manager_v1_interface, 1,
                    NULL, psm_bind);
   wl_global_create(g_display, &zwp_linux_dmabuf_v1_interface, 4, NULL, dmabuf_bind);

@@ -5,6 +5,7 @@ stdin: size W H | dialog | close | quit."""
 import sys, threading, time
 import gi
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 from gi.repository import GLib, Gdk, Gtk
 
 delay = float(sys.argv[1]) if len(sys.argv) > 1 else 0.03
