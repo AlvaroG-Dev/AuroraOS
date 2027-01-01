@@ -75,10 +75,10 @@ typedef struct {
   uint32_t tile; // baldosa bajo los iconos que no llenan su cuadro
 } palette_t;
 
-static const palette_t PAL_DARK = {0x78101216, 0x00000000, 0x2EFFFFFF, 0xFFF3F4F6,
+static const palette_t PAL_DARK = {0x700F1430, 0x00000000, 0x2EFFFFFF, 0xFFF3F4F6,
                                    0xFFB3B8C2, 0x2EFFFFFF, 0x30FFFFFF, 0xFFFFFFFF,
-                                   0xFF2FB5AE, 0xFFFFFFFF, 0xFF2C2F35};
-static const palette_t PAL_LIGHT = {0x94EEF0F3, 0x00000000, 0x2E000000, 0xFF16181B,
+                                   0xFF2FB5AE, 0xFFFFFFFF, 0xFF1C2340};
+static const palette_t PAL_LIGHT = {0x8CF1F4FF, 0x00000000, 0x2E000000, 0xFF16181B,
                                     0xFF4B5361, 0x66FFFFFF, 0x2E000000, 0xFF16181B,
                                     0xFF1F7A78, 0xFFFFFFFF, 0xFFFFFFFF};
 static const palette_t *P = &PAL_DARK;

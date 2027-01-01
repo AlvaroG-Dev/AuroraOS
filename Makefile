@@ -129,7 +129,7 @@ sysroot:
 assets-check: sysroot | env
 	@missing=0; \
 	for f in system/icons/app-terminal.bmp system/icons/app-monitor.bmp \
-	         system/icons/folder-icon.bmp system/wallpapers/aurora-sereno.bmp \
+	         system/icons/folder-icon.bmp system/wallpapers/aurora-viva.bmp \
 	         lib/modules/linuxkpi/linuxkpi.kur usr/lib/aur \
 	         usr/bin/aurora-wayland usr/bin/weston usr/bin/foot \
 	         usr/lib/aurora-gtk/modules/libaurora-theme.so \

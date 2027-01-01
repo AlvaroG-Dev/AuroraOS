@@ -52,12 +52,12 @@ typedef struct {
   uint32_t bg, side, line, text, dim, accent, accent_text, sel, danger, field, hover;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B, 0xFFFFFFFF,
-                                   0xFFA3A3A8, 0xFF9A78F0, 0xFFFFFFFF, 0xFF3A3150,
-                                   0xFFFF6A3D, 0xFF2E2E31, 0xFF2C2C2F};
-static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF, 0xFF14211B,
-                                    0xFF5F6E66, 0xFF6D45D1, 0xFFFFFFFF, 0xFFE4DCF8,
-                                    0xFFD9481F, 0xFFE9EEEB, 0xFFE9EEEB};
+static const palette_t PAL_DARK = {0xFF171C2C, 0xFF1E2335, 0xFF2C344A, 0xFFFFFFFF,
+                                   0xFFA9B1CC, 0xFFA47CFF, 0xFFFFFFFF, 0xFF4D359E,
+                                   0xFFFF6A3D, 0xFF252B3F, 0xFF23293D};
+static const palette_t PAL_LIGHT = {0xFFF5F7FF, 0xFFFFFFFF, 0xFFDADFF0, 0xFF151B33,
+                                    0xFF596382, 0xFF6B3BE8, 0xFFFFFFFF, 0xFFDCCBFF,
+                                    0xFFD9481F, 0xFFE8ECFA, 0xFFE8ECFA};
 static const palette_t *P = &PAL_DARK;
 
 static aui_canvas_t cv;

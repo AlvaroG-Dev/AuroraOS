@@ -675,14 +675,14 @@ static const struct {
   const char *name, *icon;
   uint32_t col;
 } CATS[] = {{"Todas", "sim-view-grid", ACCENT},
-            {"Instaladas", "sim-object-select", 0xFF2DA66B},
-            {"Multimedia", "sim-applications-multimedia", 0xFFE5533A},
+            {"Instaladas", "sim-object-select", 0xFF1FB871},
+            {"Multimedia", "sim-applications-multimedia", 0xFFFF5436},
             {"Gráficos", "sim-applications-graphics", 0xFFEC4899},
-            {"Oficina", "sim-x-office-document", 0xFFE59A12},
+            {"Oficina", "sim-x-office-document", 0xFFFFA51F},
             {"Internet", "sim-web-browser", 0xFF2E7CF6},
             {"Desarrollo", "sim-applications-engineering", 0xFF8B5CF6},
-            {"Sistema", "sim-applications-utilities", 0xFF64748B},
-            {"Juegos", "sim-applications-games", 0xFF17A3A8}};
+            {"Sistema", "sim-applications-utilities", 0xFF5B74C9},
+            {"Juegos", "sim-applications-games", 0xFF0FB5C4}};
 #define NCATS ((int)(sizeof(CATS) / sizeof(CATS[0])))
 static int g_cat;
 static int g_view[MAX_ITEMS], g_nview; // lo que se enseña (índices de g_item)

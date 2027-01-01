@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Set de iconos de las apps de Aurora (familia neutra, estilo Windows 11/FlowOS).
+"""Set de iconos de las apps de Aurora.
 
-Reglas: todas las apps comparten la MISMA baldosa redondeada (grafito azulado,
-sin degradados) y el mismo lenguaje: glifo blanco con un unico tono secundario
-acero. Nada de un color distinto por app y nada de verde (el verde aurora es solo
-identidad: logo y acentos del sistema).
+Reglas: todas las apps comparten la MISMA baldosa redondeada (tinta azulada en
+modo oscuro, blanca en modo claro, sin degradados) y glifos del mismo grupo. El
+color vivo va en el glifo y es el acento de cada app, el mismo que usa dentro de
+su ventana, asi el icono y la app se reconocen juntos.
 Salida: assets/brand/appicons/<nombre>.png (512) y hoja de muestra; con --bmp
 tambien assets/system/icons/app-<nombre>.bmp (128, 32 bpp con alfa)."""
 import os, sys
@@ -17,16 +17,15 @@ SYS = os.path.join(ROOT, "assets/system/icons")
 S = 1024  # lienzo (se reduce a 512)
 W = (255, 255, 255, 255)
 
-TILE = (0x39, 0x41, 0x4E)   # baldosa comun
-STEEL = (0x9A, 0xA8, 0xBD)  # tono secundario comun
-STEEL_L = (0xD3, 0xDB, 0xE6)
-# Dos juegos, uno por modo del escritorio (el Dock elige por tema):
-#   oscuro: baldosa grafito azulado como el escritorio + glifo menta claro
-#   claro : baldosa casi blanca + glifo teal profundo
-SETS = {"": ((0x22, 0x37, 0x3D), "#E4F6F1"), "-claro": ((0xF3, 0xF6, 0xF7), "#1F7A78")}
-NAMES = ("archivos", "notas", "configuracion", "calculadora", "monitor", "imagenes",
-         "terminal", "aplicaciones", "generic")
-PAL = {n: SETS[""][0] for n in NAMES}
+# Dos juegos, uno por modo del escritorio (el Dock elige por tema).
+SETS = {"": (0x1C, 0x23, 0x40), "-claro": (0xFF, 0xFF, 0xFF)}
+# Glifo de cada app: (sobre baldosa oscura, sobre baldosa blanca)
+GLYPH = {"aplicaciones": ("#37DDE6", "#00A3B8"), "archivos": ("#4DA0FF", "#1F74F5"),
+         "terminal": ("#3EE89B", "#0DA868"), "notas": ("#FFCB2E", "#F2A900"),
+         "imagenes": ("#FF6678", "#F5364C"), "configuracion": ("#8F9DFF", "#4656E0"),
+         "calculadora": ("#FF9440", "#F97316"), "monitor": ("#B08CFF", "#7A45F0"),
+         "tienda": ("#5B96FF", "#2E6BF0"), "generic": ("#9FB2E8", "#5B74C9")}
+NAMES = tuple(GLYPH)
 
 
 def tile(col):
@@ -37,7 +36,7 @@ def tile(col):
 
 
 # Glifos: Fluent UI System Icons (Microsoft, MIT), el mismo grupo para todos:
-# assets/brand/appicons/fluent/. Se pintan en blanco sobre la baldosa comun.
+# assets/brand/appicons/fluent/.
 FLUENT = {"archivos": "folder_48_filled", "notas": "note_48_filled",
           "configuracion": "settings_48_filled", "calculadora": "calculator_24_filled",
           "monitor": "data_bar_vertical_32_filled", "imagenes": "image_48_filled",
@@ -47,7 +46,8 @@ FLUENT = {"archivos": "folder_48_filled", "notas": "note_48_filled",
 
 def glyph(name, col="#FFFFFF"):
     import subprocess, io
-    svg = open(os.path.join(ROOT, "assets/brand/appicons/fluent", FLUENT[name] + ".svg")).read()
+    src = "tienda.svg" if name == "tienda" else "fluent/" + FLUENT[name] + ".svg"  # Tienda: glifo propio
+    svg = open(os.path.join(ROOT, "assets/brand/appicons", src)).read()
     svg = svg.replace("<path ", '<path fill="%s" ' % col, 1)
     size = 640
     png = subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size)], input=svg.encode(),
@@ -56,9 +56,8 @@ def glyph(name, col="#FFFFFF"):
 
 
 def build(name, suffix=""):
-    tcol, gcol = SETS[suffix]
-    im, d = tile(tcol)
-    g = glyph(name, gcol)
+    im, d = tile(SETS[suffix])
+    g = glyph(name, GLYPH[name][1 if suffix else 0])
     im.alpha_composite(g, ((S - g.width) // 2, (S - g.height) // 2))
     return im.resize((512, 512), Image.LANCZOS)
 
@@ -91,7 +90,7 @@ def main():
                    os.path.join(SYS, "terminal-window-light.bmp"))
     cell, pad = 160, 28
     sheet = Image.new("RGBA", (pad + len(NAMES) * (cell + pad), 2 * (cell + 2 * pad)), (0, 0, 0, 0))
-    for row, (suf, bg) in enumerate((("", (0x0E, 0x14, 0x12)), ("-claro", (0xE9, 0xEE, 0xEE)))):
+    for row, (suf, bg) in enumerate((("", (0x2B, 0x50, 0xC8)), ("-claro", (0xC9, 0xD8, 0xFF)))):
         y0 = pad + row * (cell + 2 * pad)
         ImageDraw.Draw(sheet).rectangle((0, y0 - pad, sheet.width, y0 + cell + pad), fill=bg + (255,))
         for i, n in enumerate(NAMES):

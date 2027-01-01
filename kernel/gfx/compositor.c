@@ -3218,7 +3218,7 @@ void compositor_init(void) {
    * en este icono por el app_id. */
   {
     taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, "Aplicaciones",
-                                          "::", 0xFF22373D, taskbar_item_on_click);
+                                          "::", 0xFF1C2340, taskbar_item_on_click);
     if (it) {
       it->pinned = 1;
       it->fixed = 1;
@@ -3237,15 +3237,15 @@ void compositor_init(void) {
       uint32_t color;
     } k_pins[] = {
         {"Archivos", "Ar", "/usr/bin/archivos", "aurora.archivos",
-         "system/icons/app-archivos.bmp", 0xFF22373D},
+         "system/icons/app-archivos.bmp", 0xFF1C2340},
         {"Terminal", ">_", "/usr/bin/terminal", "aurora.terminal",
-         "system/icons/app-terminal.bmp", 0xFF22373D},
+         "system/icons/app-terminal.bmp", 0xFF1C2340},
         {"Notas", "No", "/usr/bin/notas", "aurora.notas",
-         "system/icons/app-notas.bmp", 0xFF22373D},
+         "system/icons/app-notas.bmp", 0xFF1C2340},
         {"Imágenes", "Im", "/usr/bin/imagenes", "aurora.imagenes",
-         "system/icons/app-imagenes.bmp", 0xFF22373D},
+         "system/icons/app-imagenes.bmp", 0xFF1C2340},
         {"Configuración", "Cf", "/usr/bin/configuracion", "aurora.configuracion",
-         "system/icons/app-configuracion.bmp", 0xFF22373D},
+         "system/icons/app-configuracion.bmp", 0xFF1C2340},
     };
     for (size_t i = 0; i < sizeof(k_pins) / sizeof(k_pins[0]); i++) {
       taskbar_item_t *it = taskbar_add_item(TASKBAR_ITEM_APP_ICON, k_pins[i].name,
@@ -3263,8 +3263,8 @@ void compositor_init(void) {
   kthread_run(theme_restore_thread, NULL, "theme-restore");
 
   bg_wallpaper_node = tar_find_file(theme_is_light()
-                                        ? "system/wallpapers/aurora-claro.bmp"
-                                        : "system/wallpapers/aurora-sereno.bmp");
+                                        ? "system/wallpapers/aurora-amanecer.bmp"
+                                        : "system/wallpapers/aurora-viva.bmp");
 
   wallpaper_cache = (uint32_t *)kmalloc(size);
   if (wallpaper_cache) {
@@ -3359,8 +3359,8 @@ static void reload_wallpaper_inner(void) {
     return;
   }
   tar_node_t *n = tar_find_file(theme_is_light()
-                                    ? "system/wallpapers/aurora-claro.bmp"
-                                    : "system/wallpapers/aurora-sereno.bmp");
+                                    ? "system/wallpapers/aurora-amanecer.bmp"
+                                    : "system/wallpapers/aurora-viva.bmp");
   if (!n || !wallpaper_cache)
     return;
   rect_t full_clip = {0, 0, (int)fb_width, (int)fb_height};

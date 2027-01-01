@@ -48,7 +48,7 @@ for d in i915 aurora; do [ -d "$SYS/lib/firmware/$d" ] && cp -a "$SYS/lib/firmwa
 # /system sin el catalogo completo de fondos (solo el de por defecto).
 (cd "$SYS" && tar --exclude='system/wallpapers/*' -cf - system) | tar -xf - -C "$T"
 mkdir -p "$T/system/wallpapers"
-cp -a "$SYS"/system/wallpapers/aurora-sereno.bmp "$SYS"/system/wallpapers/aurora-claro.bmp "$T/system/wallpapers/" 2>/dev/null || true
+cp -a "$SYS"/system/wallpapers/aurora-viva.bmp "$SYS"/system/wallpapers/aurora-amanecer.bmp "$T/system/wallpapers/" 2>/dev/null || true
 # Relleno de 1 MiB al FINAL del tar: si el ultimo trozo del fichero no llega bien
 # al disco (visto en el Portege: el ultimo fichero, lkpi_ttm.kur, desaparecia y con
 # el i915 no cargaba), solo se pierde esto. El kernel para de leer al no ver "ustar".

@@ -85,8 +85,7 @@ rect_t dock_get_damage_rect(void) { return D.damage; }
 
 #define TIP_BLUR 6
 #define TIP_H 28
-#define DOCK_GLASS_SAT 215 /* menos saturado que el cristal de los menus: el Dock
-                              se parece mas a un panel esmerilado neutro */
+#define DOCK_GLASS_SAT 290 /* deja pasar el color del fondo */
 
 int dock_glass_rects(glass_rect_t *out, int max) {
   int n = 0;
@@ -648,13 +647,14 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
       gfx_blit_scaled_premul(dst, stride, clip, r.x, r.y, r.w, r.h,
                              silhouette(it, 0x60), S, S);
 
-    /* Indicador de app abierta: punto blanco bajo el icono (más brillante si
+    /* Indicador de app abierta: punto (blanco; oscuro en modo claro) bajo el icono (más brillante si
      * es la activa; tenue mientras un lanzador se está abriendo). Un lanzador
      * sin ventanas no lleva punto. */
     if ((!it->pinned && !it->recent) || it->win_count > 0 || it->launching > 0) {
-      uint32_t col = it->is_active ? 0xFFFFFFFF : 0x90FFFFFF;
+      const uint32_t ink = AURORA_TEXT_PRIMARY & 0x00FFFFFF;
+      uint32_t col = (it->is_active ? 0xFF000000 : 0x90000000) | ink;
       if ((it->pinned || it->recent) && it->win_count == 0)
-        col = 0x50FFFFFF;
+        col = 0x50000000 | ink;
       gfx_fill_circle(dst, stride, clip, (float)r.x + r.w / 2.0f,
                       (float)(p.y + p.h) - 5.0f, 2.0f, col);
     }

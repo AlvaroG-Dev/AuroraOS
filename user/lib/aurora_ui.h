@@ -40,12 +40,12 @@ typedef struct {
   uint32_t press;   // botón neutro pulsado
 } aui_pal_t;
 
-static const aui_pal_t AUI_PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B,
-                                       0xFFFFFFFF, 0xFFA3A3A8, 0xFF2E2E31,
-                                       0xFF38383B, 0xFF444448};
-static const aui_pal_t AUI_PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF,
-                                        0xFF14211B, 0xFF5F6E66, 0xFFE6EBE8,
-                                        0xFFDCE2DF, 0xFFC9D1CD};
+static const aui_pal_t AUI_PAL_DARK = {0xFF171C2C, 0xFF1E2335, 0xFF2C344A,
+                                       0xFFFFFFFF, 0xFFA9B1CC, 0xFF252B3F,
+                                       0xFF2C344A, 0xFF363F57};
+static const aui_pal_t AUI_PAL_LIGHT = {0xFFF5F7FF, 0xFFFFFFFF, 0xFFDADFF0,
+                                        0xFF151B33, 0xFF596382, 0xFFE4E9F8,
+                                        0xFFDADFF0, 0xFFC4CCE4};
 
 static inline const aui_pal_t *aui_pal(void) {
   return (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
@@ -55,11 +55,11 @@ static inline const aui_pal_t *aui_pal(void) {
 enum { AUI_ERROR = 0, AUI_WARNING, AUI_INFO, AUI_QUESTION, AUI_OK };
 static inline uint32_t aui_kind_color(int kind) {
   switch (kind) {
-  case AUI_ERROR:    return 0xFFE5533A; // = cerrar del semáforo, un punto más hondo
-  case AUI_WARNING:  return 0xFFE59A12;
-  case AUI_INFO:     return 0xFF3B8FEA; // = minimizar del semáforo
-  case AUI_QUESTION: return 0xFF17A3A8; // turquesa de la identidad
-  default:           return 0xFF2DA66B;
+  case AUI_ERROR:    return 0xFFFF5436; // = cerrar del semáforo, un punto más hondo
+  case AUI_WARNING:  return 0xFFFFA51F;
+  case AUI_INFO:     return 0xFF2F93FF; // = minimizar del semáforo
+  case AUI_QUESTION: return 0xFF0FB5C4; // turquesa de la identidad
+  default:           return 0xFF1FB871;
   }
 }
 static inline const char *aui_kind_title(int kind) {

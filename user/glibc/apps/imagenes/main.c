@@ -48,7 +48,7 @@ char *strstr(const char *haystack, const char *needle);
 #define MAX_FILES 1024
 #define PATH_MAX_I 512
 
-#define ACCENT 0xFFE5484Du // coral de su icono
+#define ACCENT 0xFFFF4D5Eu // coral de su icono
 static const aui_pal_t *P;
 
 static aui_canvas_t cv = {0, 960, 660}; // área de cliente

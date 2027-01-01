@@ -19,10 +19,10 @@
 namespace {
 
 // AURORA_* de kernel/gfx/theme.h
-const QColor kWin(0x1E, 0x1E, 0x1E);       // AURORA_WIN_BG
-const QColor kField(0x1A, 0x1A, 0x1A);     // AURORA_GRAY_900
-const QColor kAlt(0x24, 0x24, 0x24);       // AURORA_GRAY_800
-const QColor kRaised(0x2E, 0x2E, 0x2E);    // AURORA_GRAY_700
+const QColor kWin(0x17, 0x1C, 0x2C);       // AURORA_WIN_BG
+const QColor kField(0x14, 0x18, 0x28);     // AURORA_GRAY_900
+const QColor kAlt(0x1C, 0x21, 0x33);       // AURORA_GRAY_800
+const QColor kRaised(0x24, 0x2A, 0x3E);    // AURORA_GRAY_700
 const QColor kAccent(0x3E, 0xE8, 0x9B);    // AURORA_ACCENT (verde aurora)
 const QColor kAccentHover(0x6B, 0xF0, 0x83);
 
@@ -122,10 +122,10 @@ private:
     p.setColor(QPalette::Button, kRaised);
     p.setColor(QPalette::ButtonText, text);
     p.setColor(QPalette::BrightText, Qt::white);
-    p.setColor(QPalette::Light, QColor(0x52, 0x52, 0x52));
-    p.setColor(QPalette::Midlight, QColor(0x3A, 0x3A, 0x3A));
-    p.setColor(QPalette::Mid, QColor(0x2A, 0x2A, 0x2A));
-    p.setColor(QPalette::Dark, QColor(0x14, 0x14, 0x14));
+    p.setColor(QPalette::Light, QColor(0x40, 0x4B, 0x65));
+    p.setColor(QPalette::Midlight, QColor(0x2D, 0x35, 0x4B));
+    p.setColor(QPalette::Mid, QColor(0x21, 0x27, 0x39));
+    p.setColor(QPalette::Dark, QColor(0x10, 0x12, 0x21));
     p.setColor(QPalette::Shadow, Qt::black);
     p.setColor(QPalette::Highlight, kAccent);
     p.setColor(QPalette::HighlightedText, QColor(0x04, 0x26, 0x1A)); // AURORA_ACCENT_TEXT
@@ -134,37 +134,37 @@ private:
     p.setColor(QPalette::PlaceholderText, QColor(255, 255, 255, 120));
     for (auto r : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText})
       p.setColor(QPalette::Disabled, r, dim);
-    p.setColor(QPalette::Disabled, QPalette::Highlight, QColor(0x3A, 0x3A, 0x3A));
+    p.setColor(QPalette::Disabled, QPalette::Highlight, QColor(0x2D, 0x35, 0x4B));
     m_palette = p;
   }
 
   void buildLight() {
     QPalette p;
-    const QColor text(0x14, 0x21, 0x1B), win(0xF4, 0xF7, 0xF5), white(Qt::white);
-    const QColor dim(0x14, 0x21, 0x1B, 89);
+    const QColor text(0x15, 0x1B, 0x33), win(0xF5, 0xF7, 0xFF), white(Qt::white);
+    const QColor dim(0x15, 0x1B, 0x33, 89);
     p.setColor(QPalette::Window, win);
     p.setColor(QPalette::WindowText, text);
     p.setColor(QPalette::Base, white);
-    p.setColor(QPalette::AlternateBase, QColor(0xEE, 0xF2, 0xF0));
-    p.setColor(QPalette::ToolTipBase, QColor(0x2E, 0x2E, 0x2E));
+    p.setColor(QPalette::AlternateBase, QColor(0xEE, 0xF2, 0xFD));
+    p.setColor(QPalette::ToolTipBase, QColor(0x24, 0x2A, 0x3E));
     p.setColor(QPalette::ToolTipText, Qt::white);
     p.setColor(QPalette::Text, text);
-    p.setColor(QPalette::Button, QColor(0xE9, 0xEE, 0xEC));
+    p.setColor(QPalette::Button, QColor(0xE8, 0xEC, 0xFA));
     p.setColor(QPalette::ButtonText, text);
     p.setColor(QPalette::BrightText, Qt::black);
     p.setColor(QPalette::Light, white);
-    p.setColor(QPalette::Midlight, QColor(0xDD, 0xE4, 0xE1));
-    p.setColor(QPalette::Mid, QColor(0xC9, 0xD3, 0xCE));
-    p.setColor(QPalette::Dark, QColor(0xA9, 0xB5, 0xAF));
+    p.setColor(QPalette::Midlight, QColor(0xDC, 0xE2, 0xF4));
+    p.setColor(QPalette::Mid, QColor(0xC7, 0xCF, 0xE6));
+    p.setColor(QPalette::Dark, QColor(0xA8, 0xB1, 0xCC));
     p.setColor(QPalette::Shadow, Qt::black);
     p.setColor(QPalette::Highlight, kAccent);
     p.setColor(QPalette::HighlightedText, QColor(0x04, 0x26, 0x1A));
     p.setColor(QPalette::Link, QColor(0x1C, 0x8A, 0x5C));
     p.setColor(QPalette::LinkVisited, QColor(0x7A, 0x3E, 0xB8));
-    p.setColor(QPalette::PlaceholderText, QColor(0x14, 0x21, 0x1B, 120));
+    p.setColor(QPalette::PlaceholderText, QColor(0x15, 0x1B, 0x33, 120));
     for (auto r : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText})
       p.setColor(QPalette::Disabled, r, dim);
-    p.setColor(QPalette::Disabled, QPalette::Highlight, QColor(0xC9, 0xD3, 0xCE));
+    p.setColor(QPalette::Disabled, QPalette::Highlight, QColor(0xC7, 0xCF, 0xE6));
     m_palette = p;
   }
 
