@@ -63,3 +63,30 @@ mkdir -p "$ROOT/precompiled/usr/lib/locale"
 rm -rf "$ROOT/precompiled/usr/lib/locale/C.utf8"
 cp -r "$TMP/libc-bin/usr/lib/locale/C.utf8" "$ROOT/precompiled/usr/lib/locale/C.utf8"
 echo "OK: locale C.utf8"
+
+# Locales UTF-8 de los idiomas habituales (de locales-all, mismo glibc 2.39). Sin
+# ellos, setlocale("en_GB.UTF-8") falla y hay programas que no arrancan (Bambu Studio
+# pide en_GB). El resto de idiomas: `sudo apt install locales-all` (233 MB).
+AURORA_LOCALES="en_US en_GB es_ES es_MX es_AR ca_ES eu_ES gl_ES fr_FR de_DE it_IT
+  pt_PT pt_BR nl_NL sv_SE cs_CZ pl_PL hu_HU ru_RU uk_UA tr_TR ja_JP ko_KR zh_CN zh_TW"
+ls locales-all_*.deb >/dev/null 2>&1 || apt-get download locales-all >/dev/null
+rm -rf "$TMP/locales-all" && mkdir -p "$TMP/locales-all"
+dpkg -x locales-all_*.deb "$TMP/locales-all"
+# C.utf8 no viene en el paquete y muchos enlaces apuntan a él.
+cp -r "$ROOT/precompiled/usr/lib/locale/C.utf8" "$TMP/locales-all/usr/lib/locale/"
+# En el paquete casi todo son enlaces a otros idiomas (también a los que no se
+# incluyen): se copia el contenido y los ficheros repetidos vuelven a enlazarse.
+for l in $AURORA_LOCALES; do
+  rm -rf "$ROOT/precompiled/usr/lib/locale/$l.utf8"
+  cp -rL "$TMP/locales-all/usr/lib/locale/$l.utf8" "$ROOT/precompiled/usr/lib/locale/"
+done
+(
+  cd "$ROOT/precompiled/usr/lib/locale"
+  declare -A visto
+  while IFS= read -r f; do
+    h=$(md5sum < "$f")
+    if [ -z "${visto[$h]:-}" ]; then visto[$h]=$f
+    elif [[ $f != C.utf8/* ]]; then ln -sfr "${visto[$h]}" "$f"; fi
+  done < <(find C.utf8 -type f | sort; find *_*.utf8 -type f | sort)
+)
+echo "OK: locales UTF-8 ($(echo $AURORA_LOCALES | wc -w) idiomas)"
