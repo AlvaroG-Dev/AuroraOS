@@ -52,7 +52,7 @@ uint32_t uip_level_color(void) {
   return a ? a : g_theme->light ? 0xFF4FA883 : 0xFF57B88D;
 }
 
-int dock_icon_base(void) { return 60 * uiprefs_preset()->dock_scale_pct / 100; }
+int dock_icon_base(void) { return 48 * uiprefs_preset()->dock_scale_pct / 100; }
 
 int uip_epoch_to_dt(int64_t t, rtc_datetime_t *o) {
   int64_t days = t / 86400, rem = t % 86400;
