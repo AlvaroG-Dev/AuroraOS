@@ -403,6 +403,8 @@ process_t *process_spawn(const char *name, const void *elf_data,
 process_t *process_load(const char *path);
 process_t *process_load_args(const char *path, int argc,
                              const char *const *argv);
+// RLIMIT_NPROC y PID namespace muerto: 0 o errno. Lo comprueban fork y spawn.
+int process_may_create_child(process_t *parent);
 process_t *process_spawn_child(process_t *parent, const char *path);
 
 int process_waitpid(process_t *parent, int32_t pid, int *status_out,

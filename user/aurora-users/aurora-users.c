@@ -180,8 +180,13 @@ static int cmd_login(int argc, char **argv) {
       force = argv[++i];
   }
   klog("[aurora-users] login uid=%u euid=%u force=%s", getuid(), geteuid(), force ? force : "-");
-  if (force && geteuid() != 0)
-    die("login: -f requiere privilegios de root");
+  // Es setuid-root: geteuid() siempre es 0. Sin contraseña solo entra root, o
+  // cada usuario como sí mismo (Terminal).
+  if (force && getuid() != 0) {
+    struct passwd *fpw = getpwnam(force);
+    if (!fpw || fpw->pw_uid != getuid())
+      die("login: -f requiere ser root");
+  }
   for (int tries = 0; tries < 5; tries++) {
     char user[64], pass[256];
     struct passwd *pw = NULL;

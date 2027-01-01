@@ -9501,6 +9501,8 @@ static int64_t a_spawn(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4,
     return -EFAULT;
   char p[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, (const char *)path, p, sizeof(p));
+  if (rc == 0)
+    rc = process_may_create_child(proc);
   if (rc != 0)
     return rc;
   process_t *child = process_spawn_child(proc, p);
@@ -9516,6 +9518,8 @@ static int64_t a_spawn_args(uint64_t path, uint64_t argv, uint64_t argc,
 
   char p[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, (const char *)path, p, sizeof(p));
+  if (rc == 0)
+    rc = process_may_create_child(proc);
   if (rc != 0)
     return rc;
 
@@ -9601,6 +9605,8 @@ static int64_t a_spawn_args_fds(uint64_t path, uint64_t argv, uint64_t argc,
 
   char p[VFS_PATH_MAX];
   int rc = resolve_user_path(proc, (const char *)path, p, sizeof(p));
+  if (rc == 0)
+    rc = process_may_create_child(proc);
   if (rc != 0)
     return rc;
 

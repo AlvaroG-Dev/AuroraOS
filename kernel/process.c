@@ -1111,6 +1111,17 @@ static void exec_apply_ids(process_t *p, uint32_t euid, uint32_t egid) {
   p->egid = p->sgid = p->fsgid = egid;
 }
 
+// Lo que exigen execve y spawn antes de ejecutar un fichero: montaje sin
+// noexec, algún bit x y permiso de ejecución del que llama. Sin esto último se
+// podría lanzar un setuid reservado a un grupo (4750).
+static int exec_may(vfs_node_t *exe, const char *path) {
+  if (vfs_mount_flags(path) & VFS_MS_NOEXEC) // mount -o noexec
+    return -EACCES;
+  if ((exe->mode & 0111) == 0 || vfs_check_access(exe, VFS_X_OK) != 0)
+    return -EACCES;
+  return 0;
+}
+
 // Un hijo (fork o spawn) nace con las credenciales y el confinamiento del padre.
 static void process_copy_creds(process_t *child, process_t *parent) {
   child->uid = parent->uid;
@@ -1362,11 +1373,8 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
 
   uint32_t umask = proc->fs->umask; // process_init_creds la pone a 022
   process_init_creds(proc);
-  if (parent) {
+  if (parent)
     process_umask_set(proc, umask);
-    process_copy_creds(proc, parent);
-    exec_apply_ids(proc, x_euid, x_egid);
-  }
 
   if (process_set_envp(proc, envc, envp) != 0 ||
       process_set_argv(proc, argc, argv) != 0) {
@@ -1377,6 +1385,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     if (interp_inode)
       vfs_node_free(interp_inode);
     paging_free_user_space(pml4_phys);
+    fs_put(proc->fs);
     kfree(proc);
     return NULL;
   }
@@ -1391,6 +1400,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     if (interp_inode)
       vfs_node_free(interp_inode);
     paging_free_user_space(pml4_phys);
+    fs_put(proc->fs);
     kfree(proc);
     return NULL;
   }
@@ -1407,6 +1417,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
       if (interp_inode)
         vfs_node_free(interp_inode);
       paging_free_user_space(pml4_phys);
+      fs_put(proc->fs);
       kfree(proc);
       return NULL;
     }
@@ -1426,6 +1437,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
       if (interp_inode)
         vfs_node_free(interp_inode);
       paging_free_user_space(pml4_phys);
+      fs_put(proc->fs);
       kfree(proc);
       return NULL;
     }
@@ -1440,6 +1452,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     task_put(task);
     task_put(task);
     paging_free_user_space(pml4_phys);
+    fs_put(proc->fs);
     kfree(proc);
     return NULL;
   }
@@ -1520,9 +1533,14 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
 
   task->proc = proc;
 
-  // El hijo de un proceso en un PID namespace (sandbox) nace dentro de él.
-  if (parent)
+  // Credenciales y confinamiento del padre. Van al final: ninguna salida de
+  // error posterior tiene que soltar esas referencias. En un PID namespace
+  // (sandbox) el hijo nace dentro de él.
+  if (parent) {
+    process_copy_creds(proc, parent);
+    exec_apply_ids(proc, x_euid, x_egid);
     pidns_assign(proc, parent->pidns_kids ? parent->pidns_kids : pidns_of(parent));
+  }
 
   unsigned long flags = spin_lock_irqsave(&process_lock);
   proc->next = process_list;
@@ -1557,6 +1575,18 @@ static process_t *process_load_with_ppid_args_cwd_fds(
     vfs_node_free(node);
     LOG_ERR("[PROC] '%s' no es legible", path);
     return NULL;
+  }
+
+  static const char *const no_args[] = {""};
+  if (parent) { // lanzado por un programa: mismas reglas que execve
+    if (exec_may(node, path) != 0) {
+      vfs_node_free(node);
+      return NULL;
+    }
+    if (argc == 0) {
+      argv = no_args;
+      argc = 1;
+    }
   }
 
   struct elf_vfs_ctx ctx = {.node = node};
@@ -2828,6 +2858,26 @@ int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set
   return sys_clone_process_fs(child_rsp, ptid, ctid_set, ctid_clear, 0);
 }
 
+int process_may_create_child(process_t *parent) {
+  // Como Linux: en un espacio de PID cuyo init ya salio no se crean procesos.
+  pidns_t *kns = parent->pidns_kids ? parent->pidns_kids : pidns_of(parent);
+  if (pidns_chain_dead(kns))
+    return -ENOMEM;
+
+  // [U7.2] RLIMIT_NPROC por usuario (anti fork-bomb). Root y CAP_SYS_RESOURCE
+  // quedan exentos, como en Linux.
+  if (!cap_raised(parent, CAP_SYS_RESOURCE) && !cap_raised(parent, CAP_SYS_ADMIN)) {
+    struct nproc_ctx c = {parent->uid, 0};
+    process_for_each(nproc_count_cb, &c);
+    if ((uint64_t)c.n >= parent->rlimits[RLIMIT_NPROC].rlim_cur) {
+      LOG_INFO("[AUDIT] proceso denegado: uid=%u alcanza RLIMIT_NPROC (%d)",
+               (unsigned)parent->uid, c.n);
+      return -EAGAIN;
+    }
+  }
+  return 0;
+}
+
 // share_fs: clone(CLONE_FS), el hijo comparte raiz, cwd y umask con el padre.
 int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
                              uint32_t *ctid_set, uint32_t *ctid_clear,
@@ -2837,24 +2887,9 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     LOG_ERR("[FORK] sin proceso actual");
     return -EINVAL;
   }
-  {
-    // Como Linux: en un espacio de PID cuyo init ya salio no se crean procesos.
-    pidns_t *kns = parent->pidns_kids ? parent->pidns_kids : pidns_of(parent);
-    if (pidns_chain_dead(kns))
-      return -ENOMEM;
-  }
-
-  // [U7.2] RLIMIT_NPROC por usuario (anti fork-bomb). Root y CAP_SYS_RESOURCE
-  // quedan exentos, como en Linux.
-  if (!cap_raised(parent, CAP_SYS_RESOURCE) && !cap_raised(parent, CAP_SYS_ADMIN)) {
-    struct nproc_ctx c = {parent->uid, 0};
-    process_for_each(nproc_count_cb, &c);
-    if ((uint64_t)c.n >= parent->rlimits[RLIMIT_NPROC].rlim_cur) {
-      LOG_INFO("[AUDIT] fork denegado: uid=%u alcanza RLIMIT_NPROC (%d)",
-               (unsigned)parent->uid, c.n);
-      return -EAGAIN;
-    }
-  }
+  int may = process_may_create_child(parent);
+  if (may != 0)
+    return may;
 
   registers_t *regs = syscall_current_regs();
   if (!regs) {
@@ -3304,13 +3339,17 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     vfs_node_free(exe_node);
     return -EACCES;
   }
-  if (vfs_mount_flags(path) & VFS_MS_NOEXEC) { // mount -o noexec
+  int may = exec_may(exe_node, path);
+  if (may != 0) {
     vfs_node_free(exe_node);
-    return -EACCES;
+    return may;
   }
-  if ((exe_node->mode & 0111) == 0) {
-    vfs_node_free(exe_node);
-    return -EACCES;
+  // Como Linux: nunca argc=0, argv[0] queda "" (un setuid que lo dé por hecho
+  // no debe leer el entorno como argumentos).
+  static const char *const no_args[] = {""};
+  if (argc == 0) {
+    argv = no_args;
+    argc = 1;
   }
 
   // [U1.4] Se calculan aquí para que el auxv (AT_UID.., AT_SECURE) ya refleje

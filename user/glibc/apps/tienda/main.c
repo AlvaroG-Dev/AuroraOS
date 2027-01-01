@@ -519,7 +519,7 @@ struct t_dirent64 {
 static int g_dirty;
 static char *g_sicons;  // nombres separados por '\n'
 static size_t g_sicons_len;
-static char g_sdir[64];
+static char g_sdir[128];
 static int g_sicons_ready;      // 1 = existe el marcador .listo
 static uint64_t g_sicons_check; // ms del ultimo vistazo
 static int g_sicons_started;
@@ -564,10 +564,15 @@ static void sicons_load_index(void) {
 static void sicons_tick(void) {
   uint64_t now = aui__now_ms();
   if (!g_sdir[0]) {
-    snprintf(g_sdir, sizeof(g_sdir), "%s",
-             file_exists("/data/aurora-store-icons/.listo") || file_exists("/data") ? "/data/aurora-store-icons"
-                                                                                     : "/tmp/aurora-store-icons");
-    char m[96];
+    // La misma eleccion que hace aurora-store-icons.
+    const char *d = "/data/aurora-store-icons", *home = getenv("HOME");
+    int shared = file_exists("/data/aurora-store-icons/.listo") || syscall(SYS_ACCESS, (uint64_t)d, 2, 0, 0, 0) == 0 ||
+                 (!file_exists(d) && syscall(SYS_ACCESS, (uint64_t)"/data", 2, 0, 0, 0) == 0);
+    if (shared)
+      snprintf(g_sdir, sizeof(g_sdir), "%s", d);
+    else
+      snprintf(g_sdir, sizeof(g_sdir), "%.100s/.cache/aurora-store-icons", home && *home ? home : "/tmp");
+    char m[160];
     snprintf(m, sizeof(m), "%s/.listo", g_sdir);
     g_sicons_ready = file_exists(m);
     sicons_load_index();
@@ -575,7 +580,7 @@ static void sicons_tick(void) {
   if (g_sicons_ready || now - g_sicons_check < 4000)
     return;
   g_sicons_check = now;
-  char m[96];
+  char m[160];
   snprintf(m, sizeof(m), "%s/.listo", g_sdir);
   if (file_exists(m)) {
     g_sicons_ready = 1;

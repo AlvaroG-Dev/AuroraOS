@@ -1,9 +1,12 @@
 #!/bin/sh
 # Baja los iconos de la Tienda (solo iconos: ~8 MB, del indice AppStream de Ubuntu) y los
-# deja en /data/aurora-store-icons/<paquete>_<icono>.png. Lo lanza la Tienda en segundo
+# deja en /data/aurora-store-icons/<paquete>_<icono>.png (o en ~/.cache si no puede). Lo lanza la Tienda en segundo
 # plano la primera vez que hay red; despues los usa sin conexion.
+# La misma eleccion que hace la Tienda (sicons_tick).
 D=/data/aurora-store-icons
-[ -w /data ] || D=/tmp/aurora-store-icons
+if [ ! -e "$D/.listo" ] && [ ! -w "$D" ] && { [ -e "$D" ] || [ ! -w /data ]; }; then
+  D="${HOME:-/tmp}/.cache/aurora-store-icons"
+fi
 mkdir -p "$D" || exit 1
 [ -e "$D/.listo" ] && exit 0
 T=$(mktemp -d /tmp/store-icons.XXXXXX) || exit 1
