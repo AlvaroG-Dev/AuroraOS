@@ -4409,8 +4409,9 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   file_descriptor_t *f = fd_get_for_proc(proc, fd);
   if (!f)
     return -EBADF;
-  // Las tuberias tienen sus propios cerrojos y no los retienen mientras duermen.
-  if (vfs_node_is_pipe(f->node) && f->node->ops->read_fd) {
+  // Las tuberias y los sockets locales tienen sus propios cerrojos y no los retienen mientras duermen.
+  if ((vfs_node_is_pipe(f->node) && f->node->ops->read_fd) ||
+      unix_node_is(f->node)) {
     int64_t r = f->node->ops->read_fd(f, buf, count, &f->offset);
     fd_put(f);
     return r;
@@ -4583,7 +4584,8 @@ int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
 // Escribe en `f` y suelta la referencia que trae.
 static int64_t vfs_write_file(file_descriptor_t *f, const void *buf,
                               size_t count) {
-  if (vfs_node_is_pipe(f->node) && f->node->ops->write_fd) {
+  if ((vfs_node_is_pipe(f->node) && f->node->ops->write_fd) ||
+      unix_node_is(f->node)) {
     int64_t r = f->node->ops->write_fd(f, buf, count, &f->offset);
     fd_put(f);
     return r;

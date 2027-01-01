@@ -2616,6 +2616,11 @@ static int64_t k_writev(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
   if (!access_ok((void *)iov_uptr, iovcnt * sizeof(struct k_iovec)))
     return -EFAULT;
 
+  if (unix_fd_is_socket(proc, (int)fd)) {
+    int64_t r = unix_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, true);
+    if (r != -ENOTSOCK)
+      return r;
+  }
   if (vfs_fd_is_msg(proc, (int)fd))
     return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 1);
 
@@ -2665,6 +2670,11 @@ static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
   if (!access_ok((void *)iov_uptr, iovcnt * sizeof(struct k_iovec)))
     return -EFAULT;
 
+  if (unix_fd_is_socket(proc, (int)fd)) {
+    int64_t r = unix_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, false);
+    if (r != -ENOTSOCK)
+      return r;
+  }
   if (vfs_fd_is_msg(proc, (int)fd) == VFS_MSG_SOCKET)
     return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 0);
 

@@ -11,6 +11,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -197,7 +199,8 @@ static void thru(const char *n, size_t chunk) {
     uint64_t s = now();
     pthread_create(&t, 0, sink, (void *)(8 * MB));
     for (size_t d = 0; d < 8 * MB;) {
-      ssize_t w = write(snd, buf, chunk);
+      size_t c = 8 * MB - d < chunk ? 8 * MB - d : chunk; // ni un byte de mas
+      ssize_t w = write(snd, buf, c);
       if (w <= 0) { printf("BENCH-ERR %s errno=%d\n", n, errno); return; }
       d += w;
     }
@@ -316,6 +319,10 @@ int main(int c, char **a) {
       dup2(k, 0); dup2(k, 1); dup2(k, 2);
     }
     mount("tmpfs", "/tmp", "tmpfs", 0, 0);
+    struct ifreq ifr = {.ifr_name = "lo", .ifr_flags = IFF_UP | IFF_RUNNING};
+    int ls = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(ls, SIOCSIFFLAGS, &ifr); // Linux arranca con lo apagado
+    close(ls);
     sleep(5);
   }
   if (strchr(m, 'x')) others();
