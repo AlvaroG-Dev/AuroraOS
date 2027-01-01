@@ -854,14 +854,20 @@ static int sandbox_selector(const char *p, const char *end) {
 
 // aurora-portal --selector: el selector para quien no habla D-Bus (Tk, Java, Wine). La misma
 // petición que /usr/bin/selector, pero la ventana madre puede ser de X11: parent=x11:<hex>.
-// Con --fin escribe al final exit=<código> (un programa de Windows no ve cómo acaba uno de aquí).
+// Con --fin la petición acaba en fin=1 y escribe al final exit=<código> (un programa de Windows no ve cómo acaba uno de aquí).
 static int run_selector(gboolean end) {
   GString *in = g_string_new(NULL), *out = g_string_new(NULL);
   char b[4096];
   for (int i = 0; end && i < 2; i++) // Wine da sus sockets sin bloqueo
     fcntl(i, F_SETFL, fcntl(i, F_GETFL) & ~O_NONBLOCK);
-  for (ssize_t n; (n = read(0, b, sizeof(b))) > 0;)
+  static const char last[] = "fin=1"; // con su cero: la petición acaba aquí
+  for (ssize_t n; (n = read(0, b, sizeof(b))) > 0;) {
     g_string_append_len(in, b, n);
+    if (end && in->len >= sizeof(last) && !memcmp(in->str + in->len - sizeof(last), last, sizeof(last))) {
+      g_string_truncate(in, in->len - sizeof(last));
+      break;
+    }
+  }
   g_string_append_c(in, 0);
   if (g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS)) {
     int code = sandbox_selector(in->str, in->str + in->len - 1);

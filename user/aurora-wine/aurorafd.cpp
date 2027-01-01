@@ -235,6 +235,7 @@ struct Request {
     HWND top = owner ? GetAncestor(owner, GA_ROOT) : NULL;
     ULONG_PTR x = top ? (ULONG_PTR)GetPropA(top, "__wine_x11_whole_window") : 0;
     if (x) { char t[40]; wsprintfA(t, "parent=x11:%x", (UINT)x); flag(t); }
+    flag("fin=1"); // aurora-portal no espera a que se cierre el socket
     SOCKET sv[2];
     if (!pair(sv)) return -1;
     WCHAR exe[600] = L"\\\\?\\unix", env[500];
