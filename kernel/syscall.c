@@ -7138,6 +7138,55 @@ static int64_t k_mprotect(uint64_t addr, uint64_t length, uint64_t prot,
   return sys_mprotect(proc, addr, length, prot);
 }
 
+// ---------- claves de proteccion de memoria (329..331) ----------
+// Sin PKU activado (CR4.PKE) no hay claves que dar: es lo que responde Linux en una
+// CPU sin ellas, y V8/glibc siguen con mprotect.
+static int64_t k_pkey_alloc(uint64_t flags, uint64_t rights, uint64_t a3,
+                            uint64_t a4, uint64_t a5) {
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return flags || (rights & ~3ULL) ? -EINVAL : -ENOSPC;
+}
+static int64_t k_pkey_free(uint64_t key, uint64_t a2, uint64_t a3, uint64_t a4,
+                           uint64_t a5) {
+  (void)key;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return -EINVAL; // ninguna esta dada
+}
+static int64_t k_pkey_mprotect(uint64_t addr, uint64_t length, uint64_t prot,
+                               uint64_t key, uint64_t a5) {
+  if ((int)key != -1) // -1 = sin clave: un mprotect normal
+    return -EINVAL;
+  return k_mprotect(addr, length, prot, 0, a5);
+}
+
+// ---------- io_uring (425..427) y Landlock (444..446) ----------
+// No estan hechos. Responden como un Linux que los tiene desactivados
+// (kernel.io_uring_disabled=2, Landlock fuera de lsm=): es el caso que los programas
+// ya tratan, y pasan a epoll o a seguir sin ese aislamiento.
+static int64_t k_io_uring_off(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                              uint64_t a5) {
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return -EPERM;
+}
+static int64_t k_landlock_off(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                              uint64_t a5) {
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return -EOPNOTSUPP;
+}
+
 // ---------- [4.4] mknod ----------
 // name_to_handle_at(2): ningun FS soporta file handles. systemd/libudev lo
 // tratan como "sin soporte" y usan fdinfo/statx para el mount id.
@@ -11067,7 +11116,16 @@ static const syscall_entry_t linux_table[] = {
     [325] = {k_mlock, "mlock2"},
     [327] = {k_preadv2, "preadv2"},
     [328] = {k_pwritev2, "pwritev2"},
+    [329] = {k_pkey_mprotect, "pkey_mprotect"},
+    [330] = {k_pkey_alloc, "pkey_alloc"},
+    [331] = {k_pkey_free, "pkey_free"},
+    [425] = {k_io_uring_off, "io_uring_setup"},
+    [426] = {k_io_uring_off, "io_uring_enter"},
+    [427] = {k_io_uring_off, "io_uring_register"},
     [436] = {k_close_range, "close_range"},
+    [444] = {k_landlock_off, "landlock_create_ruleset"},
+    [445] = {k_landlock_off, "landlock_add_rule"},
+    [446] = {k_landlock_off, "landlock_restrict_self"},
     [SYS_SET_ROBUST_LIST] = {k_set_robust_list, "set_robust_list"},
     [SYS_PRLIMIT64] = {k_prlimit64, "prlimit64"},
     [SYS_GETRLIMIT] = {k_getrlimit, "getrlimit"},

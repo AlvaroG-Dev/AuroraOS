@@ -1163,6 +1163,7 @@ static char *gen_vmstat(size_t *out_len) {
     VM("aurora_bcache_misses", bs.misses);
     VM("aurora_bcache_evictions", bs.evictions);
     VM("aurora_bcache_bufs", bs.bufs);
+    VM("aurora_bcache_dirty", bs.dirty);
   }
   VM("nr_zone_inactive_anon", 0);
   VM("nr_zone_active_anon", 0);

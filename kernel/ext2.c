@@ -1346,7 +1346,7 @@ static int ext2_sb_commit(ext2_fs_t *fs, int clean) {
   int idle = bc_fs_idle(fs->bdev, 1); // siempre se llama entre dos operaciones
   int rc = ext2_sb_store(fs, clean);
   if (rc == 0)
-    rc = bc_sync_dev(fs->bdev);
+    rc = bc_commit_dev(fs->bdev);
   // needs_recovery tiene que estar en el propio superbloque, no solo en el log: es
   // lo que hace que alguien mire el log tras un corte.
   if (rc == 0 && !clean && fs->jn)
@@ -1363,6 +1363,11 @@ static uint32_t ext2_jnl_cap(const ext2_fs_t *fs);
 static uint32_t ext2_jnl_room(const ext2_fs_t *fs);
 static void ext2_commit_frees(ext2_fs_t *fs);
 static void ext2_kick_flushd(void);
+enum { KICK_ALL = 1, KICK_DATA = 2 }; // volcado completo / solo datos ordenados
+static void ext2_kick_flushd_for(int what);
+// Con tantos datos nuevos sin escribir se adelanta su volcado: cualquier fsync del
+// disco los tiene que esperar (salen antes que los metadatos que los apuntan).
+#define EXT2_ORD_KICK 1024u
 // ext2.burst=1 (solo pruebas de cortes): deja juntar mucho mas antes de volcar.
 static int g_burst;
 // Con tantos metadatos sucios hay que confirmar antes de seguir ensuciando.
@@ -1380,7 +1385,7 @@ static int ext2_begin_write_n(ext2_fs_t *fs, uint64_t blocks) {
   if (fs->jn) { // que una transacción nunca desborde el journal
     uint32_t high = ext2_jnl_high(fs), d = bc_dirty_meta(fs->bdev);
     if (d > high)
-      rc = bc_sync_dev(fs->bdev);
+      rc = bc_commit_dev(fs->bdev);
     else if (d > high / 2 && !g_burst)
       ext2_kick_flushd(); // que lo haga el hilo, sin parar a nadie
     // Quedan pocos bloques sin contar los recien liberados: recuperarlos aqui, entre
@@ -1948,7 +1953,7 @@ static int ext2_frees_logged(ext2_fs_t *fs, uint32_t nb);
 static void ext2_commit_frees(ext2_fs_t *fs) {
   if (!fs->npend_blk && !fs->npend_ino)
     return;
-  if (bc_sync_dev(fs->bdev) != 0 || // inodos/directorios ya en disco
+  if (bc_commit_dev(fs->bdev) != 0 || // inodos/directorios ya en disco
       // y nada en el log que los reescriba
       (ext2_frees_logged(fs, fs->npend_blk) && bc_checkpoint(fs->bdev) != 0))
     return;                         // si falla, se reintenta más tarde
@@ -1959,7 +1964,8 @@ static void ext2_commit_frees(ext2_fs_t *fs) {
 }
 
 // Lo mismo sin tener fs->lock durante la E/S. Devuelve el resultado del volcado.
-static int ext2_flush_unlocked(ext2_fs_t *fs) {
+// `all`: con todos los datos (sync); si no, solo los que piden los metadatos.
+static int ext2_flush_unlocked(ext2_fs_t *fs, int all) {
   mutex_lock(&fs->lock);
   uint32_t nb = 0, ni = 0, gen = 0;
   if (fs->rw) {
@@ -1969,7 +1975,7 @@ static int ext2_flush_unlocked(ext2_fs_t *fs) {
     gen = fs->pend_gen;
   }
   mutex_unlock(&fs->lock);
-  int rc = bc_sync_dev(fs->bdev);
+  int rc = all ? bc_sync_dev(fs->bdev) : bc_commit_dev(fs->bdev);
   int logged = 0;
   if (nb && rc == 0) {
     mutex_lock(&fs->lock);
@@ -4091,7 +4097,10 @@ static int64_t ext2_node_write(vfs_node_t *node, uint64_t offset, size_t size,
       memset(d + boff + n, 0, fs->bs - boff - n);
     }
     memcpy(d + boff, src + done, n);
-    bc_mark_dirty_data(b);
+    if (fresh || pos + n > ip->size)
+      bc_mark_dirty_data(b);
+    else
+      bc_mark_dirty_over(b, ip->ino);
     bc_put(b);
     done += (int64_t)n;
   }
@@ -4117,8 +4126,11 @@ static int64_t ext2_node_write(vfs_node_t *node, uint64_t offset, size_t size,
     ext2_ip_flush(fs, ip);
 out:
   mutex_unlock(&fs->lock);
-  if (done > 0)
+  if (done > 0) {
     bc_balance(fs->bdev, fs->bs);
+    if (bc_dirty_ordered(fs->bdev) > EXT2_ORD_KICK)
+      ext2_kick_flushd_for(KICK_DATA);
+  }
   return done > 0 ? done : rc;
 }
 
@@ -4590,7 +4602,7 @@ static int ext2_fsync_op(vfs_node_t *node) {
   mutex_lock(&en->fs->lock);
   ext2_pg_sync_ino(en->fs, en->ip); // cambios hechos a través de mmap
   mutex_unlock(&en->fs->lock);
-  return bc_sync_dev(en->fs->bdev) == 0 ? 0 : -EIO;
+  return bc_sync_ino(en->fs->bdev, en->ip->ino) == 0 ? 0 : -EIO;
 }
 
 // Todo lo de la pagina `po` esta en el bcache (o es hueco): copiarla no lee del disco.
@@ -5504,10 +5516,12 @@ int ext2_mount(block_device_t *bdev, void **fs_priv_out) {
 static int g_flushd_started;
 static completion_t g_flushd_cv;
 static int g_flushd_kick;
-static void ext2_kick_flushd(void) {
-  if (g_flushd_started && !__atomic_exchange_n(&g_flushd_kick, 1, __ATOMIC_ACQ_REL))
+static void ext2_kick_flushd_for(int what) {
+  if (g_flushd_started &&
+      !(__atomic_fetch_or(&g_flushd_kick, what, __ATOMIC_ACQ_REL) & what))
     complete(&g_flushd_cv);
 }
+static void ext2_kick_flushd(void) { ext2_kick_flushd_for(KICK_ALL); }
 #define EXT2_MAX_RW 8
 static ext2_fs_t *g_rw_fs[EXT2_MAX_RW];
 static mutex_t g_rw_lock; // orden: g_rw_lock -> fs->lock
@@ -5550,19 +5564,33 @@ static int ext2_flushd(void *arg) {
     for (const char *p = v; *p >= '0' && *p <= '9'; p++)
       home_s = home_s * 10 + (uint64_t)(*p - '0');
   }
+  uint64_t next = sched_get_ticks() + 5000;
   while (!kthread_should_stop()) {
-    wait_for_completion_timeout(&g_flushd_cv, 5000);
-    __atomic_store_n(&g_flushd_kick, 0, __ATOMIC_RELEASE);
+    uint64_t now = sched_get_ticks();
+    if (now < next)
+      wait_for_completion_timeout(&g_flushd_cv, next - now);
+    int kick = __atomic_exchange_n(&g_flushd_kick, 0, __ATOMIC_ACQ_REL);
+    int all = (kick & KICK_ALL) || sched_get_ticks() >= next;
+    if (all)
+      next = sched_get_ticks() + 5000;
     mutex_lock(&g_rw_lock);
     for (int i = 0; i < EXT2_MAX_RW; i++) {
       ext2_fs_t *fs = g_rw_fs[i];
       if (!fs)
         continue;
-      ext2_flush_unlocked(fs);
+      if (!all) {
+        bc_sync_ordered_dev(fs->bdev);
+        continue;
+      }
+      // El grueso va antes y cediendo el turno: quien guarda un fichero no espera
+      // a los datos de los demas.
+      bc_sync_data_dev(fs->bdev);
+      ext2_flush_unlocked(fs, 0);
       bc_home_writeback(fs->bdev, home_s * 1000000000ull);
     }
     mutex_unlock(&g_rw_lock);
-    bc_sync_all();
+    if (all)
+      bc_sync_all();
   }
   return 0;
 }
@@ -5751,7 +5779,7 @@ static int ext2_sync_op(void *fs_priv) {
     return -EINVAL;
   // Con journal, lo confirmado ya es recuperable: no hace falta marcar el FS como
   // limpio (y volver a marcarlo sucio con la siguiente escritura) en cada sync.
-  int rc0 = ext2_flush_unlocked(fs);
+  int rc0 = ext2_flush_unlocked(fs, 1);
   // sync(2) deja ademas cada cosa en su sitio: quien lea el disco sin pasar por
   // el journal (un cargador de arranque) lo ve al dia.
   if (rc0 == 0 && fs->jn)
@@ -6516,7 +6544,10 @@ static int jnl_commit(void *priv, bc_buf_t **bufs, uint32_t n) {
   j->used += need;
   j->seq++;
   uint32_t room = j->maxlen - j->first;
-  return room < 4 * j->cap || room - j->used < 2 * j->cap + 64;
+  uint32_t room2 = room - j->used;
+  if (room < 4 * j->cap || room2 < 2 * j->cap + 64)
+    return 2;
+  return room2 < room / 2;
 }
 
 // Lee del log la ultima copia confirmada de `blk`.

@@ -54,6 +54,10 @@ def prueba(img, k, desc):
         if ls:
             bad.append('e2fsck: ' + ' | '.join(ls[:4]))
     a, b = cat(img, '/ord/a'), cat(img, '/ord/b')
+    # `a` no pasa de i hasta que vuelve el fsync de `b` (que se reescribe en su sitio).
+    nb = int(b[:10]) if b[:10].strip(b'\0') else 0
+    if len(a) // 300 > nb + 1:
+        bad.append(f'a tiene {len(a) // 300} registros y b se quedo en {nb}')
     if b[:10].strip(b'\0'):
         n = int(b[:10])
         if len(a) < n * 300:

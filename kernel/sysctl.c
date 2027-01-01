@@ -441,7 +441,13 @@ static int sysctl_inotify_events_read(char *buf, size_t cap, size_t *out_len) {
   return emit_u64(buf, cap, out_len, 16384);
 }
 
+// 2 = desactivado para todos (ver k_io_uring_off en syscall.c).
+static int sysctl_io_uring_read(char *buf, size_t cap, size_t *out_len) {
+  return emit_u64(buf, cap, out_len, 2);
+}
+
 static const sysctl_entry_t g_entries[] = {
+    {"kernel/io_uring_disabled", 0444, sysctl_io_uring_read, NULL},
     {"fs/inotify/max_user_watches", 0444, sysctl_inotify_watches_read, NULL},
     {"fs/inotify/max_user_instances", 0444, sysctl_inotify_instances_read,
      NULL},
