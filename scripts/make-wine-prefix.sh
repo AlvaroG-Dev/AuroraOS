@@ -68,6 +68,15 @@ for sub, arch in (("system32", "x86_64-windows"), ("syswow64", "i386-windows")):
                 n += 1
 print("[wine-prefix] %d DLL enlazadas (%d MiB menos)" % (n, saved >> 20))
 EOF
+    # Fechas y nombre de la maquina que compila fuera: el mismo Wine da siempre la misma plantilla y
+    # aurora-update no la reenvia en cada version.
+    h=$(hostname | tr 'a-z' 'A-Z' | cut -c1-15)
+    sed -i -E -e 's/^(\[.*\]) [0-9]+$/\1 1767225600/' -e 's/^#time=[0-9a-f]+$/#time=1dc7ab2f2b20000/' \
+        -e 's/^("MachineGuid"=).*/\1"a0707a05-0000-4000-8000-000000000001"/' \
+        -e 's/^("InstallDate"=dword:).*/\16955b900/' -e "s/=\"$h\"\$/=\"AURORA\"/I" \
+        "$tmp"/system.reg "$tmp"/user.reg "$tmp"/userdef.reg
+    # aurora-wine lo cambia por la fecha de wine.inf del equipo al copiar la plantilla.
+    echo 1767225600 >"$tmp/.update-timestamp"
     echo "$stamp" >"$tmp/.aurora-stamp"
     rm -rf "$CACHE"
     mv "$tmp" "$CACHE"

@@ -117,12 +117,15 @@ linuxkpi-drv: tools/kurbuild
 # Descarga las fuentes y compila nv-kernel.o si faltan; no va en
 # `linuxkpi` (la primera vez tarda). Se carga con lkpi.load=linuxkpi,nvidia.
 NVKMS_DEBUG ?= 1
+# Sin esto "nvidia id" lleva fecha, usuario y maquina: los .kur (y con ellos lib/modules/linuxkpi/id y el
+# initrd) cambiarian en cada compilacion y toda actualizacion traeria 24 MiB y pediria reiniciar.
+NV_REPRO := NV_BUILD_USER=aurora NV_BUILD_HOST=aurora DATE="echo reproducible"
 .PHONY: nvidia nvidia-test nvidia-test-off
 nvidia: tools/kurbuild $(LKPI_BUILD)/linuxkpi.kur
 	@[ -d build/linuxkpi_src/nvidia-open/src ] || scripts/fetch-linux-drivers.sh
 	@scripts/nvidia-src-patch.sh
 	@[ -f build/linuxkpi_src/nvidia-open/src/nvidia/_out/Linux_x86_64/nv-kernel.o ] || \
-		$(MAKE) --no-print-directory -C build/linuxkpi_src/nvidia-open/src/nvidia -j$$(nproc)
+		$(MAKE) --no-print-directory -C build/linuxkpi_src/nvidia-open/src/nvidia $(NV_REPRO) -j$$(nproc)
 	@[ build/nvidia-kpi/out/conftest/functions.h -nt scripts/nvidia-conftest.sh ] || scripts/nvidia-conftest.sh
 	@scripts/nvidia-kpi-cc.sh | grep -E "^compilan" 
 	@scripts/nvidia-link.sh | grep "^OK"
@@ -131,10 +134,10 @@ nvidia: tools/kurbuild $(LKPI_BUILD)/linuxkpi.kur
 	@cp -f build/nvidia-kpi/nvidia.kur $(LKPI_MODDIR)/nvidia.kur
 	@if [ "$(NVKMS_DEBUG)" = 1 ]; then \
 		[ -f build/linuxkpi_src/nvidia-open/src/nvidia-modeset/_out/dbg/nv-modeset-kernel.o ] || \
-		$(MAKE) --no-print-directory -C build/linuxkpi_src/nvidia-open/src/nvidia-modeset DEBUG=1 OUTPUTDIR=_out/dbg -j$$(nproc) >/dev/null; \
+		$(MAKE) --no-print-directory -C build/linuxkpi_src/nvidia-open/src/nvidia-modeset DEBUG=1 OUTPUTDIR=_out/dbg $(NV_REPRO) -j$$(nproc) >/dev/null; \
 	else \
 		[ -f build/linuxkpi_src/nvidia-open/src/nvidia-modeset/_out/Linux_x86_64/nv-modeset-kernel.o ] || \
-		$(MAKE) --no-print-directory -C build/linuxkpi_src/nvidia-open/src/nvidia-modeset -j$$(nproc) >/dev/null; \
+		$(MAKE) --no-print-directory -C build/linuxkpi_src/nvidia-open/src/nvidia-modeset $(NV_REPRO) -j$$(nproc) >/dev/null; \
 	fi
 	@scripts/nvidia-modeset-cc.sh | grep -E "^compilan"
 	@NVKMS_DEBUG=$(NVKMS_DEBUG) scripts/nvidia-modeset-link.sh | grep "^OK"

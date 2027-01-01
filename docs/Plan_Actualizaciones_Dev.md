@@ -264,3 +264,23 @@ slot por "llego al escritorio" en vez de por tiempo.
 * **QEMU repetido con el código final:** `run_update_test.sh` PASS y `run_slots_test.sh` PASS
   (slot bueno confirmado, kernel roto vuelve al anterior tras 3 intentos, el servicio atiende
   una orden `check` y deja `status`).
+
+## Actualizaciones rápidas (2027-01-01)
+Medido en la versión `9e4e30531`: 500 MB de delta para 30 ficheros, 479 de ellos `auroraos.tar.gz`, y
+1,24 GB si se había saltado una versión.
+- **Compilación reproducible**: lo que no cambia da el mismo fichero. Fuentes en trozos
+  (`scripts/mk-source-tars.py`), `nvidia*.kur` sin fecha ni máquina, plantilla de Wine y `boot-initrd.tar` con
+  fechas fijas. Sin esto el `id` de los módulos cambiaba siempre y toda actualización pedía reiniciar.
+- **Tramos**: `full-NN.tar.xz` es una ristra de flujos xz independientes e `INDEX.xz` (su sha256 va en
+  `channel.json`, firmado) dice qué tramo trae cada fichero; el cliente los pide con HTTP Range. Un `full-NN` entero
+  sigue siendo un `.tar.xz` normal y se sigue publicando `delta.tar.xz`: los clientes anteriores no notan nada.
+- **Instalar**: `/usr/share/aurora-update/stage` (nuevo) y `old` (anterior, enlaces duros) en el disco de la raíz;
+  `aurora-upd` hace save/apply/restore en un proceso. `files.tar` solo queda para copias de clientes anteriores.
+- **Varias seguidas sin reiniciar**: mientras el kernel de una actualización no se ha probado
+  (`backup/trial`), la copia sigue siendo la del sistema anterior a ella y las siguientes solo le añaden.
+- **Sin cambio de kernel** (`backup/sameboot`): ni slot, ni reinicio, ni rollback de kernel.
+- **Leer la ESP**: `kernel/fat32.c` leía de 4 en 4 KiB; en lectura secuencial ahora dobla hasta 64 KiB. Comprobar
+  kernel e initrd en un disco de 150 peticiones/s baja de 65 s a 6.
+- Pruebas: `tests/installer/run_update_host_test.sh` (host, 30 s), `run_update_speed_test.sh` (tiempos en QEMU con
+  disco lento) y las de QEMU de siempre. Los mismos ~30 ficheros y kernel nuevo, sin KVM: 603 s con el cliente
+  anterior; con el nuevo, 59 s si ya estaba descargada (preparar en segundo plano: 64 s) y 20 si no cambia el kernel.

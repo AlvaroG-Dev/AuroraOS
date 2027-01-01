@@ -205,6 +205,10 @@ typedef struct {
   // [B] Buffer cache de sectores de datos. NULL si la asignación falló
   // al montar (fallback a bdev_* directo).
   struct fat32_bcache *bcache;
+  // Lectura secuencial: fin de la última lectura de disco y su tamaño (en
+  // sectores). Cada lectura que sigue a la anterior pide el doble.
+  uint64_t ra_next;
+  uint32_t ra_run;
 
   // [FIX-PERF] Sync diferido. Acumulamos bytes escritos y solo
   // persistimos cuando pasamos el umbral o el intervalo.
@@ -333,6 +337,9 @@ static inline uint64_t cluster_to_sector(const fat32_fs_t *fs, uint32_t c) {
 #define FAT32_BCACHE_HASH_BUCKETS 512
 #define FAT32_BCACHE_SECTOR 512
 #define FAT32_BCACHE_READAHEAD_SECTORS 8
+// Tope al leer seguido. Con 8 fijos, un fichero de 30 MiB de la ESP eran 7300
+// peticiones (49 s en un disco de 150 por segundo).
+#define FAT32_BCACHE_READAHEAD_MAX 128
 
 // [FIX-PERF] Umbrales del sync diferido. Ajustables.
 //   - THRESHOLD_BYTES: acumular hasta 4 MB antes de tocar disco.
@@ -474,9 +481,16 @@ static int fat32_bread(fat32_fs_t *fs, uint64_t lba, uint32_t count,
     // Los fallos de caché secuenciales se agrupan en una sola lectura DMA.
     // fat32_read_data suele pedir un clúster de 512 B cada vez; sin read-ahead
     // una página de 4 KiB podía generar ocho comandos de disco. Prefetch de
-    // hasta ocho sectores, limitado por la siguiente entrada ya cacheada.
+    // ocho sectores, o el doble de la anterior si es lectura secuencial,
+    // limitado por la siguiente entrada ya cacheada.
     uint64_t available = fs->bdev->num_sectors - current_lba;
     uint32_t run = FAT32_BCACHE_READAHEAD_SECTORS;
+    if (current_lba == fs->ra_next && fs->ra_run >= run) {
+      run = fs->ra_run * 2;
+      if (run > FAT32_BCACHE_READAHEAD_MAX)
+        run = FAT32_BCACHE_READAHEAD_MAX;
+    }
+    fs->ra_run = run;
     if (available < run)
       run = (uint32_t)available;
     for (uint32_t j = 1; j < run; j++) {
@@ -492,6 +506,15 @@ static int fat32_bread(fat32_fs_t *fs, uint64_t lba, uint32_t count,
       if (prefetch) {
         int read_rc = bdev_read(fs->bdev, current_lba, run, prefetch);
         if (read_rc == 0) {
+          fs->ra_next = current_lba + run;
+          // Vaciar antes, no a mitad de la tanda: se perdería lo recién leído.
+          uint32_t room = 0;
+          for (int k = 0; k < FAT32_BCACHE_SLOTS && room < run; k++)
+            room += c->slots[k].lba == UINT64_MAX;
+          if (room < run && fat32_bcache_flush_and_reset(fs) != 0) {
+            kfree(prefetch);
+            return -EIO;
+          }
           uint32_t cached = 0;
           for (; cached < run; cached++) {
             s = bcache_evict(fs);

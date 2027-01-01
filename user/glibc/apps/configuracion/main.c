@@ -818,7 +818,7 @@ static void load_upd(void) {
   }
   snprintf(u->url, sizeof(u->url), "%s",
            "https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest");
-  snprintf(u->auto_mode, sizeof(u->auto_mode), "check");
+  snprintf(u->auto_mode, sizeof(u->auto_mode), "download");
   if (read_small("/data/etc/aurora-update.conf", b, sizeof(b)) > 0) {
     for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) {
       if (!strncmp(l, "url=", 4))
@@ -857,7 +857,7 @@ static void load_upd(void) {
     for (int i = nl > 6 ? nl - 6 : 0; i < nl; i++)
       snprintf(u->log[u->nlog++], sizeof(u->log[0]), "%s", ls[i]);
   }
-  FILE *bf = fopen("/data/update/backup/files.tar", "r");
+  FILE *bf = fopen("/data/update/backup/version", "r");
   if (bf) {
     u->can_rollback = 1;
     fclose(bf);
@@ -2038,7 +2038,8 @@ static void draw_actual(void) {
   ry = row_kv(CX, ry, w, "Arranque de prueba", u->trial ? "sí (se confirma al llegar al escritorio)" : "no");
   card_sep(CX, ry, w);
   row_kv(CX, ry, w, "Comprobación automática", !strcmp(u->auto_mode, "off") ? "desactivada"
-         : !strcmp(u->auto_mode, "apply") ? "cada 6 h, aplica y avisa" : "cada 6 h, avisa");
+         : !strcmp(u->auto_mode, "apply") ? "cada 6 h, instala y avisa"
+         : !strcmp(u->auto_mode, "download") ? "cada 6 h, descarga y avisa" : "cada 6 h, avisa");
   y += 36 * 4 + 14;
   if (u->nlog) {
     text(CX, y, "Último resultado", P->dim);

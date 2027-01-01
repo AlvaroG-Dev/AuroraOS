@@ -30,7 +30,7 @@ EOT
 fi
 if [ -z "${SKIP_INSTALL:-}" ]; then
   echo "== fase 1: instalar (ISO por BIOS)"
-  rm -f "$DISK" /tmp/ub1.log; truncate -s 4G "$DISK"
+  rm -f "$DISK" /tmp/ub1.log; truncate -s ${DISK_SIZE:-8G} "$DISK"
   timeout -s TERM ${T1:-1200} qemu-system-x86_64 -m $MEM -smp 2 -machine q35 -no-reboot -display none \
     -device ahci,id=ahci0 \
     -drive if=none,id=cd,format=raw,file=aurora-installer.iso,snapshot=on -device ide-hd,drive=cd,bus=ahci0.0,bootindex=0 \
@@ -42,6 +42,7 @@ if [ -z "${SKIP_INSTALL:-}" ]; then
   grep -aq "aur.fw=bios" /tmp/ub1.log || { echo "FAIL: la ISO no arranco por BIOS"; exit 1; }
   grep -aq "INSTALL_RC=0" /tmp/ub1.log || { echo "FAIL: instalacion"; exit 1; }
 fi
+[ -z "${KEEP_INSTALLED:-}" ] || cp --sparse=always "$DISK" "$KEEP_INSTALLED"   # recien instalado, para otras pruebas
 sfdisk -d "$DISK" | tee $W/table >/dev/null
 st() { awk -v n="$DISK$1" '$1==n{for(i=1;i<=NF;i++) if($i=="start=") print $(i+1)}' $W/table | tr -d ,; }
 P1=$(st 1); P2=$(st 2); [ -n "$P1" ] && [ -n "$P2" ] || { cat $W/table; echo "FAIL: tabla"; exit 1; }
@@ -58,6 +59,8 @@ bootrun() {  # bootrun <script> <log> <marcador> <timeout>
   for i in $(seq 1 "$4"); do grep -aq "$3" "$2" 2>/dev/null && break; sleep 1; done
   sleep 2; kill $qp 2>/dev/null || true; wait $qp 2>/dev/null || true
 }
+# La bateria del kernel (automatica en maquinas virtuales) usa la red y cortaba las descargas.
+mcopy -n -i "$ESP" ::/aurora/aurora.conf "$W/conf"; sed -i 's/^cmdline=/cmdline=ktest=0 /' "$W/conf"; mcopy -o -i "$ESP" "$W/conf" ::/aurora/aurora.conf
 echo "== preparar: aurora-update nuevo en la raiz; stage2 viejo (sin slots) en la ESP: $(dd if=$DISK bs=512 skip=$((P1+16)) count=120 2>/dev/null | grep -ac AURORA-SLOTS-1) marcadores"
 rootput scripts/aurora-update usr/sbin/aurora-update 0100755
 mcopy -n -i "$ESP" ::/aurora/kernel.elf $W/kernel.elf; mcopy -n -i "$ESP" ::/aurora/initrd.tar $W/initrd.tar
@@ -87,7 +90,9 @@ echo UBT_DONE
 EOT
 cat > $W/a2.sh <<'EOT'
 echo "UBT: a2 cmdline=$(cat /proc/cmdline)"
-AURORA_UPDATE_CONFIRM_DELAY=1 aurora-update boot-check; echo UBT_BOOTCHECK_RC=$?
+AURORA_UPDATE_CONFIRM_DELAY=1 aurora-update boot-check; r=$?
+# El slot roto de la parte B no viene de una actualizacion: sin copia, al fallar solo se vuelve a este.
+mv /data/update/backup /data/update/backup-t2; sync; echo UBT_BOOTCHECK_RC=$r
 echo UBT_DONE
 EOT
 for f in a1 a2; do rootput $W/$f.sh system/$f.sh; done
@@ -104,7 +109,7 @@ echo "== B: slot con kernel roto"
 mmd -i "$ESP" ::/aurora/slots/bad 2>/dev/null || true
 echo "esto no es un ELF" > $W/bad.elf
 mcopy -o -i "$ESP" $W/bad.elf ::/aurora/slots/bad/kernel.elf; mcopy -o -i "$ESP" $W/initrd.tar ::/aurora/slots/bad/initrd.tar
-{ printf 'default=$VER\ntrial=bad\ntries=0\n'; head -c 256 /dev/zero | tr '\0' '\n'; } | head -c 256 > $W/state; mcopy -o -i "$ESP" $W/state ::/aurora/boot.state
+{ printf "default=$VER\ntrial=bad\ntries=0\n"; head -c 256 /dev/zero | tr '\0' '\n'; } | head -c 256 > $W/state; mcopy -o -i "$ESP" $W/state ::/aurora/boot.state
 cat > $W/b.sh <<'EOT'
 echo "UBT: b cmdline=$(cat /proc/cmdline)"
 AURORA_UPDATE_CONFIRM_DELAY=1 aurora-update boot-check; echo UBT_BOOTCHECK_RC=$?

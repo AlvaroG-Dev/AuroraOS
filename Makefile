@@ -532,17 +532,16 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 
 # ---------------------------------------------------------------------------
 # Codigo fuente de AuroraOS dentro de la ISO (para compilar desde AuroraOS):
-# /usr/src/auroraos.tar.gz (ficheros versionados en git, sin toolchain cruzado
-# del host, sin build/). Se extrae con `aurora-src [dir]`
+# /usr/src/auroraos.tar.gz (codigo) y /usr/src/auroraos.d/ (binarios y cache versionados, en trozos;
+# ver scripts/mk-source-tars.py). Se extrae con `aurora-src [dir]`
 # (por defecto /root/AuroraOS). WITH_SOURCE=0 lo omite.
 # ---------------------------------------------------------------------------
 	@if [ "$(WITH_SOURCE)" = "1" ] && git rev-parse --git-dir >/dev/null 2>&1; then \
-		echo "[Makefile] Empaquetando codigo fuente en /usr/src/auroraos.tar.gz..."; \
+		echo "[Makefile] Empaquetando codigo fuente en /usr/src..."; \
 		mkdir -p sysroot/usr/src sysroot/usr/bin; \
-		git ls-files -z | grep -zvE '^(build/capturas/|build/[a-z_]*shot\.png|sysroot/|toolchain/|kernel/initrd\.tar|.*\.iso$$)' \
-		  | tar --null -T - --transform 's,^,AuroraOS/,S' -czf sysroot/usr/src/auroraos.tar.gz; \
+		python3 -I scripts/mk-source-tars.py sysroot/usr/src || exit 1; \
 		install -m 755 scripts/aurora-src sysroot/usr/bin/aurora-src; \
-		ls -lh sysroot/usr/src/auroraos.tar.gz; \
+		du -sh sysroot/usr/src; \
 	fi
 
 # ---------------------------------------------------------------------------

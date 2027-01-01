@@ -31,10 +31,13 @@ boot() {   # boot LOG MARCADOR SEGUNDOS
   grep -a "ESPT\|aurora-update\]\|boot-restore" "$LOGS/$1" | sed 's/^.*INFO *//' | sort -u | head -${LINES_MAX:-25}; echo "   boot.state: $(state)"
 }
 has() { grep -aq "$2" "$LOGS/$1" || fail "$1: falta '$2'"; }
+# La bateria del kernel (automatica en maquinas virtuales) usa la red y cortaba las descargas.
+mcopy -n -i "$ESP" ::/aurora/aurora.conf "$W/conf"; sed -i 's/^cmdline=/cmdline=ktest=0 /' "$W/conf"; mcopy -o -i "$ESP" "$W/conf" ::/aurora/aurora.conf
 echo "== paquetes"
 pkg() {   # pkg VERSION : raiz con un fichero propio y otro juego de modulos, y su initrd
   local S=$W/sys-$1; mkdir "$S"; cp -al sysroot/. "$S/"
   echo "$1" > "$S/usr/share/aurora-update/test-marker"
+  openssl pkey -in "$KEY" -pubout -out "$S/pub"; mv -f "$S/pub" "$S/usr/share/aurora-update/dev.pub"   # la del sysroot puede ser la real
   cp "$S/lib/modules/hello.kur" "$S/lib/modules/linuxkpi/tests/relleno-$1.kur"; echo "$1" >> "$S/lib/modules/linuxkpi/tests/relleno-$1.kur"
   # El manifiesto instalado ya dice que aurora-update es el actual: con la marca, el paquete lo trae.
   { cat scripts/aurora-update; echo "# $1"; } > "$S/upd"; chmod 755 "$S/upd"; mv -f "$S/upd" "$S/usr/sbin/aurora-update"
