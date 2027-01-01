@@ -503,7 +503,9 @@ static inline int sys_win_set_min_size(int win_id, int w, int h) {
 // `win_id` es un diálogo de la ventana `parent_id` del mismo proceso: siempre encima
 // de ella y juntas en el Dock. Con `modal`, la de debajo no recibe clics hasta que
 // se cierre. WIN_PARENT_AUTO = la ventana del proceso que esté delante.
+// WIN_PARENT_FRONT = la que esté delante, de cualquier proceso (sin bloquearla).
 #define WIN_PARENT_AUTO 0xFE
+#define WIN_PARENT_FRONT 0xFD
 #define WIN_PARENT_NONE 0xFF
 static inline int sys_win_set_parent(int win_id, int parent_id, int modal) {
   return sys_win_set_state(win_id, (1 << 27) | (modal ? 1 << 8 : 0) | (parent_id & 0xFF));

@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Apps reales de GTK3, GTK4, Qt5 y Qt6 pidiendo archivos en el host: bus de sesión propio,
+xdg-desktop-portal, aurora-portal y aurora-wayland simulado. Sin QEMU.
+
+  python3 tests/portal/portal_host.py
+
+El selector es un guion que apunta la petición y contesta lo que se le diga.
+Paquetes: los de tests/wayland/fit-host.py y xdg-desktop-portal dbus zenity python3-pyqt5
+python3-pyqt6 qt6-wayland qtwayland5 qt{5,6}-xdgdesktopportal-platformtheme."""
+import os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+HERE = ROOT / "tests/portal"
+W = pathlib.Path(tempfile.mkdtemp(prefix="portal-host-"))
+RT = W / "rt"; RT.mkdir(0o700)
+os.mkfifo(W / "ctl")
+DISP = str(100 + os.getpid() % 900)
+(W / "svc").mkdir(); (W / "cfg").mkdir(); (W / "portales").mkdir(); (W / "qt5/platformthemes").mkdir(parents=True)
+P5 = "/usr/lib/x86_64-linux-gnu/qt5/plugins/platformthemes/libqxdgdesktopportal.so"
+for f in (ROOT / "installer/portal").glob("*.service"):
+    (W / "svc" / f.name).write_text(f.read_text().replace("/usr/libexec/aurora-portal", str(ROOT / "precompiled/usr/libexec/aurora-portal")))
+for f in pathlib.Path("/usr/share/dbus-1/services").glob("org.freedesktop.*ortal*.service"):
+    t = "\n".join(l for l in f.read_text().splitlines() if not l.startswith("SystemdService"))
+    (W / "svc" / f.name).write_text(t + "\n")
+shutil.copy(ROOT / "installer/portal/aurora.portal", W / "portales")
+shutil.copy(ROOT / "installer/portal/portals.conf", W / "portales")
+for f in (P5, ROOT / "precompiled/usr/lib/x86_64-linux-gnu/qt5/plugins/platformthemes/libaurora.so"):
+    shutil.copy(f, W / "qt5/platformthemes")
+(W / "bus.conf").write_text(f"""<busconfig><type>session</type><listen>unix:path={RT}/bus</listen><auth>EXTERNAL</auth>
+<servicedir>{W}/svc</servicedir><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>""")
+sel = W / "selector"
+sel.write_text(f"#!/bin/sh\ncat > {W}/pide.part; mv {W}/pide.part {W}/pide\n[ -e {W}/espera ] && {{ echo $$ > {W}/pid; exec sleep 20; }}\ncat {W}/contesta\nexit $(cat {W}/codigo)\n")
+sel.chmod(0o755)
+arch = W / "archivos"; arch.write_text(f"#!/bin/sh\necho \"$1\" >> {W}/abiertas\n"); arch.chmod(0o755)
+ENV = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "GTK_MODULES")}
+ENV.update(XDG_RUNTIME_DIR=str(RT), WAYLAND_DISPLAY="wayland-0", DISPLAY=":" + DISP, HOME=str(W), LC_ALL="C.UTF-8",
+           NO_AT_BRIDGE="1", GTK_A11Y="none", DBUS_SESSION_BUS_ADDRESS=f"unix:path={RT}/bus", XDG_CONFIG_HOME=str(W / "cfg"),
+           XDG_DESKTOP_PORTAL_DIR=str(W / "portales"), AURORA_SELECTOR=str(sel), AURORA_ARCHIVOS=str(arch),
+           GTK_MODULES="aurora-theme", GTK_PATH=str(ROOT / "precompiled/usr/lib/aurora-gtk"), QT_PLUGIN_PATH=str(W / "qt5"),
+           QT_QPA_PLATFORMTHEME="xdgdesktopportal", GSETTINGS_BACKEND="memory", QT_QPA_PLATFORM="wayland", GDK_BACKEND="wayland",
+           GDK_DEBUG="portals")
+PY = next(p for p in ("/usr/bin/python3.12", "/usr/bin/python3") if os.path.exists(p) and
+          subprocess.run([p, "-c", "import gi"], capture_output=True).returncode == 0)
+bad = 0
+
+
+def check(name, ok, extra=""):
+    global bad
+    bad += not ok
+    print("OK   " if ok else "FALLO", name, "" if ok else f"\n      {extra}", flush=True)
+
+
+def wins():
+    a = W / "ans"; a.unlink(missing_ok=True)
+    with open(W / "ctl", "w") as f:
+        f.write(f"wins {a}\n")
+    for _ in range(100):
+        if a.exists():
+            break
+        time.sleep(.02)
+    time.sleep(.02)
+    return {l.split(" ", 3)[3]: int(l.split()[0]) for l in a.read_text().splitlines()}
+
+
+def start(*cmd, **env):
+    (W / "pide").unlink(missing_ok=True)
+    return subprocess.Popen([str(c) for c in cmd], env=dict(ENV, **env), stdout=subprocess.PIPE, stderr=open(W / "app.log", "ab"), text=True)
+
+
+def ask(name, cmd, answer, code=0, secs=20, **env):
+    """Lanza la app, contesta y devuelve (petición, salida)."""
+    (W / "contesta").write_bytes(b"".join(a.encode() + b"\0" for a in answer))
+    (W / "codigo").write_text(str(code))
+    p = start(*cmd, **env)
+    try:
+        out = p.communicate(timeout=secs)[0].strip()
+    except subprocess.TimeoutExpired:
+        p.kill(); out = "NO TERMINA"
+    f = W / "pide"
+    req = f.read_text().split("\0")[:-1] if f.exists() else ["NO SE PIDIÓ"]
+    return req, out
+
+
+def gdbus(*a):
+    r = subprocess.run(["gdbus", "call", "--session", *a], env=ENV, capture_output=True, text=True)
+    return r.stdout.strip() or r.stderr.strip()
+
+
+log = open(W / "srv.log", "wb")
+procs = [subprocess.Popen(["dbus-daemon", f"--config-file={W}/bus.conf", "--nofork", "--nopidfile"], env=ENV, stdout=log, stderr=log),
+         subprocess.Popen([ROOT / "precompiled/usr/bin/aurora-wayland", "wayland-0"], stdout=log, stderr=log,
+                          env=dict(ENV, AW_MOCK="1", AW_MOCK_DIR=str(W), AW_MOCK_CTL=str(W / "ctl"), AW_XDISPLAY=DISP, AW_MOCK_SCREEN="1366x768"))]
+time.sleep(1.5)
+app = [PY, HERE / "apps.py"]
+try:
+    S = ["org.freedesktop.portal.Desktop", "-o", "/org/freedesktop/portal/desktop", "-m"]
+    out = gdbus("-d", *S, "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme")
+    check("modo oscuro para GTK4, Qt6, Chrome...", "uint32 1" in out, out)
+    for back in ("wayland", "x11"):
+        req, out = ask("", [*app, "gtk3-save"], ["file=/tmp/otro ñ.pdf", "filter=1", "choice=aurora-0\x1ftrue", "choice=aurora-1\x1f1"], GDK_BACKEND=back)
+        check(f"GTK3 {back}: la petición lleva nombre, carpeta, tipos y controles", all(r in req for r in (
+            "title=Guardar dibujo", "accept=Exportar", "save=1", "dir=/tmp", "name=dibujo.png", "filter=PDF\x1f*.pdf",
+            "choice=aurora-0\x1fCon fondo\x1ffalse", "choice=aurora-1\x1fCalidad\x1f0", "opt=1\x1f300 ppp")) and any(r.startswith("filter=PNG\x1f*.png;") for r in req), req)
+        check(f"GTK3 {back}: cuelga de la ventana de la app", any(r.startswith("parent=") and int(r[7:]) >= 0 for r in req), req)
+        check(f"GTK3 {back}: la app recibe lo elegido", out.splitlines() == ["dibujo.png /tmp", "-5 /tmp/otro ñ.pdf /tmp otro ñ.pdf True True 300 ppp"], out)
+    req, out = ask("", [*app, "gtk3-native"], ["file=/tmp/a", "file=/tmp/b"])
+    check("GTK3 nativo: varios archivos", "multi=1" in req and out == "-3 ['/tmp/a', '/tmp/b']", (req, out))
+    req, out = ask("", [*app, "gtk3-cancel"], [], 1)
+    check("GTK3: cancelar una carpeta", "folder=1" in req and out == "-6 True", (req, out))
+    (W / "espera").touch()
+    p = start(*app, "gtk3-destroy"); code = p.wait(15)
+    pid = (W / "pid").read_text().strip() if (W / "pid").exists() else "0"
+    left = os.path.exists(f"/proc/{pid}/exe") and "sleep" in os.readlink(f"/proc/{pid}/exe")
+    check("GTK3: si la app destruye el diálogo, el selector se cierra", code == 0 and (W / "pide").exists() and not left, (code, left))
+    (W / "espera").unlink()
+    for name, k, env in (("con controles intraducibles", "gtk3-raro", {}), ("sin bus", "gtk3-save", {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/nada"})):
+        p = start(*app, k, **env)
+        t = "propio" if k == "gtk3-raro" else "Guardar dibujo"
+        for _ in range(60):
+            if t in wins():
+                break
+            time.sleep(.1)
+        check(f"GTK3 {name}: sale el de GTK", t in wins() and not (W / "pide").exists(), wins())
+        p.kill()
+    req, out = ask("", ["zenity", "--file-selection", "--save", "--title=Guardar z", "--file-filter=Texto | *.txt"], ["file=/tmp/z.txt", "filter=0"])
+    check("GTK4 (zenity)", "title=Guardar z" in req and "save=1" in req and out == "/tmp/z.txt", (req, out))
+    for q in ("qt5", "qt6"):
+        req, out = ask("", [*app, q], ["file=/tmp/q.pdf", "filter=1"])
+        check(f"{q}: guardar", "save=1" in req and "name=x.txt" in req and "filter=PDF\x1f*.pdf" in req, req)
+        check(f"{q}: la app recibe lo elegido", out == "('/tmp/q.pdf', 'PDF (*.pdf)')", out)
+    out = gdbus("-d", "org.freedesktop.FileManager1", "-o", "/org/freedesktop/FileManager1", "-m", "org.freedesktop.FileManager1.ShowItems", "['file:///tmp/a%20b/c.txt']", "")
+    time.sleep(.3)
+    f = W / "abiertas"
+    check("Mostrar en la carpeta abre Archivos", f.exists() and f.read_text() == "/tmp/a b\n", out)
+    gdbus("-d", "org.freedesktop.Notifications", "-o", "/org/freedesktop/Notifications", "-m", "org.freedesktop.Notifications.Notify",
+          "Correo", "0", "", "Hola", "Un <b>mensaje</b> &amp; más", "[]", "{}", "5000")
+    time.sleep(.3)
+    t = (W / "srv.log").read_text(errors="replace")
+    check("avisos de libnotify y Chrome", "Correo | Hola | Un mensaje & más" in t, t[-400:])
+finally:
+    for p in procs:
+        p.terminate()
+print("registros en", W)
+sys.exit(1 if bad else 0)

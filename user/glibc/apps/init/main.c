@@ -86,6 +86,8 @@ static char *default_envp[] = {
     "XENVIRONMENT=/usr/share/aurora/xdg/Xresources",
     "GDK_BACKEND=wayland",
     "GTK_THEME=Aurora",
+    // GTK4 pide los diálogos y los ajustes al escritorio (aurora-portal).
+    "GDK_DEBUG=portals",
     // Modulo que cambia el tema GTK3 en vivo con el modo claro/oscuro.
     "GTK_MODULES=aurora-theme",
     "GTK_PATH=/usr/lib/aurora-gtk",
@@ -94,8 +96,9 @@ static char *default_envp[] = {
     "GDK_PIXBUF_MODULE_FILE=/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache",
     "NO_AT_BRIDGE=1",
     "QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins",
-    // Tema de plataforma de Aurora: Fusion + paleta + QSS (user/aurora-qt-theme).
-    "QT_QPA_PLATFORMTHEME=aurora",
+    // Diálogos del escritorio para toda Qt (5, 6 o la que traiga un AppImage). En la Qt5
+    // del sistema responde además el tema de Aurora (user/aurora-qt-theme).
+    "QT_QPA_PLATFORMTHEME=xdgdesktopportal",
     "XDG_CONFIG_HOME=/tmp/.config",
     "XDG_CONFIG_DIRS=/usr/share/aurora/xdg",
     "XDG_CACHE_HOME=/tmp/.cache",

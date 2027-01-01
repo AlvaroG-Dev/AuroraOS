@@ -4,10 +4,12 @@
 // (aurora-style.cpp), paleta oscura con los colores de kernel/gfx/theme.h,
 // Inter 10 como en el compositor y el tema GTK, JetBrains Mono para texto
 // monoespaciado e iconos del tema Aurora. La barra de titulo la dibuja el
-// compositor.
+// compositor. Los diálogos de archivos son los de Aurora: se los pide al escritorio
+// el plugin xdgdesktopportal de la propia Qt.
 #include <QApplication>
 #include <QFont>
 #include <QPalette>
+#include <QPluginLoader>
 #include <QTimer>
 #include <cstdlib>
 #include <cstring>
@@ -94,7 +96,33 @@ public:
     }
   }
 
+  bool usePlatformNativeDialog(DialogType type) const override {
+    QPlatformTheme *p = type == FileDialog ? portal() : nullptr;
+    return p && p->usePlatformNativeDialog(type);
+  }
+  QPlatformDialogHelper *createPlatformDialogHelper(DialogType type) const override {
+    QPlatformTheme *p = type == FileDialog ? portal() : nullptr;
+    return p ? p->createPlatformDialogHelper(type) : nullptr;
+  }
+
 private:
+  // Tema de Qt que habla con xdg-desktop-portal; nullptr si no está o no hay escritorio
+  // que lo atienda (entonces Qt usa su propio diálogo).
+  static QPlatformTheme *portal() {
+    static QPlatformTheme *t = []() -> QPlatformTheme * {
+      if (!getenv("DBUS_SESSION_BUS_ADDRESS") ||
+          access("/usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service", F_OK) != 0)
+        return nullptr;
+      for (const QString &dir : QCoreApplication::libraryPaths()) {
+        QPluginLoader l(dir + QStringLiteral("/platformthemes/libqxdgdesktopportal.so"));
+        if (auto *f = qobject_cast<QPlatformThemePlugin *>(l.instance()))
+          return f->create(QStringLiteral("xdgdesktopportal"), {});
+      }
+      return nullptr;
+    }();
+    return t;
+  }
+
   static bool pollLight() {
     long v = syscall(0x1070); // ASYS_THEME_GET
     if (v < 0) {
@@ -202,7 +230,8 @@ class AuroraThemePlugin : public QPlatformThemePlugin {
   Q_PLUGIN_METADATA(IID QPlatformThemeFactoryInterface_iid FILE "aurora.json")
 public:
   QPlatformTheme *create(const QString &key, const QStringList &) override {
-    return key.compare(QLatin1String("aurora"), Qt::CaseInsensitive) == 0
+    return key.compare(QLatin1String("aurora"), Qt::CaseInsensitive) == 0 ||
+                   key.compare(QLatin1String("xdgdesktopportal"), Qt::CaseInsensitive) == 0
                ? makeTheme()
                : nullptr;
   }

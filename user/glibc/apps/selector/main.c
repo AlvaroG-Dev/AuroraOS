@@ -9,7 +9,7 @@
 //
 //   kind=file | list | ask      qué se pide (file por omisión)
 //   title= accept= cancel= text= dir= name=
-//   save=1 folder=1 multi=1 modal=0 parent=<id de ventana>
+//   save=1 folder=1 multi=1 modal=0 parent=<id de ventana> (sin él, la de delante)
 //   filter=Nombre\x1f*.a;*.b     uno por tipo;  current=<índice>
 //   choice=id\x1ftexto\x1fvalor  opción de la app;  opt=id\x1ftexto (de la última)
 //   item=texto                  (list) una fila
@@ -214,6 +214,9 @@ int main(void) {
     p = next;
   }
 
+  // La app no dijo sobre qué ventana sale (Qt en Wayland): la que está delante.
+  if (rq.parent < 0)
+    rq.parent = WIN_PARENT_FRONT;
   char num[16];
   if (!strcmp(kind, "ask")) {
     char btn[160];

@@ -1932,13 +1932,18 @@ static void do_focus_window(window_t *win) {
 }
 
 /* `win` pasa a colgar de `parent` (o queda suelta). */
+/* automatic: 0 = `parent`; 1 = la ventana de delante del mismo proceso; 2 = la de
+ * delante, sea de quien sea (nunca modal: es una suposición). */
 static void do_set_parent(window_t *win, window_t *parent, int modal, int automatic) {
   if (automatic) {
     parent = NULL;
+    modal = modal && automatic == 1;
     for (window_t *w = window_stack; w && !parent; w = w->next)
       if (w != win && !(w->flags & (WIN_FLAGS_POPUP | WIN_FLAGS_LOCK)) &&
           !w->pending_destroy && w->anim_state != WIN_ANIM_CLOSING &&
-          !win_under(w, win) && winsrv_same_owner(w, win))
+          !win_under(w, win) && 
+          (automatic == 2 ? !w->minimized && !(w->flags & WIN_FLAGS_HIDDEN)
+                          : winsrv_same_owner(w, win)))
         parent = w;
   }
   if (parent && (!stack_contains(parent) || win_under(parent, win)))
@@ -2406,7 +2411,7 @@ static void exec_cmd(const comp_cmd_t *c) {
     break;
   case CMD_WIN_PARENT:
     if (stack_contains(c->win))
-      do_set_parent(c->win, c->parent, c->value & 1, c->value & 2);
+      do_set_parent(c->win, c->parent, c->value & 1, c->value >> 1);
     break;
   case CMD_WIN_GRAB:
     /* xdg_toplevel.move/resize: solo mientras siga pulsado el boton izquierdo
@@ -2514,7 +2519,7 @@ void compositor_set_parent(window_t *win, window_t *parent, int modal, int autom
   comp_cmd_t c = {.type = CMD_WIN_PARENT,
                   .win = win,
                   .parent = parent,
-                  .value = (modal ? 1 : 0) | (automatic ? 2 : 0)};
+                  .value = (modal ? 1 : 0) | (automatic << 1)};
   cmd_post(&c);
 }
 void compositor_set_icon_bmp(window_t *win, tar_node_t *node) {

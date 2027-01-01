@@ -407,7 +407,7 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
   const int choice_y = by - 8 - r->nchoice * 38, name_y = choice_y - 6 - 38;
   const int list_end = r->folder ? choice_y - 8 : name_y - 10;
   const int vis = (list_end - LIST_Y - 8) / ROW > 3 ? (list_end - LIST_Y - 8) / ROW : 3;
-  const int LIST_H = vis * ROW + 8;
+  const int LIST_H = list_end - LIST_Y > vis * ROW + 8 ? list_end - LIST_Y : vis * ROW + 8;
   const int date_w = LIST_W >= 520 ? 120 : 0, size_w = r->folder ? 0 : 84;
   uint32_t *px = (uint32_t *)malloc((size_t)W * (size_t)ch * 4);
   if (!px)
@@ -873,6 +873,10 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
           snprintf(full + n, sizeof(full) - n, "%s", ext);
         }
         int ex = aui__stat(full, &st);
+        if (!r->save && !ex && sel >= 0 && sel < l.nvis) { // se tecleó solo el principio
+          aui__join(full, sizeof(full), l.dir, l.all[l.vis[sel]].name);
+          ex = aui__stat(full, &st);
+        }
         if (!r->save && !ex) {
           aui_error("No se encuentra el archivo", "Elige un archivo de la lista.");
         } else if (r->save && nm[0] == '/' && !ex) {

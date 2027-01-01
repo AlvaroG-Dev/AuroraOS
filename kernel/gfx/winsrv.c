@@ -849,7 +849,8 @@ int winsrv_set_state(task_t *owner, int win_id, int state) {
         (g_windows[pid].owner == owner || g_windows[pid].exported))
       parent = g_windows[pid].win;
     spin_unlock_irqrestore(&winsrv_lock, flags);
-    compositor_set_parent(win, parent, modal, pid == WINSRV_PARENT_AUTO);
+    compositor_set_parent(win, parent, modal,
+                          pid == WINSRV_PARENT_AUTO ? 1 : pid == WINSRV_PARENT_FRONT ? 2 : 0);
     return 0;
   }
   if (state == WINSRV_STATE_EXPORT) {
