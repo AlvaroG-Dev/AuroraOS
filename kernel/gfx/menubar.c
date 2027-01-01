@@ -21,8 +21,8 @@
 extern int snprintf(char *buf, size_t size, const char *fmt, ...);
 
 #define ORB_X 16
-#define ORB_D 20
-#define TITLE_GAP 26   /* separación entre títulos de menú */
+#define ORB_D 14
+#define TITLE_GAP 22   /* separación entre títulos de menú */
 #define PILL_PAD 11     /* relleno del resaltado alrededor del título */
 #define MENU_MIN_W 210
 #define MENU_PAD 7
