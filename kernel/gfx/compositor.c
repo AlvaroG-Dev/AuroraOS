@@ -2085,7 +2085,12 @@ static void do_destroy(window_t *win) {
   /* Como en macOS: al cerrar la ventana activa, pasa el foco a la siguiente
    * visible que no se esté cerrando. */
   if (was_focused) {
-    window_t *next = parent && !parent->minimized ? parent : next_focus_candidate(NULL);
+    /* La app puede cerrarse a la vez que su diálogo: una ventana madre que ya
+     * se va no admite el foco, y sin esto no lo tendría nadie. */
+    int parent_ok = parent && !parent->minimized && !parent->pending_destroy &&
+                    !(parent->flags & WIN_FLAGS_HIDDEN) &&
+                    parent->anim_state != WIN_ANIM_CLOSING;
+    window_t *next = parent_ok ? parent : next_focus_candidate(NULL);
     if (next)
       do_focus_window(next);
   }
