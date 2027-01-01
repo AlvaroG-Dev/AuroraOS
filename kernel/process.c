@@ -1075,6 +1075,74 @@ process_t *process_spawn(const char *name, const void *elf_data,
 // ---------------------------------------------------------------------------
 // [Fase 3.2] Spawn con reader streaming + argv + cwd heredado.
 // ---------------------------------------------------------------------------
+// [U1.4] Ids efectivos que tendrá `p` al ejecutar `exe` (Linux): setuid/setgid
+// fijan euid/egid al dueño del fichero. Devuelve AT_SECURE.
+static int exec_ids(const process_t *p, const vfs_node_t *exe, const char *path,
+                    uint32_t *euid, uint32_t *egid) {
+  *euid = p->euid;
+  *egid = p->egid;
+  // [U2] nosuid: los volúmenes FAT32 (/data, USB) nunca conceden setuid/setgid.
+  if (exe && !p->no_new_privs &&
+      !p->userns && // en un userns (con montajes propios) nunca
+      !(exe->fs && exe->fs->name && strcmp(exe->fs->name, "fat32") == 0) &&
+      !(vfs_mount_flags(path) & VFS_MS_NOSUID)) { // mount -o nosuid
+    if (exe->mode & S_ISUID)
+      *euid = exe->uid;
+    if (exe->mode & S_ISGID)
+      *egid = exe->gid;
+  }
+  return (*euid != p->uid) || (*egid != p->gid) || (*euid != p->euid) ||
+         (*egid != p->egid);
+}
+
+// [U6] Credenciales tras ejecutar un binario (Linux, sin caps de fichero): un
+// proceso "root" (uid o euid 0) gana permitidas = bounding; el resto, solo
+// ambient.
+static void exec_apply_ids(process_t *p, uint32_t euid, uint32_t egid) {
+  uint64_t fp = (uid_rootlike(p, p->uid) || uid_rootlike(p, euid)) ? CAP_FULL_MASK : 0;
+  uint64_t fe = uid_rootlike(p, euid) ? CAP_FULL_MASK : 0;
+  uint64_t amb = (euid != p->euid || egid != p->egid) ? 0 : p->cap_amb;
+  uint64_t prm = (p->cap_inh & fp) | (fp & p->cap_bnd) | amb;
+  p->cap_amb = amb;
+  p->cap_prm = prm;
+  p->cap_eff = fe ? prm : amb;
+  p->keepcaps = 0;
+  p->euid = p->suid = p->fsuid = euid;
+  p->egid = p->sgid = p->fsgid = egid;
+}
+
+// Un hijo (fork o spawn) nace con las credenciales y el confinamiento del padre.
+static void process_copy_creds(process_t *child, process_t *parent) {
+  child->uid = parent->uid;
+  child->euid = parent->euid;
+  child->suid = parent->suid;
+  child->fsuid = parent->fsuid;
+  child->gid = parent->gid;
+  child->egid = parent->egid;
+  child->sgid = parent->sgid;
+  child->fsgid = parent->fsgid;
+  child->no_new_privs = parent->no_new_privs;
+  seccomp_inherit(child, parent);
+  child->userns = userns_get(parent->userns);
+  child->mntns = vfs_mntns_get(parent->mntns);
+  child->uts_host = parent->uts_host ? kstrdup(parent->uts_host) : NULL;
+  child->ipcns = parent->ipcns;
+  child->netns = parent->netns;
+  child->cap_eff = parent->cap_eff;
+  child->cap_prm = parent->cap_prm;
+  child->cap_inh = parent->cap_inh;
+  child->cap_bnd = parent->cap_bnd;
+  child->cap_amb = parent->cap_amb;
+  child->keepcaps = parent->keepcaps;
+  child->ngroups = parent->ngroups;
+  for (int i = 0; i < NGROUPS_MAX; i++)
+    child->groups[i] = parent->groups[i];
+  for (int i = 0; i < RLIM_NLIMITS; i++)
+    child->rlimits[i] = parent->rlimits[i];
+}
+
+static void pidns_assign(process_t *child, pidns_t *ns);
+
 static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     const char *name, elf_read_fn read, void *read_ctx, uint64_t file_size,
     int argc, const char *const *argv, int envc, const char *const *envp,
@@ -1206,6 +1274,16 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
       .phent = phent,
       .vdso_base = vdso_base, // ← NUEVO
   };
+  // Lanzado por el kernel (parent NULL): root. Lanzado por un programa: el hijo
+  // es del mismo usuario que él, como en fork + execve.
+  uint32_t x_euid = 0, x_egid = 0;
+  if (parent) {
+    ai.secure = exec_ids(parent, exe_node, name, &x_euid, &x_egid);
+    ai.uid = parent->uid;
+    ai.gid = parent->gid;
+    ai.euid = x_euid;
+    ai.egid = x_egid;
+  }
   uint64_t user_rsp = setup_arg_block(pml4, stack_top, argc, argv, envc, envp,
                                       &ai, name, at_base);
   if (!user_rsp) {
@@ -1232,7 +1310,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     paging_free_user_space(pml4_phys);
     return NULL;
   }
-  proc->fs = fs_alloc();
+  proc->fs = parent ? fs_dup(parent->fs) : fs_alloc(); // umask y chroot
   if (!proc->fs) {
     kfree(proc);
     task_put(task);
@@ -1282,7 +1360,13 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   process_set_cwd(proc, inherited_cwd);
   process_init_signals(proc);
 
+  uint32_t umask = proc->fs->umask; // process_init_creds la pone a 022
   process_init_creds(proc);
+  if (parent) {
+    process_umask_set(proc, umask);
+    process_copy_creds(proc, parent);
+    exec_apply_ids(proc, x_euid, x_egid);
+  }
 
   if (process_set_envp(proc, envc, envp) != 0 ||
       process_set_argv(proc, argc, argv) != 0) {
@@ -1436,6 +1520,10 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
 
   task->proc = proc;
 
+  // El hijo de un proceso en un PID namespace (sandbox) nace dentro de él.
+  if (parent)
+    pidns_assign(proc, parent->pidns_kids ? parent->pidns_kids : pidns_of(parent));
+
   unsigned long flags = spin_lock_irqsave(&process_lock);
   proc->next = process_list;
   process_list = proc;
@@ -1510,8 +1598,8 @@ process_t *process_spawn_child(process_t *parent, const char *path) {
     process_fs_snapshot(parent, cwd, sizeof(cwd), NULL, 0);
   else
     strcpy(cwd, "/");
-  return process_load_with_ppid_args_cwd(path, 0, NULL, 0, NULL, cwd,
-                                         parent ? parent->pid : 0);
+  return process_load_with_ppid_args_cwd_fds(path, 0, NULL, 0, NULL, cwd, NULL,
+                                             parent, parent ? parent->pid : 0);
 }
 
 process_t *process_spawn_child_args(process_t *parent, const char *path,
@@ -1527,8 +1615,9 @@ process_t *process_spawn_child_args_env(process_t *parent, const char *path,
     process_fs_snapshot(parent, cwd, sizeof(cwd), NULL, 0);
   else
     strcpy(cwd, "/");
-  return process_load_with_ppid_args_cwd(path, argc, argv, envc, envp, cwd,
-                                         parent ? parent->pid : 0);
+  return process_load_with_ppid_args_cwd_fds(path, argc, argv, envc, envp, cwd,
+                                             NULL, parent,
+                                             parent ? parent->pid : 0);
 }
 
 process_t *process_spawn_child_args_fds(process_t *parent, const char *path,
@@ -2945,30 +3034,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   child->sigaltstack_size = parent->sigaltstack_size;
   child->sigaltstack_flags = parent->sigaltstack_flags;
 
-  child->uid = parent->uid;
-  child->euid = parent->euid;
-  child->suid = parent->suid;
-  child->fsuid = parent->fsuid;
-  child->gid = parent->gid;
-  child->egid = parent->egid;
-  child->sgid = parent->sgid;
-  child->fsgid = parent->fsgid;
-  child->no_new_privs = parent->no_new_privs;
-  seccomp_inherit(child, parent);
-  child->userns = userns_get(parent->userns);
-  child->mntns = vfs_mntns_get(parent->mntns);
-  child->uts_host = parent->uts_host ? kstrdup(parent->uts_host) : NULL;
-  child->ipcns = parent->ipcns;
-  child->netns = parent->netns;
-  child->cap_eff = parent->cap_eff;
-  child->cap_prm = parent->cap_prm;
-  child->cap_inh = parent->cap_inh;
-  child->cap_bnd = parent->cap_bnd;
-  child->cap_amb = parent->cap_amb;
-  child->keepcaps = parent->keepcaps;
-  child->ngroups = parent->ngroups;
-  for (int i = 0; i < NGROUPS_MAX; i++)
-    child->groups[i] = parent->groups[i];
+  process_copy_creds(child, parent);
 
   if (process_inherit_envp(parent, child) != 0) {
     LOG_ERR("[FORK] process_inherit_envp falló");
@@ -2996,9 +3062,6 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     mm_unlock(parent);
     return -ENOMEM;
   }
-
-  for (int i = 0; i < RLIM_NLIMITS; i++)
-    child->rlimits[i] = parent->rlimits[i];
 
   if (clone_vmas(parent, child) != 0) {
     LOG_ERR("[FORK] clone_vmas falló");
@@ -3250,27 +3313,10 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     return -EACCES;
   }
 
-  uint32_t new_mode = exe_node->mode;
-  uint32_t new_uid = exe_node->uid;
-  uint32_t new_gid = exe_node->gid;
-  // [U1.4] Credenciales resultantes (Linux): el bit setuid/setgid fija
-  // euid/suid (egid/sgid) al dueño del fichero, salvo no_new_privs. El uid
-  // real no cambia. Se calculan aquí para que el auxv (AT_UID.., AT_SECURE)
-  // ya refleje los valores finales.
-  uint32_t x_euid = proc->euid, x_egid = proc->egid;
-  // [U2] nosuid: los volúmenes FAT32 (/data, USB) nunca conceden setuid/setgid.
-  int nosuid = (exe_node->fs && exe_node->fs->name &&
-                strcmp(exe_node->fs->name, "fat32") == 0) ||
-               (vfs_mount_flags(path) & VFS_MS_NOSUID) || // mount -o nosuid
-               proc->userns; // en un userns (con montajes propios) nunca
-  if (!proc->no_new_privs && !nosuid) {
-    if (new_mode & S_ISUID)
-      x_euid = new_uid;
-    if (new_mode & S_ISGID)
-      x_egid = new_gid;
-  }
-  int x_secure = (x_euid != proc->uid) || (x_egid != proc->gid) ||
-                 (x_euid != proc->euid) || (x_egid != proc->egid);
+  // [U1.4] Se calculan aquí para que el auxv (AT_UID.., AT_SECURE) ya refleje
+  // los valores finales. El uid real no cambia.
+  uint32_t x_euid, x_egid;
+  int x_secure = exec_ids(proc, exe_node, path, &x_euid, &x_egid);
 
   uint64_t new_pml4_phys = paging_clone_kernel_space();
   if (!new_pml4_phys) {
@@ -3458,24 +3504,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
   // execve borra los temporizadores POSIX; los de setitimer/alarm siguen.
   ptimer_exec(proc->pid);
 
-  {
-    // [U6] Capacidades tras execve (Linux, sin caps de fichero): un proceso
-    // "root" (uid o euid 0) gana permitidas = bounding; el resto, solo ambient.
-    uint64_t fp = (uid_rootlike(proc, proc->uid) || uid_rootlike(proc, x_euid)) ? CAP_FULL_MASK : 0;
-    uint64_t fe = uid_rootlike(proc, x_euid) ? CAP_FULL_MASK : 0;
-    uint64_t amb = (x_euid != proc->euid || x_egid != proc->egid) ? 0 : proc->cap_amb;
-    uint64_t prm = (proc->cap_inh & fp) | (fp & proc->cap_bnd) | amb;
-    proc->cap_amb = amb;
-    proc->cap_prm = prm;
-    proc->cap_eff = fe ? prm : amb;
-    proc->keepcaps = 0;
-  }
-  proc->euid = x_euid;
-  proc->suid = x_euid;
-  proc->fsuid = x_euid;
-  proc->egid = x_egid;
-  proc->sgid = x_egid;
-  proc->fsgid = x_egid;
+  exec_apply_ids(proc, x_euid, x_egid);
 
   proc->fs_base = 0;
   if (proc->task)
