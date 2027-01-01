@@ -267,7 +267,7 @@ static void fix_home_owner(const struct passwd *pw) {
     return;
   // La marca va fuera de la casa: el usuario no puede hacer que se repita.
   char mark[64];
-  snprintf(mark, sizeof(mark), "/data/.aurora-owner-%u", (unsigned)pw->pw_uid);
+  snprintf(mark, sizeof(mark), "/data/.aurora-owner2-%u", (unsigned)pw->pw_uid);
   if (access(mark, F_OK) == 0 || access("/data", W_OK) != 0)
     return; // hecho, o sin donde anotarlo (no repetir en cada arranque)
   int fd = open(pw->pw_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
