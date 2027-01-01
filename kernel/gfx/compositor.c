@@ -1079,6 +1079,8 @@ static void apply_theme_change(void) {
 #define K_ESC 1
 #define K_LALT 56
 #define K_RALT 100
+#define K_LCTRL 29
+#define K_RCTRL 97
 #define K_LSHIFT 42
 #define K_RSHIFT 54
 #define K_LMETA 125
@@ -2679,8 +2681,14 @@ static void compositor_handle_key(uint8_t scancode, int pressed) {
 #define MOUSE_BUTTON_LEFT 0u
 #define MOUSE_BIT_RELEASE (1u << 8)
 #define MOUSE_BIT_MOTION (1u << 9)
+#define MOUSE_BIT_CTRL (1u << 10)  /* teclas pulsadas durante el clic */
+#define MOUSE_BIT_SHIFT (1u << 11)
 
 static void post_client_mouse(window_t *win, uint32_t data) {
+  if (evdev_key_down(K_LCTRL) || evdev_key_down(K_RCTRL))
+    data |= MOUSE_BIT_CTRL;
+  if (evdev_key_down(K_LSHIFT) || evdev_key_down(K_RSHIFT))
+    data |= MOUSE_BIT_SHIFT;
   int tb = window_titlebar_h(win);
   winsrv_post_event(win, WINSRV_EV_MOUSE, cursor_x - win->x,
                     cursor_y - win->y - tb, data);

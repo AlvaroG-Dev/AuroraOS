@@ -29,6 +29,8 @@ gen "$PROTO/staging/xdg-activation/xdg-activation-v1.xml" xdg-activation-v1
 gen "$PROTO/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml" linux-dmabuf-unstable-v1
 gen "$PROTO/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml" linux-drm-syncobj-v1
 gen "$PROTO/staging/xdg-dialog/xdg-dialog-v1.xml" xdg-dialog-v1
+gen "$PROTO/unstable/xdg-foreign/xdg-foreign-unstable-v1.xml" xdg-foreign-unstable-v1
+gen "$PROTO/unstable/xdg-foreign/xdg-foreign-unstable-v2.xml" xdg-foreign-unstable-v2
 gcc -O2 -Wall -Wextra -Wno-unused-parameter -o "$ROOT/precompiled/usr/bin/aurora-wayland" \
     "$ROOT/user/aurora-wayland/aurora-wayland.c" "$ROOT/user/aurora-wayland/icons.c" "$ROOT/user/aurora-wayland/gpuimp.c" "$GEN/xdg-shell-protocol.c" \
     "$GEN/xdg-decoration-unstable-v1-protocol.c" \
@@ -40,6 +42,7 @@ gcc -O2 -Wall -Wextra -Wno-unused-parameter -o "$ROOT/precompiled/usr/bin/aurora
     "$GEN/idle-inhibit-unstable-v1-protocol.c" "$GEN/xdg-activation-v1-protocol.c" \
     "$GEN/linux-dmabuf-unstable-v1-protocol.c" "$GEN/linux-drm-syncobj-v1-protocol.c" \
     "$GEN/xdg-dialog-v1-protocol.c" \
+    "$GEN/xdg-foreign-unstable-v1-protocol.c" "$GEN/xdg-foreign-unstable-v2-protocol.c" \
     -I"$GEN" -I"$ST/include" -L"$ST/lib/x86_64-linux-gnu" \
     -lwayland-server -l:libxkbcommon.so.0 -lxcb -lxcb-composite -lxcb-xfixes -l:libxcb-sync.so.1 -lpthread -lpng16 -ldl -lm -Wl,-rpath-link,"$ST/lib/x86_64-linux-gnu"
 echo "OK: precompiled/usr/bin/aurora-wayland"

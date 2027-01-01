@@ -687,6 +687,8 @@ static inline int aui_empty(aui_canvas_t *c, int x, int y, int w, int h,
 #define AUI_DLG_MAXBTN 4
 #define AUI_DLG_MAXLINES 12
 
+// Ventana de otro proceso sobre la que salen los diálogos (la pone `selector`).
+static int aui_dlg_parent __attribute__((unused)) = -1;
 static inline int aui__create_fixed_window(int w, int h, const char *title) {
   struct {
     uint32_t flags;
@@ -708,7 +710,7 @@ static inline int aui__create_fixed_window(int w, int h, const char *title) {
                          (uint64_t)h, (uint64_t)&req);
   // Siempre delante de la ventana que lo abre (si la hay), que queda bloqueada.
   if (win >= 0)
-    sys_win_set_parent(win, WIN_PARENT_AUTO, 1);
+    sys_win_set_parent(win, aui_dlg_parent >= 0 ? aui_dlg_parent : WIN_PARENT_AUTO, 1);
   return win;
 }
 

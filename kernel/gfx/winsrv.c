@@ -21,6 +21,7 @@ typedef struct {
   task_t *owner;
   int in_use;
   int is_console;
+  int exported; /* WINSRV_STATE_EXPORT */
   wait_queue_t event_wq;
   winsrv_event_t events[WINSRV_EVENT_QUEUE];
   int event_head, event_tail, event_count;
@@ -185,6 +186,7 @@ int winsrv_create_window_ex(task_t *owner, int x, int y, int w, int h,
   g_windows[slot].win = NULL;
   g_windows[slot].owner = owner;
   g_windows[slot].is_console = 0;
+  g_windows[slot].exported = 0;
   g_windows[slot].event_head = 0;
   g_windows[slot].event_tail = 0;
   g_windows[slot].event_count = 0;
@@ -844,10 +846,15 @@ int winsrv_set_state(task_t *owner, int win_id, int state) {
     int pid = state & 0xFF, modal = (state >> 8) & 1;
     window_t *parent = NULL;
     if (pid < WINSRV_MAX_WINDOWS && pid != win_id && g_windows[pid].in_use &&
-        g_windows[pid].owner == owner)
+        (g_windows[pid].owner == owner || g_windows[pid].exported))
       parent = g_windows[pid].win;
     spin_unlock_irqrestore(&winsrv_lock, flags);
     compositor_set_parent(win, parent, modal, pid == WINSRV_PARENT_AUTO);
+    return 0;
+  }
+  if (state == WINSRV_STATE_EXPORT) {
+    e->exported = 1;
+    spin_unlock_irqrestore(&winsrv_lock, flags);
     return 0;
   }
   if (state & WINSRV_STATE_MIN_SIZE) {

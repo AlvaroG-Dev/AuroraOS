@@ -56,6 +56,8 @@
 #include "presentation-time-server-protocol.h"
 #include "xdg-activation-v1-server-protocol.h"
 #include "xdg-dialog-v1-server-protocol.h"
+#include "xdg-foreign-unstable-v1-server-protocol.h"
+#include "xdg-foreign-unstable-v2-server-protocol.h"
 #include "xdg-output-unstable-v1-server-protocol.h"
 #include "xdg-decoration-unstable-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
@@ -145,6 +147,7 @@ static int win_create_ex(int x, int y, int w, int h, const char *title,
 #define WINSRV_STATE_MINIMIZE 1
 #define WINSRV_STATE_MAXIMIZE 2
 #define WINSRV_STATE_RESTORE 3
+#define WINSRV_STATE_EXPORT 4 /* otros procesos pueden colgar dialogos de ella */
 #define WINSRV_STATE_PARENT (1 << 27)   /* | modal << 8 | id de la ventana padre */
 #define WINSRV_PARENT_NONE 0xFF
 #define WINSRV_STATE_MIN_SIZE (1 << 28) /* | ancho << 14 | alto del contenido */
@@ -1300,6 +1303,8 @@ static void surface_offset(struct wl_client *c, struct wl_resource *r,
 }
 
 static int has_launcher(const char *app_id);
+static void foreign_mapped(struct xsurf *xs);
+static void xwm_export(struct xsurf *xs);
 
 static void xs_unmap(struct xsurf *xs) {
   if (xs->win_id < 0)
@@ -1747,8 +1752,11 @@ static void xs_map(struct xsurf *xs, int w, int h) {
   }
   if (shrunk && xs->tl)
     xs_configure_now(xs);
-  if (xs->tl && xs->tl->is_x)
+  if (xs->tl && xs->tl->is_x) {
     xwm_sync_pos(xs);
+    xwm_export(xs);
+  }
+  foreign_mapped(xs);
   wl_event_source_timer_update(g_pump_timer, 4);
   fprintf(stderr, "[aurora-wayland] %s '%s' -> ventana %d (%dx%d)\n",
           xs->is_popup ? "popup" : "toplevel",
@@ -3601,6 +3609,141 @@ static void dlgm_bind(struct wl_client *c, void *data, uint32_t ver, uint32_t id
   }
   wl_resource_set_implementation(r, &dlgm_impl, NULL, NULL);
 }
+
+// xdg-foreign (v1: GTK3; v2: GTK4, Qt, Chromium): una app da permiso para que otro
+// proceso cuelgue un dialogo de su ventana. El selector de archivos de Aurora es
+// otro programa: con esto sale encima de la app que lo pide y la bloquea. El
+// "handle" es "aurora:<id de ventana>"; lo entienden `selector` y aurora-portal.
+struct foreign {
+  struct wl_resource *res;
+  struct xsurf *xs;
+  struct wl_list link; /* g_exports */
+  int v2, sent;
+  struct wl_listener gone; /* la superficie exportada se destruye */
+};
+static struct wl_list g_exports;
+
+static void foreign_send(struct foreign *f) {
+  char h[32];
+  if (f->sent || !f->xs || f->xs->win_id < 0)
+    return;
+  f->sent = 1;
+  win_set_state(f->xs->win_id, WINSRV_STATE_EXPORT);
+  snprintf(h, sizeof(h), "aurora:%d", f->xs->win_id);
+  if (f->v2)
+    zxdg_exported_v2_send_handle(f->res, h);
+  else
+    zxdg_exported_v1_send_handle(f->res, h);
+}
+// La ventana acaba de crearse: a quien pidio el handle antes ya se le puede dar.
+static void foreign_mapped(struct xsurf *xs) {
+  struct foreign *f;
+  wl_list_for_each(f, &g_exports, link)
+    if (f->xs == xs)
+      foreign_send(f);
+}
+static void foreign_gone(struct wl_listener *l, void *data) {
+  (void)data;
+  struct foreign *f = wl_container_of(l, f, gone);
+  f->xs = NULL;
+  wl_list_remove(&l->link);
+  wl_list_init(&l->link);
+}
+static void foreign_free(struct wl_resource *r) {
+  struct foreign *f = wl_resource_get_user_data(r);
+  wl_list_remove(&f->gone.link);
+  wl_list_remove(&f->link);
+  free(f);
+}
+static void foreign_export(struct wl_client *c, struct wl_resource *m, uint32_t id,
+                           struct wl_resource *surf, int v2) {
+  static const struct zxdg_exported_v1_interface i1 = {.destroy = noop_destroy};
+  static const struct zxdg_exported_v2_interface i2 = {.destroy = noop_destroy};
+  struct surface *s = wl_resource_get_user_data(surf);
+  struct foreign *f = calloc(1, sizeof(*f));
+  struct wl_resource *r = f ? wl_resource_create(c, v2 ? &zxdg_exported_v2_interface
+                                                       : &zxdg_exported_v1_interface,
+                                                 wl_resource_get_version(m), id)
+                            : NULL;
+  if (!r) {
+    free(f);
+    wl_client_post_no_memory(c);
+    return;
+  }
+  f->res = r;
+  f->v2 = v2;
+  f->xs = s->xs;
+  f->gone.notify = foreign_gone;
+  if (f->xs && f->xs->res)
+    wl_resource_add_destroy_listener(f->xs->res, &f->gone);
+  else
+    wl_list_init(&f->gone.link);
+  wl_list_insert(&g_exports, &f->link);
+  wl_resource_set_implementation(r, v2 ? (const void *)&i2 : (const void *)&i1, f, foreign_free);
+  foreign_send(f);
+}
+static void foreign_export1(struct wl_client *c, struct wl_resource *m, uint32_t id, struct wl_resource *s) {
+  foreign_export(c, m, id, s, 0);
+}
+static void foreign_export2(struct wl_client *c, struct wl_resource *m, uint32_t id, struct wl_resource *s) {
+  foreign_export(c, m, id, s, 1);
+}
+// Importar: los portales de GTK/KDE que el usuario instale cuelgan asi lo suyo.
+static void foreign_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *surf) {
+  (void)c;
+  struct surface *s = wl_resource_get_user_data(surf);
+  int id = (int)(intptr_t)wl_resource_get_user_data(r);
+  struct toplevel *o, *p = NULL;
+  wl_list_for_each(o, &g_toplevels, link)
+    if (o->xs && o->xs->win_id == id)
+      p = o;
+  if (p && s->xs && s->xs->tl)
+    tl_set_parent_modal(s->xs->tl, p, 1);
+}
+static void foreign_import(struct wl_client *c, struct wl_resource *m, uint32_t id,
+                           const char *handle, int v2) {
+  static const struct zxdg_imported_v1_interface i1 = {.destroy = noop_destroy,
+                                                       .set_parent_of = foreign_set_parent};
+  static const struct zxdg_imported_v2_interface i2 = {.destroy = noop_destroy,
+                                                       .set_parent_of = foreign_set_parent};
+  int win = -1;
+  sscanf(handle, "aurora:%d", &win);
+  struct wl_resource *r = wl_resource_create(c, v2 ? &zxdg_imported_v2_interface
+                                                   : &zxdg_imported_v1_interface,
+                                             wl_resource_get_version(m), id);
+  if (!r) {
+    wl_client_post_no_memory(c);
+    return;
+  }
+  wl_resource_set_implementation(r, v2 ? (const void *)&i2 : (const void *)&i1,
+                                 (void *)(intptr_t)win, NULL);
+}
+static void foreign_import1(struct wl_client *c, struct wl_resource *m, uint32_t id, const char *h) {
+  foreign_import(c, m, id, h, 0);
+}
+static void foreign_import2(struct wl_client *c, struct wl_resource *m, uint32_t id, const char *h) {
+  foreign_import(c, m, id, h, 1);
+}
+static void foreign_bind(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+  static const struct zxdg_exporter_v1_interface e1 = {.destroy = noop_destroy, .export = foreign_export1};
+  static const struct zxdg_exporter_v2_interface e2 = {.destroy = noop_destroy,
+                                                       .export_toplevel = foreign_export2};
+  static const struct zxdg_importer_v1_interface i1 = {.destroy = noop_destroy, .import = foreign_import1};
+  static const struct zxdg_importer_v2_interface i2 = {.destroy = noop_destroy,
+                                                       .import_toplevel = foreign_import2};
+  static const void *const impl[4] = {&e1, &e2, &i1, &i2};
+  static const struct wl_interface *const ifc[4] = {
+      &zxdg_exporter_v1_interface, &zxdg_exporter_v2_interface, &zxdg_importer_v1_interface,
+      &zxdg_importer_v2_interface};
+  int k = (int)(intptr_t)data;
+  struct wl_resource *r = wl_resource_create(c, ifc[k], (int)ver, id);
+  if (!r) {
+    wl_client_post_no_memory(c);
+    return;
+  }
+  wl_resource_set_implementation(r, impl[k], NULL, NULL);
+}
+
 static void tl_show_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial, int32_t x, int32_t y) {
   (void)c; (void)r; (void)seat; (void)serial; (void)x; (void)y;
 }
@@ -4689,7 +4832,7 @@ static struct wl_event_source *g_xwm_src;
 static const char *g_xdisplay_num = "0";
 static xcb_atom_t A_SURF_ID, A_WM_PROTOCOLS, A_DELETE, A_NET_WM_NAME, A_UTF8,
     A_WM_CLASS, A_ALLOW_COMMITS, A_NET_WM_ICON, A_WM_STATE, A_TAKE_FOCUS,
-    A_NET_WM_STATE, A_NET_ACTIVE_WINDOW, A_NET_WM_MODAL, A_NET_WM_MAXV, A_NET_WM_MAXH,
+    A_AURORA_WINDOW, A_NET_WM_STATE, A_NET_ACTIVE_WINDOW, A_NET_WM_MODAL, A_NET_WM_MAXV, A_NET_WM_MAXH,
     A_SYNC_REQUEST, A_SYNC_COUNTER;
 
 // ICCCM 4.1.3.1: el WM pone WM_STATE en cada ventana gestionada al mapearla
@@ -5210,6 +5353,18 @@ static void xwm_sync_pos(struct xsurf *xs) {
     xw->x = xs->wx;
     xw->y = xs->wy;
   }
+  xcb_flush(g_xc);
+}
+
+// En X11 cualquier app puede colgar ventanas de otra (WM_TRANSIENT_FOR): la
+// propiedad dice a los programas de Aurora que ventana suya es esta.
+static void xwm_export(struct xsurf *xs) {
+  if (!g_xc)
+    return;
+  uint32_t id = (uint32_t)xs->win_id;
+  win_set_state(xs->win_id, WINSRV_STATE_EXPORT);
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, xs->tl->xwin, A_AURORA_WINDOW,
+                      XCB_ATOM_CARDINAL, 32, 1, &id);
   xcb_flush(g_xc);
 }
 
@@ -6265,6 +6420,11 @@ static void xwm_ready(void) {
   A_TAKE_FOCUS = xatom("WM_TAKE_FOCUS");
   A_NET_WM_STATE = xatom("_NET_WM_STATE");
   A_NET_ACTIVE_WINDOW = xatom("_NET_ACTIVE_WINDOW");
+  A_AURORA_WINDOW = xatom("_AURORA_WINDOW");
+  // Zona util: los toolkits no proponen ventanas mas grandes que esto.
+  uint32_t area[4] = {0, BAR_TOP, (uint32_t)OUT_W, (uint32_t)(OUT_H - BAR_TOP - DOCK_RESERVE)};
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, g_xroot, xatom("_NET_WORKAREA"),
+                      XCB_ATOM_CARDINAL, 32, 4, area);
   A_NET_WM_MODAL = xatom("_NET_WM_STATE_MODAL");
   A_NET_WM_MAXV = xatom("_NET_WM_STATE_MAXIMIZED_VERT");
   A_NET_WM_MAXH = xatom("_NET_WM_STATE_MAXIMIZED_HORZ");
@@ -7155,6 +7315,7 @@ int main(int argc, char **argv) {
   wl_list_init(&g_csd_rules);
   csd_rules_load();
   wl_list_init(&g_wins);
+  wl_list_init(&g_exports);
   wl_list_init(&g_pointers);
   wl_list_init(&g_keyboards);
   wl_list_init(&g_datadevs);
@@ -7189,6 +7350,10 @@ int main(int argc, char **argv) {
                    iim_bind);
   wl_global_create(g_display, &xdg_activation_v1_interface, 1, NULL, act_bind);
   wl_global_create(g_display, &xdg_wm_dialog_v1_interface, 1, NULL, dlgm_bind);
+  wl_global_create(g_display, &zxdg_exporter_v1_interface, 1, (void *)0, foreign_bind);
+  wl_global_create(g_display, &zxdg_exporter_v2_interface, 1, (void *)1, foreign_bind);
+  wl_global_create(g_display, &zxdg_importer_v1_interface, 1, (void *)2, foreign_bind);
+  wl_global_create(g_display, &zxdg_importer_v2_interface, 1, (void *)3, foreign_bind);
   wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 1, NULL,
                    deco_mgr_bind);
   wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1,

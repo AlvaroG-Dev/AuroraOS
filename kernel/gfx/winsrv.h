@@ -97,6 +97,9 @@ int winsrv_set_title(task_t *owner, int win_id, const char *title);
 #define WINSRV_STATE_MINIMIZE 1
 #define WINSRV_STATE_MAXIMIZE 2
 #define WINSRV_STATE_RESTORE 3
+// La ventana admite que un diálogo de OTRO proceso cuelgue de ella (xdg-foreign: el
+// selector de archivos de Aurora sobre la app que lo pide). Sin esto, solo los suyos.
+#define WINSRV_STATE_EXPORT 4
 // Tamaño mínimo del contenido al redimensionar: bit 28 | ancho << 14 | alto.
 #define WINSRV_STATE_MIN_SIZE (1 << 28)
 // Zona del contenido que nunca se vuelve cristal (una foto): bit 29 | y0 << 14 | y1
@@ -104,7 +107,7 @@ int winsrv_set_title(task_t *owner, int win_id, const char *title);
 #define WINSRV_STATE_SOLID_Y (1 << 29)
 #define WINSRV_STATE_SOLID_X (1 << 30)
 // Ventana de la que cuelga (diálogo): bit 27 | modal << 8 | id de la ventana
-// padre del mismo dueño. AUTO = la que esté delante de las suyas; NONE = suelta.
+// padre, del mismo dueño o que se haya exportado. AUTO = la que esté delante de las suyas; NONE = suelta.
 #define WINSRV_STATE_PARENT (1 << 27)
 #define WINSRV_PARENT_AUTO 0xFE
 #define WINSRV_PARENT_NONE 0xFF
