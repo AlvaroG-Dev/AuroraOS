@@ -237,6 +237,9 @@ static void desktop_env(void) {
   load_defaults();
   setenv("XDG_RUNTIME_DIR", "/run/user/0", 0);
   setenv("WAYLAND_DISPLAY", "wayland-0", 0);
+  char bus[300];
+  snprintf(bus, sizeof(bus), "unix:path=%s/bus", getenv("XDG_RUNTIME_DIR"));
+  setenv("DBUS_SESSION_BUS_ADDRESS", bus, 0);
   setenv("DISPLAY", ":0", 0);
   // El Dock/Aplicaciones lanzan sin el entorno de init: sin esto Qt buscaria
   // el plugin xcb (que no existe) y abortaria. Mismos valores que user/glibc/apps/init.
@@ -718,6 +721,8 @@ static void enter_session(void) {
   setenv("LOGNAME", pw->pw_name, 1);
   snprintf(b, sizeof(b), "/run/user/%u", pw->pw_uid);
   setenv("XDG_RUNTIME_DIR", b, 1);
+  snprintf(b, sizeof(b), "unix:path=/run/user/%u/bus", pw->pw_uid);
+  setenv("DBUS_SESSION_BUS_ADDRESS", b, 1);
   snprintf(b, sizeof(b), "%s/.config", pw->pw_dir);
   setenv("XDG_CONFIG_HOME", b, 1);
   snprintf(b, sizeof(b), "%s/.cache", pw->pw_dir);

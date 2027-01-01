@@ -2283,6 +2283,60 @@ static uint32_t pfs_user_to_gpid(uint32_t upid) {
   return process_gpid_from_user(c, upid, 0);
 }
 
+// [U7.1] PTRACE_MODE_READ de Linux: mismas credenciales o CAP_SYS_PTRACE.
+static int pfs_may_read_task(process_t *caller, process_t *tp) {
+  return !caller || !tp || cap_raised(caller, CAP_SYS_PTRACE) ||
+         (caller->fsuid == tp->uid && caller->fsuid == tp->euid &&
+          caller->fsuid == tp->suid && caller->fsgid == tp->gid &&
+          caller->fsgid == tp->egid && caller->fsgid == tp->sgid);
+}
+
+struct task_root_ctx {
+  process_t *caller;
+  uint32_t pid;
+  void **ns;
+  char *root;
+  size_t rn;
+  int found;
+};
+// Con process_lock: el proceso no se libera mientras se toma la referencia.
+static int task_root_cb(process_t *tp, void *arg) {
+  struct task_root_ctx *c = (struct task_root_ctx *)arg;
+  if (tp->pid != c->pid || tp->is_zombie)
+    return 0;
+  if (pfs_may_read_task(c->caller, tp)) {
+    int jailed = process_fs_snapshot(tp, NULL, 0, c->root, c->rn);
+    if (jailed || tp->mntns != c->caller->mntns) {
+      *c->ns = vfs_mntns_get(tp->mntns);
+      c->found = 1;
+    }
+  }
+  return 1;
+}
+
+int procfs_task_root(const char *rel, void **ns, char *root, size_t rn,
+                     size_t *plen) {
+  const char *s = rel + (*rel == '/');
+  uint32_t pid = 0;
+  if (*s < '0' || *s > '9')
+    return 0;
+  for (; *s >= '0' && *s <= '9'; s++)
+    pid = pid * 10 + (uint32_t)(*s - '0');
+  if (strncmp(s, "/root", 5) != 0 || (s[5] != '\0' && s[5] != '/'))
+    return 0;
+  pid = pfs_user_to_gpid(pid);
+  process_t *caller = process_current();
+  if (!pid || !caller)
+    return 0;
+  root[0] = '\0';
+  struct task_root_ctx c = {caller, pid, ns, root, rn, 0};
+  process_for_each(task_root_cb, &c);
+  if (!c.found)
+    return 0;
+  *plen = (size_t)(s + 5 - rel);
+  return 1;
+}
+
 static int parse_pid(const char *s, uint32_t *out) {
   if (!s || !*s)
     return 0;
@@ -3546,10 +3600,7 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
         !strcmp(rest, "root") || !strcmp(rest, "maps") || !strcmp(rest, "smaps")) {
       process_t *caller = process_current();
       process_t *tp = process_find_by_pid(pid);
-      if (caller && tp && !cap_raised(caller, CAP_SYS_PTRACE) &&
-          !(caller->fsuid == tp->uid && caller->fsuid == tp->euid &&
-            caller->fsuid == tp->suid && caller->fsgid == tp->gid &&
-            caller->fsgid == tp->egid && caller->fsgid == tp->sgid)) {
+      if (!pfs_may_read_task(caller, tp)) {
         LOG_INFO("[AUDIT] proc/%u/%s denegado a uid=%u", (unsigned)pid, rest,
                  (unsigned)caller->fsuid);
         return NULL;

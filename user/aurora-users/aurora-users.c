@@ -118,17 +118,47 @@ static int account_locked(const struct passwd *pw) {
 
 // ---- cambio de identidad --------------------------------------------------
 
+// Al cambiar de usuario, XDG_RUNTIME_DIR pasa a ser el del destino: si root
+// escribe en el del usuario quedan ficheros suyos que este ya no puede abrir
+// (Flatpak dejaba de arrancar). Pantalla y sonido siguen siendo los de quien
+// llama, con la ruta absoluta al socket. Llamar antes de setuid().
+static void enter_runtime_dir(const struct passwd *pw) {
+  char rt[64], path[300];
+  snprintf(rt, sizeof(rt), "/run/user/%u", pw->pw_uid);
+  const char *env = getenv("XDG_RUNTIME_DIR");
+  char old[200] = "";
+  if (env && strlen(env) < sizeof(old))
+    strcpy(old, env);
+  if (geteuid() == 0 && mkdir(rt, 0700) == 0 && chown(rt, pw->pw_uid, pw->pw_gid) != 0)
+    klog("[aurora-users] chown %s: %s", rt, strerror(errno));
+  if (!strcmp(old, rt))
+    return;
+  if (old[0]) {
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    if (!wl)
+      wl = "wayland-0";
+    snprintf(path, sizeof(path), "%s/%s", old, wl);
+    if (wl[0] != '/' && access(path, F_OK) == 0)
+      setenv("WAYLAND_DISPLAY", path, 1);
+    snprintf(path, sizeof(path), "%s/pulse/native", old);
+    if (!getenv("PULSE_SERVER") && access(path, F_OK) == 0) {
+      char server[310];
+      snprintf(server, sizeof(server), "unix:%s", path);
+      setenv("PULSE_SERVER", server, 1);
+    }
+  }
+  snprintf(path, sizeof(path), "unix:path=%s/bus", rt); // el bus del destino
+  setenv("DBUS_SESSION_BUS_ADDRESS", path, 1);
+  setenv("XDG_RUNTIME_DIR", rt, 1);
+}
+
 static void become(const struct passwd *pw, int login_env) {
   klog("[AUDIT] cambio de identidad de uid=%u a %s (uid %u)", getuid(), pw->pw_name, pw->pw_uid);
   klog("[aurora-users] become %s (uid %u) euid=%u", pw->pw_name, pw->pw_uid, geteuid());
   if (initgroups(pw->pw_name, pw->pw_gid) != 0 && geteuid() == 0)
     die("initgroups: %s", strerror(errno));
-  if (geteuid() == 0 && pw->pw_uid != 0) {
-    char rt[64];
-    snprintf(rt, sizeof(rt), "/run/user/%u", pw->pw_uid);
-    if (mkdir(rt, 0700) == 0 && chown(rt, pw->pw_uid, pw->pw_gid) != 0)
-      klog("[aurora-users] chown %s: %s", rt, strerror(errno));
-  }
+  if (pw->pw_uid != getuid())
+    enter_runtime_dir(pw);
   if (setgid(pw->pw_gid) != 0)
     die("setgid: %s", strerror(errno));
   if (setuid(pw->pw_uid) != 0)
@@ -142,14 +172,9 @@ static void become(const struct passwd *pw, int login_env) {
   setenv("USER", pw->pw_name, 1);
   setenv("LOGNAME", pw->pw_name, 1);
   setenv("SHELL", shell, 1);
-  if (pw->pw_uid != 0) {
-    // [U5] sesión de usuario: /run/user/UID propio y socket Wayland compartido.
-    char rt[64];
-    snprintf(rt, sizeof(rt), "/run/user/%u", pw->pw_uid);
-    setenv("XDG_RUNTIME_DIR", rt, 1);
-    if (!getenv("WAYLAND_DISPLAY"))
-      setenv("WAYLAND_DISPLAY", "wayland-0", 1);
-  }
+  // [U5] sesión de usuario: socket Wayland compartido.
+  if (pw->pw_uid != 0 && !getenv("WAYLAND_DISPLAY"))
+    setenv("WAYLAND_DISPLAY", "wayland-0", 1);
   klog("[aurora-users] identidad cambiada a %s uid=%u", pw->pw_name, getuid());
 }
 
@@ -180,8 +205,13 @@ static int cmd_login(int argc, char **argv) {
       force = argv[++i];
   }
   klog("[aurora-users] login uid=%u euid=%u force=%s", getuid(), geteuid(), force ? force : "-");
-  if (force && geteuid() != 0)
-    die("login: -f requiere privilegios de root");
+  // Es setuid-root: geteuid() siempre es 0. Sin contraseña solo entra root, o
+  // cada usuario como sí mismo (Terminal).
+  if (force && getuid() != 0) {
+    struct passwd *fpw = getpwnam(force);
+    if (!fpw || fpw->pw_uid != getuid())
+      die("login: -f requiere ser root");
+  }
   for (int tries = 0; tries < 5; tries++) {
     char user[64], pass[256];
     struct passwd *pw = NULL;
@@ -755,6 +785,8 @@ static int cmd_sudo(int argc, char **argv) {
   struct passwd *pw = getpwnam(target);
   if (!pw)
     die("sudo: usuario '%s' no existe", target);
+  if (pw->pw_uid != getuid())
+    enter_runtime_dir(pw);
   if (initgroups(pw->pw_name, pw->pw_gid) != 0 || setgid(pw->pw_gid) != 0 ||
       setuid(pw->pw_uid) != 0)
     die("sudo: no se pudo cambiar de usuario: %s", strerror(errno));

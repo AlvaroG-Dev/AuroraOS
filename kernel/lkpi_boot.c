@@ -408,6 +408,7 @@ static int lkpi_autodetect_audio(char *list, size_t cap) {
 }
 
 static int boot_loaded;
+static int g_root_load_busy; // cargando los modulos de la raiz
 
 #define LKPI_REPORT_CAP 8192
 static char g_report[LKPI_REPORT_CAP];
@@ -459,7 +460,7 @@ static void report_kur_tail(void) {
 }
 
 char *lkpi_boot_proc_text(size_t *len) {
-  char *b = kmalloc(g_report_len + 64);
+  char *b = kmalloc(g_report_len + 128);
   if (!b) {
     *len = 0;
     return NULL;
@@ -470,6 +471,9 @@ char *lkpi_boot_proc_text(size_t *len) {
     memcpy(b, g_report, g_report_len);
     *len = g_report_len;
   }
+  // Lo mira quien necesita todos los dispositivos ya presentes (aurora-pulseaudio).
+  if (__atomic_load_n(&g_root_load_busy, __ATOMIC_ACQUIRE))
+    *len += snprintf(b + *len, 64, "raiz: cargando\n");
   return b;
 }
 
@@ -478,10 +482,12 @@ int lkpi_boot_loaded(void) { return boot_loaded; }
 // Modulos que esperan a la raiz. El initrd de la ESP solo lleva lo que hace falta antes de montarla
 // (almacenamiento y pantalla: scripts/mk-boot-initrd.sh); Wi-Fi, Bluetooth, sonido, NVIDIA... y su
 // firmware viven en la raiz. aurora-boot escribe "load" en /proc/lkpi_boot cuando la raiz ya es "/" y
-// antes de ejecutar init, asi que init los encuentra cargados. Tambien se reintentan aqui, en el mismo
-// orden, los que fallaron con el initrd (danado al leerlo el firmware: Portege R30-A).
+// antes de ejecutar init. Solo se espera a los de pantalla (init elige con ellos el driver de Mesa); los
+// demas siguen en segundo plano, como hace udev en Linux: sus sondas y su firmware no frenan el
+// escritorio, y quien los usa espera a que aparezca su dispositivo. Tambien se reintentan aqui, en el
+// mismo orden, los que fallaron con el initrd (danado al leerlo el firmware: Portege R30-A).
 static char g_pending[512];
-static int g_root_load_busy;
+static completion_t g_root_display; // los de pantalla ya estan (o han fallado)
 
 static void pending_add(const char *name) {
   size_t l = strlen(g_pending);
@@ -494,7 +500,29 @@ static void pending_add(const char *name) {
 
 // Carga en orden los modulos de `list` (separados por comas; la modifica). Con from_root=0 los que
 // faltan o fallan quedan pendientes de la raiz. Devuelve cuantos cargo.
+// El ultimo de `list` del que depende la pantalla (NULL si ninguno).
+static const char *last_display_module(const char *list, char *out, size_t cap) {
+  out[0] = 0;
+  while (*list) {
+    size_t n = 0;
+    while (list[n] && list[n] != ',')
+      n++;
+    if (n && n < cap) {
+      char name[64] = "";
+      memcpy(name, list, n < 63 ? n : 63);
+      if (is_drm_module(name) || !strcmp(name, "lkpi_i915") || !strncmp(name, "nvidia", 6))
+        snprintf(out, cap, "%s", name);
+    }
+    list += n + (list[n] == ',');
+  }
+  return out[0] ? out : NULL;
+}
+
 static int load_list(char *list, int from_root) {
+  char disp[64];
+  const char *last_disp = from_root ? last_display_module(list, disp, sizeof(disp)) : NULL;
+  if (from_root && !last_disp)
+    complete_all(&g_root_display);
   const char *where = from_root ? " (desde la raiz)" : "";
   int loaded = 0;
   for (char *p = list; *p;) {
@@ -533,40 +561,44 @@ static int load_list(char *list, int from_root) {
         }
       }
     }
+    if (last_disp && !strcmp(p, last_disp))
+      complete_all(&g_root_display);
     p = sep ? e + 1 : e;
   }
   return loaded;
 }
 
 static int lkpi_root_thread(void *arg) {
+  (void)arg;
   char list[sizeof(g_pending)];
   snprintf(list, sizeof(list), "%s", g_pending);
   g_pending[0] = 0;
   LOG_INFO("[LKPI] raiz montada: cargando %s", list);
   if (load_list(list, 1) > 0)
     boot_loaded = 1;
-  complete((completion_t *)arg);
+  LOG_INFO("[LKPI] modulos de la raiz: fin");
+  __atomic_store_n(&g_root_load_busy, 0, __ATOMIC_RELEASE);
   return 0;
 }
 
-// Escritura en /proc/lkpi_boot. Vuelve cuando los pendientes ya estan cargados (o han fallado).
+// Escritura en /proc/lkpi_boot. Vuelve cuando los de pantalla ya estan cargados (o han fallado).
 int lkpi_boot_command(const char *buf, size_t len) {
   if (len != 4 || strncmp(buf, "load", 4))
     return -EINVAL;
   if (__atomic_exchange_n(&g_root_load_busy, 1, __ATOMIC_ACQ_REL))
     return -EBUSY;
-  int rc = 0;
   if (g_pending[0]) {
-    completion_t done;
-    completion_init(&done);
+    completion_init(&g_root_display);
     // En un hilo del kernel, como en el arranque: las sondas no deben correr sobre el proceso.
-    if (kthread_run(lkpi_root_thread, &done, "lkpi-root"))
-      wait_for_completion(&done);
-    else
-      rc = -ENOMEM;
+    if (kthread_run(lkpi_root_thread, NULL, "lkpi-root")) {
+      wait_for_completion(&g_root_display);
+      return 0;
+    }
+    __atomic_store_n(&g_root_load_busy, 0, __ATOMIC_RELEASE);
+    return -ENOMEM;
   }
   __atomic_store_n(&g_root_load_busy, 0, __ATOMIC_RELEASE);
-  return rc;
+  return 0;
 }
 
 int lkpi_boot_load(void) {

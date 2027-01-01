@@ -112,6 +112,25 @@ static nl_msg_t *nl_dequeue(nl_sock_t *s, bool nonblock, int *err) {
   }
 }
 
+#define NL_MSG_PEEK 0x2
+#define NL_MSG_TRUNC 0x20
+
+// Fin de un recvmsg/recvfrom: con MSG_PEEK el mensaje vuelve a la cabeza.
+static void nl_done(nl_sock_t *s, nl_msg_t *m, uint64_t flags) {
+  if (!(flags & NL_MSG_PEEK)) {
+    kfree(m);
+    return;
+  }
+  unsigned long fl = spin_lock_irqsave(&g_lock);
+  m->next = s->q_head;
+  s->q_head = m;
+  if (!s->q_tail)
+    s->q_tail = m;
+  s->q_count++;
+  spin_unlock_irqrestore(&g_lock, fl);
+  wake_up_all(&s->wq);
+}
+
 static int64_t nl_read(vfs_node_t *node, uint64_t off, size_t size, void *buf) {
   (void)off;
   nl_sock_t *s = (nl_sock_t *)node->priv;
@@ -634,8 +653,10 @@ int64_t nl_sys_recvmsg(process_t *proc, int fd, uint64_t msg_uptr,
       break;
     }
   }
-  int64_t ret = (int64_t)off;
-  uint32_t mflags = left ? 0x20 : 0; // MSG_TRUNC
+  // MSG_TRUNC pide el tamano real: GLib mira asi (con un iov vacio y MSG_PEEK)
+  // cuanto ocupa el siguiente mensaje antes de leerlo.
+  int64_t ret = (int64_t)((flags & NL_MSG_TRUNC) ? m->len : off);
+  uint32_t mflags = left ? NL_MSG_TRUNC : 0;
   if (mh.msg_name && mh.msg_namelen >= sizeof(struct sockaddr_nl_u)) {
     struct sockaddr_nl_u from = {AF_NETLINK_FAMILY, 0, 0, 1};
     if (access_ok((void *)mh.msg_name, sizeof(from)))
@@ -645,7 +666,7 @@ int64_t nl_sys_recvmsg(process_t *proc, int fd, uint64_t msg_uptr,
   mh.msg_controllen = 0;
   mh.msg_flags = mflags;
   (void)copy_to_user((void *)msg_uptr, &mh, sizeof(mh));
-  kfree(m);
+  nl_done(s, m, flags);
   vfs_fd_put_ref(f);
   return ret;
 }
@@ -664,10 +685,10 @@ int64_t nl_sys_recvfrom(process_t *proc, int fd, uint64_t buf, uint64_t len,
     return err;
   }
   size_t n = m->len < len ? m->len : (size_t)len;
-  int64_t ret = (int64_t)n;
+  int64_t ret = (int64_t)((flags & NL_MSG_TRUNC) ? m->len : n);
   if (n && (!access_ok((void *)buf, n) || copy_to_user((void *)buf, m->data, n) < 0))
     ret = -EFAULT;
-  kfree(m);
+  nl_done(s, m, flags);
   vfs_fd_put_ref(f);
   return ret;
 }

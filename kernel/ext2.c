@@ -90,6 +90,7 @@
 #define EXT2_XATTR_MAGIC 0xEA020000u
 
 #define EXT2_STATE_VALID 0x0001
+#define EXT2_STATE_ERROR 0x0002
 #define EXT4_RO_COMPAT_METADATA_CSUM 0x0400u
 static uint32_t ext4_crc32c(uint32_t crc, const void *buf, size_t len);
 struct ext2_fs;
@@ -222,6 +223,7 @@ typedef struct ext2_fs {
   int mnt_pending; // al primer sb_store: s_mnt_count++ y s_mtime
   uint32_t counts_fixed; // grupos cuyos contadores corrigió ext2_check()
   uint32_t s_state;
+  int err_new; // ERROR_FS recien puesto: aun no esta en el superbloque del disco
   uint32_t gen;   // sube con cada cambio de directorio (invalida cursores)
   uint32_t itable_blocks, bad_groups;
   ext2_ino_t *icache; // inodos con referencias
@@ -251,6 +253,7 @@ typedef struct ext2_fs {
   uint32_t nbusy; // suma de los nbusy de los grupos
   uint32_t npend_blk, cap_blk, npend_ino, cap_ino;
 } ext2_fs_t;
+static void ext2_mark_error(ext2_fs_t *fs);
 
 struct ext2_run {
   uint32_t pblk, run;
@@ -712,6 +715,7 @@ static int ext2_blk_search(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t l,
   }
   bc_put(b);
   if (bad) {
+    ext2_mark_error(fs);
     LOG_WARN("[EXT2] %s: directorio corrupto (bloque lógico %llu)",
              fs->bdev->name, (unsigned long long)l);
     return -EIO;
@@ -1280,9 +1284,28 @@ static uint32_t ext2_group_nblocks(const ext2_fs_t *fs, uint32_t g) {
   return left < fs->blocks_per_group ? left : fs->blocks_per_group;
 }
 
-// Escribe el superbloque (contadores, estado) en la bcache. `state` es el
-// valor de s_state a dejar.
-static int ext2_sb_store(ext2_fs_t *fs, uint16_t state) {
+// Estructuras incoherentes: el siguiente arranque tiene que hacer un e2fsck
+// completo (ERROR_FS, como ext4_error de Linux). Se sigue trabajando.
+static void ext2_mark_error(ext2_fs_t *fs) {
+  if (fs->s_state & EXT2_STATE_ERROR)
+    return;
+  fs->s_state |= EXT2_STATE_ERROR;
+  fs->err_new = 1; // lo guarda ext2_begin_write o el siguiente cambio de estado
+}
+
+// Escribe el superbloque (contadores, estado) en la bcache. `clean`: desmontado
+// limpio.
+static int ext2_sb_store(ext2_fs_t *fs, int clean) {
+  // Sin journal, sucio = sin VALID_FS y hay que comprobarlo entero. Con journal basta
+  // reproducirlo: VALID_FS se conserva, como en Linux. Antes se quitaba y cada apagado
+  // brusco (o lo que se escribiera tras el ultimo sync) costaba un e2fsck completo en
+  // el arranque: decenas de segundos en un disco duro.
+  uint16_t state = (uint16_t)fs->s_state;
+  if (clean)
+    state |= EXT2_STATE_VALID;
+  else if (!fs->jn)
+    state &= (uint16_t)~EXT2_STATE_VALID;
+  fs->err_new = 0;
   uint32_t blk = 1024 / fs->bs, off = 1024 % fs->bs;
   bc_buf_t *b = bc_get(fs->bdev, blk, fs->bs);
   if (!b)
@@ -1294,7 +1317,7 @@ static int ext2_sb_store(ext2_fs_t *fs, uint16_t state) {
   sb.s_free_inodes_count = fs->free_inodes;
   sb.s_state = state;
   if (fs->jn) { // con el journal activo, sucio = needs_recovery
-    if (state & EXT2_STATE_VALID)
+    if (clean)
       sb.s_feature_incompat &= ~EXT2_FEATURE_INCOMPAT_RECOVER;
     else
       sb.s_feature_incompat |= EXT2_FEATURE_INCOMPAT_RECOVER;
@@ -1320,11 +1343,8 @@ static int ext2_sb_store(ext2_fs_t *fs, uint16_t state) {
 // Superbloque a disco ya (con la barrera): se usa para pasar a "sucio" antes
 // de la primera escritura y a "limpio" al sincronizar.
 static int ext2_sb_commit(ext2_fs_t *fs, int clean) {
-  uint16_t st = (uint16_t)(fs->s_state & ~EXT2_STATE_VALID);
-  if (clean)
-    st |= EXT2_STATE_VALID;
   int idle = bc_fs_idle(fs->bdev, 1); // siempre se llama entre dos operaciones
-  int rc = ext2_sb_store(fs, st);
+  int rc = ext2_sb_store(fs, clean);
   if (rc == 0)
     rc = bc_sync_dev(fs->bdev);
   // needs_recovery tiene que estar en el propio superbloque, no solo en el log: es
@@ -1380,6 +1400,8 @@ static int ext2_begin_write_n(ext2_fs_t *fs, uint64_t blocks) {
       rc = -EIO;
     }
   }
+  if (rc == 0 && fs->err_new)
+    (void)ext2_sb_store(fs, 0);
   bc_fs_idle(fs->bdev, idle);
   return rc;
 }
@@ -1583,12 +1605,14 @@ static int ext2_alloc_block_try(ext2_fs_t *fs, uint32_t goal, uint32_t *out) {
     if (bit == UINT32_MAX && from > 0)
       bit = bit_find_free(m, gr->busy, 0, from);
     if (bit != UINT32_MAX && ext2_blk_is_meta(fs, g, first + bit)) {
+      ext2_mark_error(fs);
       LOG_WARN("[EXT2] %s: bitmap de bloques incoherente (grupo %u): bloque de "
                "metadatos libre", fs->bdev->name, g);
       bit = UINT32_MAX;
     }
     if (bit == UINT32_MAX) {
       bc_put(b);
+      ext2_mark_error(fs);
       LOG_WARN("[EXT2] %s: grupo %u dice tener bloques libres pero su bitmap "
                "está lleno", fs->bdev->name, g);
       gr->free_blocks = 0;
@@ -1609,6 +1633,7 @@ static int ext2_alloc_block_try(ext2_fs_t *fs, uint32_t goal, uint32_t *out) {
 static void ext2_free_block_now(ext2_fs_t *fs, uint32_t blk, uint32_t n) {
   if (blk < fs->first_data_block || blk >= fs->blocks_count ||
       n > fs->blocks_count - blk) {
+    ext2_mark_error(fs);
     LOG_WARN("[EXT2] %s: liberar bloque fuera de rango (%u)", fs->bdev->name,
              blk);
     return;
@@ -1626,6 +1651,7 @@ static void ext2_free_block_now(ext2_fs_t *fs, uint32_t blk, uint32_t n) {
         if (ext2_blk_is_meta(fs, g, blk + i))
           continue;
         if (!bit_test(m, bit + i)) {
+          ext2_mark_error(fs);
           LOG_WARN("[EXT2] %s: doble liberación del bloque %u", fs->bdev->name,
                    blk + i);
           continue;
@@ -1862,6 +1888,7 @@ static void ext2_free_inode_now(ext2_fs_t *fs, uint32_t ino, int is_dir) {
   uint8_t *m = bc_data(b);
   if (!bit_test(m, bit)) {
     bc_put(b);
+    ext2_mark_error(fs);
     LOG_WARN("[EXT2] %s: doble liberación del inodo %u", fs->bdev->name, ino);
     return;
   }
@@ -2219,6 +2246,7 @@ static uint16_t e4_trim_node(ext2_fs_t *fs, ext2_ino_t *ip, uint8_t *node, int d
 static void ext4_trunc_blocks(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t keep) {
   uint8_t *root = (uint8_t *)ip->di.i_block;
   if (!e4_node_ok(fs, root, sizeof(ip->di.i_block))) {
+    ext2_mark_error(fs);
     LOG_WARN("[EXT2] %s: árbol de extents inválido en ino %u", fs->bdev->name, ip->ino);
     return;
   }
@@ -2545,6 +2573,7 @@ static int ext2_free_tree(ext2_fs_t *fs, ext2_ino_t *ip, uint32_t *pp,
   if (!ptr)
     return 0;
   if (ptr < fs->first_data_block || ptr >= fs->blocks_count) {
+    ext2_mark_error(fs);
     LOG_WARN("[EXT2] %s: inodo %u con puntero inválido %u (descartado)",
              fs->bdev->name, ip->ino, ptr);
     *pp = 0;
@@ -5407,6 +5436,19 @@ int ext2_mount(block_device_t *bdev, void **fs_priv_out) {
       gr->used_dirs |= (uint32_t)hd << 16;
     }
   }
+  // Los totales del superbloque van con retraso mientras esta montado (el journal solo
+  // lleva los de cada grupo): como Linux, al montar mandan los grupos.
+  if (!bad_groups) {
+    uint64_t tb = 0, ti = 0;
+    for (uint32_t g = 0; g < ngroups; g++) {
+      tb += fs->groups[g].free_blocks;
+      ti += fs->groups[g].free_inodes;
+    }
+    if (tb <= sb.s_blocks_count && ti <= sb.s_inodes_count) {
+      fs->free_blocks = (uint32_t)tb;
+      fs->free_inodes = (uint32_t)ti;
+    }
+  }
   fs->itable_blocks = itable_blocks;
   fs->gdsz = gdsz;
   fs->gdt_blocks = gdt_blocks;
@@ -5622,7 +5664,7 @@ static int ext2_set_rw_locked(ext2_fs_t *fs) {
              "en el host)", dn);
     return -EROFS;
   }
-  if (fs->s_state & 2 /*ERROR_FS*/) {
+  if (fs->s_state & EXT2_STATE_ERROR) {
     LOG_WARN("[EXT2] %s: el FS tiene errores registrados: solo lectura", dn);
     return -EROFS;
   }
@@ -5640,6 +5682,9 @@ static int ext2_set_rw_locked(ext2_fs_t *fs) {
   if (fs->bad_groups) {
     LOG_WARN("[EXT2] %s: %u grupos con metadatos inválidos: solo lectura", dn,
              fs->bad_groups);
+    ext2_mark_error(fs); // que el siguiente arranque lo repare
+    if (ext2_sb_store(fs, 0) == 0)
+      (void)bc_sync_dev(fs->bdev);
     return -EROFS;
   }
   bc_set_fs(fs->bdev, &fs->lock, ext2_gd_flush, fs);

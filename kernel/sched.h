@@ -166,6 +166,8 @@ typedef struct task {
 } task_t;
 
 void sched_init(void);
+// La tarea actual deja el espacio de su proceso y sigue con el del kernel.
+void sched_drop_mm(void);
 task_t *sched_create_task(void (*fn)(void));
 
 // [KTHREAD] Igual que sched_create_task pero NO inserta la tarea en la

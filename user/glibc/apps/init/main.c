@@ -52,6 +52,8 @@ static char *default_envp[] = {
     "APPIMAGE_EXTRACT_AND_RUN=1",
     // Apps Wayland: las ventanas las gestiona aurora-wayland (ver abajo).
     "XDG_RUNTIME_DIR=/run/user/0",
+    // Como en Linux: sin la variable, Flatpak no da el bus de sesion a las apps.
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus",
     "WAYLAND_DISPLAY=wayland-0",
     "LANG=C.UTF-8",
     "XDG_DATA_DIRS=/var/lib/flatpak/exports/share:/usr/share",
@@ -173,7 +175,7 @@ static struct passwd g_sess_pw;
 static char g_sess_buf[512];
 static int g_sess_ok;
 static int g_sess_bad; // usuario de sesion no valido
-static char g_sess_env[8][160];
+static char g_sess_env[9][160];
 static char *g_sess_envp[96];
 
 static void write_session_file(const char *name) {
@@ -267,7 +269,7 @@ static void fix_home_owner(const struct passwd *pw) {
     return;
   // La marca va fuera de la casa: el usuario no puede hacer que se repita.
   char mark[64];
-  snprintf(mark, sizeof(mark), "/data/.aurora-owner-%u", (unsigned)pw->pw_uid);
+  snprintf(mark, sizeof(mark), "/data/.aurora-owner2-%u", (unsigned)pw->pw_uid);
   if (access(mark, F_OK) == 0 || access("/data", W_OK) != 0)
     return; // hecho, o sin donde anotarlo (no repetir en cada arranque)
   int fd = open(pw->pw_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -318,7 +320,8 @@ static void session_init(const char *name) {
     if (!strncmp(e, "XDG_RUNTIME_DIR=", 16) || !strncmp(e, "HOME=", 5) ||
         !strncmp(e, "USER=", 5) || !strncmp(e, "LOGNAME=", 8) ||
         !strncmp(e, "XDG_CONFIG_HOME=", 16) || !strncmp(e, "XDG_DATA_HOME=", 14) ||
-        !strncmp(e, "XDG_CACHE_HOME=", 15))
+        !strncmp(e, "XDG_CACHE_HOME=", 15) ||
+        !strncmp(e, "DBUS_SESSION_BUS_ADDRESS=", 25))
       continue;
     g_sess_envp[j++] = default_envp[i];
   }
@@ -326,7 +329,9 @@ static void session_init(const char *name) {
   snprintf(g_sess_env[5], 160, "XDG_CONFIG_HOME=%s/.config", res->pw_dir);
   snprintf(g_sess_env[6], 160, "XDG_DATA_HOME=%s/.local/share", res->pw_dir);
   snprintf(g_sess_env[7], 160, "XDG_CACHE_HOME=%s/.cache", res->pw_dir);
-  for (int i = 0; i < 8; i++)
+  snprintf(g_sess_env[8], 160, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%u/bus",
+           res->pw_uid);
+  for (int i = 0; i < 9; i++)
     g_sess_envp[j++] = g_sess_env[i];
   g_sess_envp[j] = NULL;
 
@@ -355,7 +360,6 @@ static void session_init(const char *name) {
     mkdir(res->pw_dir, 0700);
     chown(res->pw_dir, res->pw_uid, res->pw_gid);
   }
-  fix_home_owner(res);
   write_session_file(res->pw_name);
   printf("init: sesion de usuario %s (uid %u)\n", res->pw_name, res->pw_uid);
 }
@@ -1012,6 +1016,9 @@ int main(void) {
     for (int i = 0; i < 120 && access("/run/aurora-lock-ready", F_OK) != 0; i++)
       usleep(50000);
   }
+  // Recorre toda la casa (solo la primera vez): con el bloqueo ya en pantalla.
+  if (g_sess_ok)
+    fix_home_owner(&g_sess_pw);
   run_fstab();
   run_cowspill();
   if (!testing)
@@ -1071,6 +1078,8 @@ int main(void) {
         term = -1;
         wl = -1;
         session_init(want);
+        if (g_sess_ok)
+          fix_home_owner(&g_sess_pw);
         run_session_bus();
         wl_restarts = 0;
         term = spawn_terminal();

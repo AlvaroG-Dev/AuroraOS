@@ -10,6 +10,9 @@ case "${XDG_CONFIG_HOME:-}" in ""|/tmp/*) XDG_CONFIG_HOME=$HOME/.config ;; esac
 mkdir -p "$XDG_CONFIG_HOME" 2>/dev/null
 [ -w "$XDG_CONFIG_HOME" ] || { XDG_CONFIG_HOME=$XDG_RUNTIME_DIR/config; mkdir -p "$XDG_CONFIG_HOME"; }
 export XDG_CONFIG_HOME
+# Los drivers de sonido se cargan en segundo plano al arrancar: esperar a que acaben.
+i=0
+while [ $i -lt 100 ] && grep -q '^raiz: cargando' /proc/lkpi_boot 2>/dev/null; do sleep 0.2; i=$((i+1)); done
 f=$XDG_RUNTIME_DIR/aurora-pulse.pa
 [ -w "$XDG_RUNTIME_DIR" ] || f=$(mktemp /tmp/aurora-pulse.XXXXXX)
 usb=$(LC_ALL=C aplay -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*USB Audio.*/\1/p' | sort -u)
