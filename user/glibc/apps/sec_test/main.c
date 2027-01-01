@@ -1537,6 +1537,43 @@ static void test_userns(const char *self) {
   CHECK(rc == 0, "aurora-sandbox probe (rc=%d sig=%d)", rc, sg);
 }
 
+// Los huérfanos pasan al pid 1, que tiene que ser init (quien los recoge) y no
+// un driver .aur: si no, quedan zombis para siempre.
+static void test_huerfanos(void) {
+  char comm[32] = "";
+  int fd = open("/proc/1/comm", O_RDONLY);
+  if (fd >= 0) {
+    ssize_t n = read(fd, comm, sizeof(comm) - 1);
+    if (n > 0)
+      comm[n] = 0;
+    close(fd);
+  }
+  comm[strcspn(comm, "\n")] = 0;
+  CHECK(strcmp(comm, "init") == 0, "el pid 1 es init (es '%s')", comm);
+  int p[2];
+  if (pipe(p) != 0)
+    return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    pid_t yo = getpid();
+    if (fork() == 0) {
+      for (int i = 0; i < 1000 && getppid() == yo; i++)
+        usleep(1000);
+      int pp = getppid();
+      _exit(write(p[1], &pp, sizeof(pp)) != sizeof(pp));
+    }
+    _exit(0);
+  }
+  close(p[1]);
+  waitpid(pid, NULL, 0);
+  int pp = -1;
+  if (read(p[0], &pp, sizeof(pp)) != sizeof(pp))
+    pp = -1;
+  close(p[0]);
+  CHECK(pp == 1, "un huerfano pasa al pid 1 (ppid=%d)", pp);
+  CHECK(kill(1, SIGUSR1) == 0 && kill(1, 0) == 0, "init ignora senales sin manejador");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && strcmp(argv[1], "child") == 0)
     return child_main();
@@ -1551,6 +1588,7 @@ int main(int argc, char **argv) {
   const char *self = argv[0][0] == '/' ? argv[0] : "/proc/self/exe";
   setvbuf(stdout, NULL, _IOLBF, 0);
   printf("SEC-TEST: inicio uid=%d\n", (int)getuid());
+  test_huerfanos();
   test_random();
   test_aslr(self);
   test_mmap_min();

@@ -358,10 +358,14 @@ static void fix_data(void) {
   int fd = open(dev, O_RDONLY);
   if (fd < 0)
     return;
-  unsigned char sb[2] = {1, 0};
+  // s_state: bit 0 = no hace falta comprobarla (limpia, o con journal, que el kernel ya
+  // ha reproducido al montarla); bit 1 = el kernel vio errores. s_last_orphan: ficheros
+  // borrados que seguian abiertos en el corte; e2fsck los libera sin repasarlo todo.
+  unsigned char sb[2] = {1, 0}, orph[4] = {0};
   ssize_t n = pread(fd, sb, 2, 1024 + 58);
+  (void)!pread(fd, orph, 4, 1024 + 232);
   close(fd);
-  if (n != 2 || (sb[0] & 1))
+  if (n != 2 || ((sb[0] & 3) == 1 && !(orph[0] | orph[1] | orph[2] | orph[3])))
     return; // limpia (o ilegible): nada que hacer
   say("[aurora-boot] %s sucia: reparando antes de montar /data", dev);
   if (umount("/data") != 0) {
@@ -726,6 +730,7 @@ int main(void) {
   execve("/usr/bin/init", argv, envp);
   say("[aurora-boot] execve /usr/bin/init fallo (%s)", strerror(errno));
 fail:
+  syscall(0x1000 + 0x7B); // ASYS_LOCK_RELEASE: sin raiz no habra bloqueo que esperar
   for (;;)
     sleep(60);
 }

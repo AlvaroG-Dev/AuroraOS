@@ -57,6 +57,7 @@ mcopy -i "$ESP" "$OLD_KERNEL" ::/aurora/slots/vieja/kernel.elf; mcopy -i "$ESP" 
 setstate 'default=vieja\n'
 cat > $W/t.sh <<'EOT'
 say() { echo "ESPT: $*"; echo "ESPT: $*" > /dev/kmsg; }
+for i in $(seq 100); do grep -q '^raiz: cargando' /proc/lkpi_boot || break; sleep 0.2; done # modulos en segundo plano
 U=http://10.0.2.2:PORT
 n=$(cat /data/espt 2>/dev/null || echo 1); echo $((n + 1)) > /data/espt
 say "fase=$n slot=$(tr ' ' '\n' < /proc/cmdline | grep '^aur.slot=') raiz=$(cat /usr/share/aurora-update/test-marker 2>/dev/null || echo inicial) hda=$(grep -c '^lkpi_snd_hda' /proc/modules)"

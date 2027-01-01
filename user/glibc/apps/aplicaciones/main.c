@@ -1042,7 +1042,8 @@ static void launch(const app_t *a) {
     static char *env[160];
     int ne = 0;
     static const char *const over[] = {"XDG_RUNTIME_DIR=", "WAYLAND_DISPLAY=", "DISPLAY=",
-                                       "GTK_THEME=", "AURORA_THEME="};
+                                       "GTK_THEME=", "AURORA_THEME=",
+                                       "DBUS_SESSION_BUS_ADDRESS="};
     for (char **e = environ; e && *e && ne < 150; e++) {
       int skip = 0;
       for (unsigned k = 0; k < sizeof(over) / sizeof(over[0]); k++)
@@ -1057,6 +1058,10 @@ static void launch(const app_t *a) {
                                       : xdg && xdg[0] ? xdg
                                       : (snprintf(xdg_def, sizeof(xdg_def), "/run/user/%u", (unsigned)getuid()), xdg_def));
     env[ne++] = xdg_env;
+    static char bus_env[180];
+    snprintf(bus_env, sizeof(bus_env), "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus",
+             xdg_env + sizeof("XDG_RUNTIME_DIR=") - 1);
+    env[ne++] = bus_env;
     env[ne++] = "WAYLAND_DISPLAY=wayland-0";
     env[ne++] = "DISPLAY=:0";
     env[ne++] = light ? "GTK_THEME=Aurora-light" : "GTK_THEME=Aurora";

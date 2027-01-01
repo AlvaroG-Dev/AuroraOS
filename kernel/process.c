@@ -75,7 +75,19 @@ void mem_hog_report(void) {
 #define USER_HEAP_MAX 0x0000000048000000ULL // 128 MB max
 #define USER_MMAP_BASE 0x00007e0000000000ULL
 
-static uint32_t next_pid = 1;
+// El pid 1 queda reservado para init (process_load_init): los huerfanos pasan al
+// pid 1, y los drivers .aur, que se cargan antes que init, no llaman a wait().
+static uint32_t next_pid = 2;
+static task_t *pid1_loader; // tarea que esta cargando init
+
+static uint32_t pid_alloc(void) {
+  task_t *me = sched_current();
+  if (me && __atomic_load_n(&pid1_loader, __ATOMIC_ACQUIRE) == me) {
+    __atomic_store_n(&pid1_loader, NULL, __ATOMIC_RELEASE);
+    return 1;
+  }
+  return __sync_fetch_and_add(&next_pid, 1);
+}
 static process_t *process_list = NULL;
 static spinlock_t process_lock;
 static uint64_t next_user_vaddr = 0x0000000000400000ULL;
@@ -915,7 +927,7 @@ static process_t *process_spawn_with_ppid(const char *name,
     return NULL;
   }
 
-  proc->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  proc->pid = pid_alloc();
   proc->ppid = ppid;
   proc->exit_code = 0;
   proc->is_zombie = 0;
@@ -1085,7 +1097,7 @@ static int exec_ids(const process_t *p, const vfs_node_t *exe, const char *path,
   if (exe && !p->no_new_privs &&
       !p->userns && // en un userns (con montajes propios) nunca
       !(exe->fs && exe->fs->name && strcmp(exe->fs->name, "fat32") == 0) &&
-      !(vfs_mount_flags(path) & VFS_MS_NOSUID)) { // mount -o nosuid
+      !((vfs_mount_flags(path) | exe->mflags) & VFS_MS_NOSUID)) { // mount -o nosuid
     if (exe->mode & S_ISUID)
       *euid = exe->uid;
     if (exe->mode & S_ISGID)
@@ -1115,7 +1127,7 @@ static void exec_apply_ids(process_t *p, uint32_t euid, uint32_t egid) {
 // noexec, algún bit x y permiso de ejecución del que llama. Sin esto último se
 // podría lanzar un setuid reservado a un grupo (4750).
 static int exec_may(vfs_node_t *exe, const char *path) {
-  if (vfs_mount_flags(path) & VFS_MS_NOEXEC) // mount -o noexec
+  if ((vfs_mount_flags(path) | exe->mflags) & VFS_MS_NOEXEC) // mount -o noexec
     return -EACCES;
   if ((exe->mode & 0111) == 0 || vfs_check_access(exe, VFS_X_OK) != 0)
     return -EACCES;
@@ -1331,7 +1343,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     return NULL;
   }
 
-  proc->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  proc->pid = pid_alloc();
   proc->ppid = ppid;
   proc->pgid = proc->pid;
   proc->sid = proc->pid;
@@ -1832,8 +1844,8 @@ void process_set_pgid_ns(process_t *p, uint32_t gpgid) {
 // todo salvo KILL/STOP. 1 = descartar la senal.
 int pidns_init_drops(const process_t *sender, process_t *tp, int sig) {
   pidns_t *tns = pidns_of(tp);
-  if (!sender || tns->level == 0 || tns->init_gpid != tp->pid || sig <= 0 ||
-      sig >= SIG_MAX || sender == tp)
+  uint32_t init = tns->level > 0 ? tns->init_gpid : 1; // init del sistema = pid 1
+  if (!sender || init != tp->pid || sig <= 0 || sig >= SIG_MAX || sender == tp)
     return 0;
   int inside = pidns_within(pidns_of((process_t *)sender), tns);
   if (sig == SIGKILL || sig == SIGSTOP)
@@ -2141,9 +2153,11 @@ int process_reap_orphan(uint32_t pid, int *exit_code_out) {
 static bool reaper_never(void *arg) { (void)arg; return false; }
 static process_t *zombie_pick_locked(task_t **task_out) {
   for (process_t *p = process_list; p; p = p->next) {
-    if (!p->is_zombie || p->pid == 1 || p->ppid == 0)
+    if (!p->is_zombie || p->pid == 1)
       continue;
     int hit = __atomic_load_n(&p->autoreap, __ATOMIC_ACQUIRE);
+    if (!hit && p->ppid == 0)
+      continue; // lo espera aur_bus (process_reap_orphan)
     if (!hit) {
       int has_parent = 0;
       for (process_t *q = process_list; q; q = q->next)
@@ -2291,15 +2305,9 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
         rusage_out->nvcsw = found_zombie->ru_nvcsw;
         rusage_out->nivcsw = found_zombie->ru_nivcsw;
         {
-          // RSS al reapear: el espacio de direcciones sigue entero hasta
-          // free_reaped_zombie().
-          uint64_t pages = 0;
-          if (found_zombie->pml4_phys) {
-            uint64_t *pml4 = (uint64_t *)phys_to_virt(found_zombie->pml4_phys);
-            for (vma_t *v = found_zombie->vma_list; v; v = v->next)
-              pages += paging_count_present_in(pml4, v->start, v->end);
-          }
-          rusage_out->maxrss_kb = (int64_t)(pages * (PAGE_SIZE / 1024));
+          // RSS al salir: la memoria ya se devolvio (process_exit_mm).
+          rusage_out->maxrss_kb =
+              (int64_t)(found_zombie->exit_rss * (PAGE_SIZE / 1024));
         }
       }
 
@@ -2347,6 +2355,25 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
     if (rc < 0)
       return -EINTR;
   }
+}
+
+// El ultimo hilo devuelve la memoria del proceso al salir, como exit_mm() de
+// Linux. Antes la soltaba quien recogia al zombi: uno que nadie esperaba (todo lo
+// lanzado desde el Dock) se la quedaba entera para siempre.
+static void process_exit_mm(process_t *proc) {
+  if (!proc->pml4_phys)
+    return;
+  mm_lock(proc);
+  proc->exit_rss = process_rss_pages(proc);
+  vma_destroy_all(proc); // aun con las tablas: los VMA de dispositivo las usan
+  // Con vma_lock: /proc o swap pueden estar recorriendolas.
+  unsigned long f = vma_readers_lock(proc);
+  uint64_t old = proc->pml4_phys;
+  proc->pml4_phys = 0;
+  vma_readers_unlock(proc, f);
+  sched_drop_mm();
+  paging_free_user_space(old);
+  mm_unlock(proc);
 }
 
 void process_exit(process_t *proc, int exit_code) {
@@ -2402,6 +2429,7 @@ void process_exit(process_t *proc, int exit_code) {
     winsrv_cleanup_task(cur);
     task_get(cur);
     proc->exit_task = cur;
+    process_exit_mm(proc);
   }
 
   task_t *parent_task = NULL;
@@ -2575,9 +2603,14 @@ __attribute__((noreturn)) void process_exit_current(int exit_code) {
     // [CLONE_THREAD] ¿Somos el último thread del team?
     // Si no, decrementar y limpiar solo lo nuestro. Si sí, hacer
     // el exit "real" del proceso (fds, zombie, SIGCHLD al padre).
+    // Las ventanas de este hilo, con la memoria del proceso aun puesta.
+    if (cur)
+      winsrv_cleanup_task(cur);
     int last;
     unsigned long flags = spin_lock_irqsave(&process_lock);
     if (proc->team_size > 1) {
+      // Antes de dejar de contar: el ultimo libera las tablas sin esperarnos.
+      sched_drop_mm();
       proc->team_size--;
       last = 0;
     } else {
@@ -2590,12 +2623,8 @@ __attribute__((noreturn)) void process_exit_current(int exit_code) {
       if (proc->group_exiting)
         exit_code = proc->group_exit_code;
       process_exit(proc, exit_code);
-    } else {
-      // Salida de un thread no-líder. Limpiar sus ventanas (su task
-      // muere, sus ventanas también) pero NO tocar fds/argv/envp.
-      if (cur)
-        winsrv_cleanup_task(cur);
     }
+    // Un hilo que no es el ultimo NO toca fds/argv/envp.
   }
 
   // Releer cur — process_exit puede haber cambiado el current_task si
@@ -2988,7 +3017,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     mm_unlock(parent);
     return -ENOMEM;
   }
-  child->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  child->pid = pid_alloc();
   child->ppid = parent->pid;
   pidns_assign(child, parent->pidns_kids ? parent->pidns_kids : pidns_of(parent));
   memcpy(child->comm, parent->comm, sizeof(child->comm)); // pdeath_sig no se hereda
@@ -3187,7 +3216,7 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
   }
   child_task->cpu_affinity = smp_processor_id();
 
-  task_get(child_task);
+  // Sin task_get: nadie guarda este puntero (como proc->task con el principal).
   child_task->proc = parent;
 
   unsigned long flags = spin_lock_irqsave(&process_lock);
@@ -3197,7 +3226,7 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
 
   // El tid sale del mismo contador que los pid (como Linux): asi tkill,
   // tgkill y kill no confunden un hilo con otro proceso. Antes era task->id.
-  uint32_t tid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  uint32_t tid = pid_alloc();
   child_task->tid = tid;
   // El hilo nuevo hereda la mascara del que lo crea.
   child_task->sig_blocked = sched_current() ? sched_current()->sig_blocked : 0;
@@ -4046,6 +4075,21 @@ void process_unpin(process_t *p) {
 process_t *process_load_args(const char *path, int argc,
                              const char *const *argv) {
   return process_load_with_ppid_args(path, argc, argv, 0, NULL, 0);
+}
+
+// El primer proceso de usuario "de verdad": lleva el pid 1 y adopta huerfanos.
+process_t *process_load_init(const char *path) {
+  __atomic_store_n(&pid1_loader, sched_current(), __ATOMIC_RELEASE);
+  process_t *p = process_load(path);
+  __atomic_store_n(&pid1_loader, NULL, __ATOMIC_RELEASE);
+  return p;
+}
+
+process_t *process_launch(const char *path, int argc, const char *const *argv) {
+  process_t *p = process_load_args(path, argc, argv);
+  if (p) // sin la marca nadie lo recoge: el puntero sigue siendo valido
+    __atomic_store_n(&p->autoreap, 1, __ATOMIC_RELEASE);
+  return p;
 }
 
 // [LinuxKPI L4] Identidad de una tarea para el task_struct de la capa.

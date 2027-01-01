@@ -379,7 +379,7 @@ void sched_init(void) {
 
   // Crear una tarea idle para cada CPU
   for (int i = 0; i < MAX_CPUS; i++) {
-    task_t *idle = (task_t *)kmalloc(sizeof(task_t));
+    task_t *idle = (task_t *)kzalloc(sizeof(task_t));
     if (!idle) {
       LOG_PANIC("[SCHED] Fallo al crear idle task %d", i);
     }
@@ -422,7 +422,7 @@ void sched_init(void) {
 // (por ejemplo, tras fijar t->kthread en kthread_create).
 // ---------------------------------------------------------------------------
 task_t *sched_create_kernel_task_stopped(void (*fn)(void)) {
-  task_t *task = (task_t *)kmalloc(sizeof(task_t));
+  task_t *task = (task_t *)kzalloc(sizeof(task_t));
   if (!task)
     return NULL;
 
@@ -444,6 +444,17 @@ task_t *sched_create_kernel_task_stopped(void (*fn)(void)) {
   task_init_common(task, sp, kernel_cr3);
   task->stack = (uint64_t *)stack;
   return task;
+}
+
+void sched_drop_mm(void) {
+  unsigned long f;
+  __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) : : "memory");
+  task_t *t = sched_current();
+  if (t && kernel_cr3) {
+    t->cr3 = kernel_cr3;
+    tlb_switch(kernel_cr3, 0);
+  }
+  __asm__ volatile("push %0; popfq" : : "r"(f) : "memory", "cc");
 }
 
 task_t *sched_create_task(void (*fn)(void)) {
@@ -1289,7 +1300,7 @@ void sched_cont_task(task_t *t) {
 // ---------------------------------------------------------------------------
 task_t *sched_create_user_task_stopped(void (*fn)(void),
                                        uint64_t user_stack_top, uint64_t cr3) {
-  task_t *task = (task_t *)kmalloc(sizeof(task_t));
+  task_t *task = (task_t *)kzalloc(sizeof(task_t));
   if (!task)
     return NULL;
 
@@ -1359,7 +1370,7 @@ task_t *sched_create_forked_user_task_ex(registers_t *regs, uint64_t cr3,
   if (!regs)
     return NULL;
 
-  task_t *task = (task_t *)kmalloc(sizeof(task_t));
+  task_t *task = (task_t *)kzalloc(sizeof(task_t));
   if (!task)
     return NULL;
 

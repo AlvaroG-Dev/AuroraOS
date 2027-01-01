@@ -273,10 +273,11 @@ vfs_node_t *vfs_node_new(void) {
 }
 
 // El mount mas especifico que cubre `norm` (con g_mounts_lock).
-static struct vfs_mount *mount_best(const char *norm, size_t nlen) {
+static struct vfs_mount *mount_best_in(struct vfs_mnt_ns *ns,
+                                       const char *norm, size_t nlen) {
   struct vfs_mount *best = NULL;
   size_t bl = 0;
-  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
+  for (struct vfs_mount *m = ns->mounts; m; m = m->next) {
     size_t ml = m->len;
     if (ml <= bl || ml > nlen)
       continue;
@@ -289,6 +290,10 @@ static struct vfs_mount *mount_best(const char *norm, size_t nlen) {
     }
   }
   return best;
+}
+
+static struct vfs_mount *mount_best(const char *norm, size_t nlen) {
+  return mount_best_in(cur_ns(), norm, nlen);
 }
 
 int vfs_resolve_path(const char *cwd, const char *in, char *out,
@@ -1278,14 +1283,17 @@ uint64_t prof_lk_read(int k, uint64_t *cyc) {
   }
   return n;
 }
-static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
-                                int *err, char *last);
+
+static vfs_node_t *vfs_lookup_x(struct vfs_mnt_ns *ns, const char *path,
+                                int no_follow, int expand, int *err,
+                                char *last);
 
 // Symlinks en componentes INTERMEDIOS (sysfs: /sys/class/input/event0/dev, con
 // event0 -> ../../devices/...). Solo se intenta cuando el lookup directo falla,
 // asi el coste no recae en las rutas normales. Si algun prefijo es un symlink,
 // escribe en `out` la ruta con ese prefijo sustituido por su destino.
-static int expand_mid_symlink(const char *norm, char *out, size_t outlen) {
+static int expand_mid_symlink(struct vfs_mnt_ns *ns, const char *norm,
+                              char *out, size_t outlen) {
   size_t len = strlen(norm);
   char prefix[VFS_PATH_MAX];
   // Atajo: si el directorio padre se resuelve directamente y no es un
@@ -1298,7 +1306,7 @@ static int expand_mid_symlink(const char *norm, char *out, size_t outlen) {
   if (last > 0 && last < sizeof(prefix)) {
     memcpy(prefix, norm, last);
     prefix[last] = 0;
-    vfs_node_t *pn = vfs_lookup_x(prefix, 1, 0, NULL, NULL);
+    vfs_node_t *pn = vfs_lookup_x(ns, prefix, 1, 0, NULL, NULL);
     if (pn) {
       int sym = pn->is_symlink;
       vfs_node_free(pn);
@@ -1313,7 +1321,7 @@ static int expand_mid_symlink(const char *norm, char *out, size_t outlen) {
     prefix[i] = 0;
     // Sin expandir: los prefijos anteriores ya se comprobaron en orden, asi
     // que si este falla es que de verdad no existe.
-    vfs_node_t *n = vfs_lookup_x(prefix, 1, 0, NULL, NULL);
+    vfs_node_t *n = vfs_lookup_x(ns, prefix, 1, 0, NULL, NULL);
     if (!n)
       return 0;
     if (n->is_symlink) {
@@ -1358,9 +1366,25 @@ static int splice_link(char *norm, size_t plen, const char *target) {
 // Busca `path`: elige el mount, delega en su FS y sigue los symlinks (los
 // intermedios siempre; el ultimo, salvo no_follow). Los bind se traducen dentro
 // de la tabla de mounts. expand = 0: no buscar symlinks intermedios.
+// Pone en el nodo la ruta que ve el usuario (magic + norm).
+static int name_node(vfs_node_t *node, const char *magic, size_t mglen,
+                     const char *norm, size_t nlen) {
+  if (mglen && nlen == 1)
+    nlen = 0; // la raiz del otro: queda "/proc/<pid>/root"
+  if (mglen + nlen + 1 > sizeof(node->name))
+    return 0;
+  memcpy(node->name, magic, mglen);
+  memcpy(node->name + mglen, norm, nlen);
+  node->name[mglen + nlen] = '\0';
+  return 1;
+}
+
+// ns = espacio de montaje en el que se busca. Con /proc/<pid>/root/... cambia
+// al del otro proceso; el nodo conserva la ruta con la que se pidio.
 #define VFS_MAX_LINKS 40
-static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
-                                int *err, char *last) {
+static vfs_node_t *vfs_lookup_walk(struct vfs_mnt_ns *ns, const char *path,
+                                   int no_follow, int expand, int *err,
+                                   char *last, void **held_ns) {
   int dummy;
   if (!err)
     err = &dummy;
@@ -1373,15 +1397,19 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
   if ((*err = normalize_path(path, norm, sizeof(norm))) != 0)
     return NULL;
   *err = -ENOENT;
+  char magic[64]; // "/proc/<pid>/root" ya atravesado
+  size_t mglen = 0;
+  uint32_t foreign = 0; // VFS_MS_* que impone haber pasado al espacio de otro
+  magic[0] = '\0';
 
   for (int depth = 0; depth < VFS_MAX_LINKS; depth++) {
     char *cur = norm;
     size_t nlen = strlen(norm), clen = nlen;
     uint32_t mflags = 0;
     unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
-    struct vfs_mount *m = mount_best(cur, clen);
+    struct vfs_mount *m = mount_best_in(ns, cur, clen);
     if (m)
-      mflags = (uint32_t)m->mflags;
+      mflags = (uint32_t)m->mflags | foreign;
     if (!m) {
       spin_unlock_irqrestore(&g_mounts_lock, flags);
       return NULL;
@@ -1399,7 +1427,11 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
         *err = -ENOMEM;
         return NULL;
       }
-      memcpy(node->name, norm, nlen + 1);
+      if (!name_node(node, magic, mglen, norm, nlen)) {
+        vfs_node_free(node);
+        *err = -ENAMETOOLONG;
+        return NULL;
+      }
       if (!node->fs)
         node->fs = ops;
       node->mflags = mflags;
@@ -1423,6 +1455,57 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
     }
     if (!*rel)
       rel = "/";
+    // Enlace magico /proc/<pid>/root: se sigue si queda ruta detras o si el
+    // llamante no pidio quedarse en el enlace. Un solo salto por busqueda.
+    if (!mglen && ops == procfs_get_vfs_ops()) {
+      char jail[VFS_PATH_MAX];
+      void *other = NULL;
+      size_t plen = 0;
+      spin_unlock_irqrestore(&g_mounts_lock, flags);
+      if (procfs_task_root(rel, &other, jail, sizeof(jail), &plen)) {
+        const char *rest = rel + plen;
+        size_t head = nlen - strlen(rest);
+        if ((*rest || !no_follow) && head < sizeof(magic)) {
+          size_t jl = strlen(jail), tl = strlen(rest);
+          if (jl + tl + 2 > sizeof(link)) {
+            vfs_mntns_put(other);
+            *err = -ENAMETOOLONG;
+            return NULL;
+          }
+          memcpy(magic, norm, head);
+          magic[head] = '\0';
+          mglen = head;
+          memcpy(link, jail, jl);
+          memcpy(link + jl, rest, tl + 1);
+          if (!link[0]) {
+            link[0] = '/';
+            link[1] = '\0';
+          }
+          memcpy(norm, link, strlen(link) + 1);
+          *held_ns = other;
+          ns = other ? (struct vfs_mnt_ns *)other : &g_init_ns;
+          // Como mnt_may_suid y SB_I_NODEV de Linux: lo montado por un espacio de
+          // usuario ajeno (un FUSE propio puede decir "root, 4755") no da
+          // privilegios ni dispositivos a quien lo mira desde fuera.
+          void *owner = vfs_mntns_owner(other);
+          process_t *me = process_current();
+          if (owner && (!me || me->userns != owner))
+            foreign = VFS_MS_NOSUID | VFS_MS_NODEV;
+          *err = -ENOENT;
+          continue;
+        }
+        vfs_mntns_put(other);
+      }
+      flags = spin_lock_irqsave(&g_mounts_lock);
+      // La tabla pudo cambiar mientras estaba suelto el cerrojo.
+      m = mount_best_in(ns, cur, clen);
+      if (!m || m->ops != ops) {
+        spin_unlock_irqrestore(&g_mounts_lock, flags);
+        continue;
+      }
+      fs_priv = m->fs_priv;
+      ex = m->lookup_ex;
+    }
     __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
     // FUSE puede tardar lo que quiera el demonio: con su propia referencia no
     // retiene los umount de los demas ni toca memoria liberada.
@@ -1460,7 +1543,11 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
       // El nodo lleva la ruta que ve el usuario, no la del origen del bind:
       // devfs, sysfs y procfs sacan de ella el directorio que listan, y los
       // openat relativos parten de ella.
-      memcpy(node->name, norm, nlen + 1);
+      if (!name_node(node, magic, mglen, norm, nlen)) {
+        vfs_node_free(node);
+        *err = -ENAMETOOLONG;
+        return NULL;
+      }
       if (!node->fs)
         node->fs = ops;
       node->mflags = mflags;
@@ -1489,7 +1576,7 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
       *err = -ENOENT;
       continue;
     }
-    if (!ex && expand && nlen > 1 && expand_mid_symlink(norm, link, sizeof(link))) {
+    if (!ex && expand && nlen > 1 && expand_mid_symlink(ns, norm, link, sizeof(link))) {
       if (normalize_path(link, norm, sizeof(norm)) != 0)
         return NULL;
       continue;
@@ -1498,7 +1585,8 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
       vfs_node_t *root = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
       if (!root)
         return NULL;
-      root->name[0] = '/';
+      if (!name_node(root, magic, mglen, norm, 1))
+        root->name[0] = '/';
       root->flags = VFS_DIRECTORY;
       root->ref_count = 1;
       return root;
@@ -1511,9 +1599,19 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
   return NULL;
 }
 
+static vfs_node_t *vfs_lookup_x(struct vfs_mnt_ns *ns, const char *path,
+                                int no_follow, int expand, int *err,
+                                char *last) {
+  void *held = NULL;
+  vfs_node_t *n =
+      vfs_lookup_walk(ns, path, no_follow, expand, err, last, &held);
+  vfs_mntns_put(held);
+  return n;
+}
+
 vfs_node_t *vfs_lookup_err(const char *path, int no_follow, int *err) {
   uint64_t t0 = __builtin_ia32_rdtsc();
-  vfs_node_t *n = vfs_lookup_x(path, no_follow, 1, err, NULL);
+  vfs_node_t *n = vfs_lookup_x(cur_ns(), path, no_follow, 1, err, NULL);
   prof_lk(8, t0);
   return n;
 }
@@ -1524,7 +1622,7 @@ vfs_node_t *vfs_lookup_nofollow(const char *path) {
 int vfs_resolve_links(const char *path, char *out) {
   int err = 0;
   out[0] = '\0';
-  vfs_node_t *n = vfs_lookup_x(path, 0, 1, &err, out);
+  vfs_node_t *n = vfs_lookup_x(cur_ns(), path, 0, 1, &err, out);
   if (n) {
     vfs_node_free(n);
     return -EEXIST;
@@ -1749,6 +1847,10 @@ int vfs_truncate(const char *path, uint64_t new_size) {
   vfs_node_t *node = vfs_lookup_err(path, 0, &lerr);
   if (!node)
     return lerr;
+  if (node->mflags & VFS_MS_RDONLY) { // por /proc/<pid>/root la ruta no lo dice
+    vfs_node_free(node);
+    return -EROFS;
+  }
   if (node->flags & VFS_DIRECTORY) {
     vfs_node_free(node);
     return -EISDIR;
@@ -2197,6 +2299,10 @@ int vfs_utimes(const char *path, int64_t mtime_sec) {
   if (!node) {
     return -ENOENT;
   }
+  if (node->mflags & VFS_MS_RDONLY) { // por /proc/<pid>/root la ruta no lo dice
+    vfs_node_free(node);
+    return -EROFS;
+  }
   int rc = 0;
   if (node->ops && node->ops->utimes)
     rc = node->ops->utimes(node, mtime_sec);
@@ -2299,6 +2405,10 @@ int vfs_chmod(const char *path, uint32_t mode) {
   vfs_node_t *node = vfs_lookup_err(path, 1, &lerr);
   if (!node)
     return lerr;
+  if (node->mflags & VFS_MS_RDONLY) { // por /proc/<pid>/root la ruta no lo dice
+    vfs_node_free(node);
+    return -EROFS;
+  }
 
   int is_root = cap_raised(proc, CAP_FOWNER);
   int is_owner = (proc->euid == node->uid);
@@ -2375,6 +2485,10 @@ int vfs_chown(const char *path, uint32_t uid, uint32_t gid) {
   vfs_node_t *node = vfs_lookup_err(path, 1, &lerr);
   if (!node)
     return lerr;
+  if (node->mflags & VFS_MS_RDONLY) { // por /proc/<pid>/root la ruta no lo dice
+    vfs_node_free(node);
+    return -EROFS;
+  }
   int perm = chown_permitted(proc, node, uid, gid);
   if (perm != 0) {
     vfs_node_free(node);
