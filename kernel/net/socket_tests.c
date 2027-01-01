@@ -134,7 +134,7 @@ static void test_socket_sendto_recvfrom(void) {
 
   const char *msg = "hola-socket";
   int rc = socket_sendto(cli, msg, 11, IP_LOOP, PORT_SERVER);
-  TEST_ASSERT_EQ(rc, 0);
+  TEST_ASSERT_EQ(rc, 11);
   TEST_ASSERT(socket_is_readable(srv),
               "socket UDP con datagrama debe anunciar POLLIN");
 

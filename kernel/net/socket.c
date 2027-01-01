@@ -22,6 +22,9 @@
 #ifndef ENOTCONN
 #define ENOTCONN 107
 #endif
+#ifndef EDESTADDRREQ
+#define EDESTADDRREQ 89
+#endif
 #ifndef EALREADY
 #define EALREADY 114
 #endif
@@ -61,6 +64,7 @@ struct socket {
   uint16_t ping_ident;  // ident nuestro (índice en g_ping_socks)
   uint16_t user_ident;  // ident que el usuario puso en el header
   uint64_t rcvtimeo_ms; // 0 = sin timeout
+  uint64_t sndtimeo_ms;
   uint8_t last_ttl;     // TTL del último paquete recibido
 
   int is_tcp;
@@ -103,13 +107,23 @@ static void udp_socket_input(skb_t *skb, uint32_t src_ip, uint16_t src_port,
     return;
   }
 
-  // Aprendemos el peer si el socket no está conectado.
   flags = spin_lock_irqsave(&s->lock);
+  // Conectado: solo lo de su par, como Linux (si no, cualquiera podria contestar por el
+  // servidor DNS). Sin conectar se recuerda el ultimo que escribio.
+  int mine = !s->connected || (s->remote_ip == src_ip && s->remote_port == src_port);
   if (!s->connected) {
     s->remote_ip = src_ip;
     s->remote_port = src_port;
   }
   spin_unlock_irqrestore(&s->lock, flags);
+  if (!mine) {
+    skb_free(skb);
+    socket_put(s);
+    return;
+  }
+  // De quien es cada datagrama va con el.
+  skb->tcp_seq = src_ip;
+  skb->protocol = src_port;
 
   socket_rx_enqueue(s, skb);
   socket_put(s);
@@ -267,6 +281,8 @@ static void ping_reply_cb(uint32_t src_ip, uint16_t ident, uint16_t seq,
   }
   spin_unlock_irqrestore(&s->lock, flags);
 
+  sk->tcp_seq = src_ip;
+  sk->protocol = 0;
   socket_rx_enqueue(s, sk);
   socket_put(s);
 }
@@ -500,29 +516,34 @@ int socket_connect(socket_t *s, uint32_t ip, uint16_t port) {
 // ---------------------------------------------------------------------------
 // Send
 // ---------------------------------------------------------------------------
-static int socket_sendto_udp(socket_t *s, const void *buf, size_t len,
-                             uint32_t dst_ip, uint16_t dst_port) {
+#define UDP_MAX_PAYLOAD 65507
+
+static int64_t socket_sendto_udp(socket_t *s, uiter_t *it, size_t len,
+                                 uint32_t dst_ip, uint16_t dst_port) {
+  if (len > UDP_MAX_PAYLOAD)
+    return -EMSGSIZE;
+  if (dst_ip == SOCK_ADDR_ANY || dst_port == 0)
+    return dst_port ? -EDESTADDRREQ : -EINVAL;
   if (!s->bound) {
     int rc = socket_bind(s, SOCK_ADDR_ANY, 0);
     if (rc != 0)
       return rc;
   }
 
-  skb_t *sk = skb_alloc();
+  skb_t *sk = skb_alloc_size(len);
   if (!sk)
     return -ENOMEM;
-
-  uint8_t *p = (uint8_t *)skb_put(sk, len);
-  if (!p) {
+  void *p = skb_put(sk, len);
+  if (!p || uiter_copy(it, p, len, false) < 0) {
     skb_free(sk);
-    return -ENOMEM;
+    return p ? -EFAULT : -ENOMEM;
   }
-  memcpy(p, buf, len);
 
   // Resolver el src ANTES de que udp_output calcule el checksum: si
   // ip_output reescribiera el src después, el checksum quedaría mal.
   uint32_t src = ip_pick_src(dst_ip, s->local_ip);
-  return udp_output(sk, src, dst_ip, s->local_port, dst_port);
+  int rc = udp_output(sk, src, dst_ip, s->local_port, dst_port);
+  return rc < 0 ? rc : (int64_t)len;
 }
 
 int socket_sendto(socket_t *s, const void *buf, size_t len, uint32_t dst_ip,
@@ -542,7 +563,7 @@ int socket_sendto(socket_t *s, const void *buf, size_t len, uint32_t dst_ip,
     const uint8_t *ub = (const uint8_t *)buf;
     s->user_ident = (uint16_t)((ub[4] << 8) | ub[5]);
 
-    skb_t *sk = skb_alloc();
+    skb_t *sk = skb_alloc_size(len);
     if (!sk)
       return -ENOMEM;
     uint8_t *p = (uint8_t *)skb_put(sk, len);
@@ -571,24 +592,47 @@ int socket_sendto(socket_t *s, const void *buf, size_t len, uint32_t dst_ip,
     p[3] = (uint8_t)(csum & 0xFF);
 
     uint32_t src = ip_pick_src(dst_ip, s->local_ip);
-    return ip_output(sk, src, dst_ip, SOCK_IPPROTO_ICMP);
+    int rc = ip_output(sk, src, dst_ip, SOCK_IPPROTO_ICMP);
+    return rc < 0 ? rc : (int)len;
   }
   if (s->protocol != SOCK_IPPROTO_UDP && !s->is_ping)
     return -EOPNOTSUPP;
-  return socket_sendto_udp(s, buf, len, dst_ip, dst_port);
+  struct u_iovec v = {(uint64_t)buf, len};
+  uiter_t it = {&v, 1, 0, true};
+  return (int)socket_sendto_udp(s, &it, len, dst_ip, dst_port);
+}
+
+int64_t socket_send_iter(socket_t *s, uiter_t *it, size_t len, int nonblock,
+                         uint32_t dst_ip, uint16_t dst_port) {
+  if (!s)
+    return -EINVAL;
+  if (s->is_tcp)
+    return s->tcp ? tcp_send_iter(s->tcp, it, len, s->sndtimeo_ms,
+                                  nonblock || s->nonblock ? TCP_IO_NONBLOCK : 0)
+                  : -ENOTCONN;
+  if (!s->is_ping)
+    return socket_sendto_udp(s, it, len, dst_ip, dst_port);
+  // ping: se retocan la cabecera y el checksum, en un buffer aparte.
+  if (len > 65507)
+    return -EMSGSIZE;
+  void *k = kmalloc_dirty(len ? len : 1);
+  if (!k)
+    return -ENOMEM;
+  int64_t rc = uiter_copy(it, k, len, false) < 0
+                   ? -EFAULT
+                   : socket_sendto(s, k, len, dst_ip, dst_port);
+  kfree(k);
+  return rc;
 }
 
 int socket_send(socket_t *s, const void *buf, size_t len) {
   if (!s || !buf)
     return -EINVAL;
-  if (s->is_tcp) {
-    if (!s->tcp)
-      return -ENOTCONN;
-    return tcp_send_flags(s->tcp, buf, len, s->nonblock);
-  }
-  if (!s->connected)
-    return -ENOTCONN;
-  return socket_sendto(s, buf, len, s->remote_ip, s->remote_port);
+  if (!s->is_tcp && !s->connected)
+    return -EDESTADDRREQ;
+  struct u_iovec v = {(uint64_t)buf, len};
+  uiter_t it = {&v, 1, 0, true};
+  return (int)socket_send_iter(s, &it, len, 0, s->remote_ip, s->remote_port);
 }
 
 // ---------------------------------------------------------------------------
@@ -610,115 +654,97 @@ int socket_is_readable(socket_t *s) {
   return socket_has_data(s);
 }
 
-static int socket_recvfrom_udp(socket_t *s, void *buf, size_t len,
-                               uint32_t *src_ip, uint16_t *src_port,
-                               int *would_block, int peek) {
+static int64_t socket_recv_dgram(socket_t *s, uiter_t *it, size_t len, int flags,
+                                 int nonblock, sock_rx_t *ri) {
+  uint64_t deadline = s->rcvtimeo_ms ? sched_get_ticks() + s->rcvtimeo_ms : 0;
+  int peek = (flags & SOCKET_MSG_PEEK) != 0;
   for (;;) {
-    unsigned long flags = spin_lock_irqsave(&s->lock);
+    unsigned long f = spin_lock_irqsave(&s->lock);
     skb_t *sk = s->rx_head;
+    if (sk && peek) {
+      sk = skb_clone(sk); // otro hilo puede llevarselo mientras se copia
+      if (!sk) {
+        spin_unlock_irqrestore(&s->lock, f);
+        return -ENOMEM;
+      }
+    } else if (sk) {
+      s->rx_head = sk->next;
+      if (!s->rx_head)
+        s->rx_tail = NULL;
+      s->rx_count--;
+    }
     if (sk) {
-      if (!peek) {
-        s->rx_head = sk->next;
-        if (!s->rx_head)
-          s->rx_tail = NULL;
-        s->rx_count--;
+      if (peek) {
+        sk->protocol = s->rx_head->protocol;
       }
-      // El skb que recibimos ya viene con el payload limpio; los
-      // metadatos los tenemos del socket (peer).
-      uint32_t sip = s->remote_ip;
-      uint16_t sp = s->remote_port;
-      uint8_t ttl = sk->ttl; // ← nuevo
-      s->last_ttl = ttl;     // ← persistir para el syscall
-
-      size_t n = skb_len(sk);
-      if (n > len)
-        n = len;
-      memcpy(buf, skb_data(sk), n);
-      spin_unlock_irqrestore(&s->lock, flags);
-      if (!peek)
-        skb_free(sk);
-
-      if (src_ip)
-        *src_ip = sip;
-      if (src_port)
-        *src_port = sp;
-      return (int)n;
+      s->last_ttl = sk->ttl;
     }
-    spin_unlock_irqrestore(&s->lock, flags);
+    spin_unlock_irqrestore(&s->lock, f);
 
-    if (s->nonblock) {
-      *would_block = 1;
+    if (sk) {
+      size_t full = skb_len(sk);
+      size_t n = full < len ? full : len;
+      int rc = uiter_copy(it, skb_data(sk), n, true);
+      ri->ip = sk->tcp_seq;
+      ri->port = sk->protocol;
+      ri->full_len = full;
+      skb_free(sk);
+      return rc < 0 ? rc : (int64_t)n;
+    }
+
+    if (nonblock)
       return -EAGAIN;
+    uint64_t left = 0;
+    if (deadline) {
+      uint64_t now = sched_get_ticks();
+      if (now >= deadline)
+        return -EAGAIN;
+      left = deadline - now;
     }
-
-    if (s->rcvtimeo_ms > 0) {
-      // Dormir como máximo rcvtimeo_ms. Si expira, devolvemos -EAGAIN
-      // SIN marcar would_block (no es non-block, es timeout).
-      long r = wait_event_interruptible_timeout(&s->rx_wq, socket_has_data, s,
-                                                s->rcvtimeo_ms);
-      if (r == 0) {
-        return -EAGAIN; // timeout
-      }
-      if (r < 0) {
-        return -EINTR;
-      }
-      // r > 0: hay datos, seguir el bucle.
-      continue;
-    }
-
-    if (wait_event_interruptible(&s->rx_wq, socket_has_data, s) < 0)
-      return -EINTR; // sin esto, una senal lo dejaba girando
+    if (wait_event_interruptible_timeout(&s->rx_wq, socket_has_data, s, left) < 0)
+      return -EINTR;
   }
 }
 
-static int socket_recv_tcp(socket_t *s, void *buf, size_t len, uint32_t *src_ip,
-                           uint16_t *src_port, int *would_block, int peek) {
-  if (!s->tcp)
-    return -ENOTCONN;
-  if (s->tcp->state != TCP_STATE_ESTABLISHED &&
-      s->tcp->state != TCP_STATE_CLOSE_WAIT) {
-    if (s->tcp->state == TCP_STATE_CLOSED) {
-      int err = tcp_take_error(s->tcp);
-      return err ? -err : 0;
-    }
-    if (s->tcp->state == TCP_STATE_SYN_SENT && s->nonblock) {
-      if (would_block)
-        *would_block = 1;
-      return -EAGAIN;
-    }
-    return -ENOTCONN;
-  }
+int64_t socket_recv_iter(socket_t *s, uiter_t *it, size_t len, int flags,
+                         int nonblock, sock_rx_t *ri) {
+  memset(ri, 0, sizeof(*ri));
+  nonblock |= s->nonblock;
+  if (!s->is_tcp)
+    return socket_recv_dgram(s, it, len, flags, nonblock, ri);
 
-  int n;
-  if (s->nonblock) {
-    n = tcp_recv_nonblock_flags(s->tcp, buf, len, peek);
-    if (n == -EAGAIN && would_block)
-      *would_block = 1;
-  } else {
-    n = tcp_recv_flags(s->tcp, buf, len, s->rcvtimeo_ms, peek);
-  }
-  if (n > 0 && !peek) {
-    unsigned long flags = spin_lock_irqsave(&s->tcp->rx_lock);
-    uint64_t received = s->tcp->rx_total_consumed;
-    size_t buffered = s->tcp->rx_buffered_bytes;
-    int rx_count = s->tcp->rx_count;
-    int ooo_count = s->tcp->ooo_count;
-    uint32_t expected = s->tcp->rcv_nxt;
-    spin_unlock_irqrestore(&s->tcp->rx_lock, flags);
-    if (!__atomic_exchange_n(&s->tcp->trace_rx_app_logged, 1,
-                             __ATOMIC_RELAXED))
-      LOG_INFO("[TCP] primer payload entregado a app local=%u remote=%u "
-               "read=%d requested=%lu total=%lu buffered=%lu rx_skbs=%d "
-               "ooo=%d rcv_nxt=%u",
-               s->local_port, s->remote_port, n, (unsigned long)len,
-               (unsigned long)received, (unsigned long)buffered, rx_count,
-               ooo_count, expected);
-  }
+  tcp_conn_t *c = s->tcp;
+  if (!c || c->is_listener || (c->state == TCP_STATE_CLOSED && !s->remote_port))
+    return -ENOTCONN;
+  if (c->state == TCP_STATE_SYN_SENT)
+    return nonblock ? -EAGAIN : -ENOTCONN;
+  ri->ip = s->remote_ip;
+  ri->port = s->remote_port;
+  int64_t n = tcp_recv_iter(c, it, len, s->rcvtimeo_ms,
+                            (nonblock ? TCP_IO_NONBLOCK : 0) |
+                                (flags & SOCKET_MSG_PEEK ? TCP_IO_PEEK : 0) |
+                                (flags & SOCKET_MSG_WAITALL ? TCP_IO_WAITALL : 0));
+  ri->full_len = n > 0 ? (size_t)n : 0;
+  return n;
+}
+
+// Con un buffer del kernel.
+int socket_recvfrom_flags(socket_t *s, void *buf, size_t len, uint64_t flags,
+                          uint32_t *src_ip, uint16_t *src_port,
+                          int *would_block) {
+  if (!s || !buf)
+    return -EINVAL;
+  struct u_iovec v = {(uint64_t)buf, len};
+  uiter_t it = {&v, 1, 0, true};
+  sock_rx_t ri;
+  int n = (int)socket_recv_iter(s, &it, len, (int)flags, 0, &ri);
+  if (would_block)
+    *would_block = n == -EAGAIN && s->nonblock;
   if (n >= 0) {
     if (src_ip)
-      *src_ip = s->remote_ip;
+      *src_ip = ri.ip;
     if (src_port)
-      *src_port = s->remote_port;
+      *src_port = ri.port;
   }
   return n;
 }
@@ -728,33 +754,16 @@ int socket_recvfrom(socket_t *s, void *buf, size_t len, uint32_t *src_ip,
   return socket_recvfrom_flags(s, buf, len, 0, src_ip, src_port, would_block);
 }
 
-int socket_recvfrom_flags(socket_t *s, void *buf, size_t len, uint64_t flags,
-                          uint32_t *src_ip, uint16_t *src_port,
-                          int *would_block) {
-  if (!s || !buf)
-    return -EINVAL;
-  if (would_block)
-    *would_block = 0;
-  int peek = (flags & SOCKET_MSG_PEEK) != 0;
-  if (s->is_tcp)
-    return socket_recv_tcp(s, buf, len, src_ip, src_port, would_block, peek);
-  if (s->protocol != SOCK_IPPROTO_UDP && !s->is_ping)
-    return -EOPNOTSUPP;
-  return socket_recvfrom_udp(s, buf, len, src_ip, src_port, would_block, peek);
+int socket_recv(socket_t *s, void *buf, size_t len, int *would_block) {
+  return socket_recvfrom_flags(s, buf, len, 0, NULL, NULL, would_block);
 }
 
-int socket_recv(socket_t *s, void *buf, size_t len, int *would_block) {
-  if (!s || !buf)
-    return -EINVAL;
-  if (would_block)
-    *would_block = 0;
-
-  if (s->is_tcp)
-    return socket_recv_tcp(s, buf, len, NULL, NULL, would_block, 0);
-
-  if (!s->connected)
+int socket_shutdown(socket_t *s, int how) {
+  if (!s->is_tcp)
+    return s->connected ? 0 : -ENOTCONN;
+  if (!s->tcp || s->tcp->is_listener)
     return -ENOTCONN;
-  return socket_recvfrom(s, buf, len, NULL, NULL, would_block);
+  return tcp_shutdown(s->tcp, how != 1, how != 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -820,7 +829,7 @@ int socket_poll(socket_t *s, int events) {
     rev |= 4;
   if (c->so_error)
     rev |= 8; // POLLERR
-  if (c->state == TCP_STATE_CLOSED)
+  if (c->state == TCP_STATE_CLOSED || (c->peer_closed && c->fin_sent))
     rev |= 16; // POLLHUP
   if ((events & 0x2000) && c->peer_closed)
     rev |= 0x2000; // POLLRDHUP
@@ -849,6 +858,11 @@ wait_queue_t *socket_rx_wq(socket_t *s) {
 void socket_set_rcvtimeo(socket_t *s, uint64_t ms) {
   if (s)
     s->rcvtimeo_ms = ms;
+}
+
+void socket_set_sndtimeo(socket_t *s, uint64_t ms) {
+  if (s)
+    s->sndtimeo_ms = ms;
 }
 
 uint64_t socket_get_rcvtimeo(const socket_t *s) {

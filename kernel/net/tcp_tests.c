@@ -851,7 +851,7 @@ static void test_tcp_reassembles_out_of_order(void) {
   }
   TEST_ASSERT_EQ(c->rcv_nxt, start + 10);
   TEST_ASSERT_EQ(c->ooo_count, 0);
-  TEST_ASSERT_EQ(c->rx_count, 2);
+  TEST_ASSERT_EQ(c->rx_count, 1); // lo pequeño se junta
   TEST_ASSERT_EQ(c->rx_buffered_bytes, 10);
 
   char buf[16] = {0};
@@ -942,7 +942,7 @@ static void test_tcp_reassembles_partially_overlapping_segment(void) {
   }
 
   TEST_ASSERT_EQ(c->rcv_nxt, start + 10);
-  TEST_ASSERT_EQ(c->rx_count, 2);
+  TEST_ASSERT_EQ(c->rx_count, 1); // lo pequeño se junta
   TEST_ASSERT_EQ(c->ooo_count, 0);
   TEST_ASSERT_EQ(c->rx_buffered_bytes, 10);
 

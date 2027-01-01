@@ -1,6 +1,6 @@
 // kernel/net/ip.c
 //
-// IPv4. Sin fragmentación, sin forwarding, sin opciones.
+// IPv4. Sin forwarding, sin opciones.
 //
 // Estructura de la entrada:
 //   netif_rx() -> ip_rx_ethernet (quita Ethernet) -> ip_input()
@@ -52,7 +52,7 @@ static inline void wr32be(uint8_t *p, uint32_t v) {
 }
 
 // ¿Es dst_ip una dirección local (de algún netif o broadcast limitado)?
-static int ip_is_local(uint32_t dst_ip) {
+int ip_is_local(uint32_t dst_ip) {
   if (dst_ip == IP_ADDR_BROADCAST)
     return 1;
   for (netif_t *n = netif_first(); n; n = n->next) {
@@ -268,14 +268,15 @@ static int ip_frag_handle(skb_t *skb, const uint8_t *hdr, size_t hdr_len,
   }
 
   // Reensamblar: sacar datos y liberar la entrada.
-  uint16_t full_len = e->total_len;
+  uint32_t full_len = e->total_len; // solo los datos
   uint8_t *full_data = e->data;
   e->data = NULL;
   uint8_t saved_ttl = e->ttl;
   ip_frag_free_locked(e);
   spin_unlock_irqrestore(&g_frag_lock, flags);
 
-  skb_t *out = skb_alloc();
+  skb_t *out =
+      full_len + hdr_len <= 0xFFFF ? skb_alloc_size(hdr_len + full_len) : NULL;
   if (!out) {
     kfree(full_data);
     skb_free(skb);
@@ -289,13 +290,13 @@ static int ip_frag_handle(skb_t *skb, const uint8_t *hdr, size_t hdr_len,
     return 0;
   }
   memcpy(ip, hdr, hdr_len);
-  wr16be(ip + 2, full_len);
+  wr16be(ip + 2, (uint16_t)(hdr_len + full_len));
   wr16be(ip + 6, 0); // limpiar flags de fragmentación
   ip[8] = saved_ttl;
   wr16be(ip + 10, 0);
   wr16be(ip + 10, inet_csum(ip, hdr_len));
 
-  uint32_t pay_bytes = (uint32_t)full_len - (uint32_t)hdr_len;
+  uint32_t pay_bytes = full_len;
   uint8_t *p = (uint8_t *)skb_put(out, pay_bytes);
   if (!p) {
     kfree(full_data);
@@ -506,6 +507,35 @@ static int ip_route_lookup(uint32_t dst_ip, struct route_result *out) {
   return 0;
 }
 
+#define IP_MTU 1500
+#define IP_FRAG_PAYLOAD ((IP_MTU - IP_HDR_MIN_LEN) & ~7u)
+
+static int ip_send_one(struct route_result *route, skb_t *skb, uint32_t src_ip,
+                       uint32_t dst_ip, uint8_t proto, uint16_t id,
+                       uint16_t frag);
+
+// Lo que no cabe en una trama sale en fragmentos (RFC 791). Consume `skb`.
+static int ip_send_frags(struct route_result *route, skb_t *skb, uint32_t src_ip,
+                         uint32_t dst_ip, uint8_t proto, uint16_t id) {
+  size_t total = skb_len(skb);
+  int rc = 0;
+  for (size_t off = 0; off < total && rc == 0; off += IP_FRAG_PAYLOAD) {
+    size_t n = total - off < IP_FRAG_PAYLOAD ? total - off : IP_FRAG_PAYLOAD;
+    skb_t *f = skb_alloc();
+    void *d = f ? skb_put(f, n) : NULL;
+    if (!d) {
+      skb_free(f);
+      rc = -ENOMEM;
+      break;
+    }
+    memcpy(d, skb_data(skb) + off, n);
+    rc = ip_send_one(route, f, src_ip, dst_ip, proto, id,
+                     (uint16_t)((off / 8) | (off + n < total ? IP_FLAG_MF : 0)));
+  }
+  skb_free(skb);
+  return rc;
+}
+
 int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto) {
   if (!skb)
     return -EINVAL;
@@ -540,6 +570,30 @@ int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto) {
     return -EMSGSIZE;
   }
 
+  int lo = route.netif == loopback_netif();
+  if ((skb->flags & SKB_F_CSUM_LATER) && !lo) {
+    skb->flags &= (uint8_t)~SKB_F_CSUM_LATER;
+    size_t at = proto == IP_PROTO_TCP ? 16 : 6;
+    uint8_t *d = skb_data(skb);
+    if (payload_len >= at + 2) {
+      d[at] = d[at + 1] = 0;
+      uint16_t cs = inet_csum_pseudo(src_ip, dst_ip, proto, d, payload_len);
+      if (cs == 0 && proto == IP_PROTO_UDP)
+        cs = 0xFFFF; // 0 = sin checksum
+      wr16be(d + at, cs);
+    }
+  }
+  uint16_t id = __atomic_add_fetch(&g_ip_id_counter, 1, __ATOMIC_RELAXED);
+  if (payload_len > IP_MTU - IP_HDR_MIN_LEN && !lo)
+    return ip_send_frags(&route, skb, src_ip, dst_ip, proto, id);
+  return ip_send_one(&route, skb, src_ip, dst_ip, proto, id, 0);
+}
+
+// Pone la cabecera IP y lo manda por la interfaz. Consume `skb`.
+static int ip_send_one(struct route_result *rt, skb_t *skb, uint32_t src_ip,
+                       uint32_t dst_ip, uint8_t proto, uint16_t id,
+                       uint16_t frag) {
+  size_t payload_len = skb_len(skb);
   uint8_t *ip = (uint8_t *)skb_push(skb, IP_HDR_MIN_LEN);
   if (!ip) {
     skb_free(skb);
@@ -549,9 +603,8 @@ int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto) {
 
   ip[0] = 0x45; // v=4, ihl=5
   wr16be(ip + 2, (uint16_t)(IP_HDR_MIN_LEN + payload_len));
-  g_ip_id_counter++;
-  wr16be(ip + 4, g_ip_id_counter);
-  // frag_off = 0 (DF=0, MF=0, offset=0)
+  wr16be(ip + 4, id);
+  wr16be(ip + 6, frag);
   ip[8] = IP_DEFAULT_TTL;
   ip[9] = proto;
   // csum = 0 temporal
@@ -561,15 +614,15 @@ int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto) {
   wr16be(ip + 10, csum);
 
   // Resolver MAC: loopback no usa ARP, el resto sí.
-  if (route.netif == loopback_netif()) {
+  if (rt->netif == loopback_netif()) {
     memset(skb->dst_mac, 0, 6);
   } else {
-    int arc = arp_resolve(route.netif, route.next_hop, skb->dst_mac);
+    int arc = arp_resolve(rt->netif, rt->next_hop, skb->dst_mac);
     if (arc == -EAGAIN) {
       // No hay MAC todavía. Encolamos el skb en el entry INCOMPLETE.
       skb->protocol = ETH_P_IP;
-      skb->netif = route.netif;
-      int qrc = arp_queue_pending(route.netif, route.next_hop, skb);
+      skb->netif = rt->netif;
+      int qrc = arp_queue_pending(rt->netif, rt->next_hop, skb);
       if (qrc != 0) {
         skb_free(skb);
         return qrc;
@@ -582,7 +635,7 @@ int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto) {
   }
 
   skb->protocol = ETH_P_IP;
-  return netif_tx(route.netif, skb);
+  return netif_tx(rt->netif, skb);
 }
 
 uint32_t ip_pick_src(uint32_t dst_ip, uint32_t requested_src) {

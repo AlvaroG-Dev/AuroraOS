@@ -36,18 +36,27 @@ struct netif;
 #define ETH_P_ARP 0x0806
 #define ETH_P_IPV6 0x86DD
 
+// El checksum de TCP/UDP esta por calcular: lo hace ip_output si el paquete sale del
+// equipo. Por lo no se calcula ni se comprueba, como en Linux.
+#define SKB_F_CSUM_LATER 1
+// En la cola de retransmision de TCP:
+#define SKB_F_SACKED 2 // el otro lado ya lo tiene
+#define SKB_F_LOST 4   // perdido: hay que reenviarlo
+#define SKB_F_RETX 8   // reenviado alguna vez
+
 typedef struct skb {
   uint8_t *head_buf;  // buffer físico del pool
-  uint16_t head;      // offset del inicio de cabecera actual
-  uint16_t tail;      // offset del fin de datos actuales
-  uint16_t end;       // capacidad del buffer (= SKB_BUF_SIZE)
+  uint32_t head;      // offset del inicio de cabecera actual
+  uint32_t tail;      // offset del fin de datos actuales
+  uint32_t end;       // capacidad del buffer (SKB_BUF_SIZE, o mas: skb_alloc_size)
   uint16_t protocol;  // EtherType, network order
   uint8_t dst_mac[6]; // MAC destino (para netif_tx)
-  uint8_t flags;
+  uint8_t flags;      // SKB_F_*
   uint8_t _pad;
   uint8_t ttl; // [Fase 6e] TTL del último header IP que lo tocó
   struct netif *netif;
   struct skb *next; // para colas
+  uint64_t tx_ns;   // cola de retransmision: cuando se envio
   uint32_t tcp_seq; // sequence number cuando está en la cola TCP fuera de orden
 } skb_t;
 
@@ -57,6 +66,22 @@ void skb_init(void);
 // Toma un skb del pool. Devuelve NULL si está vacío.
 // El buffer NO está a cero. head=SKB_DEFAULT_HEADROOM, tail=head.
 skb_t *skb_alloc(void);
+
+// Con sitio para `n` bytes de datos tras las cabeceras (skb_put). Hasta lo que cabe en
+// un buffer del pool sale de el; lo mayor (solo para 'lo' y fragmentos) lleva un buffer
+// propio del heap. No llamar con n grande desde una interrupcion.
+skb_t *skb_alloc_size(size_t n);
+
+// Otro skb con los mismos datos. Si `s` lleva buffer propio lo comparten (nadie debe
+// escribir ya en esos datos; las cabeceras de delante no se conservan); si no, copia.
+skb_t *skb_clone(skb_t *s);
+
+// 1 si los datos son solo suyos y se puede escribir detras.
+int skb_can_append(const skb_t *s);
+
+// Lleva los datos al principio del buffer, si es del pool (ya no le hacen falta las
+// cabeceras de delante).
+void skb_to_front(skb_t *s);
 
 // Devuelve el skb al pool.
 void skb_free(skb_t *skb);
@@ -86,7 +111,7 @@ static inline int skb_is_empty(const skb_t *s) { return s->head == s->tail; }
 static inline int skb_reserve(skb_t *s, size_t n) {
   if (s->head + n > s->end)
     return -1;
-  s->head += (uint16_t)n;
+  s->head += (uint32_t)n;
   s->tail = s->head;
   return 0;
 }
@@ -97,7 +122,7 @@ static inline void *skb_put(skb_t *s, size_t n) {
   if (s->tail + n > s->end)
     return NULL;
   void *p = s->head_buf + s->tail;
-  s->tail += (uint16_t)n;
+  s->tail += (uint32_t)n;
   return p;
 }
 
@@ -106,7 +131,7 @@ static inline void *skb_put(skb_t *s, size_t n) {
 static inline void *skb_push(skb_t *s, size_t n) {
   if (s->head < n)
     return NULL;
-  s->head -= (uint16_t)n;
+  s->head -= (uint32_t)n;
   return s->head_buf + s->head;
 }
 
@@ -115,7 +140,7 @@ static inline void *skb_push(skb_t *s, size_t n) {
 static inline void *skb_pull(skb_t *s, size_t n) {
   if (n > skb_len(s))
     return NULL;
-  s->head += (uint16_t)n;
+  s->head += (uint32_t)n;
   return s->head_buf + s->head;
 }
 
@@ -123,7 +148,7 @@ static inline void *skb_pull(skb_t *s, size_t n) {
 static inline void skb_trim(skb_t *s, size_t n) {
   if (n > skb_len(s))
     return;
-  s->tail -= (uint16_t)n;
+  s->tail -= (uint32_t)n;
 }
 
 // Reinicia el skb a estado recién allocado (mantiene head_buf).

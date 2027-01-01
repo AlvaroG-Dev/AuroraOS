@@ -11,7 +11,9 @@
 #ifndef KERNEL_NET_TCP_H
 #define KERNEL_NET_TCP_H
 
+#include "../mutex.h"
 #include "../spinlock.h"
+#include "../uiter.h"
 #include "../wait.h"
 #include "skb.h"
 #include <stddef.h>
@@ -27,9 +29,28 @@
 // MSS para TAP + MTU 1500. Con SLiRP usa 1300.
 #define TCP_RX_MSS 1460
 
+// Por 'lo' no hay trama de Ethernet que respetar: 32 KiB por segmento (Linux usa una
+// MTU de 64 KiB). Un envio grande pasa por la pila en 2 o 3 pasos en vez de 45.
+#define TCP_LO_MSS 32640
+
+// Ventana inicial del emisor (RFC 6928) y umbral de arranque lento "sin limite".
+#define TCP_INIT_CWND_SEGS 10
+#define TCP_SSTHRESH_INF 0x7FFFFFFFu
+
+// Segmentos sin acusar que puede tener en la cola un emisor: que uno solo no se
+// quede con el pool de skbs.
+#define TCP_TX_MAX_SKBS 1024
+// Reintentos sin respuesta antes de dar por muerta la conexion (tcp_retries2).
+#define TCP_RETRIES_MAX 15
+#define TCP_OOO_MAX 512
+#define TCP_REC_NONE 0
+#define TCP_REC_FAST 1 // por SACK o ACK duplicados
+#define TCP_REC_RTO 2  // vencio el temporizador: arranque lento
+#define TCP_SKB_MIN_FILL 1024
+
 // Buffer máximo del kernel por conexión. Techo que autotune puede alcanzar.
 #define TCP_RX_BUFFER_BYTES (4u * 1024u * 1024u) // 4 MB
-#define TCP_RX_MAX_SKBS 768 // 768 × 1460 = 1,1 MB por conexion (el pool global es de 4096 skbs; TCP_SKB_RESERVE protege al resto de la pila)
+#define TCP_RX_MAX_SKBS 1100 // al menos 1 KiB en cada uno: 1,1 MB por conexion (el pool global es de 4096 skbs; TCP_SKB_RESERVE protege al resto de la pila)
 #define TCP_SKB_RESERVE 192                      // skbs que RX de datos nunca toca: para ACK/TX y el resto de la pila
 
 // Autotune: ventana inicial pequeña para arrancar; crece en función del
@@ -153,6 +174,11 @@ struct tcp_conn {
   int ooo_count;
   size_t rx_buffered_bytes;
   uint16_t rcv_last_window; // último wire window anunciado
+  uint32_t rcv_adv;         // hasta donde deja enviar (borde derecho)
+  skb_t *ooo_tail;
+  uint16_t rx_mss;          // MSS que anunciamos
+  int rd_shut;              // shutdown(SHUT_RD)
+  int fin_sent;             // nuestro FIN ya ha salido: el temporizador lo repite
   uint32_t pending_fin_seq;
   int pending_fin;
 
@@ -172,7 +198,13 @@ struct tcp_conn {
 
   // Ventana del peer (send window para nosotros) YA ESCALADA
   uint32_t peer_window;
-  uint64_t peer_window_tick;
+  uint64_t peer_window_tick; // 0 = aun no ha anunciado ninguna
+  uint32_t snd_wl1;          // seq del segmento que trajo esa ventana (RFC 793)
+  int tx_blocked;            // alguien quiere enviar y no cabe: sondear ventana 0
+  uint32_t probe_ms;         // espera hasta la siguiente sonda
+  uint64_t probe_tick;
+  mutex_t tx_mx; // un emisor a la vez; se suelta al dormir
+  mutex_t rd_mx; // un lector a la vez; idem
 
   // Congestión
   uint32_t cwnd;
@@ -196,10 +228,7 @@ struct tcp_conn {
 
   // ACK retrasado (RFC 1122 4.2.3.2) y SACK (RFC 2018, lado receptor).
   uint8_t sack_ok;       // el peer ofreció SACK-permitted en el SYN
-  // SACK lado emisor: bloques del último ACK y siguiente seq a retransmitir.
-  uint8_t snd_nsack;
-  uint32_t snd_sack_l[4], snd_sack_r[4];
-  uint32_t rexmit_next;
+  uint32_t sack_recent[3]; // los ultimos llegados fuera de orden: van primero
   uint8_t ack_pending;   // segmentos en orden recibidos sin ACK enviado
   uint64_t ack_tick;     // tick del primer segmento sin ACK
 
@@ -219,10 +248,16 @@ struct tcp_conn {
   uint64_t rtt_probe_tick; // tick en que se envió
   int rtt_probe_outstanding;
 
-  // [FAST RETRANSMIT] Detección de dup ACKs
+  // Recuperacion de perdidas (RFC 6675 y 8985): cada segmento de la cola de
+  // retransmision sabe si el otro lado lo tiene, si se da por perdido y cuando salio.
   uint32_t dup_ack_count;
-  int in_fast_recovery;
-  uint32_t recover_seq; // seq hasta el que estamos en fast recovery
+  int in_recovery;      // TCP_REC_*
+  uint32_t recover_seq; // se sale al acusar hasta aqui
+  uint32_t sacked_out;  // bytes con SKB_F_SACKED
+  uint32_t lost_out;    // bytes con SKB_F_LOST
+  uint64_t rack_ns;     // salida del ultimo segmento entregado
+  uint64_t min_rtt_ns;
+  int tlp_out; // sonda de cola enviada
 
   // Trazas (una vez por conexión)
   int trace_tx_payload_logged;
@@ -261,6 +296,17 @@ int tcp_listen(tcp_conn_t *c, uint32_t local_ip, uint16_t local_port);
 tcp_conn_t *tcp_accept(tcp_conn_t *listener, uint64_t timeout_ms);
 void tcp_close(tcp_conn_t *c);
 int tcp_recv_nonblock(tcp_conn_t *c, void *buf, size_t len);
+
+// Las de los sockets: de y a la memoria del programa. timeout_ms 0 = sin plazo; al
+// vencer, -EAGAIN. Devuelven lo que se haya movido, o -errno si nada.
+#define TCP_IO_NONBLOCK 1
+#define TCP_IO_PEEK 2
+#define TCP_IO_WAITALL 4
+int64_t tcp_send_iter(tcp_conn_t *c, uiter_t *it, size_t len, uint64_t timeout_ms,
+                      int flags);
+int64_t tcp_recv_iter(tcp_conn_t *c, uiter_t *it, size_t len, uint64_t timeout_ms,
+                      int flags);
+int tcp_shutdown(tcp_conn_t *c, int rd, int wr);
 int tcp_recv_nonblock_flags(tcp_conn_t *c, void *buf, size_t len, int peek);
 int tcp_is_readable(tcp_conn_t *c);
 int tcp_peer_closed(tcp_conn_t *c);

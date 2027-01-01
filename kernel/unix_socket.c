@@ -34,6 +34,7 @@
 #include "process.h"
 #include "string.h"
 #include "uaccess.h"
+#include "uiter.h"
 #include "vfs.h"
 #include "wait.h"
 #include <stddef.h>
@@ -230,47 +231,6 @@ static inline usock_t *uget(usock_t *u) {
 static void uput(usock_t *u) {
   if (u && __atomic_sub_fetch(&u->refs, 1, __ATOMIC_ACQ_REL) == 0)
     kfree(u);
-}
-
-// ---------------------------------------------------------------------------
-// Memoria de donde salen o a donde van los datos: trozos del programa o del kernel
-// ---------------------------------------------------------------------------
-struct u_iovec {
-  uint64_t base;
-  uint64_t len;
-};
-typedef struct {
-  const struct u_iovec *iov;
-  size_t cnt;
-  size_t off; // ya usado del primero
-  bool kern;
-} uiter_t;
-
-// Mueve n bytes entre `k` y el iterador, que avanza. 0 o -EFAULT.
-static int iter_copy(uiter_t *it, uint8_t *k, size_t n, bool to_iter) {
-  while (n) {
-    if (!it->cnt)
-      return -EFAULT;
-    size_t c = (size_t)it->iov->len - it->off;
-    if (c > n)
-      c = n;
-    if (c) {
-      void *p = (void *)(it->iov->base + it->off);
-      if (it->kern)
-        memcpy(to_iter ? p : k, to_iter ? k : p, c);
-      else if ((to_iter ? copy_to_user(p, k, c) : copy_from_user(k, p, c)) < 0)
-        return -EFAULT;
-      k += c;
-      n -= c;
-      it->off += c;
-    }
-    if (it->off == it->iov->len) {
-      it->iov++;
-      it->cnt--;
-      it->off = 0;
-    }
-  }
-  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -894,7 +854,7 @@ static int64_t core_send(usock_t *u, bool nonblock, uiter_t *it, size_t len,
     if (proc)
       cred_of(proc, &m->cred);
     memcpy(m->data, u->name, (size_t)from_len);
-    rc = iter_copy(it, msg_body(m), n, false);
+    rc = uiter_copy(it, msg_body(m), n, false);
     if (rc == 0) {
       if (!sent) { // los fds van con los primeros datos
         m->fds = fds;
@@ -990,7 +950,7 @@ static int64_t recv_msg(usock_t *u, bool peek, uiter_t *it, size_t want,
   room_notify(u, room);
 
   size_t n = m->len < want ? m->len : want;
-  int rc = iter_copy(it, msg_body(m), n, true);
+  int rc = uiter_copy(it, msg_body(m), n, true);
   ri->cred = m->cred;
   ri->from_len = m->from_len;
   if (ri->from)
@@ -1039,7 +999,7 @@ static int64_t core_recv(usock_t *u, bool nonblock, int flags, uiter_t *it,
     size_t n = m->len - m->off;
     if (n > want - got)
       n = want - got;
-    rc = iter_copy(it, msg_body(m) + m->off, n, true);
+    rc = uiter_copy(it, msg_body(m) + m->off, n, true);
     if (rc < 0)
       break;
     got += n;
@@ -1083,42 +1043,6 @@ struct u_msghdr {
   uint32_t msg_flags;
   uint32_t _pad1;
 };
-
-#define UNIX_FAST_IOV 8
-
-// Trae los trozos de un msghdr a `fast` o, si no caben, al heap. *out queda a NULL si
-// falla.
-static int load_iov(uint64_t uiov, uint64_t cnt, struct u_iovec *fast,
-                    struct u_iovec **out, size_t *total) {
-  *out = NULL;
-  *total = 0;
-  if (cnt > UNIX_IOV_MAX)
-    return -EMSGSIZE;
-  size_t sz = (size_t)cnt * sizeof(*fast);
-  struct u_iovec *iov =
-      cnt <= UNIX_FAST_IOV ? fast : (struct u_iovec *)kmalloc_dirty(sz);
-  if (!iov)
-    return -ENOMEM;
-  int rc = cnt && copy_from_user(iov, (void *)uiov, sz) < 0 ? -EFAULT : 0;
-  for (size_t i = 0; rc == 0 && i < cnt; i++) {
-    if (iov[i].len > 0x7ffff000ULL - *total)
-      rc = -EINVAL;
-    else if (iov[i].len && !access_ok((void *)iov[i].base, (size_t)iov[i].len))
-      rc = -EFAULT;
-    *total += (size_t)iov[i].len;
-  }
-  if (rc < 0) {
-    if (iov != fast)
-      kfree(iov);
-    return rc;
-  }
-  *out = iov;
-  return 0;
-}
-static void drop_iov(struct u_iovec *iov, const struct u_iovec *fast) {
-  if (iov && iov != fast)
-    kfree(iov);
-}
 
 #define CMSG_HDR 16
 #define CMSG_ALIGN8(x) (((x) + 7) & ~(size_t)7)
@@ -1536,8 +1460,8 @@ int64_t unix_sys_sendmsg(process_t *proc, int fd, uint64_t msg_uptr,
     return -EFAULT;
   }
   size_t total = 0;
-  struct u_iovec fast[UNIX_FAST_IOV], *iov;
-  int lrc = load_iov(mh.msg_iov, mh.msg_iovlen, fast, &iov, &total);
+  struct u_iovec fast[UIO_FAST], *iov;
+  int lrc = uio_load(mh.msg_iov, mh.msg_iovlen, fast, &iov, &total);
   if (lrc < 0) {
     vfs_fd_put_ref(f);
     return lrc;
@@ -1556,7 +1480,7 @@ int64_t unix_sys_sendmsg(process_t *proc, int fd, uint64_t msg_uptr,
   if (rc == 0)
     rc = parse_control(proc, &mh, &fds, &nfds);
   if (rc < 0) {
-    drop_iov(iov, fast);
+    uio_drop(iov, fast);
     vfs_fd_put_ref(f);
     return rc;
   }
@@ -1564,7 +1488,7 @@ int64_t unix_sys_sendmsg(process_t *proc, int fd, uint64_t msg_uptr,
   // Un mensaje sin datos pero con fds: Linux lo permite en DGRAM/SEQPACKET.
   if (total == 0 && u->type == SOCK_STREAM_T && nfds) {
     release_fds(fds, nfds);
-    drop_iov(iov, fast);
+    uio_drop(iov, fast);
     vfs_fd_put_ref(f);
     return 0;
   }
@@ -1576,7 +1500,7 @@ int64_t unix_sys_sendmsg(process_t *proc, int fd, uint64_t msg_uptr,
     signal_raise_sigpipe();
   if (r < 0 && nfds)
     release_fds(fds, nfds);
-  drop_iov(iov, fast);
+  uio_drop(iov, fast);
   vfs_fd_put_ref(f);
   return r;
 }
@@ -1594,8 +1518,8 @@ int64_t unix_sys_recvmsg(process_t *proc, int fd, uint64_t msg_uptr,
     return -EFAULT;
   }
   size_t total = 0;
-  struct u_iovec fast[UNIX_FAST_IOV], *iov;
-  int lrc = load_iov(mh.msg_iov, mh.msg_iovlen, fast, &iov, &total);
+  struct u_iovec fast[UIO_FAST], *iov;
+  int lrc = uio_load(mh.msg_iov, mh.msg_iovlen, fast, &iov, &total);
   if (lrc < 0) {
     vfs_fd_put_ref(f);
     return lrc;
@@ -1606,7 +1530,7 @@ int64_t unix_sys_recvmsg(process_t *proc, int fd, uint64_t msg_uptr,
     ri->from = from;
   uiter_t it = {iov, (size_t)mh.msg_iovlen, 0, false};
   int64_t n = core_recv(u, is_nonblock(u, f, flags), (int)flags, &it, total, ri);
-  drop_iov(iov, fast);
+  uio_drop(iov, fast);
   if (n < 0) {
     rx_drop(ri);
     vfs_fd_put_ref(f);
@@ -1771,12 +1695,12 @@ int64_t unix_sys_rwv(process_t *proc, int fd, uint64_t uiov, uint64_t cnt,
   if (!u)
     return -ENOTSOCK;
   size_t total = 0;
-  struct u_iovec fast[UNIX_FAST_IOV], *iov;
-  int64_t r = load_iov(uiov, cnt, fast, &iov, &total);
+  struct u_iovec fast[UIO_FAST], *iov;
+  int64_t r = uio_load(uiov, cnt, fast, &iov, &total);
   if (r == 0) {
     uiter_t it = {iov, (size_t)cnt, 0, false};
     r = rw_common(u, is_nonblock(u, f, 0), &it, total, write);
-    drop_iov(iov, fast);
+    uio_drop(iov, fast);
   }
   vfs_fd_put_ref(f);
   return r;

@@ -2621,6 +2621,8 @@ static int64_t k_writev(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
     if (r != -ENOTSOCK)
       return r;
   }
+  if (inet_socket_from_fd(proc, (int)fd))
+    return inet_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, true);
   if (vfs_fd_is_msg(proc, (int)fd))
     return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 1);
 
@@ -2675,6 +2677,8 @@ static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
     if (r != -ENOTSOCK)
       return r;
   }
+  if (inet_socket_from_fd(proc, (int)fd))
+    return inet_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, false);
   if (vfs_fd_is_msg(proc, (int)fd) == VFS_MSG_SOCKET)
     return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 0);
 
@@ -8009,45 +8013,36 @@ static int64_t k_sendto(uint64_t fd, uint64_t buf, uint64_t len, uint64_t flags,
     return unix_sys_sendto(proc, (int)fd, buf, len, flags, addr, addrlen);
   if (nl_fd_is_socket(proc, (int)fd))
     return nl_sys_sendto(proc, (int)fd, buf, len);
-  socket_t *s = inet_socket_from_fd(proc, (int)fd);
-  if (!s)
+  if (!inet_socket_from_fd(proc, (int)fd))
     return -ENOTSOCK;
+  if (len > 0x7ffff000ULL)
+    len = 0x7ffff000ULL;
   if (!access_ok((void *)buf, (size_t)len))
     return -EFAULT;
-  void *k = kmalloc(len);
-  if (!k)
-    return -ENOMEM;
-  if (copy_from_user(k, (void *)buf, len) < 0) {
-    kfree(k);
-    return -EFAULT;
-  }
-
-  if (socket_type(s) == SOCK_STREAM) {
-    if (addr) {
-      kfree(k);
-      return -EISCONN;
-    }
-    int rc = socket_send(s, k, len);
-    kfree(k);
-    return rc < 0 ? rc : (int64_t)rc;
-  }
-
   uint32_t dip = 0;
   uint16_t dport = 0;
-  if (addr) {
+  if (addr) { // en TCP Linux no lo mira
     int rc = copy_sockaddr_in_from_user(addr, addrlen, &dip, &dport);
-    if (rc != 0) {
-      kfree(k);
+    if (rc != 0)
       return rc;
-    }
-  } else {
-    dip = socket_remote_ip(s);
-    dport = socket_remote_port(s);
   }
+  struct u_iovec v = {buf, len};
+  uiter_t it = {&v, 1, 0, false};
+  return inet_sys_send(proc, (int)fd, &it, (size_t)len, (int)flags,
+                       addr ? &dip : NULL, dport);
+}
 
-  int rc = socket_sendto(s, k, len, dip, dport);
-  kfree(k);
-  return rc < 0 ? rc : (int64_t)len;
+// Deja en `addr` de quien es lo recibido, como mucho en `cap` bytes.
+static void put_sockaddr_in(uint64_t addr, uint32_t cap, uint32_t ip,
+                            uint16_t port) {
+  struct k_sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(port);
+  sa.sin_addr = htonl(ip);
+  size_t n = cap < sizeof(sa) ? cap : sizeof(sa);
+  if (n && access_ok((void *)addr, n))
+    (void)copy_to_user((void *)addr, &sa, n);
 }
 
 static int64_t k_recvfrom(uint64_t fd, uint64_t buf, uint64_t len,
@@ -8064,50 +8059,33 @@ static int64_t k_recvfrom(uint64_t fd, uint64_t buf, uint64_t len,
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
+  int stream = socket_type(s) == SOCK_STREAM;
+  if (len > 0x7ffff000ULL)
+    len = 0x7ffff000ULL;
   if (!access_ok((void *)buf, (size_t)len))
     return -EFAULT;
-
-  // [FIX-PERF] Buffer en pila para reads pequeños (<= 512 B), kmalloc
-  // para el resto. Antes era una pila fija de 4 KB que rompía
-  // -Wframe-larger-than y no aportaba nada en reads grandes de TLS.
-  uint8_t stack_buf[512];
-  void *k = (len <= sizeof(stack_buf)) ? (void *)stack_buf : kmalloc(len);
-  if (!k)
-    return -ENOMEM;
-
-  uint32_t sip = 0;
-  uint16_t sp = 0;
-  int wb = 0;
-  int n = socket_recvfrom_flags(s, k, len, flags, &sip, &sp, &wb);
-  if (n < 0) {
-    if (k != stack_buf)
-      kfree(k);
-    return (wb && socket_is_nonblock(s)) ? -EAGAIN : n;
-  }
-
-  if (copy_to_user((void *)buf, k, n) < 0) {
-    if (k != stack_buf)
-      kfree(k);
+  uint32_t alen = sizeof(struct k_sockaddr_in);
+  if (addr && addrlen_ptr &&
+      copy_from_user(&alen, (void *)addrlen_ptr, sizeof(alen)) < 0)
     return -EFAULT;
-  }
-  if (k != stack_buf)
-    kfree(k);
 
-  if (addr) {
-    struct k_sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(sp);
-    sa.sin_addr = htonl(sip);
-    if (access_ok((void *)addr, sizeof(sa)))
-      (void)copy_to_user((void *)addr, &sa, sizeof(sa));
-  }
-  if (addrlen_ptr) {
-    uint32_t alen = sizeof(struct k_sockaddr_in);
-    if (access_ok((void *)addrlen_ptr, sizeof(alen)))
+  struct u_iovec v = {buf, len};
+  uiter_t it = {&v, 1, 0, false};
+  sock_rx_t ri;
+  int64_t n = inet_sys_recv(proc, (int)fd, &it, (size_t)len, (int)flags, &ri, NULL);
+  if (n < 0)
+    return n;
+  if (addr && !stream) { // TCP no toca la direccion
+    put_sockaddr_in(addr, alen, ri.ip, ri.port);
+    if (addrlen_ptr) {
+      alen = sizeof(struct k_sockaddr_in);
       (void)copy_to_user((void *)addrlen_ptr, &alen, sizeof(alen));
+    }
+  } else if (addr && addrlen_ptr) {
+    alen = 0;
+    (void)copy_to_user((void *)addrlen_ptr, &alen, sizeof(alen));
   }
-  return n;
+  return (flags & 0x20 /* MSG_TRUNC */) && !stream ? (int64_t)ri.full_len : n;
 }
 
 // struct timeval de Linux x86_64 = 16 bytes.
@@ -8145,9 +8123,12 @@ static int64_t k_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
       return -EINVAL;
     uint64_t ms =
         (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)tv.tv_usec / 1000ULL;
+    if (!ms && tv.tv_usec)
+      ms = 1; // 0 seria sin plazo
     if (optname == SO_RCVTIMEO_)
       socket_set_rcvtimeo(s, ms);
-    // SO_SNDTIMEO: no aplica a UDP síncrono. Ignorar.
+    else
+      socket_set_sndtimeo(s, ms);
     return 0;
   }
 
@@ -8385,102 +8366,29 @@ static int64_t k_sendmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
     return unix_sys_sendmsg(proc, (int)fd, msg_uptr, flags);
   if (nl_fd_is_socket(proc, (int)fd))
     return nl_sys_sendmsg(proc, (int)fd, msg_uptr, flags);
-  socket_t *s = inet_socket_from_fd(proc, (int)fd);
-  if (!s)
+  if (!inet_socket_from_fd(proc, (int)fd))
     return -ENOTSOCK;
-  if (!msg_uptr || !access_ok((void *)msg_uptr, sizeof(struct k_msghdr)))
-    return -EFAULT;
-
   struct k_msghdr mh;
-  if (copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
+  if (!msg_uptr || copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
     return -EFAULT;
-
-  uint64_t iovcnt = mh.msg_iovlen;
-  if (iovcnt == 0)
-    return 0;
-  if (iovcnt > 1024)
-    return -EMSGSIZE;
-
-  // Calcular total y copiar a un buffer del kernel.
-  struct k_iovec iovs[16];
-  size_t total = 0;
-  for (uint64_t done = 0; done < iovcnt;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0)
-      return -EFAULT;
-    for (uint64_t i = 0; i < batch; i++) {
-      if (iovs[i].iov_len > MSG_BUFFER_MAX - total)
-        return -EMSGSIZE;
-      total += iovs[i].iov_len;
-    }
-    done += batch;
-  }
-  if (total == 0)
-    return 0;
-
-  void *kbuf = kmalloc(total);
-  if (!kbuf)
-    return -ENOMEM;
-
-  size_t off = 0;
-  for (uint64_t done = 0; done < iovcnt;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0) {
-      kfree(kbuf);
-      return -EFAULT;
-    }
-    for (uint64_t i = 0; i < batch; i++) {
-      if (iovs[i].iov_len == 0)
-        continue;
-      if (!access_ok((void *)iovs[i].iov_base, iovs[i].iov_len)) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      if (copy_from_user((char *)kbuf + off, (void *)iovs[i].iov_base,
-                         iovs[i].iov_len) < 0) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      off += iovs[i].iov_len;
-    }
-    done += batch;
-  }
-
-  if (socket_type(s) == SOCK_STREAM) {
-    if (mh.msg_name) {
-      kfree(kbuf);
-      return -EISCONN;
-    }
-    int rc = socket_send(s, kbuf, total);
-    kfree(kbuf);
-    return rc < 0 ? rc : (int64_t)rc;
-  }
-
   uint32_t dip = 0;
   uint16_t dport = 0;
   if (mh.msg_name) {
     int rc =
         copy_sockaddr_in_from_user(mh.msg_name, mh.msg_namelen, &dip, &dport);
-    if (rc != 0) {
-      kfree(kbuf);
+    if (rc != 0)
       return rc;
-    }
-  } else {
-    dip = socket_remote_ip(s);
-    dport = socket_remote_port(s);
   }
-
-  int rc = socket_sendto(s, kbuf, total, dip, dport);
-  kfree(kbuf);
-  return rc < 0 ? rc : (int64_t)total;
+  size_t total;
+  struct u_iovec fast[UIO_FAST], *iov;
+  int64_t r = uio_load(mh.msg_iov, mh.msg_iovlen, fast, &iov, &total);
+  if (r < 0)
+    return r;
+  uiter_t it = {iov, (size_t)mh.msg_iovlen, 0, false};
+  r = inet_sys_send(proc, (int)fd, &it, total, (int)flags,
+                    mh.msg_name ? &dip : NULL, dport);
+  uio_drop(iov, fast);
+  return r;
 }
 
 static int64_t k_recvmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
@@ -8497,94 +8405,31 @@ static int64_t k_recvmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
-  if (!msg_uptr || !access_ok((void *)msg_uptr, sizeof(struct k_msghdr)))
-    return -EFAULT;
-
   struct k_msghdr mh;
-  if (copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
+  if (!msg_uptr || copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
     return -EFAULT;
-
-  // [FIX] Calcular primero cuánto necesitamos realmente. Antes era
-  // kmalloc(65536) en cada llamada, lo cual fragmenta el heap y añade
-  // latencia en handshakes TLS (decenas de recvmsg seguidos).
-  size_t want = 0;
-  struct k_iovec iovs[16];
-  uint64_t iovcnt = mh.msg_iovlen;
-  for (uint64_t done = 0; done < iovcnt;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0)
-      return -EFAULT;
-    for (uint64_t i = 0; i < batch; i++) {
-      if (iovs[i].iov_len > MSG_BUFFER_MAX - want)
-        return -EMSGSIZE;
-      want += iovs[i].iov_len;
-    }
-    done += batch;
-  }
-  if (want == 0)
-    want = 1;
-  if (want > MSG_BUFFER_MAX)
-    want = MSG_BUFFER_MAX;
-
-  void *kbuf = kmalloc(want);
-  if (!kbuf)
-    return -ENOMEM;
-
-  uint32_t sip = 0;
-  uint16_t sp = 0;
-  int wb = 0;
-  int n = socket_recvfrom_flags(s, kbuf, want, flags, &sip, &sp, &wb);
-  if (n < 0) {
-    kfree(kbuf);
-    return (wb && socket_is_nonblock(s)) ? -EAGAIN : n;
-  }
-
-  size_t left = (size_t)n;
-  size_t off = 0;
-  for (uint64_t done = 0; done < iovcnt && left > 0;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0) {
-      kfree(kbuf);
-      return -EFAULT;
-    }
-    for (uint64_t i = 0; i < batch && left > 0; i++) {
-      size_t to_copy = iovs[i].iov_len;
-      if (to_copy > left)
-        to_copy = left;
-      if (to_copy == 0)
-        continue;
-      if (!access_ok((void *)iovs[i].iov_base, to_copy)) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      if (copy_to_user((void *)iovs[i].iov_base, (char *)kbuf + off, to_copy) <
-          0) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      off += to_copy;
-      left -= to_copy;
-    }
-    done += batch;
-  }
-  kfree(kbuf);
+  int stream = socket_type(s) == SOCK_STREAM;
+  size_t want;
+  struct u_iovec fast[UIO_FAST], *iov;
+  int64_t n = uio_load(mh.msg_iov, mh.msg_iovlen, fast, &iov, &want);
+  if (n < 0)
+    return n;
+  uiter_t it = {iov, (size_t)mh.msg_iovlen, 0, false};
+  sock_rx_t ri;
+  uint8_t last_ttl = 0;
+  n = inet_sys_recv(proc, (int)fd, &it, want, (int)flags, &ri, &last_ttl);
+  uio_drop(iov, fast);
+  if (n < 0)
+    return n;
 
   int wrote_cmsg = 0;
-  if (mh.msg_control && mh.msg_controllen >= 24) {
+  if (!stream && mh.msg_control && mh.msg_controllen >= 24) {
     uint8_t cmsg[24];
     memset(cmsg, 0, sizeof(cmsg));
     *(uint64_t *)(cmsg + 0) = 20;
     *(int32_t *)(cmsg + 8) = 0;
     *(int32_t *)(cmsg + 12) = 2;
-    int32_t ttl = (int32_t)socket_get_last_ttl(s);
+    int32_t ttl = (int32_t)last_ttl;
     *(int32_t *)(cmsg + 16) = ttl;
     if (access_ok((void *)mh.msg_control, 24)) {
       if (copy_to_user((void *)mh.msg_control, cmsg, 24) == 0)
@@ -8593,21 +8438,17 @@ static int64_t k_recvmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
   }
 
   struct k_msghdr out = mh;
-  if (mh.msg_name) {
-    struct k_sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(sp);
-    sa.sin_addr = htonl(sip);
-    if (access_ok((void *)mh.msg_name, sizeof(sa)))
-      (void)copy_to_user((void *)mh.msg_name, &sa, sizeof(sa));
-    out.msg_namelen = sizeof(sa);
+  out.msg_namelen = 0;
+  if (mh.msg_name && !stream) {
+    put_sockaddr_in(mh.msg_name, mh.msg_namelen, ri.ip, ri.port);
+    out.msg_namelen = sizeof(struct k_sockaddr_in);
   }
   out.msg_controllen = wrote_cmsg ? 24 : 0;
-  out.msg_flags = 0;
+  int cut = !stream && ri.full_len > (size_t)n;
+  out.msg_flags = cut ? 0x20 : 0; // MSG_TRUNC
   (void)copy_to_user((void *)msg_uptr, &out, sizeof(out));
 
-  return n;
+  return cut && (flags & 0x20) ? (int64_t)ri.full_len : n;
 }
 
 // struct mmsghdr de Linux x86_64: msghdr (56 B) + msg_len (4 B) + padding.
@@ -8709,7 +8550,7 @@ static int64_t k_shutdown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *proc = process_current();
   if (proc && unix_fd_is_socket(proc, (int)a1))
     return unix_sys_shutdown(proc, (int)a1, (int)a2);
-  return -EOPNOTSUPP;
+  return proc ? inet_sys_shutdown(proc, (int)a1, (int)a2) : -EFAULT;
 }
 static int64_t k_socketpair(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                             uint64_t a5) {
