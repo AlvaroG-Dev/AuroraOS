@@ -614,6 +614,9 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
 	@install -m 755 installer/aurora-identidad sysroot/usr/bin/aurora-identidad
 	@install -m 644 installer/aurora-run/run-defaults.conf sysroot/etc/aurora/run-defaults.conf
+# El selector de archivos de Aurora en los programas Tk (TK_LIBRARY, ver installer/tk/tk.tcl).
+	@mkdir -p sysroot/usr/share/aurora/tk
+	@install -m 644 installer/tk/tk.tcl sysroot/usr/share/aurora/tk/tk.tcl
 
 # ---------------------------------------------------------------------------
 # Wine 11 de Arch (WoW64: programas Windows de 32 y 64 bits con un solo ntdll.so

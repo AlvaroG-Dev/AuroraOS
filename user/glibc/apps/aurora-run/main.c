@@ -254,7 +254,7 @@ static void desktop_env(void) {
       {"APPIMAGE_EXTRACT_AND_RUN", "1"},
       {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"DOTNET_EnableDiagnostics", "0"},
       {"GTK_MODULES", "aurora-theme"}, {"GDK_DEBUG", "portals"},
-      {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"GSETTINGS_BACKEND", "memory"},
+      {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"TK_LIBRARY", "/usr/share/aurora/tk"}, {"GSETTINGS_BACKEND", "memory"},
       {"GSETTINGS_SCHEMA_DIR", "/usr/share/glib-2.0/schemas"},
       {"GDK_PIXBUF_MODULE_FILE", "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"},
       {"NO_AT_BRIDGE", "1"}, {"XENVIRONMENT", "/usr/share/aurora/xdg/Xresources"},
@@ -495,6 +495,57 @@ static void load_defaults(void) {
     }
   }
   fclose(f);
+}
+
+// ---- Java ----
+// El agente que pone el selector de archivos de Aurora en Swing y AWT. Va como argumento de
+// `java`; JAVA_TOOL_OPTIONS haría lo mismo, pero escribe un aviso en cada ejecución y hay
+// programas que leen esa salida. Queda para las apps que llevan su propia máquina virtual.
+#define JAVA_AGENT "/usr/share/aurora/java/aurora.jar"
+
+// ¿`home` es una máquina virtual de Java que admite agentes? (las recortadas pueden no traerlo)
+static int jvm_has_agents(const char *home) {
+  static const char *const lib[] = {"lib/libinstrument.so", "lib/amd64/libinstrument.so", "jre/lib/amd64/libinstrument.so"};
+  char p[1200];
+  for (int i = 0; i < 3; i++) {
+    snprintf(p, sizeof(p), "%s/%s", home, lib[i]);
+    if (is_file(p))
+      return 1;
+  }
+  return 0;
+}
+
+// 1: `path` es el propio `java`. Si es una app con la máquina virtual dentro (jpackage,
+// JetBrains...), deja puesta JAVA_TOOL_OPTIONS y devuelve 0.
+static int java_agent(const char *path) {
+  static char real[4096];
+  if (!is_file(JAVA_AGENT) || !realpath(path, real))
+    return 0;
+  const char *b = base_name(real);
+  int launcher = !strcmp(b, "java");
+  for (int up = 0; up < 2; up++) { // <raíz>/bin/java -> <raíz>
+    char *sl = strrchr(real, '/');
+    if (!sl || sl == real)
+      return 0;
+    *sl = 0;
+  }
+  if (launcher)
+    return jvm_has_agents(real);
+  static const char *const in[] = {"lib/runtime", "jbr", "jre", "runtime"};
+  for (int i = 0; i < 4; i++) {
+    char h[1200];
+    snprintf(h, sizeof(h), "%.1000s/%s", real, in[i]);
+    if (jvm_has_agents(h)) {
+      const char *o = getenv("JAVA_TOOL_OPTIONS");
+      char v[4096];
+      if (o && strstr(o, JAVA_AGENT))
+        return 0;
+      snprintf(v, sizeof(v), "%s%s-javaagent:" JAVA_AGENT, o ? o : "", o && *o ? " " : "");
+      setenv("JAVA_TOOL_OPTIONS", v, 1);
+      return 0;
+    }
+  }
+  return 0;
 }
 
 // Electron/Chromium: junto al binario hay resources.pak / icudtl.dat.
@@ -950,6 +1001,9 @@ int main(int argc, char **argv) {
         strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
       nargv[nc++] = "--user-data-dir=/data/vsc";
   }
+  int java = k == K_LINUX && java_agent(path);
+  if (java)
+    nargv[nc++] = "-javaagent:" JAVA_AGENT;
   if (k == K_LINUX) {
     static char real[4096]; // realpath exige PATH_MAX
     if (realpath(path, real)) {
@@ -1034,7 +1088,12 @@ int main(int argc, char **argv) {
       return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     }
   }
-  mark_launched(prog);
+  // El agente ya le dice al kernel que `java` pasó por aquí; con la marca, los programas Java
+  // que lance otro con la misma máquina virtual se quedarían sin él.
+  if (java)
+    unsetenv("AURORA_RUN");
+  else
+    mark_launched(prog);
   execv(prog, nargv);
   fprintf(stderr, "aurora-run: %s: %s\n", prog, strerror(errno));
   return errno == ENOENT ? 127 : 126;

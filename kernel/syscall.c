@@ -5981,7 +5981,9 @@ static int exec_needs_gui_lib(const char *name) {
   static const char *const pre[] = {
       "libwayland-client", "libX11.so", "libxcb.so", "libgtk-", "libgdk-",
       "libQt5Gui", "libQt6Gui", "libSDL2", "libSDL3", "libglfw", "libEGL.so",
-      "libGL.so", "libvulkan", NULL};
+      "libGL.so", "libvulkan",
+      "libjli.so", // java: aurora-run le añade el agente del selector de archivos
+      NULL};
   for (int i = 0; pre[i]; i++)
     if (!strncmp(name, pre[i], strlen(pre[i])))
       return 1;
@@ -6366,7 +6368,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
           skip = 1;
       }
     for (int i = 0; !skip && i < argc; i++)
-      if (!strncmp(kargv[i], "--type=", 7))
+      if (!strncmp(kargv[i], "--type=", 7) ||
+          !strncmp(kargv[i], "-javaagent:/usr/share/aurora/", 29)) // ya pasó por aurora-run
         skip = 1;
     size_t pl = strlen(path);
     if (!skip && pl > 1 && argc + 1 <= PROCESS_ARGV_MAX &&

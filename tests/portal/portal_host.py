@@ -2,12 +2,12 @@
 """Apps reales de GTK3, GTK4, Qt5 y Qt6 pidiendo archivos en el host: bus de sesión propio,
 xdg-desktop-portal, aurora-portal y aurora-wayland simulado. Sin QEMU.
 
-  python3 tests/portal/portal_host.py
+  python3 tests/portal/portal_host.py java & python3 tests/portal/portal_host.py resto
 
 El selector es un guion que apunta la petición y contesta lo que se le diga.
 Paquetes: los de tests/wayland/fit-host.py y xdg-desktop-portal dbus zenity python3-pyqt5
-python3-pyqt6 python3-tk libgtk2.0-dev qt6-wayland qtwayland5 qt{5,6}-xdgdesktopportal-platformtheme."""
-import os, pathlib, shutil, signal, subprocess, sys, tempfile, time
+python3-pyqt6 python3-tk libgtk2.0-dev openjdk-21-jdk openjdk-8-jre qt6-wayland qtwayland5 qt{5,6}-xdgdesktopportal-platformtheme."""
+import glob, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/portal"
 W = pathlib.Path(tempfile.mkdtemp(prefix="portal-host-"))
@@ -28,10 +28,10 @@ for f in (P5, ROOT / "precompiled/usr/lib/x86_64-linux-gnu/qt5/plugins/platformt
 (W / "bus.conf").write_text(f"""<busconfig><type>session</type><listen>unix:path={RT}/bus</listen><auth>EXTERNAL</auth>
 <servicedir>{W}/svc</servicedir><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>""")
 sel = W / "selector"
-sel.write_text(f"#!/bin/sh\ncat > {W}/pide.part; mv {W}/pide.part {W}/pide\n[ -e {W}/espera ] && {{ echo $$ > {W}/pid; exec sleep 20; }}\ncat {W}/contesta\nexit $(cat {W}/codigo)\n")
+sel.write_text(f"#!/bin/sh\ncat > {W}/pide.part; mv {W}/pide.part {W}/pide\n[ -e {W}/espera ] && {{ echo $$ > {W}/pid; exec sleep 20; }}\nsleep .2\ncat {W}/contesta\nexit $(cat {W}/codigo)\n")
 sel.chmod(0o755)
 arch = W / "archivos"; arch.write_text(f"#!/bin/sh\necho \"$1\" >> {W}/abiertas\n"); arch.chmod(0o755)
-ENV = {k: v for k, v in os.environ.items() if k not in ("DBUS_SESSION_BUS_ADDRESS", "GTK_MODULES")}
+ENV = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "DBUS_SESSION_BUS_ADDRESS", "GTK_MODULES")}
 ENV.update(XDG_RUNTIME_DIR=str(RT), WAYLAND_DISPLAY="wayland-0", DISPLAY=":" + DISP, HOME=str(W), LC_ALL="C.UTF-8",
            NO_AT_BRIDGE="1", GTK_A11Y="none", DBUS_SESSION_BUS_ADDRESS=f"unix:path={RT}/bus", XDG_CONFIG_HOME=str(W / "cfg"),
            XDG_DESKTOP_PORTAL_DIR=str(W / "portales"), AURORA_SELECTOR=str(sel), AURORA_ARCHIVOS=str(arch),
@@ -91,7 +91,22 @@ procs = [subprocess.Popen(["dbus-daemon", f"--config-file={W}/bus.conf", "--nofo
                           env=dict(ENV, AW_MOCK="1", AW_MOCK_DIR=str(W), AW_MOCK_CTL=str(W / "ctl"), AW_XDISPLAY=DISP, AW_MOCK_SCREEN="1366x768"))]
 time.sleep(1.5)
 app = [PY, HERE / "apps.py"]
+only = sys.argv[1] if len(sys.argv) > 1 else ""  # java | resto: la mitad de las pruebas
 try:
+    subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-d", W, HERE / "JavaApp.java"], check=True, capture_output=True)
+    for jv in sorted(p for p in glob.glob("/usr/lib/jvm/java-[0-9]*-openjdk-amd64/bin/java") if "java-1." not in p) if only != "resto" else []:
+        j, v = [jv, f"-javaagent:{ROOT}/precompiled/usr/share/aurora/java/aurora.jar", "-cp", W, "JavaApp"], "Java " + jv.split("-")[1]
+        req, out = ask("", [*j, "save"], ["file=/tmp/otro ñ.zzk", "filter=2"])
+        check(f"{v}: guardar", all(r in req for r in ("title=Guardar java", "save=1", "dir=/tmp", "name=a.txt", "filter=Texto\x1f*.txt;*.md", "filter=Propio (*.zzk)\x1f*.png;*.zzk"))
+              and any(r.startswith("parent=") and int(r[7:]) >= 0 for r in req) and out == "0 /tmp/otro ñ.zzk true true", (req, out))
+        req, out = ask("", [*j, "niega"], ["file=/tmp/a", "file=/tmp/b"])
+        check(f"{v}: varios archivos y un programa que no acepta a la primera", "multi=1" in req and out == "0 [/tmp/a, /tmp/b] 2", (req, out))
+        req, out = ask("", [*j, "dir"], [], 1)
+        check(f"{v}: cancelar una carpeta", "folder=1" in req and out == "1 null", (req, out))
+        req, out = ask("", [*j, "awt"], ["file=/tmp/x/a.csv", "file=/tmp/x/b.csv"])
+        check(f"{v}: FileDialog de AWT", "title=Abrir awt" in req and "filter=\x1f*.csv" in req and out == "/tmp/x/ a.csv [/tmp/x/a.csv, /tmp/x/b.csv]", (req, out))
+    if only == "java":
+        sys.exit(1 if bad else 0)
     S = ["org.freedesktop.portal.Desktop", "-o", "/org/freedesktop/portal/desktop", "-m"]
     out = gdbus("-d", *S, "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme")
     check("modo oscuro para GTK4, Qt6, Chrome...", "uint32 1" in out, out)
