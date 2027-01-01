@@ -442,8 +442,19 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
       if (i > 2 && o + 1 < sizeof(run_cmd))
         run_cmd[o++] = ' ';
-      for (const char *c = argv[i]; *c && o + 1 < sizeof(run_cmd); c++)
-        run_cmd[o++] = *c;
+      // Una sola palabra es una orden del shell; varias son argumentos tal cual.
+      int quote = argc > 3 && strpbrk(argv[i], " \t\n\"'\\$`&|;<>()*?[]#~!{}") != NULL;
+      if (quote && o + 1 < sizeof(run_cmd))
+        run_cmd[o++] = '\'';
+      for (const char *c = argv[i]; *c && o + 5 < sizeof(run_cmd); c++) {
+        if (quote && *c == '\'') {
+          memcpy(run_cmd + o, "'\\''", 4);
+          o += 4;
+        } else
+          run_cmd[o++] = *c;
+      }
+      if (quote && o + 1 < sizeof(run_cmd))
+        run_cmd[o++] = '\'';
     }
     run_cmd[o] = 0;
   }

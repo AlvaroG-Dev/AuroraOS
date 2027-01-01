@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Imágenes
+Exec=/usr/bin/imagenes %f
+Icon=/system/icons/app-imagenes.bmp
+NoDisplay=true
+MimeType=image/png;image/jpeg;image/bmp;image/x-portable-pixmap;image/x-portable-graymap;image/x-portable-anymap;

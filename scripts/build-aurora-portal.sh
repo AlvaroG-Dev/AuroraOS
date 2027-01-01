@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compila aurora-portal (selector de archivos, avisos y ajustes de Aurora para las
+# Compila xdg-open y aurora-portal (selector de archivos, avisos y ajustes de Aurora para las
 # apps de Linux, por D-Bus) en el host contra la GLib de la distro (misma release que
 # el sysroot) y lo deja en precompiled/. Necesita: libglib2.0-dev libxcb1-dev.
 set -euo pipefail
@@ -8,5 +8,7 @@ OUT="$ROOT/precompiled/usr/libexec"
 mkdir -p "$OUT"
 gcc -O2 -Wall -Wextra -o "$OUT/aurora-portal" "$ROOT/user/aurora-portal/aurora-portal.c" \
     $(pkg-config --cflags --libs gio-unix-2.0 xcb)
-strip "$OUT/aurora-portal"
-echo "OK: $OUT/aurora-portal"
+gcc -O2 -Wall -Wextra -o "$ROOT/precompiled/usr/bin/xdg-open" "$ROOT/user/aurora-portal/xdg-open.c" \
+    $(pkg-config --cflags --libs gio-unix-2.0)
+strip "$OUT/aurora-portal" "$ROOT/precompiled/usr/bin/xdg-open"
+echo "OK: $OUT/aurora-portal y /usr/bin/xdg-open"

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Notas
+Exec=/usr/bin/notas %f
+Icon=/system/icons/app-notas.bmp
+NoDisplay=true
+MimeType=text/plain;application/x-zerosize;application/json;application/x-shellscript;application/x-desktop;application/xml;text/xml;text/css;text/csv;text/markdown;text/x-log;application/x-yaml;application/toml;

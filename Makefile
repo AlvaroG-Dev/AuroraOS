@@ -97,6 +97,9 @@ WITH_WINE ?= 1
 # WITH_FIREFOX=1 (por defecto) instala Firefox (navegador): scripts/fetch-firefox.sh. =0 lo omite.
 WITH_FIREFOX ?= 1
 WITH_PULSE ?= 1
+# WITH_PORTAL=1 (por defecto): D-Bus y portal de escritorio, para que las apps de Linux
+# usen el selector de archivos, los avisos y las apps de Aurora. =0 lo omite.
+WITH_PORTAL ?= 1
 export WITH_NVIDIA
 export WITH_MESA
 
@@ -678,6 +681,27 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 644 installer/pulse/99-aurora-pulse.conf sysroot/etc/alsa/conf.d/; \
 		install -m 755 installer/pulse/aurora-pulseaudio sysroot/usr/bin/aurora-pulseaudio; \
 		test -x sysroot/usr/bin/pulseaudio || exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Escritorio para las apps de Linux: bus D-Bus, xdg-desktop-portal y quien contesta,
+# aurora-portal (selector de archivos, abrir con, avisos, claro/oscuro).
+# ---------------------------------------------------------------------------
+	@if [ "$(WITH_PORTAL)" = "1" ]; then \
+		bash scripts/fetch-portal.sh || exit 1; \
+		echo "[Makefile] Instalando el portal de escritorio..."; \
+		cp -an build/portal/root/usr/. sysroot/usr/ || true; \
+		cp -an build/portal/root/etc/. sysroot/etc/ || true; \
+		for l in build/portal/root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3*; do \
+			for d in lib usr/lib; do cp -af $$l sysroot/$$d/x86_64-linux-gnu/; done; \
+		done; \
+		mkdir -p sysroot/usr/share/xdg-desktop-portal/portals sysroot/usr/share/dbus-1/services sysroot/usr/local/bin; \
+		install -m 644 installer/portal/aurora.portal sysroot/usr/share/xdg-desktop-portal/portals/; \
+		install -m 644 installer/portal/portals.conf sysroot/usr/share/xdg-desktop-portal/; \
+		install -m 644 installer/portal/*.service sysroot/usr/share/dbus-1/services/; \
+		ln -sf /usr/libexec/aurora-open sysroot/usr/local/bin/xdg-open; \
+		cp -f sysroot/usr/bin/xdg-open sysroot/usr/libexec/aurora-open; \
+		test -x sysroot/usr/bin/dbus-daemon && test -x sysroot/usr/libexec/aurora-portal || exit 1; \
 	fi
 
 	@# Identidad del juego de modulos (aurora-boot la compara antes de cargar los de la raiz).

@@ -185,6 +185,15 @@ if [ ! -f "$QTP" ] || [ -n "$(find user/aurora-qt-theme -type f -newer "$QTP" -p
         warn "sin qmake: se usan los plugins Qt precompilados de precompiled/"
     fi
 fi
+# Selector, avisos y ajustes de Aurora para las apps de Linux (aurora-portal, xdg-open)
+APT_P="$PRE/libexec/aurora-portal"
+if [ ! -f "$APT_P" ] || [ -n "$(find user/aurora-portal -type f -newer "$APT_P" -print -quit 2>/dev/null)" ]; then
+    if pkg-config --exists gio-unix-2.0 xcb 2>/dev/null; then
+        soft_step "aurora-portal (build-aurora-portal.sh)" bash scripts/build-aurora-portal.sh
+    else
+        warn "sin libglib2.0-dev/libxcb1-dev: se usa el aurora-portal de precompiled/"
+    fi
+fi
 # Xwayland + apps X11
 if [ ! -x "$PRE/bin/Xwayland" ]; then
     xw=(xwayland x11-apps xterm x11-xkb-utils xkb-data xclip xsel libxcb1-dev libxcb-composite0-dev)

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Archivos
+Exec=/usr/bin/archivos %f
+Icon=/system/icons/app-archivos.bmp
+NoDisplay=true
+MimeType=inode/directory;

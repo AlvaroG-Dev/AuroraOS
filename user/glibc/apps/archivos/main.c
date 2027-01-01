@@ -411,9 +411,15 @@ static void open_entry(int i) {
     else if (++g_children)
       snprintf(g_msg, sizeof(g_msg), "Abriendo %s en Notas", g_ent[ei].name);
   } else {
-    char m[160];
-    snprintf(m, sizeof(m), "Aurora no tiene ninguna app instalada que sepa abrir «%s».", g_ent[ei].name);
-    aui_info("No hay app para este archivo", m);
+    // Lo demás, con el programa que tenga ese tipo (PDF, vídeo, audio...): xdg-open
+    // lo busca y, si no hay ninguno, lo dice.
+    char *argv[] = {"/usr/bin/xdg-open", full, NULL};
+    if (spawn_args("/usr/bin/xdg-open", argv, 2) < 0) {
+      char m[160];
+      snprintf(m, sizeof(m), "Aurora no tiene ninguna app instalada que sepa abrir «%s».", g_ent[ei].name);
+      aui_info("No hay app para este archivo", m);
+    } else
+      g_children++;
   }
   g_dirty = 1;
 }
