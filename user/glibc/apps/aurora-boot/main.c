@@ -549,6 +549,65 @@ static void heal_account_tools(void) {
   }
 }
 
+// Lee un fichero corto sin los saltos del final. 0 si lo lee.
+static int read_line(const char *path, char *out, size_t cap) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0)
+    return -1;
+  ssize_t n = read(fd, out, cap - 1);
+  close(fd);
+  if (n <= 0)
+    return -1;
+  out[n] = 0;
+  out[strcspn(out, "\r\n")] = 0;
+  return 0;
+}
+
+// La actualizacion anterior no llego a buen fin (el kernel nuevo no arranco, o se corto la luz a
+// medias): la raiz vuelve a la version de este kernel ANTES de cargar sus modulos y de ejecutar init.
+static void restore_failed_update(void) {
+  char v[8];
+  int failed = cmdline_get("aur.slotfailed", v, sizeof(v)) && v[0] == '1';
+  if (!failed && access("/data/update/backup/applying", F_OK) != 0 &&
+      access("/data/update/backup/rolling", F_OK) != 0)
+    return;
+  say("[aurora-boot] actualizacion sin terminar: restaurando la version anterior%s", "");
+  pid_t pid = fork();
+  if (pid == 0) {
+    char *argv[] = {"aurora-update", "boot-restore", NULL};
+    char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", NULL};
+    execve("/usr/sbin/aurora-update", argv, envp);
+    _exit(127);
+  }
+  if (pid < 0)
+    return;
+  int st = 0;
+  waitpid(pid, &st, 0);
+  char b[16];
+  snprintf(b, sizeof(b), "%d", WIFEXITED(st) ? WEXITSTATUS(st) : 255);
+  say("[aurora-boot] aurora-update boot-restore: codigo %s", b);
+}
+
+// El initrd solo lleva los drivers que hacen falta para llegar hasta aqui; los demas (Wi-Fi,
+// Bluetooth, sonido, NVIDIA...) y su firmware estan en la raiz. El kernel los carga ahora, antes de
+// init. Solo si son los de este kernel: `id` identifica el juego de modulos con el que se compilo.
+#define MODULES_ID "/lib/modules/linuxkpi/id"
+static void load_root_modules(void) {
+  char mine[80] = "", root[80] = "";
+  if (read_line("/oldroot" MODULES_ID, mine, sizeof(mine)) != 0 ||
+      read_line(MODULES_ID, root, sizeof(root)) != 0 || strcmp(mine, root) != 0) {
+    say("[aurora-boot] ERROR: los modulos de la raiz no son los de este kernel; no se cargan "
+        "(sin Wi-Fi, sonido ni NVIDIA). Ejecuta: sudo aurora-update apply%s", "");
+    unlink("/usr/share/aurora-update/boot.installed"); // que apply vuelva a instalar el kernel
+    return;
+  }
+  int fd = open("/proc/lkpi_boot", O_WRONLY);
+  if (fd < 0 || write(fd, "load", 4) != 4)
+    say("[aurora-boot] no se pudieron cargar los modulos de la raiz (%s)", strerror(errno));
+  if (fd >= 0)
+    close(fd);
+}
+
 int main(void) {
   char spec[160] = "", dev[96] = "", wait_s[16] = "";
   int wait = 45;
@@ -657,6 +716,9 @@ int main(void) {
       symlink("../../usr/lib/aurora-apt/dpkg", "/var/lib/dpkg");
     say("[aurora-boot] /etc y /var en la raiz (disco)%s", "");
   }
+  if (disk_etc && !live)
+    restore_failed_update();
+  load_root_modules();
   say("[aurora-boot] raiz %s montada; ejecutando /usr/bin/init", dev);
   char *argv[] = {"init", NULL};
   char *envp[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root",

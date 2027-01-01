@@ -14,4 +14,8 @@ int lkpi_boot_loaded(void);
 #include <stddef.h>
 char *lkpi_boot_proc_text(size_t *len);
 
+// Orden escrita en /proc/lkpi_boot: "load" carga los modulos que no iban en el initrd (la raiz ya
+// esta montada) y espera a que terminen.
+int lkpi_boot_command(const char *buf, size_t len);
+
 #endif

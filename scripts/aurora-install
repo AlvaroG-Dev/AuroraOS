@@ -344,7 +344,18 @@ if [ "$MODE" = repair ]; then
     echo "$OLD" | grep -q 'aur\.login=auto:' || AUTOLOGIN=0
   fi
   step 50 "Copiando cargador, kernel e initrd a la ESP"
+  # Se arranca con el kernel que se repone aqui: fuera los de actualizaciones anteriores.
+  rm -rf "$T_ESP/aurora/slots" "$T_ESP/aurora/boot.state"
   write_esp "$UUID" || die "no se pudo reponer la ESP (¿llena o danada?)"
+  # Los modulos de la raiz tienen que ser los de ese kernel. aurora-update deja de fiarse de su
+  # manifiesto: la proxima actualizacion recalcula que hay instalado y trae lo que falte.
+  step 65 "Copiando los drivers de este kernel a la raiz"
+  mkdir -p "$T_ROOT"; mount -t "$FS" "$P_ROOT" "$T_ROOT" || die "no se pudo montar $P_ROOT"
+  rm -rf "$T_ROOT/lib/modules"
+  tar -C / --numeric-owner -cf - lib/modules lib/firmware | tar -C "$T_ROOT" --numeric-owner -xpf - 2>> "$LOG" \
+    || die "no se pudieron copiar los drivers a la raiz"
+  rm -f "$T_ROOT/usr/share/aurora-update/installed.manifest" "$T_ROOT/usr/share/aurora-update/boot.installed"
+  echo "reparada-$(date -u +%Y%m%d-%H%M)" > "$T_ROOT/usr/share/aurora-update/version"
   sync; cleanup
   if [ "$BOOT" = bios ] || disk_sig_ours; then
     [ -f "$ASSETS/stage2.bin" ] && [ -f "$ASSETS/stage1_mbr.bin" ] && {

@@ -27,6 +27,7 @@
 #include "kthread.h"
 #include "vfs.h"
 #include "acpi_crs.h"
+#include "uaccess.h" // EBUSY, EINVAL...
 
 #include "lkpi_nic_ids.h" // PCI ID de NIC -> modulo (scripts/gen-lkpi-nic-ids.py)
 #include "lkpi_usb_ids.h" // USB vendor:product -> modulos (scripts/gen-lkpi-usb-ids.py)
@@ -474,58 +475,98 @@ char *lkpi_boot_proc_text(size_t *len) {
 
 int lkpi_boot_loaded(void) { return boot_loaded; }
 
-// Modulos que no cargaron al arrancar (p. ej. initrd danado al leerlo el
-// firmware: Portege R30-A). Se reintentan, en el mismo orden, en cuanto el
-// primero se puede abrir (tras montar la raiz), hasta 3 minutos.
-static char g_retry[512];
-static size_t g_retry_len;
+// Modulos que esperan a la raiz. El initrd de la ESP solo lleva lo que hace falta antes de montarla
+// (almacenamiento y pantalla: scripts/mk-boot-initrd.sh); Wi-Fi, Bluetooth, sonido, NVIDIA... y su
+// firmware viven en la raiz. aurora-boot escribe "load" en /proc/lkpi_boot cuando la raiz ya es "/" y
+// antes de ejecutar init, asi que init los encuentra cargados. Tambien se reintentan aqui, en el mismo
+// orden, los que fallaron con el initrd (danado al leerlo el firmware: Portege R30-A).
+static char g_pending[512];
+static int g_root_load_busy;
 
-static int lkpi_retry_thread(void *arg) {
-  (void)arg;
-  completion_t never;
-  completion_init(&never);
-  char first[64], path[128];
-  size_t n = 0;
-  while (g_retry[n] && g_retry[n] != ',' && n < sizeof(first) - 1) {
-    first[n] = g_retry[n];
-    n++;
+static void pending_add(const char *name) {
+  size_t l = strlen(g_pending);
+  if (l + strlen(name) + 2 > sizeof(g_pending)) {
+    LOG_ERR("[LKPI] lista de pendientes llena, %s omitido", name);
+    return;
   }
-  first[n] = 0;
-  snprintf(path, sizeof(path), LKPI_BOOT_DIR "%s.kur", first);
-  for (int t = 0; t < 180; t++) {
-    wait_for_completion_timeout(&never, 1000);
-    vfs_node_t *nd = vfs_lookup(path);
-    if (!nd)
-      continue;
-    vfs_node_free(nd);
-    LOG_INFO("[LKPI] reintento tras %d s: %s", t + 1, g_retry);
-    char list[512];
-    snprintf(list, sizeof(list), "%s", g_retry);
-    for (char *p = list; *p;) {
-      char *e = p;
-      while (*e && *e != ',')
-        e++;
-      char sep = *e;
-      *e = '\0';
-      char mp[128];
-      snprintf(mp, sizeof(mp), LKPI_BOOT_DIR "%s.kur", p);
-      struct kur_module *m = NULL;
-      int rc = kur_loader_load_file(mp, &m);
-      if (rc == 0) {
-        m->boot = 1;
-        LOG_INFO("[LKPI] %s cargado (reintento, desde la raiz)", p);
-        report_add("%s: cargado en el reintento (desde la raiz)\n", p, 0);
+  snprintf(g_pending + l, sizeof(g_pending) - l, "%s%s", l ? "," : "", name);
+}
+
+// Carga en orden los modulos de `list` (separados por comas; la modifica). Con from_root=0 los que
+// faltan o fallan quedan pendientes de la raiz. Devuelve cuantos cargo.
+static int load_list(char *list, int from_root) {
+  const char *where = from_root ? " (desde la raiz)" : "";
+  int loaded = 0;
+  for (char *p = list; *p;) {
+    char *e = p;
+    while (*e && *e != ',')
+      e++;
+    char sep = *e;
+    *e = '\0';
+    if (*p && is_drm_module(p) && drm_native_only()) {
+      LOG_INFO("[LKPI] %s omitido (DRM_BACKEND=native)", p);
+    } else if (*p) {
+      char path[128], line[96];
+      snprintf(path, sizeof(path), LKPI_BOOT_DIR "%s.kur", p);
+      vfs_node_t *nd = from_root ? NULL : vfs_lookup(path);
+      if (nd)
+        vfs_node_free(nd);
+      if (!nd && !from_root) {
+        LOG_INFO("[LKPI] %s no va en el initrd: se carga al montar la raiz", p);
+        pending_add(p);
       } else {
-        LOG_ERR("[LKPI] %s no carga en el reintento (rc=%d)", p, rc);
-        report_add("%s: NO CARGA en el reintento rc=%d\n", p, rc);
-        report_kur_tail();
+        struct kur_module *m = NULL;
+        int rc = kur_loader_load_file(path, &m);
+        if (rc == 0) {
+          m->boot = 1; // /proc/modules lo marca (B): lkpi_test no lo descarga
+          LOG_INFO("[LKPI] %s cargado%s", p, where);
+          snprintf(line, sizeof(line), "%s: cargado%s\n", p, where);
+          report_add("%s", line, 0);
+          loaded++;
+        } else {
+          LOG_ERR("[LKPI] %s no carga%s (rc=%d)", p, where, rc);
+          snprintf(line, sizeof(line), "%s: NO CARGA%s rc=%d\n", p, where, rc);
+          report_add("%s", line, 0);
+          report_kur_tail();
+          if (!from_root)
+            pending_add(p);
+        }
       }
-      p = sep ? e + 1 : e;
     }
-    return 0;
+    p = sep ? e + 1 : e;
   }
-  report_add("reintento: %s sigue sin aparecer tras 3 min\n", first, 0);
+  return loaded;
+}
+
+static int lkpi_root_thread(void *arg) {
+  char list[sizeof(g_pending)];
+  snprintf(list, sizeof(list), "%s", g_pending);
+  g_pending[0] = 0;
+  LOG_INFO("[LKPI] raiz montada: cargando %s", list);
+  if (load_list(list, 1) > 0)
+    boot_loaded = 1;
+  complete((completion_t *)arg);
   return 0;
+}
+
+// Escritura en /proc/lkpi_boot. Vuelve cuando los pendientes ya estan cargados (o han fallado).
+int lkpi_boot_command(const char *buf, size_t len) {
+  if (len != 4 || strncmp(buf, "load", 4))
+    return -EINVAL;
+  if (__atomic_exchange_n(&g_root_load_busy, 1, __ATOMIC_ACQ_REL))
+    return -EBUSY;
+  int rc = 0;
+  if (g_pending[0]) {
+    completion_t done;
+    completion_init(&done);
+    // En un hilo del kernel, como en el arranque: las sondas no deben correr sobre el proceso.
+    if (kthread_run(lkpi_root_thread, &done, "lkpi-root"))
+      wait_for_completion(&done);
+    else
+      rc = -ENOMEM;
+  }
+  __atomic_store_n(&g_root_load_busy, 0, __ATOMIC_RELEASE);
+  return rc;
 }
 
 int lkpi_boot_load(void) {
@@ -563,44 +604,9 @@ int lkpi_boot_load(void) {
   }
   report_add("lista: %s\n", list, 0);
 
-  int loaded = 0;
-  for (char *p = list; *p;) {
-    char *e = p;
-    while (*e && *e != ',')
-      e++;
-    char sep = *e;
-    *e = '\0';
-    if (*p && is_drm_module(p) && drm_native_only()) {
-      LOG_INFO("[LKPI] %s omitido (DRM_BACKEND=native)", p);
-    } else if (*p) {
-      char path[128];
-      snprintf(path, sizeof(path), LKPI_BOOT_DIR "%s.kur", p);
-      struct kur_module *m = NULL;
-      int rc = kur_loader_load_file(path, &m);
-      if (rc == 0) {
-        m->boot = 1; // /proc/modules lo marca (B): lkpi_test no lo descarga
-        LOG_INFO("[LKPI] %s cargado", p);
-        report_add("%s: cargado\n", p, 0);
-        loaded++;
-      } else {
-        LOG_ERR("[LKPI] %s no carga (rc=%d)", p, rc);
-        report_add("%s: NO CARGA rc=%d\n", p, rc);
-        report_kur_tail();
-        // Se reintenta cuando este montada la raiz (que tambien trae
-        // /lib/modules/linuxkpi): el initrd puede llegar sin su final.
-        if (g_retry_len + strlen(p) + 2 < sizeof(g_retry)) {
-          if (g_retry_len)
-            g_retry[g_retry_len++] = ',';
-          memcpy(g_retry + g_retry_len, p, strlen(p));
-          g_retry_len += strlen(p);
-          g_retry[g_retry_len] = 0;
-        }
-      }
-    }
-    p = sep ? e + 1 : e;
-  }
+  int loaded = load_list(list, 0);
   boot_loaded = loaded > 0;
-  if (g_retry_len && !kthread_run(lkpi_retry_thread, NULL, "lkpi-retry"))
-    LOG_WARN("[LKPI] no se pudo lanzar el reintento de modulos");
+  if (g_pending[0])
+    report_add("pendientes de la raiz: %s\n", g_pending, 0);
   return loaded;
 }

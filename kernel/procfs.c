@@ -229,6 +229,12 @@ static int fw_write_cb(const char *buf, size_t len) {
   return fw_command(buf, len);
 }
 
+static int lkpi_boot_write_cb(const char *buf, size_t len) {
+  if (!capable(CAP_SYS_MODULE))
+    return -EPERM;
+  return lkpi_boot_command(buf, len);
+}
+
 static vfs_ops_t procfs_sysctl_rw_ops = {
     .read = procfs_read,
     .write = procfs_sysctl_write,
@@ -3975,7 +3981,25 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
   if (strcmp(name, "lkpi_boot") == 0) {
     size_t len = 0;
     char *b = lkpi_boot_proc_text(&len);
-    return make_file_node("lkpi_boot", b, len);
+    vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    procfs_sysctl_data_t *sd = (procfs_sysctl_data_t *)kzalloc(sizeof(*sd));
+    if (!b || !n || !sd) {
+      kfree(b);
+      kfree(n);
+      kfree(sd);
+      return NULL;
+    }
+    static const sysctl_entry_t lkpi_entry = {"lkpi_boot", 0644, NULL, lkpi_boot_write_cb};
+    strcpy(n->name, "lkpi_boot");
+    n->flags = VFS_FILE;
+    n->ops = &procfs_sysctl_rw_ops;
+    n->mode = S_IFREG | 0644;
+    sd->entry = &lkpi_entry;
+    sd->buf = b;
+    sd->len = len;
+    n->size = len;
+    n->priv = sd;
+    return n;
   }
   if (strcmp(name, "bootdev") == 0) {
     size_t len = 0;

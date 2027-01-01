@@ -54,4 +54,6 @@ Funciona con BIOS y con UEFI (el cargador de cada uno lleva los slots A/B; la pr
 `Actualizar`, si el cargador es antiguo, `aurora-update` lo cambia solo y guarda copia: en BIOS
 `aurora/stage2.old` y `aurora/mbr-before-update.bin` dentro de la ESP). Sin pruebas en el portátil real. El panel no se ha visto en pantalla. Si la
 raíz se actualiza pero no reinicias, el userland nuevo corre sobre el kernel viejo hasta que reinicies.
+Kernel y raíz se actualizan y se revierten siempre juntos: los módulos están en la raíz y solo valen
+para su kernel. *Revertir* vuelve también al kernel anterior (desde el siguiente reinicio).
 Detalle técnico: `docs/Plan_Actualizaciones_Dev.md`.

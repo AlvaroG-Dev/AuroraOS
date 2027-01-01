@@ -27,7 +27,8 @@ Bienvenida → Disco → Cuenta → Tu equipo → Extras → (resumen y confirma
 * `--plan --disk D [--root-mb N]`: imprime `ok= disk= esp= root= data= need= min_root= max_root= why=`
   (la app lo usa para dibujar la barra). `--probe --disk D`: `aurora=0|1 parts=N labels=...`.
 * `--repair --disk D`: monta la ESP, relee el UUID de la raíz, conserva usuario/sesión del
-  `aurora.conf` anterior y repone `BOOTX64.EFI`, kernel e initrd de la ISO.
+  `aurora.conf` anterior y repone `BOOTX64.EFI`, kernel e initrd de la ISO,
+  y copia a la raíz los módulos y firmware de ese kernel.
 * **Seguridad:** se niega a instalar sobre un disco con particiones montadas o con firma ISO 9660;
   borra 4 MiB al principio y al final antes de crear la GPT (sin restos de tablas viejas);
   espera a que aparezcan `p1..p3`.
