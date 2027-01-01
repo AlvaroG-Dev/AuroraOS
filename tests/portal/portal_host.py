@@ -6,7 +6,7 @@ xdg-desktop-portal, aurora-portal y aurora-wayland simulado. Sin QEMU.
 
 El selector es un guion que apunta la petición y contesta lo que se le diga.
 Paquetes: los de tests/wayland/fit-host.py y xdg-desktop-portal dbus zenity python3-pyqt5
-python3-pyqt6 qt6-wayland qtwayland5 qt{5,6}-xdgdesktopportal-platformtheme."""
+python3-pyqt6 python3-tk libgtk2.0-dev qt6-wayland qtwayland5 qt{5,6}-xdgdesktopportal-platformtheme."""
 import os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/portal"
@@ -37,7 +37,7 @@ ENV.update(XDG_RUNTIME_DIR=str(RT), WAYLAND_DISPLAY="wayland-0", DISPLAY=":" + D
            XDG_DESKTOP_PORTAL_DIR=str(W / "portales"), AURORA_SELECTOR=str(sel), AURORA_ARCHIVOS=str(arch),
            GTK_MODULES="aurora-theme", GTK_PATH=str(ROOT / "precompiled/usr/lib/aurora-gtk"), QT_PLUGIN_PATH=str(W / "qt5"),
            QT_QPA_PLATFORMTHEME="xdgdesktopportal", GSETTINGS_BACKEND="memory", QT_QPA_PLATFORM="wayland", GDK_BACKEND="wayland",
-           GDK_DEBUG="portals")
+           GDK_DEBUG="portals", TK_LIBRARY=str(ROOT / "installer/tk"), AURORA_PORTAL=str(ROOT / "precompiled/usr/libexec/aurora-portal"))
 PY = next(p for p in ("/usr/bin/python3.12", "/usr/bin/python3") if os.path.exists(p) and
           subprocess.run([p, "-c", "import gi"], capture_output=True).returncode == 0)
 bad = 0
@@ -112,9 +112,18 @@ try:
     left = os.path.exists(f"/proc/{pid}/exe") and "sleep" in os.readlink(f"/proc/{pid}/exe")
     check("GTK3: si la app destruye el diálogo, el selector se cierra", code == 0 and (W / "pide").exists() and not left, (code, left))
     (W / "espera").unlink()
-    for name, k, env in (("con controles intraducibles", "gtk3-raro", {}), ("sin bus", "gtk3-save", {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/nada"})):
+    for v, flags in ((3, "gtk+-3.0"), (2, "gtk+-2.0")):
+        subprocess.run(f"gcc -w {HERE}/gtk-raro.c -o {W}/raro{v} $(pkg-config --cflags --libs {flags})", shell=True, check=True)
+        env, ro = ({"GDK_BACKEND": "x11"}, 1) if v == 2 else ({}, 0)  # GTK2 da los botones al revés
+        req, out = ask("", [W / f"raro{v}"], ["file=/tmp/r.txt", f"choice=aurora-accion\x1f{ro}"], **env)
+        check(f"GTK{v}: dos botones de aceptar y tipos", f"choice=aurora-accion\x1fAcción\x1f{1 - ro}" in req and f"opt={ro}\x1fSolo lectura" in req and "accept=" not in "".join(req)
+              and any(r.startswith("filter=Textos\x1f*.txt;*.pdf") for r in req), req)
+        check(f"GTK{v}: un control intraducible sale después y la app recibe todo", out.splitlines() == ["opciones: Abrir raro", "42 /tmp/r.txt 7 1"], out)
+        req, out = ask("", [W / f"raro{v}"], ["file=/tmp/r.txt"], CANCELA="1", **env)
+        check(f"GTK{v}: cancelar las opciones cancela todo", out.splitlines()[-1:] and out.splitlines()[-1].startswith("-6 - "), out)
+    for name, k, env in (("sin bus", "gtk3-save", {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/nada"}),):
         p = start(*app, k, **env)
-        t = "propio" if k == "gtk3-raro" else "Guardar dibujo"
+        t = "Guardar dibujo"
         for _ in range(60):
             if t in wins():
                 break
@@ -123,6 +132,14 @@ try:
         p.kill()
     req, out = ask("", ["zenity", "--file-selection", "--save", "--title=Guardar z", "--file-filter=Texto | *.txt"], ["file=/tmp/z.txt", "filter=0"])
     check("GTK4 (zenity)", "title=Guardar z" in req and "save=1" in req and out == "/tmp/z.txt", (req, out))
+    tk = [PY, HERE / "tk-app.py"]
+    req, out = ask("", [*tk, "save"], ["file=/tmp/otro ñ", "filter=0"])
+    check("Tk: guardar", all(r in req for r in ("title=Guardar tk", "save=1", "dir=/tmp", "name=a.txt", "filter=Texto\x1f*.txt;*.md", "filter=Todos\x1f*"))
+          and any(r.startswith("parent=") and int(r[7:]) >= 0 for r in req) and out.startswith("'/tmp/otro ñ.txt'") and "tk8" in out, (req, out))
+    req, out = ask("", [*tk, "multi"], ["file=/tmp/a b", "file=/tmp/{c"])
+    check("Tk: varios archivos", "multi=1" in req and out.startswith("('/tmp/a b', '/tmp/{c')"), (req, out))
+    req, out = ask("", [*tk, "dir"], [], 1)
+    check("Tk: cancelar una carpeta", "folder=1" in req and out.startswith("''"), (req, out))
     for q in ("qt5", "qt6"):
         req, out = ask("", [*app, q], ["file=/tmp/q.pdf", "filter=1"])
         check(f"{q}: guardar", "save=1" in req and "name=x.txt" in req and "filter=PDF\x1f*.pdf" in req, req)

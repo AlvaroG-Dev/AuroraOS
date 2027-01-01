@@ -1,4 +1,4 @@
-// El selector de archivos de Aurora en las apps GTK3.
+// El selector de archivos de Aurora en las apps GTK3 y GTK2 (se compila una vez para cada una).
 //
 // GTK 3 ya sabe pedir los diálogos al escritorio (xdg-desktop-portal), pero solo en
 // GtkFileChooserNative y solo si se enciende para todo (GTK_USE_PORTAL, que además se
@@ -8,8 +8,9 @@
 // saberlo. Las llamadas de la app (nombre, carpeta, filtros, opciones) se traducen a la
 // petición y las respuestas salen por las funciones de siempre (get_filename...).
 //
-// Si no hay portal, o la app mete en el diálogo controles que no se pueden trasladar,
-// se enseña el de GTK como antes.
+// Los controles que la app mete en el diálogo y el selector no sabe representar salen
+// después, en una ventana de opciones con el propio control de la app. El diálogo de GTK
+// solo se enseña si no hay portal.
 #include <dlfcn.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
@@ -17,14 +18,23 @@
 
 void aurora_filechooser_init(void);
 
-// Tabla de la interfaz GtkFileChooser (gtkfilechooserprivate.h de GTK 3.24, la última
-// serie de GTK 3): no cambia desde la 3.22. Solo se nombran las que se usan.
+#define GTK2 (GTK_MAJOR_VERSION == 2)
+#if GTK2
+#define IN_DESTRUCTION(w) ((GTK_OBJECT_FLAGS(w) & GTK_IN_DESTRUCTION) != 0)
+#else
+#define IN_DESTRUCTION(w) gtk_widget_in_destruction(w)
+#endif
+
+// Tabla de la interfaz GtkFileChooser (gtkfilechooserprivate.h de GTK 3.24 y 2.24, las
+// últimas de cada serie): no cambia desde la 3.22. Solo se nombran las que se usan.
 typedef struct {
   GTypeInterface base;
   gboolean (*set_current_folder)(GtkFileChooser *, GFile *, GError **);
   GFile *(*get_current_folder)(GtkFileChooser *);
   void (*set_current_name)(GtkFileChooser *, const char *);
+#if !GTK2
   char *(*get_current_name)(GtkFileChooser *);
+#endif
   gboolean (*select_file)(GtkFileChooser *, GFile *, GError **);
   void (*unselect_file)(GtkFileChooser *, GFile *);
   void (*select_all)(GtkFileChooser *);
@@ -32,10 +42,12 @@ typedef struct {
   GSList *(*get_files)(GtkFileChooser *);
   gpointer otras[8]; // preview, file_system, filtros (3), accesos directos (3)
   gpointer signals[5];
+#if !GTK2
   void (*add_choice)(GtkFileChooser *, const char *, const char *, const char **, const char **);
   void (*remove_choice)(GtkFileChooser *, const char *);
   void (*set_choice)(GtkFileChooser *, const char *, const char *);
   const char *(*get_choice)(GtkFileChooser *, const char *);
+#endif
 } fc_iface;
 
 typedef struct {
@@ -59,11 +71,43 @@ typedef struct {
   guint sub;
   GPtrArray *filters; // GtkFileFilter en el orden de la petición
   GDBusConnection *bus;
+  gboolean later;   // los controles de la app salen después, en su ventana
+  int actions[8];   // respuestas de los botones de aceptar cuando hay varios
+  char *act_label[8];
+  int nact;
 } fc_state;
 
 static fc_iface g_orig;
 static void (*g_orig_show)(GtkWidget *);
 static GQuark g_quark;
+
+#if GTK2
+// GTK 2 no deja leer los filtros: esto es GtkFileFilter tal como está en gtkfilefilter.c
+// de la 2.24, la última que habrá.
+typedef struct {
+  int type; // 0 patrón, 1 tipo MIME, 2 imágenes, 3 función de la app
+  GtkFileFilterFlags needed;
+  union { char *text; GSList *formats; } u;
+} f2_rule;
+typedef struct { GtkObject parent; char *name; GSList *rules; } f2_filter;
+static GVariant *gtk_file_filter_to_gvariant(GtkFileFilter *f) {
+  GVariantBuilder b;
+  f2_filter *k = (f2_filter *)f;
+  g_variant_builder_init(&b, G_VARIANT_TYPE("a(us)"));
+  for (GSList *i = k->rules; i; i = i->next) {
+    f2_rule *r = i->data;
+    if (r->type == 0 || r->type == 1)
+      g_variant_builder_add(&b, "(us)", (guint32)r->type, r->u.text);
+    else if (r->type == 2)
+      g_variant_builder_add(&b, "(us)", 1u, "image/*");
+    else
+      g_variant_builder_add(&b, "(us)", 0u, "*");
+  }
+  return g_variant_new("(s@a(us))", k->name ? k->name : "", g_variant_builder_end(&b));
+}
+#define gtk_dialog_get_header_bar(d) ((void)(d), (GtkWidget *)NULL)
+#define GTK_IS_GRID(w) ((void)(w), FALSE)
+#endif
 
 static void choice_free(gpointer p) {
   fc_choice *c = p;
@@ -102,6 +146,8 @@ static void state_free(fc_state *s) {
   g_clear_object(&s->file);
   g_free(s->name);
   g_ptr_array_unref(s->choices);
+  for (int i = 0; i < s->nact; i++)
+    g_free(s->act_label[i]);
   g_clear_object(&s->bus);
   g_free(s);
 }
@@ -157,12 +203,14 @@ static void my_set_current_name(GtkFileChooser *c, const char *n) {
   s->name = g_strdup(n);
   g_orig.set_current_name(c, n);
 }
+#if !GTK2
 static char *my_get_current_name(GtkFileChooser *c) {
   fc_state *s = state(c);
   if (s->result)
     return g_file_get_basename(s->result->data);
   return s->name && !gtk_widget_get_visible(GTK_WIDGET(c)) ? g_strdup(s->name) : g_orig.get_current_name(c);
 }
+#endif
 static gboolean my_select_file(GtkFileChooser *c, GFile *f, GError **e) {
   fc_state *s = state(c);
   forget(s);
@@ -187,6 +235,7 @@ static GSList *my_get_files(GtkFileChooser *c) {
     return g_slist_copy_deep(s->result, (GCopyFunc)g_object_ref, NULL);
   return g_orig.get_files(c);
 }
+#if !GTK2
 static fc_choice *find_choice(fc_state *s, const char *id) {
   for (guint i = 0; i < s->choices->len; i++) {
     fc_choice *c = s->choices->pdata[i];
@@ -225,9 +274,19 @@ static const char *my_get_choice(GtkFileChooser *c, const char *id) {
   fc_choice *f = s->answered ? find_choice(s, id) : NULL;
   return f ? f->value : g_orig.get_choice(c, id);
 }
+#endif
 
 // ---- Controles propios de la app (gtk_file_chooser_set_extra_widget) ----
 // Casillas, listas desplegables y listas simples pasan al selector como opciones.
+#if GTK2
+static int text_column(GtkTreeModel *m) { // la primera columna de texto
+  for (int i = 0; m && i < gtk_tree_model_get_n_columns(m); i++)
+    if (gtk_tree_model_get_column_type(m, i) == G_TYPE_STRING)
+      return i;
+  return -1;
+}
+#define TEXT_COLUMN(layout, model) text_column(model)
+#else
 static int text_column(GtkCellLayout *l) {
   GList *cells = gtk_cell_layout_get_cells(l);
   int col = -1;
@@ -237,6 +296,8 @@ static int text_column(GtkCellLayout *l) {
   g_list_free(cells);
   return col;
 }
+#define TEXT_COLUMN(layout, model) text_column(GTK_CELL_LAYOUT(layout))
+#endif
 
 static gboolean from_model(fc_choice *c, GtkTreeModel *m, int col) {
   GtkTreeIter it;
@@ -277,11 +338,11 @@ static gboolean walk(fc_state *s, GtkWidget *w, char **label) {
     c = g_new0(fc_choice, 1);
     c->label = g_strdup(t ? t : *label ? *label : "");
     c->value = g_strdup(gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(w)) ? "true" : "false");
-  } else if (GTK_IS_COMBO_BOX(w) && !gtk_combo_box_get_has_entry(GTK_COMBO_BOX(w))) {
+  } else if (GTK_IS_COMBO_BOX(w) && !GTK_IS_ENTRY(gtk_bin_get_child(GTK_BIN(w)))) {
     c = g_new0(fc_choice, 1);
     c->label = g_strdup(*label ? *label : "");
     c->value = g_strdup_printf("%d", MAX(0, gtk_combo_box_get_active(GTK_COMBO_BOX(w))));
-    ok = from_model(c, gtk_combo_box_get_model(GTK_COMBO_BOX(w)), text_column(GTK_CELL_LAYOUT(w)));
+    ok = from_model(c, gtk_combo_box_get_model(GTK_COMBO_BOX(w)), TEXT_COLUMN(w, gtk_combo_box_get_model(GTK_COMBO_BOX(w))));
   } else if (GTK_IS_TREE_VIEW(w)) {
     GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(w));
     GtkTreeViewColumn *tc = gtk_tree_view_get_column(GTK_TREE_VIEW(w), 0);
@@ -289,7 +350,7 @@ static gboolean walk(fc_state *s, GtkWidget *w, char **label) {
     int at = 0;
     c = g_new0(fc_choice, 1);
     ok = tc && gtk_tree_selection_get_mode(sel) != GTK_SELECTION_MULTIPLE &&
-         from_model(c, gtk_tree_view_get_model(GTK_TREE_VIEW(w)), text_column(GTK_CELL_LAYOUT(tc)));
+         from_model(c, gtk_tree_view_get_model(GTK_TREE_VIEW(w)), TEXT_COLUMN(tc, gtk_tree_view_get_model(GTK_TREE_VIEW(w))));
     if (ok && gtk_tree_selection_get_selected(sel, NULL, &it)) {
       GtkTreePath *p = gtk_tree_model_get_path(gtk_tree_view_get_model(GTK_TREE_VIEW(w)), &it);
       at = gtk_tree_path_get_indices(p)[0];
@@ -328,7 +389,7 @@ static gboolean walk(fc_state *s, GtkWidget *w, char **label) {
 
 static void drop_widget_choices(fc_state *s) {
   for (guint i = s->choices->len; i-- > 0;)
-    if (((fc_choice *)s->choices->pdata[i])->w)
+    if (((fc_choice *)s->choices->pdata[i])->w || !strcmp(((fc_choice *)s->choices->pdata[i])->id, "aurora-accion"))
       g_ptr_array_remove_index(s->choices, i);
 }
 
@@ -345,14 +406,15 @@ static void apply_choice(fc_choice *c) {
 }
 
 // ---- Petición ----
-// Botones del diálogo: el de aceptar, el de cancelar y, si hay más, no se puede.
+// Botones del diálogo: el de cancelar y el de aceptar. Si hay varios de aceptar ("Abrir",
+// "Abrir solo lectura"...), el selector los ofrece como una opción más.
 static char *buttons(fc_state *s) {
   GtkDialog *d = GTK_DIALOG(s->dlg);
   GtkWidget *area;
-  char *label = NULL;
-  int others = 0;
-  gboolean ok = TRUE;
   s->accept = s->cancel = GTK_RESPONSE_NONE;
+  for (int i = 0; i < s->nact; i++)
+    g_free(s->act_label[i]);
+  s->nact = 0;
   GList *all = NULL;
   G_GNUC_BEGIN_IGNORE_DEPRECATIONS
   area = gtk_dialog_get_action_area(d);
@@ -366,47 +428,111 @@ static char *buttons(fc_state *s) {
     if (!GTK_IS_BUTTON(i->data) || !gtk_widget_get_visible(i->data))
       continue;
     int r = gtk_dialog_get_response_for_widget(d, i->data);
-    if (r == GTK_RESPONSE_CANCEL || r == GTK_RESPONSE_CLOSE || r == GTK_RESPONSE_NO || r == GTK_RESPONSE_REJECT) {
+    if (r == GTK_RESPONSE_CANCEL || r == GTK_RESPONSE_CLOSE || r == GTK_RESPONSE_NO || r == GTK_RESPONSE_REJECT ||
+        r == GTK_RESPONSE_DELETE_EVENT) {
       s->cancel = r;
-    } else if (r == GTK_RESPONSE_ACCEPT || r == GTK_RESPONSE_OK || r == GTK_RESPONSE_YES ||
-               r == GTK_RESPONSE_APPLY || (r >= 0 && !others++)) {
-      ok = ok && s->accept == GTK_RESPONSE_NONE;
-      s->accept = r;
+    } else if (r != GTK_RESPONSE_HELP && r != GTK_RESPONSE_NONE && s->nact < 8) {
       const char *t = gtk_button_get_label(GTK_BUTTON(i->data));
-      if (t && !g_str_has_prefix(t, "gtk-")) { // los de serie los pone el selector
-        g_free(label);
-        label = g_strdup(t);
+      char *own = NULL;
+      if (t && g_str_has_prefix(t, "gtk-")) { // los de serie los pone el selector
+        GtkStockItem it;
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        if (gtk_stock_lookup(t, &it))
+          own = g_strdup(it.label);
+        G_GNUC_END_IGNORE_DEPRECATIONS
       }
-    } else if (r != GTK_RESPONSE_HELP && r != GTK_RESPONSE_NONE) {
-      ok = FALSE;
+      s->act_label[s->nact] = own ? own : g_strdup(t ? t : "");
+      g_object_set_data(i->data, "aurora-serie", own ? (gpointer)1 : NULL);
+      s->actions[s->nact++] = r;
+      if (s->nact == 1)
+        area = i->data;
     }
   }
   g_list_free(all);
-  if (s->accept == GTK_RESPONSE_NONE)
-    s->accept = GTK_RESPONSE_ACCEPT;
   if (s->cancel == GTK_RESPONSE_NONE)
     s->cancel = GTK_RESPONSE_DELETE_EVENT;
-  if (!ok) {
-    g_free(label);
-    return NULL;
+  if (!s->nact) {
+    s->accept = GTK_RESPONSE_ACCEPT;
+    return g_strdup("");
   }
-  return label ? label : g_strdup("");
+  // El de por omisión es el que la app marcó o, si no se sabe, el más normal.
+  int at = 0;
+  for (int i = 0; i < s->nact; i++)
+    if (s->actions[i] == GTK_RESPONSE_ACCEPT || s->actions[i] == GTK_RESPONSE_OK || s->actions[i] == GTK_RESPONSE_YES)
+      at = i;
+  s->accept = s->actions[at];
+  if (s->nact > 1) {
+    fc_choice *c = g_new0(fc_choice, 1);
+    c->id = g_strdup("aurora-accion");
+    c->label = g_strdup("Acción");
+    c->value = g_strdup_printf("%d", at);
+    c->opts = g_new0(char *, s->nact + 1);
+    c->labels = g_new0(char *, s->nact + 1);
+    for (int i = 0; i < s->nact; i++) {
+      c->opts[i] = g_strdup_printf("%d", i);
+      c->labels[i] = g_strjoinv("", (char *[]){s->act_label[i], NULL});
+      char *o = c->labels[i], *w = o; // sin la raya de la tecla rápida
+      for (char *q = o; *q; q++)
+        if (*q != '_' || (q[1] == '_' && q++))
+          *w++ = *q;
+      *w = 0;
+    }
+    g_ptr_array_add(s->choices, c);
+    return g_strdup("");
+  }
+  return g_strdup(area && g_object_get_data(G_OBJECT(area), "aurora-serie") ? "" : s->act_label[0]);
+}
+
+// Lo que la app metió en el diálogo y no se pudo trasladar: se enseña tal cual, con el
+// archivo ya elegido. Cancelar aquí es cancelar todo.
+static gboolean options_window(fc_state *s) {
+  GtkWidget *extra = gtk_file_chooser_get_extra_widget(GTK_FILE_CHOOSER(s->dlg));
+  GtkWidget *home = extra ? gtk_widget_get_parent(extra) : NULL;
+  if (!home)
+    return TRUE;
+  const char *t = gtk_window_get_title(GTK_WINDOW(s->dlg));
+  GtkWidget *d = gtk_dialog_new();
+  gtk_window_set_title(GTK_WINDOW(d), t && *t ? t : "Opciones");
+  gtk_window_set_transient_for(GTK_WINDOW(d), gtk_window_get_transient_for(GTK_WINDOW(s->dlg)));
+  gtk_window_set_modal(GTK_WINDOW(d), TRUE);
+  gtk_dialog_add_button(GTK_DIALOG(d), "Cancelar", GTK_RESPONSE_CANCEL);
+  gtk_dialog_add_button(GTK_DIALOG(d), "Continuar", GTK_RESPONSE_OK);
+  gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_OK);
+  gtk_container_set_border_width(GTK_CONTAINER(d), 12);
+  GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(d));
+  g_object_ref(extra);
+  g_object_ref(home);
+  gtk_container_remove(GTK_CONTAINER(home), extra);
+  gtk_box_pack_start(GTK_BOX(box), extra, TRUE, TRUE, 12);
+  int r = gtk_dialog_run(GTK_DIALOG(d));
+  gtk_container_remove(GTK_CONTAINER(box), extra);
+  gtk_container_add(GTK_CONTAINER(home), extra);
+  g_object_unref(home);
+  g_object_unref(extra);
+  gtk_widget_destroy(d);
+  return r == GTK_RESPONSE_OK;
 }
 
 static gboolean emit_answer(gpointer p) { // con el cerrojo de GDK, como un clic
   GtkDialog *d = p;
   fc_state *s = g_object_get_qdata(G_OBJECT(d), g_quark);
-  if (s && s->dlg && !gtk_widget_in_destruction(GTK_WIDGET(d))) {
+  if (s && s->dlg && !IN_DESTRUCTION(GTK_WIDGET(d))) {
     if (s->result)
       g_signal_emit_by_name(d, "selection-changed");
-    gtk_dialog_response(d, s->answer);
+    if (s->answered && s->later && !options_window(s)) { // `d` sigue vivo: hay referencia
+      s->answer = s->cancel;
+      if (!IN_DESTRUCTION(GTK_WIDGET(d)))
+        forget(s);
+    }
+    if (!IN_DESTRUCTION(GTK_WIDGET(d)))
+      gtk_dialog_response(d, s->answer);
   }
   g_object_unref(d);
   return G_SOURCE_REMOVE;
 }
 
 static gboolean show_gtk(gpointer p) { // sin portal: el diálogo de GTK
-  if (!gtk_widget_in_destruction(p)) {
+  if (!IN_DESTRUCTION(p)) {
     gulong h = g_signal_handler_find(p, G_SIGNAL_MATCH_ID, g_signal_lookup("response", GTK_TYPE_DIALOG), 0, NULL, NULL, NULL);
     if (h)
       g_signal_handler_unblock(p, h);
@@ -457,6 +583,8 @@ static void response(GDBusConnection *b, const char *snd, const char *path, cons
             c->value = g_strdup(val);
             if (c->w)
               apply_choice(c);
+            else if (!strcmp(id, "aurora-accion") && atoi(val) >= 0 && atoi(val) < s->nact)
+              s->answer = s->actions[atoi(val)];
           }
         }
       g_variant_iter_free(it);
@@ -633,10 +761,17 @@ static void my_show(GtkWidget *w) {
   g_free(label);
   if (!s->bus)
     s->bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-  if (!ok || s->choices->len > 6 || !s->bus || !(accept = buttons(s))) {
+  if (!s->bus) {
     drop_widget_choices(s);
     g_orig_show(w);
     return;
+  }
+  accept = buttons(s);
+  s->later = !ok || s->choices->len > 6;
+  if (s->later) {
+    drop_widget_choices(s);
+    g_free(accept);
+    accept = buttons(s);
   }
   s->busy = TRUE;
   gtk_widget_realize(w); // gtk_window_present() da por hecho que ya hay GdkWindow
@@ -674,8 +809,13 @@ static void my_show(GtkWidget *w) {
 }
 
 void aurora_filechooser_init(void) {
+#if GTK2
+  if (gtk_major_version != 2 || gtk_minor_version != 24)
+    return;
+#else
   if (gtk_get_major_version() != 3 || gtk_get_minor_version() < 22)
     return;
+#endif
   g_quark = g_quark_from_static_string("aurora-filechooser");
   GtkWidgetClass *k = g_type_class_ref(GTK_TYPE_FILE_CHOOSER_DIALOG); // para siempre
   fc_iface *i = g_type_interface_peek(k, GTK_TYPE_FILE_CHOOSER);
@@ -687,13 +827,17 @@ void aurora_filechooser_init(void) {
   i->set_current_folder = my_set_current_folder;
   i->get_current_folder = my_get_current_folder;
   i->set_current_name = my_set_current_name;
+#if !GTK2
   i->get_current_name = my_get_current_name;
+#endif
   i->select_file = my_select_file;
   i->unselect_file = my_unselect_file;
   i->unselect_all = my_unselect_all;
   i->get_files = my_get_files;
+#if !GTK2
   i->add_choice = my_add_choice;
   i->remove_choice = my_remove_choice;
   i->set_choice = my_set_choice;
   i->get_choice = my_get_choice;
+#endif
 }

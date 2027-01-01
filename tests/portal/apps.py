@@ -43,10 +43,6 @@ if kind.startswith("gtk3"):
             d.add_buttons("gtk-open", R.ACCEPT); d.show()
             GLib.timeout_add(1500, lambda: (d.destroy(), GLib.timeout_add(700, Gtk.main_quit), False)[-1])
             return False
-        elif kind == "gtk3-raro":  # un control que no se puede trasladar: se queda el de GTK
-            d = Gtk.FileChooserDialog(title="propio", parent=w, action=A.OPEN)
-            d.add_buttons("gtk-open", R.ACCEPT); s = Gtk.SpinButton(); s.show(); d.set_extra_widget(s); d.show()
-            return False
         sys.stdout.flush(); Gtk.main_quit()
         return False
     GLib.timeout_add(900, go)

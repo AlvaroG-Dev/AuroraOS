@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 // user/aurora-portal/aurora-portal.c
 //
 // El escritorio de Aurora visto desde las apps de Linux. Un solo proceso de sesión
@@ -19,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <unistd.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
 
@@ -734,7 +737,35 @@ static void call(GDBusConnection *c, const char *sender, const char *path, const
   else g_dbus_method_invocation_return_value(inv, NULL); // UpdateChoices
 }
 
-int main(void) {
+// aurora-portal --selector: el selector para quien no habla D-Bus (Tk, Java, Wine). La misma
+// petición que /usr/bin/selector, pero la ventana madre puede ser de X11: parent=x11:<hex>.
+static int run_selector(void) {
+  GString *in = g_string_new(NULL), *out = g_string_new(NULL);
+  char b[4096];
+  for (ssize_t n; (n = read(0, b, sizeof(b))) > 0;)
+    g_string_append_len(in, b, n);
+  g_string_append_c(in, 0);
+  for (char *p = in->str; p < in->str + in->len - 1; p += strlen(p) + 1) {
+    int w = g_str_has_prefix(p, "parent=x11:") ? parent_window(p + 7) : -1;
+    if (w >= 0)
+      g_string_append_printf(out, "parent=%d", w);
+    else if (!*p || g_str_has_prefix(p, "parent=x11:"))
+      continue;
+    else
+      g_string_append(out, p);
+    g_string_append_c(out, 0);
+  }
+  int fd = memfd_create("peticion", MFD_CLOEXEC);
+  if (fd < 0 || write(fd, out->str, out->len) != (ssize_t)out->len || lseek(fd, 0, SEEK_SET) || dup2(fd, 0) < 0)
+    return 2;
+  const char *exe = g_getenv("AURORA_SELECTOR");
+  execl(exe ? exe : "/usr/bin/selector", "selector", (char *)NULL);
+  return 2;
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "--selector"))
+    return run_selector();
   static const GDBusInterfaceVTable vt = {call, get_prop, NULL, {0}};
   static const char *const obj[][2] = {
       {DESKTOP_PATH, IMPL "FileChooser"},  {DESKTOP_PATH, IMPL "AppChooser"},
