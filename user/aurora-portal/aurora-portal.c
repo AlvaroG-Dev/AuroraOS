@@ -14,14 +14,16 @@
 //   org.freedesktop.FileManager1                  "Mostrar en la carpeta" -> Archivos
 //
 // Se compila en el host con scripts/build-aurora-portal.sh.
+#include <fcntl.h>
 #include <gio/gdesktopappinfo.h>
 #include <gio/gio.h>
 #include <locale.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
 
@@ -739,9 +741,12 @@ static void call(GDBusConnection *c, const char *sender, const char *path, const
 
 // aurora-portal --selector: el selector para quien no habla D-Bus (Tk, Java, Wine). La misma
 // petición que /usr/bin/selector, pero la ventana madre puede ser de X11: parent=x11:<hex>.
-static int run_selector(void) {
+// Con --fin escribe al final exit=<código> (un programa de Windows no ve cómo acaba uno de aquí).
+static int run_selector(gboolean end) {
   GString *in = g_string_new(NULL), *out = g_string_new(NULL);
   char b[4096];
+  for (int i = 0; end && i < 2; i++) // Wine da sus sockets sin bloqueo
+    fcntl(i, F_SETFL, fcntl(i, F_GETFL) & ~O_NONBLOCK);
   for (ssize_t n; (n = read(0, b, sizeof(b))) > 0;)
     g_string_append_len(in, b, n);
   g_string_append_c(in, 0);
@@ -759,13 +764,23 @@ static int run_selector(void) {
   if (fd < 0 || write(fd, out->str, out->len) != (ssize_t)out->len || lseek(fd, 0, SEEK_SET) || dup2(fd, 0) < 0)
     return 2;
   const char *exe = g_getenv("AURORA_SELECTOR");
-  execl(exe ? exe : "/usr/bin/selector", "selector", (char *)NULL);
-  return 2;
+  pid_t pid = end ? fork() : 0;
+  if (pid == 0) {
+    execl(exe ? exe : "/usr/bin/selector", "selector", (char *)NULL);
+    _exit(2);
+  }
+  int st = 0;
+  if (pid < 0 || waitpid(pid, &st, 0) < 0)
+    return 2;
+  int code = WIFEXITED(st) ? WEXITSTATUS(st) : 2;
+  printf("exit=%d", code);
+  putchar(0);
+  return code;
 }
 
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "--selector"))
-    return run_selector();
+    return run_selector(argc > 2 && !strcmp(argv[2], "--fin"));
   static const GDBusInterfaceVTable vt = {call, get_prop, NULL, {0}};
   static const char *const obj[][2] = {
       {DESKTOP_PATH, IMPL "FileChooser"},  {DESKTOP_PATH, IMPL "AppChooser"},

@@ -30,6 +30,7 @@ typedef struct {
 typedef struct {
   int save;    // guardar (pide nombre y avisa antes de reemplazar)
   int folder;  // se elige una carpeta
+  int both;    // vale un archivo o una carpeta
   int multi;   // se puede elegir más de uno
   int parent;  // ventana sobre la que sale (id, también de otro proceso) o -1
   int modal;
@@ -506,7 +507,7 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
           aui_fill_round(&cv, LIST_X + 6, ry + 1, LIST_W - 22, ROW - 2, 8, aui_mix(P->panel, aui_dlg_accent, 90));
         else if (hover == AUI_FD_ROW + idx)
           aui_fill_round(&cv, LIST_X + 6, ry + 1, LIST_W - 22, ROW - 2, 8, P->hover);
-        if (r->multi && (!e->is_dir || r->folder) && (nmark > 1 || e->marked || hover == AUI_FD_ROW + idx))
+        if (r->multi && (!e->is_dir || r->folder || r->both) && (nmark > 1 || e->marked || hover == AUI_FD_ROW + idx))
           aui__check(&cv, P, LIST_X + 14, ry + 7, 18, e->marked);
         else
           aic_draw(&cv, aui__fd_icon(e), LIST_X + 14, ry + (ROW - 20) / 2, 20, 0);
@@ -660,7 +661,7 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
           pressed = AUI_FD_NONE;
         } else if (row >= 0) {
           aui_fd_ent_t *e = &l.all[l.vis[row]];
-          int pick = !e->is_dir || r->folder; // algo que se puede elegir
+          int pick = !e->is_dir || r->folder || r->both; // algo que se puede elegir
           int box = r->multi && pick && x < LIST_X + 40;
           uint64_t now = aui__now_ms();
           int dbl = row == last_row && now - last_click < 450 && !box && !ctrl && !shift;
@@ -669,7 +670,7 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
           if (r->multi && pick && shift && anchor >= 0 && anchor < l.nvis) {
             for (int i = 0; i < l.nvis; i++) {
               aui_fd_ent_t *q = &l.all[l.vis[i]];
-              q->marked = (!q->is_dir || r->folder) && i >= (anchor < row ? anchor : row) &&
+              q->marked = (!q->is_dir || r->folder || r->both) && i >= (anchor < row ? anchor : row) &&
                           i <= (anchor < row ? row : anchor);
             }
           } else if (r->multi && pick && (ctrl || box)) {
@@ -724,7 +725,7 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
             aui_fd_ent_t *e = &l.all[l.vis[sel]];
             for (int i = 0; i < l.nall; i++)
               l.all[i].marked = 0;
-            e->marked = r->multi && (!e->is_dir || r->folder);
+            e->marked = r->multi && (!e->is_dir || r->folder || r->both);
             anchor = sel;
             if (!e->is_dir) {
               snprintf(nm, sizeof(nm), "%s", e->name);
@@ -747,7 +748,7 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
         act = AUI_FD_UP;
       } else if (c == 1 && r->multi) { // Ctrl+A: todos
         for (int i = 0; i < l.nvis; i++)
-          l.all[l.vis[i]].marked = !l.all[l.vis[i]].is_dir || r->folder;
+          l.all[l.vis[i]].marked = !l.all[l.vis[i]].is_dir || r->folder || r->both;
       } else if (!r->folder) {
         for (int i = 0; i < l.nall; i++)
           l.all[i].marked = 0;
@@ -903,11 +904,11 @@ static inline int aui_file_dialog_ex(aui_fd_req_t *r) {
     } else if (accept) {
       char full[1400];
       for (int i = 0; i < l.nvis; i++)
-        if (l.all[l.vis[i]].marked && (r->folder || !l.all[l.vis[i]].is_dir)) {
+        if (l.all[l.vis[i]].marked && (r->folder || r->both || !l.all[l.vis[i]].is_dir)) {
           aui__join(full, sizeof(full), l.dir, l.all[l.vis[i]].name);
           aui__fd_out(r, full);
         }
-      if (!r->nout && r->folder) { // la carpeta señalada o, si no, en la que se está
+      if (!r->nout && (r->folder || r->both)) { // la carpeta señalada o, si no, en la que se está
         if (sel >= 0 && sel < l.nvis)
           aui__join(full, sizeof(full), l.dir, l.all[l.vis[sel]].name);
         else

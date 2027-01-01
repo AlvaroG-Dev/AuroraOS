@@ -19,6 +19,7 @@ WINE="$SYS/usr/bin/wine"
 
 stamp="$("$WINE" --version 2>/dev/null) $(md5sum "$SYS/usr/share/wine/wine.inf" \
     "$SYS/usr/lib/wine/x86_64-unix/ntdll.so" "$SYS/usr/lib/wine/x86_64-windows/user32.dll" \
+    "$SYS/usr/lib/wine/x86_64-windows/"{comdlg32,shell32,aurorafd}.dll \
     "$ROOT/scripts/make-wine-prefix.sh" 2>/dev/null | cut -c1-32 | tr '\n' ' ')"
 
 completo() {

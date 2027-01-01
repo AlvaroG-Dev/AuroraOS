@@ -9,7 +9,7 @@
 //
 //   kind=file | list | ask      qué se pide (file por omisión)
 //   title= accept= cancel= text= dir= name=
-//   save=1 folder=1 multi=1 modal=0 parent=<id de ventana> (sin él, la de delante)
+//   save=1 folder=1 both=1 (archivo o carpeta) multi=1 modal=0 parent=<id de ventana> (sin él, la de delante)
 //   filter=Nombre\x1f*.a;*.b     uno por tipo;  current=<índice>
 //   choice=id\x1ftexto\x1fvalor  opción de la app;  opt=id\x1ftexto (de la última)
 //   item=texto                  (list) una fila
@@ -189,6 +189,7 @@ int main(void) {
       else if (!strcmp(p, "name")) rq.name = v;
       else if (!strcmp(p, "save")) rq.save = atoi(v);
       else if (!strcmp(p, "folder")) rq.folder = atoi(v);
+      else if (!strcmp(p, "both")) rq.both = atoi(v);
       else if (!strcmp(p, "multi")) rq.multi = atoi(v);
       else if (!strcmp(p, "modal")) rq.modal = atoi(v);
       else if (!strcmp(p, "parent")) rq.parent = atoi(v);
