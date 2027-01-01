@@ -266,10 +266,10 @@ int64_t k_shmat(uint64_t id, uint64_t addr, uint64_t flg, uint64_t a4, uint64_t 
   uint64_t mflags = 0x01 /* MAP_SHARED */ | (addr ? 0x10 /* MAP_FIXED */ : 0);
   if (addr && !(flg & SHM_REMAP)) {
     // Sin SHM_REMAP, Linux no pisa mapeos que ya estén ahí.
-    mm_lock(p);
-    vma_t *busy = vma_first(p, addr);
+    mm_lock(mm_proc(p));
+    vma_t *busy = vma_first(mm_proc(p), addr);
     int taken = busy && busy->start < addr + size;
-    mm_unlock(p);
+    mm_unlock(mm_proc(p));
     if (taken) {
       vfs_close_for_proc(p, fd);
       return -EINVAL;
@@ -303,20 +303,20 @@ int64_t k_shmdt(uint64_t addr, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a
     return -EFAULT;
   if (addr & 0xFFF)
     return -EINVAL;
-  mm_lock(p);
-  vma_t *v = vma_find(p, addr);
+  mm_lock(mm_proc(p));
+  vma_t *v = vma_find(mm_proc(p), addr);
   if (!v || v->start != addr || !is_sysv_fd(v->file_fd)) {
-    mm_unlock(p);
+    mm_unlock(mm_proc(p));
     return -EINVAL;
   }
   file_descriptor_t *f = v->file_fd;
   uint64_t end = v->end;
   // El segmento puede estar en varios VMA contiguos (mprotect los parte).
-  for (vma_t *n = vma_find(p, end); n && n->start == end && n->file_fd == f;
-       n = vma_find(p, end))
+  for (vma_t *n = vma_find(mm_proc(p), end); n && n->start == end && n->file_fd == f;
+       n = vma_find(mm_proc(p), end))
     end = n->end;
   int64_t r = sys_munmap(p, addr, end - addr);
-  mm_unlock(p);
+  mm_unlock(mm_proc(p));
   if (r < 0)
     return r;
   // dtime/lpid del segmento (si sigue con id).

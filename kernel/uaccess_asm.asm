@@ -36,70 +36,86 @@ raw_cmpxchg_user_u32_fixup:
     ret
 
 ; ---------------------------------------------------------------------------
-; long raw_copy_from_user(void *dst, const void *src, size_t n)
+; long raw_copy_{from,to}_user(void *dst, const void *src, size_t n)
+; 0 = todo copiado; distinto de 0 = fallo a medias.
+;
+; Por debajo de 64 bytes (punteros, estructuras: casi todas las llamadas) van
+; palabras sueltas, que `rep` tarda decenas de ciclos en arrancar. Por encima,
+; `rep movsq`, rapido tambien en las CPU sin ERMS. Cada etiqueta _fN marca un acceso que
+; puede fallar y esta en la tabla de uaccess_faults.asm (hasta 16 bytes detras).
 ; ---------------------------------------------------------------------------
-global raw_copy_from_user
-global raw_copy_from_user_fault
-global raw_copy_from_user_fixup
+%macro RAW_COPY 1
+global %1
+global %1_f1
+global %1_f2
+global %1_f3
+global %1_f4
+global %1_f5
+global %1_f6
+global %1_fixup
 
-raw_copy_from_user:
-    push rdi
-    push rsi
-    push rcx
-    push rdx
-    mov rcx, rdx
+align 16
+%1:
     stac
-raw_copy_from_user_fault:
+    cmp rdx, 64
+    jae %%grande
+    mov ecx, edx
+    shr ecx, 3
+    jz %%cola
+%%palabra:
+%1_f1:
+    mov rax, [rsi]
+    mov [rdi], rax
+    add rsi, 8
+    add rdi, 8
+    dec ecx
+    jnz %%palabra
+%%cola:
+    test dl, 4
+    jz %%dos
+%1_f2:
+    mov eax, [rsi]
+    mov [rdi], eax
+    add rsi, 4
+    add rdi, 4
+%%dos:
+    test dl, 2
+    jz %%uno
+%1_f3:
+    mov ax, [rsi]
+    mov [rdi], ax
+    add rsi, 2
+    add rdi, 2
+%%uno:
+    test dl, 1
+    jz %%fin
+%1_f4:
+    mov al, [rsi]
+    mov [rdi], al
+%%fin:
+    clac
+    xor eax, eax
+    ret
+%%grande:
+    mov rcx, rdx
+    shr rcx, 3
+%1_f5:
+    rep movsq
+    mov ecx, edx
+    and ecx, 7
+%1_f6:
     rep movsb
     clac
-    xor rax, rax
-    pop rdx
-    pop rcx
-    pop rsi
-    pop rdi
+    xor eax, eax
     ret
-
-raw_copy_from_user_fixup:
+%1_fixup:
     clac
-    mov rax, rcx
-    pop rdx
-    pop rcx
-    pop rsi
-    pop rdi
+    mov eax, 1
     ret
+%endmacro
 
-; ---------------------------------------------------------------------------
-; long raw_copy_to_user(void *dst, const void *src, size_t n)
-; ---------------------------------------------------------------------------
-global raw_copy_to_user
-global raw_copy_to_user_fault
-global raw_copy_to_user_fixup
-
-raw_copy_to_user:
-    push rdi
-    push rsi
-    push rcx
-    push rdx
-    mov rcx, rdx
-    stac
-raw_copy_to_user_fault:
-    rep movsb
-    clac
-    xor rax, rax
-    pop rdx
-    pop rcx
-    pop rsi
-    pop rdi
-    ret
-
-raw_copy_to_user_fixup:
-    clac
-    mov rax, rcx
-    pop rdx
-    pop rcx
-    pop rsi
-    pop rdi
-    ret
+RAW_COPY raw_copy_from_user
+RAW_COPY raw_copy_to_user
 
 ; ---------------------------------------------------------------------------
 ; long raw_strncpy_from_user(char *dst, const char *src, size_t max)

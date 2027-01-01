@@ -120,88 +120,37 @@ sig_action_t signal_default_action(int sig) {
 #define G_OLDMASK 0xa8
 #define G_CR2 0xb0
 #define G_FPSTATE 0xb8
-#define SF_FPSTATE 0x1b8 // 16-alineado: frame_va % 16 == 8
+#define SF_FPSTATE 0x1b8 // fin de lo que se copia
 
-// MXCSR_MASK de la CPU (bits de MXCSR que fxrstor acepta).
-static uint32_t g_mxcsr_mask;
-static uint32_t mxcsr_mask(void) {
-  if (!g_mxcsr_mask) {
-    uint8_t raw[512 + 16];
-    uint8_t *buf = (uint8_t *)(((uintptr_t)raw + 15) & ~(uintptr_t)15);
-    memset(buf, 0, 512);
-    __asm__ volatile("fxsave64 (%0)" ::"r"(buf) : "memory");
-    uint32_t m;
-    memcpy(&m, buf + 28, 4);
-    g_mxcsr_mask = m ? m : 0xFFBF;
-  }
-  return g_mxcsr_mask;
-}
-
-static int w_u64(uint64_t va, uint64_t v) {
-  return copy_to_user((void *)va, &v, 8);
-}
-static int w_u32(uint64_t va, uint32_t v) {
-  return copy_to_user((void *)va, &v, 4);
-}
-
-// Construye el rt_sigframe en `frame_va`. Devuelve 0 o -1.
-static int build_frame(uint64_t frame_va, int sig, const k_sigaction_t *act,
-                       registers_t *regs, uint64_t old_mask) {
-  uint64_t mc = frame_va + SF_UC_MCONTEXT;
+// Monta en `f` (SF_FPSTATE bytes) el rt_sigframe; deliver lo copia de una vez.
+static void build_frame(uint8_t *f, int sig, const k_sigaction_t *act,
+                        registers_t *regs, uint64_t old_mask, uint64_t fpu_va) {
+  memset(f, 0, SF_FPSTATE);
+  uint8_t *mc = f + SF_UC_MCONTEXT;
 
   // pretcode
-  if (w_u64(frame_va + SF_PRETCODE, (uint64_t)act->restorer) < 0)
-    return -1;
+  *(uint64_t *)(f + SF_PRETCODE) = (uint64_t)act->restorer;
 
-  // ucontext header
-  if (w_u64(frame_va + SF_UCONTEXT + 0x00, 0) < 0)
-    return -1; // uc_flags
-  if (w_u64(frame_va + SF_UCONTEXT + 0x08, 0) < 0)
-    return -1; // uc_link
-  if (w_u64(frame_va + SF_UCONTEXT + 0x10, 0) < 0)
-    return -1; // ss_sp
-  if (w_u64(frame_va + SF_UCONTEXT + 0x18, 0) < 0)
-    return -1; // ss_flags+pad
-  if (w_u64(frame_va + SF_UCONTEXT + 0x20, 0) < 0)
-    return -1; // ss_size
 
   // gregs
-  if (w_u64(mc + G_R8, regs->r8) < 0)
-    return -1;
-  if (w_u64(mc + G_R9, regs->r9) < 0)
-    return -1;
-  if (w_u64(mc + G_R10, regs->r10) < 0)
-    return -1;
-  if (w_u64(mc + G_R11, regs->r11) < 0)
-    return -1;
-  if (w_u64(mc + G_R12, regs->r12) < 0)
-    return -1;
-  if (w_u64(mc + G_R13, regs->r13) < 0)
-    return -1;
-  if (w_u64(mc + G_R14, regs->r14) < 0)
-    return -1;
-  if (w_u64(mc + G_R15, regs->r15) < 0)
-    return -1;
-  if (w_u64(mc + G_RDI, regs->rdi) < 0)
-    return -1;
-  if (w_u64(mc + G_RSI, regs->rsi) < 0)
-    return -1;
-  if (w_u64(mc + G_RBP, regs->rbp) < 0)
-    return -1;
-  if (w_u64(mc + G_RBX, regs->rbx) < 0)
-    return -1;
-  if (w_u64(mc + G_RDX, regs->rdx) < 0)
-    return -1;
-  if (w_u64(mc + G_RAX, regs->rax) < 0)
-    return -1;
-  if (w_u64(mc + G_RCX, regs->rcx) < 0)
-    return -1;
-  if (w_u64(mc + G_RSP, regs->rsp) < 0)
-    return -1;
-  if (w_u64(mc + G_RIP, regs->rip) < 0)
-    return -1;
-  if (w_u64(mc + G_EFL, regs->rflags) < 0)
-    return -1;
+  *(uint64_t *)(mc + G_R8) = regs->r8;
+  *(uint64_t *)(mc + G_R9) = regs->r9;
+  *(uint64_t *)(mc + G_R10) = regs->r10;
+  *(uint64_t *)(mc + G_R11) = regs->r11;
+  *(uint64_t *)(mc + G_R12) = regs->r12;
+  *(uint64_t *)(mc + G_R13) = regs->r13;
+  *(uint64_t *)(mc + G_R14) = regs->r14;
+  *(uint64_t *)(mc + G_R15) = regs->r15;
+  *(uint64_t *)(mc + G_RDI) = regs->rdi;
+  *(uint64_t *)(mc + G_RSI) = regs->rsi;
+  *(uint64_t *)(mc + G_RBP) = regs->rbp;
+  *(uint64_t *)(mc + G_RBX) = regs->rbx;
+  *(uint64_t *)(mc + G_RDX) = regs->rdx;
+  *(uint64_t *)(mc + G_RAX) = regs->rax;
+  *(uint64_t *)(mc + G_RCX) = regs->rcx;
+  *(uint64_t *)(mc + G_RSP) = regs->rsp;
+  *(uint64_t *)(mc + G_RIP) = regs->rip;
+  *(uint64_t *)(mc + G_EFL) = regs->rflags;
   task_t *ft = sched_current();
   int fv = ft && ft->fault_valid;
   {
@@ -212,50 +161,27 @@ static int build_frame(uint64_t frame_va, int sig, const k_sigaction_t *act,
     uint64_t csgsfs = (uint64_t)(uint16_t)regs->cs |
                       ((uint64_t)fsel << 32) |
                       ((uint64_t)(uint16_t)regs->ss << 48);
-    if (w_u64(mc + G_CSGSFS, csgsfs) < 0)
-      return -1;
+    *(uint64_t *)(mc + G_CSGSFS) = csgsfs;
   }
-  if (w_u64(mc + G_ERR, fv ? ft->fault_err : 0) < 0)
-    return -1;
-  if (w_u64(mc + G_TRAPNO, fv ? ft->fault_trapno : 0) < 0)
-    return -1;
-  if (w_u64(mc + G_OLDMASK, sigset_to_user(old_mask)) < 0)
-    return -1;
-  if (w_u64(mc + G_CR2, fv ? ft->fault_addr : 0) < 0)
-    return -1;
-  {
-    // Estado FPU/SSE del código interrumpido: el manejador puede usar SSE
-    // y rt_sigreturn lo restaura (Wine además lo lee para el CONTEXT).
-    // La pila del kernel no siempre está alineada a 16 (fxsave lo exige).
-    uint8_t raw[512 + 16];
-    uint8_t *fx = (uint8_t *)(((uintptr_t)raw + 15) & ~(uintptr_t)15);
-    memset(fx, 0, 512);
-    __asm__ volatile("fxsave64 (%0)" ::"r"(fx) : "memory");
-    if (copy_to_user((void *)(frame_va + SF_FPSTATE), fx, 512) < 0)
-      return -1;
-    if (w_u64(mc + G_FPSTATE, frame_va + SF_FPSTATE) < 0)
-      return -1;
-  }
+  *(uint64_t *)(mc + G_ERR) = fv ? ft->fault_err : 0;
+  *(uint64_t *)(mc + G_TRAPNO) = fv ? ft->fault_trapno : 0;
+  *(uint64_t *)(mc + G_OLDMASK) = sigset_to_user(old_mask);
+  *(uint64_t *)(mc + G_CR2) = fv ? ft->fault_addr : 0;
+  *(uint64_t *)(mc + G_FPSTATE) = fpu_va;
 
   // uc_sigmask
-  if (w_u64(frame_va + SF_UC_SIGMASK, sigset_to_user(old_mask)) < 0)
-    return -1;
+  *(uint64_t *)(f + SF_UC_SIGMASK) = sigset_to_user(old_mask);
 
   // siginfo (128 bytes). Solo los 3 primeros campos importan.
-  uint64_t si = frame_va + SF_SIGINFO;
-  if (w_u32(si + 0x00, (uint32_t)sig) < 0)
-    return -1; // si_signo
-  if (w_u32(si + 0x04, 0) < 0)
-    return -1; // si_errno
-  if (w_u32(si + 0x08, fv ? (uint32_t)ft->fault_code : 0) < 0)
-    return -1; // si_code (SI_USER o el de la excepción)
+  uint8_t *si = f + SF_SIGINFO;
+  *(uint32_t *)(si + 0x00) = (uint32_t)sig; // si_signo
+  *(uint32_t *)(si + 0x08) = fv ? (uint32_t)ft->fault_code : 0; // si_code (SI_USER o el de
+                                                              // la excepción)
   if (fv) {
-    if (w_u64(si + 0x10, ft->fault_addr) < 0)
-      return -1; // si_addr
+    *(uint64_t *)(si + 0x10) = ft->fault_addr; // si_addr
     ft->fault_valid = 0;
   }
 
-  return 0;
 }
 
 // Entrega `sig` al proceso actual, si tiene handler. Devuelve 1 si
@@ -339,44 +265,39 @@ static int deliver(process_t *proc, int sig, registers_t *regs) {
     cur->sig_suspend_active = 0;
   }
 
-  if (build_frame(frame_va, sig, act, regs, old_mask) < 0) {
-    LOG_ERR("[SIG] PID=%u SIG %d: fallo al construir frame", proc->pid, sig);
-    process_exit_group_current(128 + sig);
-  }
-  {
-    void *area = fpu_regs_area(regs);
-    if (area) {
-      if (copy_to_user((void *)fpu_va, area, fsz) < 0 ||
-          w_u64(frame_va + SF_UC_MCONTEXT + 0xb8, fpu_va) < 0)
-        process_exit_group_current(128 + sig);
-      // El handler arranca con estado FPU por omision (como Linux).
-      memset(area, 0, fsz);
-      *(uint16_t *)area = 0x37f;       // FCW
-      *(uint32_t *)((char *)area + 24) = 0x1F80; // MXCSR
-    } else if (w_u64(frame_va + SF_UC_MCONTEXT + 0xb8, 0) < 0) {
-      process_exit_group_current(128 + sig);
-    }
-  }
+  void *area = fpu_regs_area(regs);
+  uint8_t f[SF_FPSTATE] __attribute__((aligned(8)));
+  uint8_t *si = f + SF_SIGINFO;
+  build_frame(f, sig, act, regs, old_mask, area ? fpu_va : 0);
   // Senal de un temporizador POSIX: si_code = SI_TIMER con id, overrun y
   // valor (la libc monta SIGEV_THREAD sobre esto).
   ptimer_siginfo_t pti;
   if (ptimer_take_siginfo(proc, sig, &pti)) {
-    uint64_t si = frame_va + SF_SIGINFO;
-    if (w_u32(si + 0x08, (uint32_t)SI_TIMER) < 0 ||
-        w_u32(si + 0x10, (uint32_t)pti.timerid) < 0 ||
-        w_u32(si + 0x14, (uint32_t)pti.overrun) < 0 ||
-        w_u64(si + 0x18, pti.value) < 0)
-      process_exit_group_current(128 + sig);
+    *(uint32_t *)(si + 0x08) = (uint32_t)SI_TIMER;
+    *(uint32_t *)(si + 0x10) = (uint32_t)pti.timerid;
+    *(uint32_t *)(si + 0x14) = (uint32_t)pti.overrun;
+    *(uint64_t *)(si + 0x18) = pti.value;
   }
 
   if (sig == SIGSYS && proc->sigsys.valid) {
-    uint64_t si = frame_va + SF_SIGINFO;
     proc->sigsys.valid = 0;
-    if (w_u32(si + 0x04, proc->sigsys.data) < 0 || w_u32(si + 0x08, 1 /*SYS_SECCOMP*/) < 0 ||
-        w_u64(si + 0x10, proc->sigsys.addr) < 0 ||
-        w_u32(si + 0x18, (uint32_t)proc->sigsys.nr) < 0 ||
-        w_u32(si + 0x1c, 0xC000003Eu /*AUDIT_ARCH_X86_64*/) < 0)
-      process_exit_group_current(128 + sig);
+    *(uint32_t *)(si + 0x04) = proc->sigsys.data;
+    *(uint32_t *)(si + 0x08) = 1; // SYS_SECCOMP
+    *(uint64_t *)(si + 0x10) = proc->sigsys.addr;
+    *(uint32_t *)(si + 0x18) = (uint32_t)proc->sigsys.nr;
+    *(uint32_t *)(si + 0x1c) = 0xC000003Eu; // AUDIT_ARCH_X86_64
+  }
+
+  if (copy_to_user((void *)frame_va, f, sizeof(f)) < 0 ||
+      (area && copy_to_user((void *)fpu_va, area, fsz) < 0)) {
+    LOG_ERR("[SIG] PID=%u SIG %d: fallo al construir frame", proc->pid, sig);
+    process_exit_group_current(128 + sig);
+  }
+  if (area) {
+    // El handler arranca con estado FPU por omision (como Linux).
+    memset(area, 0, fsz);
+    *(uint16_t *)area = 0x37f;                 // FCW
+    *(uint32_t *)((char *)area + 24) = 0x1F80; // MXCSR
   }
 
   cur->sig_blocked = old_mask | act->mask | (1ULL << sig);
@@ -716,27 +637,16 @@ int64_t k_rt_sigreturn(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   regs->rcx = g[14];
   regs->rsp = g[15];
   regs->rip = g[16];
-  regs->rflags = g[17];
+  // Solo los bits que el programa puede tocar por si mismo: con IOPL o IF suyos
+  // tendria los puertos de E/S o una CPU sin interrupciones.
+  const uint64_t ufl = 0x10000 | 0x40DD5; // RF; AC OF DF TF SF ZF AF PF CF
+  regs->rflags = (regs->rflags & ~ufl) | (g[17] & ufl);
   // g[18] = cs | gs<<16 | fs<<32 | ss<<48. Como Linux: se acepta volver a
   // código de 32 bits (Wine WoW64: 0x23); cualquier otro valor, 64 bits.
   // El resto (err, trapno, oldmask, cr2) se ignora.
   regs->cs = ((uint16_t)g[18] == USER32_CS_RING3) ? USER32_CS_RING3
                                                    : USER_CS_RING3;
   regs->ss = USER_DS_RING3;
-  {
-    uint64_t fpp = 0;
-    if (copy_from_user(&fpp, (void *)(mc + G_FPSTATE), 8) == 0 && fpp) {
-      uint8_t raw[512 + 16];
-      uint8_t *fx = (uint8_t *)(((uintptr_t)raw + 15) & ~(uintptr_t)15);
-      if (copy_from_user(fx, (void *)fpp, 512) == 0) {
-        uint32_t mx;
-        memcpy(&mx, fx + 24, 4);
-        mx &= mxcsr_mask();
-        memcpy(fx + 24, &mx, 4);
-        __asm__ volatile("fxrstor64 (%0)" ::"r"(fx) : "memory");
-      }
-    }
-  }
 
   // Restaurar XMM/YMM/MXCSR del contexto interrumpido (g[23] = fpstate).
   if (g[23]) {

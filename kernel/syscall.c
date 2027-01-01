@@ -1332,7 +1332,7 @@ static int64_t k_msync(uint64_t addr, uint64_t len, uint64_t flags, uint64_t a4,
                        uint64_t a5) {
   (void)a4;
   (void)a5;
-  process_t *proc = process_current();
+  process_t *proc = mm_proc(process_current());
   if (!proc)
     return -EFAULT;
   if ((addr & 0xFFF) || (flags & ~7ULL))
@@ -1380,7 +1380,7 @@ static int64_t k_brk(uint64_t addr, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a3;
   (void)a4;
   (void)a5;
-  process_t *proc = process_current();
+  process_t *proc = mm_proc(process_current());
   if (!proc)
     return -EFAULT;
 
@@ -3003,7 +3003,7 @@ static int64_t k_mincore(uint64_t addr, uint64_t len, uint64_t vec, uint64_t a4,
   // Como Linux: ENOMEM si alguna pagina del rango no esta mapeada (sin VMA).
   // Wine y libunwind sondean asi si una direccion esta libre; con "todo
   // mapeado" Wine recorria 2^25 paginas una a una en cada proceso.
-  process_t *proc = process_current();
+  process_t *proc = mm_proc(process_current());
   if (!proc)
     return -ENOMEM;
   uint8_t buf[64];
@@ -4560,7 +4560,7 @@ static int64_t k_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags,
 
   // Nunca bloquea: el generador se siembra al arrancar (ver random.c).
   size_t written = 0;
-  uint8_t out[256];
+  uint8_t out[1024];
   while (written < buflen) {
     size_t n = buflen - written;
     if (n > sizeof(out))
@@ -4572,7 +4572,7 @@ static int64_t k_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags,
     }
     written += n;
   }
-  memset(out, 0, sizeof(out));
+  memset(out, 0, buflen < sizeof(out) ? buflen : sizeof(out));
   return (int64_t)buflen;
 }
 
@@ -5481,18 +5481,8 @@ static int64_t k_fork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 // ---------------------------------------------------------------------------
 // vfork (syscall 58).
 //
-// En Linux comparte el address space del padre y lo bloquea hasta que
-// el hijo hace execve() o _exit(). Busybox lo usa en `time`, `nice`,
-// y el spawn de ash para ahorrar la copia de memoria en el caso
-// "fork + execve inmediato".
-//
-// Aquí lo implementamos como fork(), que ahora es copy-on-write: no se copia
-// memoria hasta que alguien escribe, así que el patrón fork+execve cuesta casi
-// lo mismo que un vfork real (solo se clonan las tablas de páginas).
-//
-// La diferencia real (padre bloqueado hasta execve) la omitimos por
-// ahora: busybox `time` espera con wait4 inmediatamente después, así
-// que no depende de ese bloqueo.
+// El hijo usa la memoria del padre hasta su execve() o _exit(), y el hilo que lo llama
+// no sigue hasta entonces.
 // ---------------------------------------------------------------------------
 static int64_t k_vfork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                        uint64_t a5) {
@@ -5501,7 +5491,7 @@ static int64_t k_vfork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a3;
   (void)a4;
   (void)a5;
-  return sys_fork();
+  return sys_vfork_process(0, NULL, NULL, NULL, 0);
 }
 
 // ¿Puede montar/desmontar? En la tabla inicial, solo root de verdad; en un
@@ -5764,10 +5754,15 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
     return -EINVAL;
   }
 
-  // posix_spawn de glibc: clone(CLONE_VM|CLONE_VFORK|SIGCHLD, pila_nueva).
-  // Se emula con fork COW arrancando el hijo en la pila indicada (el padre no
-  // se bloquea; si el exec del hijo falla, sale con 127 como en vfork).
+  // CLONE_VM|CLONE_VFORK (posix_spawn de glibc, Go): memoria compartida hasta el
+  // exec. CLONE_VM a secas, o con espacios nuevos (que se aplican un momento al
+  // padre), sigue siendo una copia (COW).
   if (!(flags & CLONE_THREAD)) {
+    int64_t (*const cl)(uint64_t, uint32_t *, uint32_t *, uint32_t *, int) =
+        (flags & (CLONE_VM | CLONE_VFORK | NS_FLAGS_CLONE)) ==
+                (CLONE_VM | CLONE_VFORK)
+            ? sys_vfork_process
+            : sys_clone_process_fs;
     uint32_t *f_ptid = (flags & CLONE_PARENT_SETTID) ? (uint32_t *)ptid : NULL;
     uint32_t *f_set = (flags & CLONE_CHILD_SETTID) ? (uint32_t *)ctid : NULL;
     uint32_t *f_clear = (flags & CLONE_CHILD_CLEARTID) ? (uint32_t *)ctid : NULL;
@@ -5783,11 +5778,12 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
       ns_rollback(parent, &sv);
       return frc;
     }
-    return sys_clone_process_fs(stack, f_ptid, f_set, f_clear,
-                                !!(flags & CLONE_FS));
+    return cl(stack, f_ptid, f_set, f_clear, !!(flags & CLONE_FS));
   }
   if (flags & NS_FLAGS_CLONE)
     return -EINVAL; // CLONE_NEW* con CLONE_THREAD no existe
+  if (parent->mm_from)
+    return -EAGAIN; // hijo de vfork: sin memoria propia, no puede tener hilos
   if (!(flags & CLONE_VM))
     return -EINVAL;
 
@@ -5955,24 +5951,6 @@ static int64_t k_wait4(uint64_t pid, uint64_t status_ptr, uint64_t options,
   return r;
 }
 
-// [EXECVE-LOCK] process_execve_prepare cambia el address space del
-// proceso actual y toca estructuras VMA/PMM compartidas. Mantener los
-// execve serializados evita que dos CPUs entren simultáneamente en esa
-// ruta. El lock se inicializa estáticamente: NO puede haber un "lazy init"
-// concurrente que reinicialice el spinlock mientras otra CPU ya lo está
-// usando.
-// [Plan_GCC] MUTEX, no spinlock: process_execve_prepare lee el ELF del disco
-// (ext2 -> driver AHCI de usuario) y duerme. Con un spinlock con IRQs
-// desactivadas, dos CPUs hacian execve a la vez, la segunda giraba sin
-// interrupciones y el que dormia con el cerrojo nunca despertaba: cuelgue total
-// (visto en `./configure`, que lanza muchos procesos).
-static mutex_t g_execve_lock = {0};
-// Diagnostico: quien tiene el cerrojo de execve y desde cuando (ticks). Lo
-// vigila execve_hold_watchdog() desde el tick de 5 s.
-extern volatile uint64_t tick_count;
-volatile uint64_t g_execve_since = 0;
-volatile uint32_t g_execve_holder = 0;
-
 // ¿Es una app grafica? (kernel -> aurora-run). Reconoce Chromium/Electron por el
 // icudtl.dat de su carpeta y el resto de apps por las bibliotecas graficas de sus
 // DT_NEEDED (Wayland, X11, GTK, Qt, SDL, EGL/GL, Vulkan). Los comandos (ls, bash...)
@@ -6013,7 +5991,7 @@ static int exec_is_gui_app(const char *path) {
   uint8_t *buf = NULL;
   if ((n->flags & VFS_DIRECTORY) || !n->ops || !n->ops->read)
     goto out;
-  buf = (uint8_t *)kmalloc(4096 + 8192 + 8192);
+  buf = (uint8_t *)kmalloc_dirty(4096 + 8192 + 8192);
   if (!buf)
     goto out;
   uint8_t *ph = buf, *dyn = buf + 4096, *str = buf + 4096 + 8192;
@@ -6094,9 +6072,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   if (!proc)
     return -EFAULT;
 
-  mutex_lock(&g_execve_lock);
-  g_execve_holder = proc->pid;
-  g_execve_since = tick_count;
   int64_t ret = -EFAULT;
 
   char path[VFS_PATH_MAX];
@@ -6106,8 +6081,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     goto out;
   }
   // execve("/proc/self/exe") (Chromium/Electron relanzan asi sus procesos
-  // hijo): hay que resolverlo ANTES de guardar exe_path, o el enlace
-  // /proc/self/exe pasa a apuntarse a si mismo y el exec da ENOENT.
+  // hijo). exe_path cambia solo cuando el exec ya no puede fallar.
   {
     char pidpath[40];
     snprintf(pidpath, sizeof(pidpath), "/proc/%u/exe", (unsigned)proc->pid);
@@ -6120,7 +6094,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       path[el] = '\0';
     }
   }
-  process_set_exe_path(proc, path); // ← NUEVO
   LOG_INFO("[EXECVE] pid=%u path=%s", proc->pid, path);
 
   // [Plan_GCC] argv/envp en un pool compacto de heap (antes: 16 argumentos
@@ -6129,7 +6102,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   // PROCESS_ARGV_MAX/PROCESS_ENVP_MAX entradas y PROCESS_ARGENV_POOL bytes en
   // total (E2BIG si se superan, como Linux).
   size_t ptr_bytes = (size_t)(PROCESS_ARGV_MAX + PROCESS_ENVP_MAX) * sizeof(char *);
-  char *buf = (char *)kmalloc(ptr_bytes + PROCESS_ARGENV_POOL);
+  char *buf = (char *)kmalloc_dirty(ptr_bytes + PROCESS_ARGENV_POOL);
   if (!buf) {
     ret = -ENOMEM;
     goto out;
@@ -6266,7 +6239,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       kargv[1] = fpool;
       argc += 2;
       memcpy(path, runner, sizeof(runner));
-      process_set_exe_path(proc, path);
       LOG_INFO("[EXECVE] MZ -> %s", path);
       break; // aurora-run es ELF
     }
@@ -6338,7 +6310,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       kargv[1] = opool;
     argc += extra;
     memcpy(path, ip, il + 1);
-    process_set_exe_path(proc, path);
     LOG_INFO("[EXECVE] #! -> %s", path);
   }
 
@@ -6388,8 +6359,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
         kargv[1] = spath; // aurora-run PROGRAMA args...
         argc += 1;
         memcpy(path, runner, sizeof(runner));
-        process_set_exe_path(proc, path);
-        LOG_INFO("[EXECVE] app grafica -> %s", path);
+          LOG_INFO("[EXECVE] app grafica -> %s", path);
       }
     }
   }
@@ -6442,9 +6412,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   ret = 0;
 
 out:
-  g_execve_since = 0;
-  g_execve_holder = 0;
-  mutex_unlock(&g_execve_lock);
   return ret;
 }
 

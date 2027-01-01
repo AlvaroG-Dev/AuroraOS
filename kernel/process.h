@@ -376,7 +376,22 @@ typedef struct process {
   uint64_t child_utime, child_stime; // de los hijos ya recogidos (y los suyos)
   // Bytes leidos/escritos en disco por el proceso (/proc/<pid>/io).
   uint64_t io_rbytes, io_wbytes;
+  // Hijo de vfork (o de posix_spawn) que aun no ha hecho exec: usa la memoria de
+  // `mm_from`, que no desaparece mientras tanto (mm_users), y no tiene pml4_phys ni VMA
+  // propios. Ver mm_return() en process.c.
+  struct process *mm_from;
+  uint32_t mm_users;    // cuantos hijos usan la nuestra; MM_ORPHAN = ya hemos salido
+  int vfork_done;       // el padre puede seguir
+  wait_queue_t mm_wq;   // mm_users o el vfork_done de un hijo han cambiado
 } process_t;
+
+#define MM_ORPHAN 0x80000000u
+
+// El proceso cuyo espacio de direcciones usa `p`.
+static inline process_t *mm_proc(process_t *p) {
+  process_t *o = p ? p->mm_from : (process_t *)0;
+  return o ? o : p;
+}
 
 // Serializa los cambios del espacio de direcciones (VMAs, next_mmap_addr,
 // PTEs de demanda) entre los hilos de un proceso. Reentrante por tarea.
@@ -555,6 +570,10 @@ int64_t sys_fork(void);
 int64_t sys_fork_ex(uint64_t child_rsp);
 // fork con los punteros de clone(2): PARENT_SETTID (en el padre), CHILD_SETTID y
 // CHILD_CLEARTID (en el hijo). NULL = sin el.
+// vfork: el hijo usa la memoria del padre, que no sigue hasta su exec o su salida.
+int64_t sys_vfork_process(uint64_t child_rsp, uint32_t *ptid,
+                          uint32_t *ctid_set, uint32_t *ctid_clear,
+                          int share_fs);
 int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
                              uint32_t *ctid_set, uint32_t *ctid_clear,
                              int share_fs);

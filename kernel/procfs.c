@@ -882,6 +882,7 @@ struct pid_ctx {
   size_t cap;
   size_t len;
   int found;
+  int full; // no ha cabido todo
   // task/<tid>/stat: el hilo, visto antes de coger el cerrojo de procesos.
   uint32_t tid;
   char t_state;
@@ -1358,13 +1359,16 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
     case VMA_STACK:
       vm_stk += sz;
       break;
-    case VMA_ELF:
-      vm_exe += sz;
-      break;
-    case VMA_FILE:
-      vm_lib += sz;
-      break;
     default:
+      if (!(v->flags & PTE_NX)) { // codigo: del ejecutable o de bibliotecas
+        if (v->start >= (p->start_code & ~0xFFFULL) && v->start < p->end_code)
+          vm_exe += sz;
+        else
+          vm_lib += sz;
+        break;
+      }
+      if (!(v->flags & PTE_WRITABLE))
+        break;
       vm_data += sz;
       break;
     }
@@ -1650,11 +1654,12 @@ static int gen_pid_statm_cb(process_t *p, void *arg) {
     uint64_t in = pml4 ? paging_count_present_in(pml4, v->start, v->end) : 0;
     size += n;
     rss += in;
-    if (v->type == VMA_ELF)
-      text += n;
-    else if (v->type == VMA_FILE)
+    if (v->file_node)
       shared += in;
-    else
+    if (!(v->flags & PTE_NX) && v->start >= (p->start_code & ~0xFFFULL) &&
+        v->start < p->end_code)
+      text += n;
+    else if (v->flags & PTE_WRITABLE)
       data += n;
   }
   vma_readers_unlock(p, vf);
@@ -1695,11 +1700,21 @@ static int gen_pid_io_cb(process_t *p, void *arg) {
 }
 
 static char *gen_pid_file_cap(uint32_t pid, size_t *out_len, process_iter_cb_t cb, size_t cap) {
-  char *buf = (char *)kmalloc(cap);
-  if (!buf)
-    return NULL;
-  struct pid_ctx c = {.target_pid = pid, .buf = buf, .cap = cap};
-  process_for_each(cb, &c);
+  // `cap` es el maximo: se empieza con poco y se repite si no ha cabido.
+  size_t sz = cap > 16384 ? 16384 : cap;
+  char *buf;
+  struct pid_ctx c;
+  for (;;) {
+    buf = (char *)kmalloc_dirty(sz);
+    if (!buf)
+      return NULL;
+    c = (struct pid_ctx){.target_pid = pid, .buf = buf, .cap = sz};
+    process_for_each(cb, &c);
+    if (!c.full || sz >= cap)
+      break;
+    kfree(buf);
+    sz = sz * 4 > cap ? cap : sz * 4;
+  }
   if (!c.found) {
     kfree(buf);
     return NULL;
@@ -1707,7 +1722,7 @@ static char *gen_pid_file_cap(uint32_t pid, size_t *out_len, process_iter_cb_t c
   *out_len = c.len;
   // Un maps/smaps grande (Firefox: miles de VMAs) se ajusta a lo usado: el nodo
   // guarda el buffer hasta cerrarse.
-  if (cap > 8192 && c.len + 1 < cap) {
+  if (sz > 8192 && c.len + 1 < sz) {
     char *nb = (char *)krealloc(buf, c.len + 1);
     if (nb)
       buf = nb;
@@ -1954,6 +1969,66 @@ static char *gen_diskstats(size_t *out_len) {
   return buf;
 }
 
+// La linea de un VMA en maps y smaps.
+static size_t maps_header(process_t *p, vma_t *v, char *buf, size_t o,
+                          size_t cap) {
+  // start-end
+  o += kfmt_hex_min(buf + o, cap - o, v->start, 8);
+  buf[o++] = '-';
+  o += kfmt_hex_min(buf + o, cap - o, v->end, 8);
+  buf[o++] = ' ';
+
+  // perms
+  buf[o++] = (v->flags & PTE_USER) ? 'r' : '-';
+  buf[o++] = (v->flags & PTE_WRITABLE) ? 'w' : '-';
+  buf[o++] = (v->flags & PTE_NX) ? '-' : 'x';
+  buf[o++] = ((v->type == VMA_SHARED && !(v->pad & VMA_F_PRIVRO)) || v->type == VMA_DEV) ? 's' : 'p';
+  buf[o++] = ' ';
+
+  // offset dentro del fichero
+  uint64_t off = v->file_node || v->type == VMA_DEV ? v->file_offset : 0;
+  o += kfmt_hex_min(buf + o, cap - o, off, 8);
+  buf[o++] = ' ';
+
+  // [2.4] dev + inode vienen del file_node del VMA.
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  if (v->file_node) {
+    dev = fs_dev_id(vfs_node_sb(v->file_node));
+    ino = v->file_node->inode;
+  }
+  o = kappend(buf, o, cap, "0:");
+  o += kfmt_u64(buf + o, cap - o, dev);
+  buf[o++] = ' ';
+  o += kfmt_u64(buf + o, cap - o, ino);
+
+  // path
+  const char *path = NULL;
+  if (v->type == VMA_STACK) {
+    path = "[stack]";
+  } else if (v->type == VMA_ELF) {
+    if (v->file_node && v->file_node->name[0])
+      path = v->file_node->name;
+    else if (p->exe_path[0])
+      path = p->exe_path;
+    else
+      path = p->name;
+  } else if (v->type == VMA_FILE || v->type == VMA_SHARED) {
+    path =
+        (v->file_node && v->file_node->name[0]) ? v->file_node->name : NULL;
+  } else if (v->type == VMA_ANON) {
+    path = "[anon]";
+  }
+
+  if (path && path[0]) {
+    buf[o++] = ' ';
+    o = kappend(buf, o, cap, path);
+  }
+
+  buf[o++] = '\n';
+  return o;
+}
+
 // ---------------------------------------------------------------------------
 // [FIX D] /proc/<pid>/maps — formato Linux:
 //   00400000-00606000 r-xp 00000000 08:01 1234  /apps/init
@@ -1976,63 +2051,12 @@ static int gen_pid_maps_cb(process_t *p, void *arg) {
 
   unsigned long vf = vma_readers_lock(p);
   for (vma_t *v = p->vma_list; v; v = v->next) {
-    if (o + 320 >= cap)
+    if (o + VFS_PATH_MAX + 160 >= cap) {
+      c->full = 1;
       break;
-
-    // start-end
-    o += kfmt_hex_min(buf + o, cap - o, v->start, 8);
-    buf[o++] = '-';
-    o += kfmt_hex_min(buf + o, cap - o, v->end, 8);
-    buf[o++] = ' ';
-
-    // perms
-    buf[o++] = (v->flags & PTE_USER) ? 'r' : '-';
-    buf[o++] = (v->flags & PTE_WRITABLE) ? 'w' : '-';
-    buf[o++] = (v->flags & PTE_NX) ? '-' : 'x';
-    buf[o++] = ((v->type == VMA_SHARED && !(v->pad & VMA_F_PRIVRO)) || v->type == VMA_DEV) ? 's' : 'p';
-    buf[o++] = ' ';
-
-    // offset dentro del fichero
-    uint64_t off = (v->type == VMA_FILE || v->type == VMA_DEV) ? v->file_offset : 0;
-    o += kfmt_hex_min(buf + o, cap - o, off, 8);
-    buf[o++] = ' ';
-
-    // [2.4] dev + inode vienen del file_node del VMA.
-    uint64_t dev = 0;
-    uint64_t ino = 0;
-    if (v->file_node) {
-      dev = fs_dev_id(vfs_node_sb(v->file_node));
-      ino = v->file_node->inode;
-    }
-    o = kappend(buf, o, cap, "0:");
-    o += kfmt_u64(buf + o, cap - o, dev);
-    buf[o++] = ' ';
-    o += kfmt_u64(buf + o, cap - o, ino);
-
-    // path
-    const char *path = NULL;
-    if (v->type == VMA_STACK) {
-      path = "[stack]";
-    } else if (v->type == VMA_ELF) {
-      if (v->file_node && v->file_node->name[0])
-        path = v->file_node->name;
-      else if (p->exe_path[0])
-        path = p->exe_path;
-      else
-        path = p->name;
-    } else if (v->type == VMA_FILE) {
-      path =
-          (v->file_node && v->file_node->name[0]) ? v->file_node->name : NULL;
-    } else if (v->type == VMA_ANON) {
-      path = "[anon]";
     }
 
-    if (path && path[0]) {
-      buf[o++] = ' ';
-      o = kappend(buf, o, cap, path);
-    }
-
-    buf[o++] = '\n';
+    o = maps_header(p, v, buf, o, cap);
   }
   vma_readers_unlock(p, vf);
 
@@ -2063,57 +2087,12 @@ static int gen_pid_smaps_cb(process_t *p, void *arg) {
   if (p->pml4_phys)
     pml4 = (uint64_t *)phys_to_virt(p->pml4_phys);
   for (vma_t *v = p->vma_list; v; v = v->next) {
-    if (o + 900 >= cap)
+    if (o + VFS_PATH_MAX + 900 >= cap) {
+      c->full = 1;
       break;
-
-    // --- Header ---
-    o += kfmt_hex_min(buf + o, cap - o, v->start, 8);
-    buf[o++] = '-';
-    o += kfmt_hex_min(buf + o, cap - o, v->end, 8);
-    buf[o++] = ' ';
-    buf[o++] = (v->flags & PTE_USER) ? 'r' : '-';
-    buf[o++] = (v->flags & PTE_WRITABLE) ? 'w' : '-';
-    buf[o++] = (v->flags & PTE_NX) ? '-' : 'x';
-    buf[o++] = ((v->type == VMA_SHARED && !(v->pad & VMA_F_PRIVRO)) || v->type == VMA_DEV) ? 's' : 'p';
-    buf[o++] = ' ';
-
-    uint64_t off = (v->type == VMA_FILE || v->type == VMA_DEV) ? v->file_offset : 0;
-    o += kfmt_hex_min(buf + o, cap - o, off, 8);
-    buf[o++] = ' ';
-
-    // [2.4] dev + inode del file_node
-    uint64_t dev = 0;
-    uint64_t ino = 0;
-    if (v->file_node) {
-      dev = fs_dev_id(vfs_node_sb(v->file_node));
-      ino = v->file_node->inode;
     }
-    o = kappend(buf, o, cap, "0:");
-    o += kfmt_u64(buf + o, cap - o, dev);
-    buf[o++] = ' ';
-    o += kfmt_u64(buf + o, cap - o, ino);
 
-    const char *path = NULL;
-    if (v->type == VMA_STACK)
-      path = "[stack]";
-    else if (v->type == VMA_ELF) {
-      if (v->file_node && v->file_node->name[0])
-        path = v->file_node->name;
-      else if (p->exe_path[0])
-        path = p->exe_path;
-      else
-        path = p->name;
-    } else if (v->type == VMA_FILE) {
-      path =
-          (v->file_node && v->file_node->name[0]) ? v->file_node->name : NULL;
-    } else if (v->type == VMA_ANON)
-      path = "[anon]";
-
-    if (path && path[0]) {
-      buf[o++] = ' ';
-      o = kappend(buf, o, cap, path);
-    }
-    buf[o++] = '\n';
+    o = maps_header(p, v, buf, o, cap);
 
     // --- Rss ---
     uint64_t pages_present = 0;
