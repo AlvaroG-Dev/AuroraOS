@@ -31,6 +31,21 @@ mkdir -p /tmp/chd; PROF=/tmp/chd/prof
 U=${SUDO_USER:-$(cat /run/aurora-session 2>/dev/null)}; [ -z "$U" ] && U=$(getent passwd 1000 | cut -d: -f1)
 if [ -n "$U" ] && [ "$U" != root ]; then ASU="sudo -u $U -H"; else ASU=""; fi
 echo "pruebas como: ${U:-root} (ASU='$ASU')"; id "$U" 2>&1
+# Perfil real del usuario: si Chrome se abrio alguna vez como root (p. ej. desde el Dock cuando
+# las apps que abren otras nacian como root), sus ficheros quedan con dueno root y el
+# usuario ve "A profile error occurred". Se listan y se devuelven al usuario.
+if [ -n "$U" ] && [ "$U" != root ]; then
+  sec "perfil real de $U (ficheros que no son suyos)"
+  UH=$(getent passwd "$U" | cut -d: -f6)
+  for pd in "$UH/.config/google-chrome" "$UH/.cache/google-chrome" "$UH/.config/chromium" "$UH/.cache/chromium"; do
+    [ -d "$pd" ] || continue
+    n=$(find "$pd" ! -user "$U" 2>/dev/null | wc -l)
+    echo "$pd: $n ficheros de otro dueno"
+    [ "$n" -gt 0 ] && { find "$pd" ! -user "$U" 2>/dev/null | head -n 5; chown -R "$U:$(id -gn "$U")" "$pd" && echo "  -> devueltos a $U"; }
+    rm -f "$pd"/SingletonLock "$pd"/SingletonSocket "$pd"/SingletonCookie 2>/dev/null
+  done
+  ls -ld "$UH" "$UH/.config" "$UH/.cache" 2>&1
+fi
 UID_N=$(id -u "${U:-root}" 2>/dev/null); ls -ln /run/user /tmp/.config /tmp/.X11-unix 2>&1 | head -n 20
 mkdir -p /tmp/chd/cfg /tmp/chd/cache; chmod 1777 /tmp/chd; chmod 777 /tmp/chd/cfg /tmp/chd/cache; 
 run() { # nombre, args...
