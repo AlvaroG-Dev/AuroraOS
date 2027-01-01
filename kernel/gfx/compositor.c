@@ -113,14 +113,15 @@ static window_t *about_win = NULL;
 static window_t *title_click_win = NULL;
 static uint64_t title_click_tsc = 0;
 
-// Estado del resize en curso (se aplica una sola vez al soltar; mientras
-// tanto se dibuja un marco fantasma).
+// Cambio de tamaño en curso. El ratón solo apunta la geometría propuesta; la
+// ventana se cambia de verdad una vez por fotograma (resize_apply).
 static window_t *resize_window = NULL;
 static int resize_edge = 0;
 static int resize_origin_x = 0;
 static int resize_origin_y = 0;
 static rect_t resize_from = {0, 0, 0, 0}; /* geometría al empezar */
 static rect_t resize_to = {0, 0, 0, 0};   /* geometría propuesta */
+static int resize_moved; /* ya se ha avisado a la app de algún tamaño */
 
 #define RESIZE_EDGE_NONE 0
 #define RESIZE_EDGE_RIGHT (1 << 0)
@@ -129,7 +130,7 @@ static rect_t resize_to = {0, 0, 0, 0};   /* geometría propuesta */
 #define RESIZE_EDGE_TOP (1 << 3)
 #define RESIZE_MIN_W 200
 #define RESIZE_MIN_H 150
-#define RESIZE_MAX 2048
+#define RESIZE_MAX WINDOW_MAX_DIM
 
 static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
@@ -236,6 +237,8 @@ typedef enum {
                      cliente) */
   CMD_WIN_RESIZE, /* win + value = (ancho << 16) | alto exteriores (peticion del
                      cliente) */
+  CMD_WIN_PARENT, /* win + parent (o NULL); value: bit0 modal, bit1 el padre es la
+                     ventana del mismo dueño que esté más arriba */
   CMD_WIN_CURSOR, /* win + value = cursor_shape_t sobre el area de cliente */
   CMD_RESTYLE,    /* cambio de pre-ajuste de apariencia o de la barra */
   CMD_THEME_SET,  /* value: 1 = claro, 0 = oscuro (restaurado de /data) */
@@ -246,6 +249,7 @@ typedef enum {
 typedef struct {
   uint8_t type;
   window_t *win;
+  window_t *parent; /* CMD_WIN_PARENT */
   tar_node_t *node;
   char title[64]; /* CMD_TITLE */
   int value;      /* CMD_MAXIMIZE / CMD_DOCK_PIN */
@@ -358,21 +362,6 @@ static void compositor_report_frame_stats(uint64_t total_cycles) {
   g_frame_count = 0;
 }
 
-/* Marco fantasma del resize en curso: tinte de acento y borde. */
-static rect_t resize_outline_rect(void) { return rect_grow(resize_to, 2); }
-
-static void draw_resize_outline(uint32_t *dst, int stride, rect_t clip) {
-  if (!resize_window || resize_to.w <= 0 || resize_to.h <= 0)
-    return;
-  rect_t r = resize_to;
-  gfx_fill_rounded_rect(dst, stride, clip, r, AURORA_CORNER_RADIUS, 0x160A84FF);
-  gfx_draw_rounded_border(dst, stride, clip, r, AURORA_CORNER_RADIUS,
-                          0xD8FFFFFF);
-  gfx_draw_rounded_border(dst, stride, clip,
-                          (rect_t){r.x + 1, r.y + 1, r.w - 2, r.h - 2},
-                          AURORA_CORNER_RADIUS - 1, AURORA_ACCENT);
-}
-
 /* Encaje al arrastrar a un borde: izquierda/derecha = media pantalla,
  * arriba = Zoom. Mientras el cursor está en el borde se ve el hueco. */
 enum { SNAP_NONE, SNAP_LEFT, SNAP_RIGHT, SNAP_TOP };
@@ -477,7 +466,10 @@ static void update_menubar_title(void) {
 static void do_focus_window(window_t *win);
 static void do_minimize_window(window_t *win);
 static void do_close_begin(window_t *win);
+static void finish_resize(void);
+static void begin_resize(window_t *win, int edges);
 static void do_toggle_maximize(window_t *win);
+static void do_win_app(window_t *win, const char *app_id);
 static void open_about_window(void);
 static void launch_app(const char *path);
 
@@ -599,18 +591,56 @@ uint32_t compositor_pop_launch(void) {
 }
 
 static void request_close(window_t *win);
+static void picker_open(taskbar_item_t *item);
+static void picker_close(void);
+static void picker_changed(const taskbar_item_t *item);
+static int picker_is_for(const taskbar_item_t *item);
+
+/* Ventana propia en el Dock: los diálogos van con la ventana de la que salen. */
+static int is_item_window(const window_t *w, const taskbar_item_t *it) {
+  return w->taskbar_item == it && !w->parent && !w->pending_destroy &&
+         w->anim_state != WIN_ANIM_CLOSING;
+}
+
+int compositor_item_windows(const taskbar_item_t *item) {
+  int n = 0;
+  for (const window_t *w = window_stack; w; w = w->next)
+    n += is_item_window(w, item);
+  return n;
+}
+
+/* Abre otra ventana (u otra copia) de la app del icono. */
+static void item_launch(taskbar_item_t *item) {
+  if (item->launch_path && item->launch_path[0])
+    launch_app(item->launch_path);
+  else if (item->launch_id)
+    launch_request(item->launch_id);
+  dock_bounce(item);
+}
+
 static void taskbar_item_on_click(taskbar_item_t *item) {
   if (!item)
     return;
-  for (window_t *win = window_stack; win; win = win->next) {
-    if (win->taskbar_item == item) {
-      /* El panel Aplicaciones se abre y se cierra con su icono. */
-      if ((win->flags & WIN_FLAGS_OVERLAY) && (win->flags & WIN_FLAGS_FOCUSED))
-        request_close(win);
-      else
-        do_focus_window(win);
-      return;
-    }
+  if (picker_is_for(item)) { /* segundo clic: se cierra */
+    picker_close();
+    return;
+  }
+  /* Con varias ventanas se elige cuál en un panel con sus miniaturas. */
+  if (compositor_item_windows(item) > 1) {
+    picker_open(item);
+    return;
+  }
+  window_t *only = NULL;
+  for (window_t *win = window_stack; win; win = win->next)
+    if (win->taskbar_item == item && (!only || is_item_window(win, item)))
+      only = win;
+  if (only) {
+    /* El panel Aplicaciones se abre y se cierra con su icono. */
+    if ((only->flags & WIN_FLAGS_OVERLAY) && (only->flags & WIN_FLAGS_FOCUSED))
+      request_close(only);
+    else
+      do_focus_window(only);
+    return;
   }
   /* Lanzador fijado (o reciente) sin ventanas: abrir la app. */
   if ((item->pinned || item->recent) && item->launch_path && !item->launching) {
@@ -650,6 +680,103 @@ static window_t *next_focus_candidate(const window_t *except) {
     return c;
   }
   return NULL;
+}
+
+/* ---- Grupos de ventanas ------------------------------------------------
+ * Un diálogo cuelga de la ventana que lo abrió (w->parent): van juntos al
+ * frente, al Dock y de vuelta, y el hijo siempre queda encima. Si es modal,
+ * además es el único de su grupo que puede usarse hasta que se cierre. */
+static window_t *win_root(window_t *w) {
+  for (int i = 0; w->parent && i < 32; i++)
+    w = w->parent;
+  return w;
+}
+
+static int win_depth(const window_t *w) {
+  int d = 0;
+  for (; w->parent && d < 32; w = w->parent)
+    d++;
+  return d;
+}
+
+/* ¿Es `w` la propia `top` o cuelga de ella? */
+static int win_under(const window_t *w, const window_t *top) {
+  for (int i = 0; w && i < 33; i++, w = w->parent)
+    if (w == top)
+      return 1;
+  return 0;
+}
+
+/* La ventana que de verdad puede usarse cuando se pide `win`: ella misma o el
+ * diálogo modal que bloquea su grupo. De modal en modal siempre se baja por el
+ * árbol, así que termina. */
+static window_t *modal_target(window_t *win) {
+  window_t *cur = win;
+  for (;;) {
+    window_t *hit = NULL;
+    for (window_t *m = window_stack; m && !hit; m = m->next)
+      if (m->modal && m != cur && !m->pending_destroy &&
+          m->anim_state != WIN_ANIM_CLOSING && win_root(m) == win_root(cur) &&
+          !win_under(cur, m) && (!cur->modal || win_under(m, cur)))
+        hit = m;
+    if (!hit)
+      return cur;
+    cur = hit;
+  }
+}
+
+static void stack_unlink(window_t *w) {
+  if (w->prev)
+    w->prev->next = w->next;
+  else
+    window_stack = w->next;
+  if (w->next)
+    w->next->prev = w->prev;
+  w->next = w->prev = NULL;
+}
+
+static void stack_push(window_t *w) {
+  w->next = window_stack;
+  w->prev = NULL;
+  if (window_stack)
+    window_stack->prev = w;
+  window_stack = w;
+}
+
+/* Trae al frente el grupo entero de `win`: los padres debajo de sus hijos y la
+ * rama de `win` por encima de las demás. */
+#define GROUP_MAX 64
+static void group_raise(window_t *win) {
+  window_t *g[GROUP_MAX];
+  int key[GROUP_MAX], n = 0;
+  window_t *root = win_root(win);
+  for (window_t *w = window_stack; w && n < GROUP_MAX; w = w->next)
+    if (win_root(w) == root) {
+      key[n] = win_depth(w) + (win_under(w, win) ? 64 : 0);
+      g[n++] = w;
+    }
+  /* g va de arriba a abajo: se ordena (estable) de mayor a menor. */
+  for (int i = 1; i < n; i++)
+    for (int j = i; j > 0 && key[j] > key[j - 1]; j--) {
+      window_t *t = g[j];
+      int k = key[j];
+      g[j] = g[j - 1];
+      key[j] = key[j - 1];
+      g[j - 1] = t;
+      key[j - 1] = k;
+    }
+  window_t *top = window_stack;
+  int same = 1;
+  for (int i = 0; i < n; i++, top = top ? top->next : NULL)
+    same &= top == g[i];
+  if (same)
+    return;
+  for (int i = 0; i < n; i++)
+    stack_unlink(g[i]);
+  for (int i = n - 1; i >= 0; i--) {
+    stack_push(g[i]);
+    invalidate_window(g[i]);
+  }
 }
 
 /* ---- Datos de las ventanas para la barra de menús (orden de creación) ---- */
@@ -1084,12 +1211,14 @@ static int switcher_tick(void) {
     g_sw_commit = 0;
     taskbar_item_t *it = g_sw.items[g_sw.sel];
     switcher_close();
-    /* El item puede haber desaparecido mientras tanto. */
+    /* La más reciente a la vista; si están todas en el Dock, la primera. (El
+     * item puede haber desaparecido mientras tanto.) */
+    window_t *pick = NULL;
     for (window_t *w = window_stack; w; w = w->next)
-      if (w->taskbar_item == it) {
-        do_focus_window(w);
-        break;
-      }
+      if (w->taskbar_item == it && (!pick || (pick->minimized && !w->minimized)))
+        pick = w;
+    if (pick)
+      do_focus_window(pick);
   }
   g_sw_commit = 0;
   return g_sw.open;
@@ -1140,6 +1269,339 @@ static void switcher_render(uint32_t *d, int st, rect_t clip) {
                   AURORA_TEXT_PRIMARY, FONT_ID_MENUBAR);
 }
 
+/* =========================================================================
+ * Panel de ventanas del Dock: con varias ventanas de una app, el clic en su
+ * icono (o el clic derecho, siempre) enseña una miniatura de cada una, también
+ * de las minimizadas, para elegir cuál traer, cerrarla o abrir otra.
+ * =======================================================================*/
+#define PICK_MAX WINSRV_MAX_WINDOWS
+#define PICK_PAD 14
+#define PICK_GAP 12
+#define PICK_TITLE_H 26
+#define PICK_NEW_H 34
+#define PICK_X 22 /* lado del botón de cerrar */
+#define PICK_NEW PICK_MAX /* g_pick.hover sobre «Nueva ventana» */
+
+static struct {
+  taskbar_item_t *item; /* NULL = cerrado */
+  rect_t r, newr;       /* newr.w = 0: no se sabe abrir otra */
+  int n, tw, th;
+  window_t *win[PICK_MAX];
+  rect_t cell[PICK_MAX];
+  uint32_t *thumb; /* n miniaturas seguidas de tw x th (ARGB) */
+  int hover, hover_x;
+  int down, down_x; /* dónde se pulsó: la acción ocurre al soltar ahí */
+  int grab;         /* la pulsación en curso empezó en el panel */
+} g_pick;
+
+static int picker_is_for(const taskbar_item_t *item) {
+  return item && g_pick.item == item;
+}
+
+static int picker_contains(int x, int y) {
+  rect_t r = g_pick.r;
+  return g_pick.item && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+static void picker_close(void) {
+  if (!g_pick.item)
+    return;
+  g_pick.item = NULL;
+  g_pick.n = 0;
+  if (g_pick.thumb)
+    kfree(g_pick.thumb);
+  g_pick.thumb = NULL;
+  dock_hide_tip(0);
+  compositor_invalidate_rect(g_pick.r);
+}
+
+/* Miniatura de la superficie ya pintada de la ventana (vale también para las
+ * minimizadas): media de cada bloque de píxeles, para que el texto no se
+ * convierta en ruido, centrada y con las esquinas redondeadas. */
+static void picker_thumb(window_t *w, uint32_t *out, int tw, int th) {
+  for (int i = 0; i < tw * th; i++)
+    out[i] = 0;
+  if (!w->surface || w->width <= 0 || w->height <= 0)
+    return;
+  int dw = tw, dh = (int)((int64_t)w->height * tw / w->width);
+  if (dh > th) {
+    dh = th;
+    dw = (int)((int64_t)w->width * th / w->height);
+  }
+  dw = imax(1, dw);
+  dh = imax(1, dh);
+  int ox = (tw - dw) / 2, oy = (th - dh) / 2;
+  gfx_fill_rounded_rect(out, tw, (rect_t){0, 0, tw, th}, (rect_t){ox, oy, dw, dh},
+                        8, 0xFFFFFFFF);
+  uint32_t bg = AURORA_WIN_BG | 0xFF000000u;
+  for (int y = 0; y < dh; y++) {
+    int y0 = (int)((int64_t)y * w->height / dh);
+    int y1 = imax(y0 + 1, (int)((int64_t)(y + 1) * w->height / dh));
+    for (int x = 0; x < dw; x++) {
+      uint32_t *o = &out[(y + oy) * tw + x + ox];
+      uint32_t mask = *o >> 24;
+      if (!mask)
+        continue;
+      int x0 = (int)((int64_t)x * w->width / dw);
+      int x1 = imax(x0 + 1, (int)((int64_t)(x + 1) * w->width / dw));
+      uint32_t r = 0, g = 0, b = 0, n = 0;
+      int sy = imax(1, (y1 - y0) / 4), sx = imax(1, (x1 - x0) / 4);
+      for (int yy = y0; yy < y1; yy += sy)
+        for (int xx = x0; xx < x1; xx += sx) {
+          uint32_t c = blend_pixel_fast(
+              w->surface[(size_t)(yy + SH) * w->surface_w + xx + SH], bg);
+          r += (c >> 16) & 255;
+          g += (c >> 8) & 255;
+          b += c & 255;
+          n++;
+        }
+      *o = (mask << 24) | ((r / n) << 16) | ((g / n) << 8) | (b / n);
+    }
+  }
+}
+
+static void picker_open(taskbar_item_t *item) {
+  picker_close();
+  if (!item)
+    return;
+  int n = 0;
+  /* La usada más recientemente primero, como Alt+Tab. */
+  for (window_t *w = window_stack; w && n < PICK_MAX; w = w->next)
+    if (is_item_window(w, item) && !(w->flags & WIN_FLAGS_OVERLAY))
+      g_pick.win[n++] = w;
+  int can_new = (item->launch_path && item->launch_path[0]) || item->launch_id;
+  if (item->fixed)
+    can_new = 0; /* Aplicaciones: un solo panel */
+  rect_t ir;
+  if ((!n && !can_new) || !dock_item_rect(item, &ir))
+    return;
+
+  /* Miniaturas tan grandes como quepan, en las filas que hagan falta. */
+  int maxw = (int)fb_width - 32;
+  int bottom = dock_icons_top() - 12, maxh = bottom - MBAR_H - 12;
+  int tw = 208, th = 0, cols = 1, rows = 0, w = 0, h = 0;
+  for (;; tw -= 16) {
+    th = tw * 5 / 8;
+    cols = imax(1, imin(n, (maxw - 2 * PICK_PAD + PICK_GAP) / (tw + PICK_GAP)));
+    rows = (n + cols - 1) / cols;
+    w = 2 * PICK_PAD + (n ? cols * (tw + PICK_GAP) - PICK_GAP : 0);
+    h = 2 * PICK_PAD + rows * (th + PICK_TITLE_H) + imax(0, rows - 1) * PICK_GAP +
+        (can_new ? PICK_NEW_H + (n ? 8 : 0) : 0);
+    if (h <= maxh || tw <= 80)
+      break;
+  }
+  w = imax(w, 2 * PICK_PAD + 150);
+  int x = imax(8, imin(ir.x + ir.w / 2 - w / 2, (int)fb_width - w - 8));
+  g_pick.r = (rect_t){x, bottom - h, w, h};
+  g_pick.n = n;
+  g_pick.tw = tw;
+  g_pick.th = th;
+  for (int i = 0; i < n; i++) {
+    int in_row = imin(cols, n - i / cols * cols); /* última fila centrada */
+    int rw = in_row * (tw + PICK_GAP) - PICK_GAP;
+    g_pick.cell[i] =
+        (rect_t){x + (w - rw) / 2 + (i % cols) * (tw + PICK_GAP),
+                 bottom - h + PICK_PAD + (i / cols) * (th + PICK_TITLE_H + PICK_GAP),
+                 tw, th + PICK_TITLE_H};
+  }
+  g_pick.newr = can_new ? (rect_t){x + PICK_PAD, bottom - PICK_PAD - PICK_NEW_H,
+                                   w - 2 * PICK_PAD, PICK_NEW_H}
+                        : (rect_t){0, 0, 0, 0};
+  if (n) {
+    g_pick.thumb = (uint32_t *)kmalloc((size_t)n * tw * th * sizeof(uint32_t));
+    for (int i = 0; g_pick.thumb && i < n; i++)
+      picker_thumb(g_pick.win[i], &g_pick.thumb[(size_t)i * tw * th], tw, th);
+  }
+  g_pick.hover = g_pick.down = -1;
+  g_pick.hover_x = g_pick.down_x = 0;
+  g_pick.item = item;
+  dock_hide_tip(1);
+  compositor_invalidate_rect(g_pick.r);
+}
+
+/* Algo cambió en las ventanas de `item` (abrir, cerrar, minimizar). `item` puede
+ * haberse liberado ya: solo se compara. */
+static void picker_changed(const taskbar_item_t *item) {
+  if (!picker_is_for(item))
+    return;
+  int alive = 0;
+  for (taskbar_item_t *i = taskbar_items_head(); i; i = i->next)
+    alive |= i == item;
+  if (alive && compositor_item_windows(item) > 0)
+    picker_open(g_pick.item);
+  else
+    picker_close();
+}
+
+static rect_t picker_x_rect(int i) {
+  rect_t c = g_pick.cell[i];
+  return (rect_t){c.x + c.w - PICK_X - 4, c.y + 4, PICK_X, PICK_X};
+}
+
+static int pt_in(int x, int y, rect_t r) {
+  return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+/* Devuelve 1 si el ratón es del panel (encima, o arrastrando desde él). */
+static int picker_mouse(uint8_t buttons) {
+  int press = (buttons & 1) && !(last_mouse_buttons & 1);
+  int release = !(buttons & 1) && (last_mouse_buttons & 1);
+  int rpress = (buttons & 2) && !(last_mouse_buttons & 2);
+
+  if (rpress && !menubar_is_open() && !drag_window && !resize_window) {
+    taskbar_item_t *it = dock_hit_test(cursor_x, cursor_y);
+    if (it) {
+      if (picker_is_for(it))
+        picker_close();
+      else
+        picker_open(it);
+      return 1;
+    }
+  }
+  if (!g_pick.item) {
+    int was = g_pick.grab;
+    if (!(buttons & 1))
+      g_pick.grab = 0;
+    return was; /* se cerró con el botón abajo: ese soltar tampoco es de nadie */
+  }
+
+  int inside = picker_contains(cursor_x, cursor_y);
+  if ((press || rpress) && !inside) {
+    /* Clic fuera: se cierra y el clic sigue su curso. Sobre su propio icono
+     * decide taskbar_item_on_click al soltar. */
+    if (!picker_is_for(dock_hit_test(cursor_x, cursor_y)))
+      picker_close();
+    return 0;
+  }
+  int hv = -1, hx = 0;
+  if (inside) {
+    for (int i = 0; i < g_pick.n; i++)
+      if (pt_in(cursor_x, cursor_y, g_pick.cell[i])) {
+        hv = i;
+        hx = pt_in(cursor_x, cursor_y, picker_x_rect(i));
+      }
+    if (g_pick.newr.w && pt_in(cursor_x, cursor_y, g_pick.newr))
+      hv = PICK_NEW;
+  }
+  if (hv != g_pick.hover || hx != g_pick.hover_x) {
+    g_pick.hover = hv;
+    g_pick.hover_x = hx;
+    compositor_invalidate_rect(g_pick.r);
+  }
+  if (press) {
+    g_pick.grab = 1;
+    g_pick.down = hv;
+    g_pick.down_x = hx;
+    return 1;
+  }
+  if (release && g_pick.grab) {
+    g_pick.grab = 0;
+    if (hv >= 0 && hv == g_pick.down && hx == g_pick.down_x) {
+      if (hv == PICK_NEW) {
+        taskbar_item_t *it = g_pick.item;
+        picker_close();
+        item_launch(it);
+      } else if (hx) {
+        request_close(modal_target(g_pick.win[hv]));
+      } else {
+        window_t *w = g_pick.win[hv];
+        picker_close();
+        do_focus_window(w);
+      }
+    }
+    return 1;
+  }
+  /* Con el botón abajo desde otro sitio (un icono del Dock arrastrado hasta
+   * aquí) la pulsación sigue siendo de quien la empezó. */
+  return g_pick.grab || (inside && !(buttons & 1) && !release);
+}
+
+static int picker_glass_rects(glass_rect_t *out, int max) {
+  if (!g_pick.item || max < 1)
+    return 0;
+  out[0] = (glass_rect_t){g_pick.r, AURORA_GLASS_BLUR};
+  return 1;
+}
+
+/* Copia `s` cortada con "..." para que quepa en `maxw` (sin partir UTF-8). */
+static void picker_fit(const char *s, char *out, size_t cap, int maxw) {
+  strncpy(out, s, cap - 1);
+  out[cap - 1] = 0;
+  if (gfx_text_width(out, FONT_ID_MAIN_REGULAR) <= maxw)
+    return;
+  size_t l = strlen(out);
+  if (l > cap - 4)
+    l = cap - 4;
+  while (l > 0) {
+    l--;
+    while (l > 0 && ((unsigned char)out[l] & 0xC0) == 0x80)
+      l--;
+    memcpy(out + l, "...", 4);
+    if (gfx_text_width(out, FONT_ID_MAIN_REGULAR) <= maxw)
+      return;
+  }
+}
+
+static void picker_render(uint32_t *d, int st, rect_t clip) {
+  if (!g_pick.item || !rect_intersects(clip, g_pick.r))
+    return;
+  rect_t r = g_pick.r;
+  static uint32_t *scratch;
+  static size_t scratch_px;
+  size_t need = (size_t)r.w * r.h;
+  if (need > scratch_px) {
+    if (scratch)
+      kfree(scratch);
+    scratch = (uint32_t *)kmalloc(need * sizeof(uint32_t));
+    scratch_px = scratch ? need : 0;
+  }
+  gfx_glass_panel(d, st, clip, r, 18, AURORA_MENU_TINT, AURORA_GLASS_BLUR,
+                  AURORA_GLASS_SAT, scratch, scratch_px);
+  for (int i = 0; i < g_pick.n; i++) {
+    rect_t c = g_pick.cell[i];
+    const window_t *w = g_pick.win[i];
+    if (i == g_pick.hover)
+      gfx_fill_rounded_rect(d, st, clip, rect_grow(c, 5), 12, g_theme->menubar_pill);
+    /* Las que están en el Dock, atenuadas. */
+    if (g_pick.thumb)
+      gfx_blit_scaled_alpha(d, st, clip, c.x, c.y, g_pick.tw, g_pick.th,
+                            &g_pick.thumb[(size_t)i * g_pick.tw * g_pick.th],
+                            g_pick.tw, g_pick.th, GFX_FILTER_NEAREST,
+                            w->minimized ? 130 : 255);
+    char t[72];
+    picker_fit(w->title, t, sizeof(t), c.w - 8);
+    int tw = gfx_text_width(t, FONT_ID_MAIN_REGULAR);
+    gfx_draw_string(d, st, clip, c.x + (c.w - tw) / 2,
+                    gfx_text_center_y(FONT_ID_MAIN_REGULAR, c.y + g_pick.th + 3,
+                                      PICK_TITLE_H - 3),
+                    t, w->minimized ? AURORA_TEXT_SECONDARY : AURORA_TEXT_PRIMARY,
+                    FONT_ID_MAIN_REGULAR);
+    if (i == g_pick.hover) {
+      rect_t x = picker_x_rect(i);
+      int cx = x.x + x.w / 2, cy = x.y + x.h / 2;
+      gfx_fill_circle(d, st, clip, (float)cx, (float)cy, PICK_X / 2.0f,
+                      g_pick.hover_x ? AURORA_TL_CLOSE : 0xD0303030);
+      for (int k = -4; k <= 4; k++) {
+        gfx_blend_rect(d, st, clip, (rect_t){cx + k, cy + k, 2, 1}, 0xFFFFFFFF);
+        gfx_blend_rect(d, st, clip, (rect_t){cx + k, cy - k, 2, 1}, 0xFFFFFFFF);
+      }
+    }
+  }
+  if (g_pick.newr.w) {
+    rect_t b = g_pick.newr;
+    gfx_fill_rounded_rect(d, st, clip, b, 10,
+                          g_pick.hover == PICK_NEW ? AURORA_ACCENT
+                                                   : g_theme->menubar_pill);
+    const char *t = "Nueva ventana";
+    int tw = gfx_text_width(t, FONT_ID_MAIN_REGULAR);
+    gfx_draw_string(d, st, clip, b.x + (b.w - tw) / 2,
+                    gfx_text_center_y(FONT_ID_MAIN_REGULAR, b.y, b.h), t,
+                    g_pick.hover == PICK_NEW ? AURORA_ACCENT_TEXT
+                                             : AURORA_TEXT_PRIMARY,
+                    FONT_ID_MAIN_REGULAR);
+  }
+}
+
 static void run_menu_action(menu_action_t act) {
   window_t *w = focused_window();
   if ((int)act >= MENU_ACT_CMD_BASE) {
@@ -1181,11 +1643,7 @@ static void run_menu_action(menu_action_t act) {
     break;
   case MENU_ACT_NEW_WINDOW:
     if (w && can_relaunch(w)) {
-      taskbar_item_t *it = w->taskbar_item;
-      if (it->launch_path && it->launch_path[0])
-        launch_app(it->launch_path);
-      else
-        launch_request(it->launch_id);
+      item_launch(w->taskbar_item);
     }
     break;
   case MENU_ACT_ZOOM:
@@ -1261,13 +1719,35 @@ static void drop_interaction(window_t *win) {
     pressed_win = NULL;
     pressed_btn = WIN_BTN_NONE;
   }
-  if (resize_window == win) {
-    compositor_invalidate_rect(resize_outline_rect());
-    resize_window = NULL;
-    resize_to = (rect_t){0, 0, 0, 0};
-  }
+  if (resize_window == win)
+    finish_resize();
   if (title_click_win == win)
     title_click_win = NULL;
+}
+
+/* Otra ventana de la misma app nace donde la anterior y la taparía entera: se
+ * baja un escalón (la barra de título de la otra queda a la vista). */
+static void cascade_place(window_t *win) {
+  if (win->flags & (WIN_FLAGS_POPUP | WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY |
+                    WIN_FLAGS_NODECORATION))
+    return;
+  rect_t wa = compositor_work_area();
+  int ox = win->x, oy = win->y;
+  for (window_t *w = window_stack; w;) {
+    if (w->x != win->x || w->y != win->y || w->minimized || w->maximized ||
+        (w->flags & WIN_FLAGS_HIDDEN)) {
+      w = w->next;
+      continue;
+    }
+    if (win->x + 32 + win->width > wa.x + wa.w ||
+        win->y + 32 + win->height > wa.y + wa.h)
+      break;
+    win->x += 32;
+    win->y += 32;
+    w = window_stack; /* puede coincidir ahora con otra */
+  }
+  if (win->x != ox || win->y != oy)
+    winsrv_post_event(win, WINSRV_EV_MOVE, win->x, win->y, 0);
 }
 
 static void do_attach(window_t *win) {
@@ -1276,16 +1756,14 @@ static void do_attach(window_t *win) {
   /* La barra de título nunca debe quedar bajo la barra de menús. */
   if (win->y < MBAR_H && !(win->flags & WIN_FLAGS_LOCK))
     win->y = MBAR_H;
+  cascade_place(win);
 
-  win->next = window_stack;
-  win->prev = NULL;
-  if (window_stack)
-    window_stack->prev = win;
-  window_stack = win;
+  stack_push(win);
 
   if (win->flags & WIN_FLAGS_LOCK) {
     g_lock_win = win;
     g_curtain = 0;
+    picker_close();
   }
   if (!(win->flags & (WIN_FLAGS_POPUP | WIN_FLAGS_LOCK)))
     win->taskbar_item =
@@ -1297,6 +1775,7 @@ static void do_attach(window_t *win) {
   lock_raise();
   invalidate_window(win);
   dock_invalidate_layout();
+  picker_changed(win->taskbar_item);
   dock_bounce(win->taskbar_item); /* la app "se abre" en el Dock */
 }
 
@@ -1330,6 +1809,7 @@ static void do_close_begin(window_t *win) {
   win->pending_destroy = 1;
   drop_interaction(win);
   invalidate_window(win);
+  picker_changed(win->taskbar_item);
 }
 
 /* Icono del Dock de la ventana: destino del genie. */
@@ -1340,12 +1820,10 @@ static rect_t dock_target(const window_t *win) {
   return r;
 }
 
-static void do_minimize_window(window_t *win) {
-  if (!win || win->anim_state == WIN_ANIM_CLOSING || win->pending_destroy)
-    return;
-  window_start_minimize_animation(win, dock_target(win));
+/* Una sola ventana hacia el Dock. Devuelve 1 si tenía el foco. */
+static int minimize_one(window_t *win) {
   drop_interaction(win);
-
+  window_start_minimize_animation(win, dock_target(win));
   int was_focused = (win->flags & WIN_FLAGS_FOCUSED) != 0;
   if (was_focused) {
     win->flags &= ~WIN_FLAGS_FOCUSED;
@@ -1355,7 +1833,29 @@ static void do_minimize_window(window_t *win) {
     taskbar_set_active_item(NULL);
   }
   invalidate_window(win);
+  return was_focused;
+}
+
+static void do_minimize_window(window_t *win) {
+  if (!win || win->anim_state == WIN_ANIM_CLOSING || win->pending_destroy)
+    return;
+  /* Con un diálogo modal por medio se va el grupo entero: dejar a la vista una
+   * ventana que no responde no sirve de nada. */
+  if (modal_target(win) != win || win->modal)
+    win = win_root(win);
+  int was_focused = 0;
+  for (window_t *w = window_stack; w; w = w->next) {
+    if (w == win || !win_under(w, win) || w->minimized || w->pending_destroy ||
+        (w->flags & WIN_FLAGS_HIDDEN) || w->anim_state == WIN_ANIM_CLOSING)
+      continue;
+    w->min_group = 1;
+    was_focused |= minimize_one(w);
+  }
+  win->min_group = 0;
+  if (!win->minimized && !(win->flags & WIN_FLAGS_HIDDEN))
+    was_focused |= minimize_one(win);
   dock_invalidate_layout();
+  picker_changed(win->taskbar_item);
 
   /* Como macOS: el foco pasa a la siguiente ventana visible. */
   if (was_focused) {
@@ -1366,6 +1866,17 @@ static void do_minimize_window(window_t *win) {
   update_menubar_title();
 }
 
+static void restore_one(window_t *win) {
+  if (!win->minimized && !(win->flags & WIN_FLAGS_HIDDEN))
+    return;
+  /* Vuelve del Dock con el genie inverso. */
+  win->flags &= ~WIN_FLAGS_HIDDEN;
+  win->min_group = 0;
+  window_start_restore_animation(win, dock_target(win));
+  win->dirty = 1;
+  invalidate_window(win);
+}
+
 static void do_focus_window(window_t *win) {
   if (!win)
     return;
@@ -1374,16 +1885,20 @@ static void do_focus_window(window_t *win) {
   if ((g_lock_win && win != g_lock_win) || (g_curtain && !g_lock_win))
     return; /* con la pantalla de bloqueo (o la cortina), solo ella */
 
-  if (win->minimized || (win->flags & WIN_FLAGS_HIDDEN)) {
-    /* Vuelve del Dock con el genie inverso. */
-    win->flags &= ~(WIN_FLAGS_HIDDEN | WIN_FLAGS_INACTIVE);
-    window_start_restore_animation(win, dock_target(win));
-    win->dirty = 1;
-    invalidate_window(win);
-  }
+  win = modal_target(win); /* si un diálogo la bloquea, el foco es para él */
+
+  window_t *root = win_root(win);
+  for (window_t *w = window_stack; w; w = w->next)
+    if ((w->min_group || win_under(win, w)) && win_root(w) == root &&
+        !w->pending_destroy && w->anim_state != WIN_ANIM_CLOSING)
+      restore_one(w);
 
   if (window_stack == win && (win->flags & WIN_FLAGS_FOCUSED))
     return;
+
+  group_raise(win);
+  if (win->flags & WIN_FLAGS_FOCUSED)
+    return; /* ya lo tenía: solo ha subido */
 
   window_t *old_focus = NULL;
   for (window_t *c = window_stack; c; c = c->next) {
@@ -1393,18 +1908,6 @@ static void do_focus_window(window_t *win) {
       c->flags |= WIN_FLAGS_INACTIVE;
       c->dirty = 1;
     }
-  }
-
-  if (window_stack != win) {
-    if (win->prev)
-      win->prev->next = win->next;
-    if (win->next)
-      win->next->prev = win->prev;
-    win->next = window_stack;
-    win->prev = NULL;
-    if (window_stack)
-      window_stack->prev = win;
-    window_stack = win;
   }
 
   win->flags |= WIN_FLAGS_FOCUSED;
@@ -1424,6 +1927,37 @@ static void do_focus_window(window_t *win) {
 
   dock_invalidate_layout();
   update_menubar_title();
+}
+
+/* `win` pasa a colgar de `parent` (o queda suelta). */
+static void do_set_parent(window_t *win, window_t *parent, int modal, int automatic) {
+  if (automatic) {
+    parent = NULL;
+    for (window_t *w = window_stack; w && !parent; w = w->next)
+      if (w != win && !(w->flags & (WIN_FLAGS_POPUP | WIN_FLAGS_LOCK)) &&
+          !w->pending_destroy && w->anim_state != WIN_ANIM_CLOSING &&
+          !win_under(w, win) && winsrv_same_owner(w, win))
+        parent = w;
+  }
+  if (parent && (!stack_contains(parent) || win_under(parent, win)))
+    parent = NULL; /* ya no existe, o haría un bucle */
+  modal = modal && parent;
+  if (win->parent == parent && win->modal == modal)
+    return;
+  win->parent = parent;
+  win->modal = modal;
+  if (parent) {
+    /* Un solo icono en el Dock para la app y sus diálogos. */
+    taskbar_item_t *pi = parent->taskbar_item;
+    if (pi && pi->app_id[0] && win->taskbar_item && win->taskbar_item != pi &&
+        !win->taskbar_item->app_id[0])
+      do_win_app(win, pi->app_id);
+    window_t *f = focused_window();
+    if (f && win_root(f) == win_root(win))
+      do_focus_window(f); /* ordena el grupo y, si es modal, le da el foco */
+  }
+  dock_invalidate_layout();
+  picker_changed(win->taskbar_item);
 }
 
 static void do_unfocus_all(void) {
@@ -1491,13 +2025,16 @@ static void do_destroy(window_t *win) {
   if (win == g_lock_win)
     g_lock_win = NULL;
   drop_interaction(win);
+  stack_unlink(win);
 
-  if (win->prev)
-    win->prev->next = win->next;
-  else
-    window_stack = win->next;
-  if (win->next)
-    win->next->prev = win->prev;
+  /* Sus diálogos pasan a colgar de la ventana de la que colgaba ella. */
+  window_t *parent = win->parent;
+  for (window_t *w = window_stack; w; w = w->next)
+    if (w->parent == win) {
+      w->parent = parent;
+      w->modal = w->modal && parent;
+    }
+  taskbar_item_t *item = win->taskbar_item;
 
   compositor_invalidate_rect(
       rect_bounding_box(win->last_vis, win_damage_rect(win)));
@@ -1536,11 +2073,12 @@ static void do_destroy(window_t *win) {
   }
   window_destroy(win); /* también quita el item de la taskbar */
   dock_invalidate_layout();
+  picker_changed(item);
 
   /* Como en macOS: al cerrar la ventana activa, pasa el foco a la siguiente
    * visible que no se esté cerrando. */
   if (was_focused) {
-    window_t *next = next_focus_candidate(NULL);
+    window_t *next = parent && !parent->minimized ? parent : next_focus_candidate(NULL);
     if (next)
       do_focus_window(next);
   }
@@ -1575,8 +2113,7 @@ static void do_toggle_maximize(window_t *win) {
     nh = imin(wa.h - 8, RESIZE_MAX);
   }
 
-  window_resize(win, nw, nh);
-  if (win->width != nw || win->height != nh)
+  if (!window_resize(win, nw, nh, 0))
     return; /* falló la reserva: no cambiar nada más */
 
   win->x = nx;
@@ -1629,7 +2166,7 @@ static void snap_apply(window_t *win, int zone) {
   }
   compositor_invalidate_rect((rect_t){win->x - 40, win->y - 40, win->width + 80,
                                       win->height + 80});
-  window_resize(win, imin(t.w, RESIZE_MAX), imin(t.h, RESIZE_MAX));
+  window_resize(win, imin(t.w, RESIZE_MAX), imin(t.h, RESIZE_MAX), 0);
   win->x = t.x;
   win->y = t.y;
   win->tiled = 1;
@@ -1651,7 +2188,7 @@ static void snap_release_size(window_t *win) {
   int old_w = win->width;
   compositor_invalidate_rect((rect_t){win->x - 40, win->y - 40, win->width + 80,
                                       win->height + 80});
-  window_resize(win, win->restore_w, win->restore_h);
+  window_resize(win, win->restore_w, win->restore_h, 0);
   if (old_w > 0)
     drag_offset_x = drag_offset_x * win->width / old_w;
   win->dirty = 1;
@@ -1750,6 +2287,35 @@ static void do_win_app(window_t *win, const char *app_id) {
   dock_bounce(pin);
 }
 
+/* Tamaño pedido por la propia app. */
+static void do_client_resize(window_t *win, int w, int h) {
+  if (win->maximized || win == resize_window)
+    return; /* manda el usuario */
+  if (win->anim_state != WIN_ANIM_NONE) { /* se aplica al acabar la animación */
+    win->pending_w = w;
+    win->pending_h = h;
+    return;
+  }
+  if (w == win->width && h == win->height)
+    return;
+  if (!window_resize(win, w, h, 0))
+    return;
+  win->tiled = 0;
+  /* Que no crezca hacia fuera de la pantalla si cabe moviéndola. */
+  rect_t wa = compositor_work_area();
+  if (!(win->flags & WIN_FLAGS_NODECORATION)) {
+    int x = imax(wa.x, imin(win->x, wa.x + wa.w - w));
+    int y = imax(wa.y, imin(win->y, wa.y + wa.h - h));
+    if (x != win->x || y != win->y) {
+      win->x = x;
+      win->y = y;
+      winsrv_post_event(win, WINSRV_EV_MOVE, x, y, 0);
+    }
+  }
+  invalidate_window(win);
+  winsrv_post_event(win, WINSRV_EV_RESIZE, win->content_w, win->content_h, 0);
+}
+
 static void exec_cmd(const comp_cmd_t *c) {
   switch (c->type) {
   case CMD_ATTACH:
@@ -1831,18 +2397,14 @@ static void exec_cmd(const comp_cmd_t *c) {
     }
     break;
   case CMD_WIN_RESIZE:
-    /* El cliente necesita mas espacio (p. ej. xdg_toplevel.set_min_size). */
-    if (stack_contains(c->win) && c->win->anim_state == WIN_ANIM_NONE &&
-        !c->win->maximized && !(c->win->flags & WIN_FLAGS_FIXED_SIZE)) {
-      window_t *win = c->win;
-      int nw = (c->value >> 16) & 0xFFFF, nh = c->value & 0xFFFF;
-      window_resize(win, nw, nh);
-      if (win->width == nw && win->height == nh) {
-        invalidate_window(win);
-        winsrv_post_event(win, WINSRV_EV_RESIZE, win->content_w, win->content_h,
-                          0);
-      }
-    }
+    /* La app pone su tamaño (diálogo que crece, mínimo mayor...). Las de tamaño
+     * fijo también pueden: lo fijo es para el usuario. */
+    if (stack_contains(c->win))
+      do_client_resize(c->win, (c->value >> 16) & 0xFFFF, c->value & 0xFFFF);
+    break;
+  case CMD_WIN_PARENT:
+    if (stack_contains(c->win))
+      do_set_parent(c->win, c->parent, c->value & 1, c->value & 2);
     break;
   case CMD_WIN_GRAB:
     /* xdg_toplevel.move/resize: solo mientras siga pulsado el boton izquierdo
@@ -1856,12 +2418,7 @@ static void exec_cmd(const comp_cmd_t *c) {
         drag_offset_x = cursor_x - win->x;
         drag_offset_y = cursor_y - win->y;
       } else if (!(win->flags & WIN_FLAGS_FIXED_SIZE)) {
-        resize_window = win;
-        resize_edge = c->value;
-        resize_origin_x = cursor_x;
-        resize_origin_y = cursor_y;
-        resize_from = (rect_t){win->x, win->y, win->width, win->height};
-        resize_to = resize_from;
+        begin_resize(win, c->value);
       }
     }
     break;
@@ -1949,6 +2506,13 @@ void compositor_request_resize(window_t *win, int w, int h) {
 }
 void compositor_begin_grab(window_t *win, int edges) {
   comp_cmd_t c = {.type = CMD_WIN_GRAB, .win = win, .value = edges};
+  cmd_post(&c);
+}
+void compositor_set_parent(window_t *win, window_t *parent, int modal, int automatic) {
+  comp_cmd_t c = {.type = CMD_WIN_PARENT,
+                  .win = win,
+                  .parent = parent,
+                  .value = (modal ? 1 : 0) | (automatic ? 2 : 0)};
   cmd_post(&c);
 }
 void compositor_set_icon_bmp(window_t *win, tar_node_t *node) {
@@ -2059,7 +2623,8 @@ static void update_cursor_shape(void) {
     s = shape_for_edges(resize_edge);
   } else if (!drag_window && !pressed_win && !menubar_is_open() &&
              cursor_y >= MBAR_H && !osd_contains(cursor_x, cursor_y) &&
-             !dock_hit_test(cursor_x, cursor_y)) {
+             !dock_hit_test(cursor_x, cursor_y) &&
+             !picker_contains(cursor_x, cursor_y)) {
     win_hit_t h;
     window_t *w = window_at_cursor(&h);
     if (w) {
@@ -2080,6 +2645,10 @@ static void compositor_handle_key(uint8_t scancode, int pressed) {
     return;
   if (menubar_is_open() && scancode == 0x01) { /* Esc cierra el menú */
     menubar_close();
+    return;
+  }
+  if (g_pick.item && scancode == 0x01) {
+    picker_close();
     return;
   }
   if (scancode == 0x58) { /* F12: overlay de logs del kernel */
@@ -2146,8 +2715,9 @@ static rect_t resize_proposal(void) {
   if (resize_edge & RESIZE_EDGE_TOP)
     h = f.h - dy;
   int mw = resize_window ? resize_window->min_w : 0, mh = resize_window ? resize_window->min_h : 0;
-  w = imax(imax(RESIZE_MIN_W, mw), imin(w, RESIZE_MAX));
-  h = imax(imax(RESIZE_MIN_H, mh), imin(h, RESIZE_MAX));
+  /* Una ventana que ya era más pequeña que el mínimo general no da un salto. */
+  w = imax(imax(imin(RESIZE_MIN_W, f.w), mw), imin(w, RESIZE_MAX));
+  h = imax(imax(imin(RESIZE_MIN_H, f.h), mh), imin(h, RESIZE_MAX));
   int x = (resize_edge & RESIZE_EDGE_LEFT) ? f.x + f.w - w : f.x;
   int y = f.y;
   if (resize_edge & RESIZE_EDGE_TOP) {
@@ -2160,32 +2730,53 @@ static rect_t resize_proposal(void) {
   return (rect_t){x, y, w, h};
 }
 
-static void finish_resize(void) {
+static void begin_resize(window_t *win, int edges) {
+  resize_window = win;
+  resize_edge = edges;
+  resize_moved = 0;
+  resize_origin_x = cursor_x;
+  resize_origin_y = cursor_y;
+  resize_from = (rect_t){win->x, win->y, win->width, win->height};
+  resize_to = resize_from;
+}
+
+/* Lleva la ventana a la geometría propuesta. Se llama una vez por fotograma,
+ * justo antes de pintar: por muchos movimientos que mande el ratón, la ventana
+ * y la app cambian de tamaño como mucho al ritmo de la pantalla. */
+static void resize_apply(void) {
   window_t *w = resize_window;
   rect_t to = resize_to;
-  compositor_invalidate_rect(resize_outline_rect());
+  if (!w || (to.x == w->x && to.y == w->y && to.w == w->width && to.h == w->height))
+    return;
+  if (to.w != w->width || to.h != w->height) {
+    if (!window_resize(w, to.w, to.h, 1))
+      return; /* sin memoria: se queda como estaba */
+    resize_moved = 1;
+    winsrv_post_event(w, WINSRV_EV_RESIZE, w->content_w, w->content_h, 1);
+  }
+  if (to.x != w->x || to.y != w->y) {
+    w->x = to.x;
+    w->y = to.y;
+    winsrv_post_event(w, WINSRV_EV_MOVE, w->x, w->y, 0);
+  }
+  w->tiled = 0;
+  if (w->maximized) {
+    w->maximized = 0;
+    winsrv_post_event(w, WINSRV_EV_STATE, 0, 0, 0);
+  }
+  invalidate_window(w);
+}
+
+static void finish_resize(void) {
+  window_t *w = resize_window;
+  resize_apply();
   resize_window = NULL;
   resize_edge = 0;
-  resize_to = (rect_t){0, 0, 0, 0};
-  if (!w || to.w <= 0 || to.h <= 0)
+  if (!w)
     return;
-  if (to.w == w->width && to.h == w->height && to.x == w->x && to.y == w->y)
-    return;
-
-  if (to.w != w->width || to.h != w->height) {
-    window_resize(w, to.w, to.h);
-    if (w->width != to.w || w->height != to.h)
-      return; /* sin memoria: se queda como estaba */
+  window_resize_done(w);
+  if (resize_moved) /* tamaño definitivo */
     winsrv_post_event(w, WINSRV_EV_RESIZE, w->content_w, w->content_h, 0);
-  }
-  w->x = to.x;
-  w->y = to.y;
-  int was_max = w->maximized;
-  w->maximized = 0;
-  invalidate_window(w);
-  winsrv_post_event(w, WINSRV_EV_MOVE, w->x, w->y, 0);
-  if (was_max)
-    winsrv_post_event(w, WINSRV_EV_STATE, 0, 0, 0);
 }
 
 /* Puntero "crudo" para clientes con WIN_FLAGS_RAW_INPUT (p. ej. el servidor
@@ -2200,10 +2791,12 @@ static void route_raw_pointer(int mouse_moved, uint8_t buttons) {
     target = raw_ptr_win;
   } else if (!buttons && !drag_window && !resize_window && !pressed_win &&
              !menubar_is_open() && !osd_contains(cursor_x, cursor_y) &&
+             !picker_contains(cursor_x, cursor_y) &&
              !notify_mouse_move(cursor_x, cursor_y)) {
     win_hit_t h;
     window_t *w = window_at_cursor(&h);
-    if (w && h == WIN_HIT_CLIENT && (w->flags & WIN_FLAGS_RAW_INPUT))
+    if (w && h == WIN_HIT_CLIENT && (w->flags & WIN_FLAGS_RAW_INPUT) &&
+        modal_target(w) == w)
       target = w;
   }
 
@@ -2260,6 +2853,13 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
   }
 
   dock_set_cursor(cursor_x, cursor_y);
+  if (picker_mouse(buttons)) { /* el ratón es del panel de ventanas del Dock */
+    route_raw_pointer(mouse_moved, 0);
+    last_mouse_buttons = buttons;
+    update_cursor_shape();
+    cursor_moved();
+    return;
+  }
 
   /* ---------- 0. Hover: barra de menús ---------- */
   if (mouse_moved) {
@@ -2312,18 +2912,19 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
           do_unfocus_all();
           desk_event(1, cursor_x, cursor_y);
         } else if (win_hit_is_resize(h)) {
-          resize_window = win;
-          resize_edge = edges_for_hit(h);
-          resize_origin_x = cursor_x;
-          resize_origin_y = cursor_y;
-          resize_from = (rect_t){win->x, win->y, win->width, win->height};
-          resize_to = resize_from;
           do_focus_window(win);
+          /* Una app nativa no atiende a esta ventana hasta cerrar el diálogo. */
+          if (modal_target(win) == win || (win->flags & WIN_FLAGS_RAW_INPUT))
+            begin_resize(win, edges_for_hit(h));
         } else {
           switch (h) {
           case WIN_HIT_CLOSE:
           case WIN_HIT_MINIMIZE:
           case WIN_HIT_MAXIMIZE:
+            if (h != WIN_HIT_MINIMIZE && modal_target(win) != win) {
+              do_focus_window(win); /* primero hay que cerrar el diálogo */
+              break;
+            }
             pressed_win = win;
             pressed_btn = (h == WIN_HIT_CLOSE)      ? WIN_BTN_CLOSE_PRESSED
                           : (h == WIN_HIT_MINIMIZE) ? WIN_BTN_MINIMIZE_PRESSED
@@ -2337,7 +2938,8 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
             do_focus_window(win);
             if (title_click_win == win && now - title_click_tsc < dbl) {
               title_click_win = NULL;
-              do_toggle_maximize(win);
+              if (modal_target(win) == win || (win->flags & WIN_FLAGS_RAW_INPUT))
+                do_toggle_maximize(win);
             } else {
               title_click_win = win;
               title_click_tsc = now;
@@ -2350,7 +2952,8 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
           case WIN_HIT_CLIENT:
             if (!(win->flags & WIN_FLAGS_POPUP))
               do_focus_window(win);
-            post_client_mouse(win, MOUSE_BUTTON_LEFT);
+            if (modal_target(win) == win)
+              post_client_mouse(win, MOUSE_BUTTON_LEFT);
             break;
           default:
             break;
@@ -2371,9 +2974,10 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
         it->on_click(it);
     }
 
-    /* Resize: se aplica una sola vez al soltar. */
-    if (resize_window)
+    if (resize_window) {
+      resize_to = resize_proposal();
       finish_resize();
+    }
 
     /* Semáforos: la acción solo se ejecuta si se suelta sobre el mismo. */
     if (pressed_win && pressed_btn != WIN_BTN_NONE) {
@@ -2396,7 +3000,8 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
       if (win->flags & WIN_FLAGS_HIDDEN)
         continue;
       if (window_hit_test(win, cursor_x, cursor_y) == WIN_HIT_CLIENT) {
-        post_client_mouse(win, MOUSE_BUTTON_LEFT | MOUSE_BIT_RELEASE);
+        if (modal_target(win) == win)
+          post_client_mouse(win, MOUSE_BUTTON_LEFT | MOUSE_BIT_RELEASE);
         break;
       }
     }
@@ -2429,16 +3034,9 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
     set_pressed_light(pressed_win, want);
   }
 
-  /* ---------- 3. Resize en curso: solo el marco fantasma hasta soltar ---- */
-  if (pressed && resize_window) {
-    rect_t to = resize_proposal();
-    if (to.x != resize_to.x || to.y != resize_to.y || to.w != resize_to.w ||
-        to.h != resize_to.h) {
-      rect_t old = resize_outline_rect();
-      resize_to = to;
-      compositor_invalidate_rect(rect_bounding_box(old, resize_outline_rect()));
-    }
-  }
+  /* ---------- 3. Redimensión en curso: la aplica resize_apply() ---------- */
+  if (pressed && resize_window)
+    resize_to = resize_proposal();
 
   /* ---------- 4. Drag por la barra de título ---------- */
   if (pressed && drag_window) {
@@ -2477,7 +3075,8 @@ static void compositor_handle_mouse(int dx, int dy, uint8_t buttons) {
       if (win->flags & WIN_FLAGS_HIDDEN)
         continue;
       if (window_hit_test(win, cursor_x, cursor_y) == WIN_HIT_CLIENT) {
-        post_client_mouse(win, MOUSE_BUTTON_LEFT | MOUSE_BIT_MOTION);
+        if (modal_target(win) == win)
+          post_client_mouse(win, MOUSE_BUTTON_LEFT | MOUSE_BIT_MOTION);
         break;
       }
     }
@@ -2507,7 +3106,8 @@ static void compositor_handle_wheel(int v) {
   } else if (!menubar_is_open() && !drag_window && !resize_window) {
     win_hit_t h;
     window_t *w = window_at_cursor(&h);
-    if (w && h == WIN_HIT_CLIENT && !(w->flags & WIN_FLAGS_RAW_INPUT))
+    if (w && h == WIN_HIT_CLIENT && !(w->flags & WIN_FLAGS_RAW_INPUT) &&
+        modal_target(w) == w && !picker_contains(cursor_x, cursor_y))
       target = w;
   }
   if (!target)
@@ -2839,12 +3439,13 @@ static void render_rect(rect_t clip) {
    * recién compuesto también en un margen del radio de desenfoque. Solo se
    * compone ese margen extra; el cristal y la UI se pintan y vuelcan solo
    * dentro del clip. */
-  glass_rect_t glass[10];
+  glass_rect_t glass[12];
   int ng = dock_glass_rects(glass, 4);
-  ng += menubar_glass_rects(glass + ng, 10 - ng);
-  ng += notify_glass_rects(glass + ng, 10 - ng);
-  ng += switcher_glass_rects(glass + ng, 10 - ng);
-  ng += osd_glass_rects(glass + ng, 10 - ng);
+  ng += menubar_glass_rects(glass + ng, 12 - ng);
+  ng += notify_glass_rects(glass + ng, 12 - ng);
+  ng += switcher_glass_rects(glass + ng, 12 - ng);
+  ng += osd_glass_rects(glass + ng, 12 - ng);
+  ng += picker_glass_rects(glass + ng, 12 - ng);
   rect_t e = clip;
   for (int i = 0; i < ng; i++) {
     rect_t s = gfx_glass_source_rect(clip, glass[i].r, glass[i].blur);
@@ -2886,8 +3487,7 @@ static void render_rect(rect_t clip) {
     switcher_render(backbuffer, fb_width, clip);
   }
   osd_render(backbuffer, fb_width, clip); /* tambien sobre la pantalla de bloqueo */
-  if (resize_window)
-    draw_resize_outline(backbuffer, fb_width, clip);
+  picker_render(backbuffer, fb_width, clip);
   draw_snap_preview(backbuffer, fb_width, clip);
   /* Overlay de logs del kernel, sobre todo lo demás (solo si está
    * activado: arranque sin splash). */
@@ -2941,12 +3541,13 @@ static void render_damage(rect_t r) {
       if (in.w <= 0 || in.h <= 0)
         continue;
       if (!aurora_kiosk()) {
-        glass_rect_t g[10];
+        glass_rect_t g[12];
         int ng = dock_glass_rects(g, 4);
-        ng += menubar_glass_rects(g + ng, 10 - ng);
-        ng += notify_glass_rects(g + ng, 10 - ng);
-        ng += switcher_glass_rects(g + ng, 10 - ng);
-        ng += osd_glass_rects(g + ng, 10 - ng);
+        ng += menubar_glass_rects(g + ng, 12 - ng);
+        ng += notify_glass_rects(g + ng, 12 - ng);
+        ng += switcher_glass_rects(g + ng, 12 - ng);
+        ng += osd_glass_rects(g + ng, 12 - ng);
+        ng += picker_glass_rects(g + ng, 12 - ng);
         for (int i = 0; i < ng; i++)
           if (rect_intersects(in, g[i].r))
             in = rect_cut(in, g[i].r);
@@ -3051,6 +3652,11 @@ static int compositor_tick_animations(int dt_ms) {
           w->pending_max = 0;
           if (!(w->flags & WIN_FLAGS_HIDDEN) && !!w->maximized != want)
             do_toggle_maximize(w);
+        }
+        if (w->pending_w && !(w->flags & WIN_FLAGS_HIDDEN)) {
+          int pw = w->pending_w, ph = w->pending_h;
+          w->pending_w = w->pending_h = 0;
+          do_client_resize(w, pw, ph);
         }
       }
       invalidate_window(w);
@@ -3434,6 +4040,8 @@ void compositor_thread(void) {
       compositor_invalidate_rect(r);
     if (menubar_take_damage(&r))
       compositor_invalidate_rect(r);
+
+    resize_apply();
 
     /* 6. Render */
     int rendered = compositor_render();

@@ -34,7 +34,7 @@ export DEBIAN_FRONTEND=noninteractive
 PKGS=(build-essential binutils nasm clang lld git curl file xxd
       qemu-system-x86 ovmf mtools dosfstools xorriso gdisk
       python3 python3-pil librsvg2-bin fonts-dejavu-core dpkg-dev
-      libpng-dev libxcb1-dev libxcb-composite0-dev libxcb-xfixes0-dev
+      libpng-dev libxcb1-dev libxcb-composite0-dev libxcb-xfixes0-dev libxcb-sync-dev
       rsync xz-utils ca-certificates xclip xsel imagemagick)
 missing=()
 for p in "${PKGS[@]}"; do

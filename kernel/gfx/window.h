@@ -116,6 +116,11 @@ typedef struct window {
   taskbar_item_t *taskbar_item;
 
   uint32_t *content_buffer;
+  /* Píxeles que caben en cada buffer. Al redimensionar en vivo se reservan con
+   * holgura y el contenido alterna entre content_buffer y content_spare: así
+   * arrastrar un borde no pide memoria en cada fotograma. */
+  size_t content_cap, surface_cap, spare_cap;
+  uint32_t *content_spare;
   // Protege el intercambio de content_buffer/content_w/h en window_resize
   // frente a winsrv_blit (que corre en otra CPU), y content_dmg. Orden de
   // locks: winsrv_lock -> content_lock.
@@ -158,7 +163,18 @@ typedef struct window {
   int tiled; /* ocupa media pantalla (arrastrada a un borde); restore_* guarda su tamaño */
   int pending_max; // 0 = ninguna, 1 = maximizar, 2 = restaurar al acabar la anim
   int restore_x, restore_y, restore_w, restore_h;
+  int pending_w, pending_h; /* tamaño pedido por la app durante una animación */
+
+  /* Diálogos: `parent` es la ventana de la que cuelga (siempre debajo de esta).
+   * `modal` = mientras siga abierta, el resto de ventanas de su grupo no
+   * reciben clics ni el foco (ver modal_target en compositor.c). */
+  struct window *parent;
+  int modal;
+  int min_group; /* minimizada junto con otra de su grupo: vuelve con ella */
 } window_t;
+
+/* Lado máximo de una ventana normal (un monitor 4K entero). */
+#define WINDOW_MAX_DIM 4096
 
 window_t *window_create(int x, int y, int w, int h, const char *title,
                         uint32_t flags);
@@ -233,7 +249,10 @@ int window_is_animating(window_t *win);
 void window_start_minimize_animation(window_t *win, rect_t target);
 void window_start_restore_animation(window_t *win, rect_t target);
 
-// Resize de la ventana. Realloca content_buffer y surface. Solo debe
-// llamarse desde el hilo del compositor. No emite WINSRV_EV_RESIZE.
-void window_resize(window_t *win, int new_w, int new_h);
-
+// Cambia el tamaño exterior conservando el contenido; lo que se descubre se
+// rellena repitiendo el borde, no de negro, hasta que la app pinte. Con `live`
+// (arrastrando un borde) guarda los buffers para el siguiente cambio;
+// window_resize_done() suelta lo que sobra. Solo desde el hilo del compositor.
+// No emite WINSRV_EV_RESIZE. Devuelve 1 si la ventana queda con ese tamaño.
+int window_resize(window_t *win, int new_w, int new_h, int live);
+void window_resize_done(window_t *win);

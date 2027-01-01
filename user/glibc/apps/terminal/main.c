@@ -35,7 +35,7 @@ extern void _exit(int status) __attribute__((noreturn));
 #define ROWS 30
 #define PAD_X 12
 #define PAD_Y 10
-#define TERM_TITLEBAR_H 32
+#define TERM_TITLEBAR_H AUI_TITLEBAR_H
 #define CMD_CLEAR 1000
 
 static int g_cell_w = 8;
@@ -271,13 +271,30 @@ static void handle_mouse_event(const winsrv_event_t *ev) {
 // ---------------------------------------------------------------------------
 // Procesa el input acumulado: scrollback, Home/End, o PTY.
 // ---------------------------------------------------------------------------
+// Teclas de flecha, Inicio y Fin en modo aplicación (DECCKM, lo piden vim, less,
+// htop...): ESC O A en vez de ESC [ A.
+static void send_keys(const uint8_t *buf, int n) {
+  uint8_t out[sizeof(g_in_buf)];
+  if (!g_term.mode_appcursor || n > (int)sizeof(out)) {
+    pty_send(buf, (size_t)n);
+    return;
+  }
+  for (int i = 0; i < n; i++) {
+    out[i] = buf[i];
+    if (i >= 1 && buf[i] == '[' && buf[i - 1] == 0x1b && i + 1 < n &&
+        ((buf[i + 1] >= 'A' && buf[i + 1] <= 'D') || buf[i + 1] == 'H' || buf[i + 1] == 'F'))
+      out[i] = 'O';
+  }
+  pty_send(out, (size_t)n);
+}
+
 static void process_input(const uint8_t *buf, int n) {
   // [FIX] En alternate screen no interceptamos NADA. PgUp/PgDn/Home/End
   // son para la app (top scrollea con ellos, vim los usa para moverse,
   // less también). Pasamos todo al PTY sin tocar el scrollback local.
   if (g_term.using_alternate) {
     if (g_master >= 0)
-      pty_send(buf, (size_t)n);
+      send_keys(buf, n);
     return;
   }
 
@@ -306,7 +323,7 @@ static void process_input(const uint8_t *buf, int n) {
   g_cursor_last_ms = monotonic_ms();
 
   if (g_master >= 0)
-    pty_send(buf, (size_t)n);
+    send_keys(buf, n);
   terminal_scroll_to_bottom(&g_term);
 }
 
@@ -495,7 +512,6 @@ int main(int argc, char **argv) {
     // si la variable NO existe, así init sigue pudiendo sobreescribir
     // lo que quiera antes de que terminal arranque.
     setenv("PATH", "/usr/bin:/usr/sbin:/usr/local/bin:/bin:/sbin", 0);
-    setenv("TERM", "xterm-256color", 0);
     setenv("HOME", "/data", 0);
     setenv("USER", "root", 0);
     setenv("LOGNAME", "root", 0);
@@ -506,6 +522,12 @@ int main(int argc, char **argv) {
     setenv("GIT_CONFIG_GLOBAL", "/dev/null", 0);
     setenv("GIT_CONFIG_SYSTEM", "/dev/null", 0);
   }
+
+  // Lo que es este terminal, venga el entorno de donde venga: abierto desde el
+  // Dock llegaba sin TERM y bash (modo "dumb") pasaba las líneas largas de lado,
+  // con un '<' delante, en vez de seguir en la fila de abajo.
+  setenv("TERM", "xterm-256color", 1);
+  setenv("COLORTERM", "truecolor", 1);
 
   setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 0); // tambien si lo abre el Dock
 
@@ -687,21 +709,10 @@ int main(int argc, char **argv) {
         g_ch = new_ch;
         g_menu.open = 0;
 
-        // Resize de la grid. Preserva el contenido visible top-left.
+        // Siempre se repinta TODO: aunque no cambien las columnas ni las filas, el
+        // buffer de píxeles es nuevo y está vacío.
         terminal_resize(&g_term, new_cols, new_rows);
-
-        // Forzar render inmediato (sin esperar al loop, que puede tardar
-        // si el cursor está en fase hold y no marca dirty).
-        terminal_render(&g_term, g_pixels, g_cw, PAD_X, PAD_Y, g_cell_w,
-                        g_cell_h, font_system_mono());
-        terminal_clear_dirty(&g_term);
-
-        // Blit del buffer COMPLETO. Cubre:
-        //   1. Las celdas (con el contenido preservado).
-        //   2. El padding PAD_X/PAD_Y, que el kernel rellenó con
-        //      WIN11_SURFACE_CARD al hacer window_resize y que hay que
-        //      sobrescribir con el bg del terminal.
-        sys_win_blit(win, 0, 0, g_cw, g_ch, 0, 0, g_cw, g_pixels);
+        repaint_all();
 
         // Avisar al shell. ioctl(TIOCSWINSZ) ya envía SIGWINCH al
         // foreground pgroup del PTY; no hace falta el kill explícito.

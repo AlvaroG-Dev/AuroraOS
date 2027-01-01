@@ -66,12 +66,59 @@ static int find_slot_by_win_locked(window_t *win) {
   return -1;
 }
 
-static void enqueue_event_locked(winsrv_entry_t *e, const winsrv_event_t *ev) {
-  if (e->event_count >= WINSRV_EVENT_QUEUE) {
-    // Cola llena: descartar el más viejo.
-    e->event_head = (e->event_head + 1) % WINSRV_EVENT_QUEUE;
-    e->event_count--;
+/* Eventos que describen un estado: si se pierde uno, la ventana se queda mal
+ * hasta el siguiente cambio (p. ej. un RESIZE perdido = zona sin pintar). */
+static int event_is_state(uint32_t type) {
+  return type == WINSRV_EV_RESIZE || type == WINSRV_EV_MOVE ||
+         type == WINSRV_EV_STATE || type == WINSRV_EV_FOCUS ||
+         type == WINSRV_EV_BLUR || type == WINSRV_EV_CLOSE;
+}
+
+static int event_is_motion(const winsrv_event_t *ev) {
+  return ev->type == WINSRV_EV_MOUSE && (ev->data & (1u << 9));
+}
+
+/* Cola llena: se quita el movimiento de ratón más viejo; si no hay, lo más
+ * viejo que no sea de estado; y solo en último término, lo más viejo. */
+static void drop_one_locked(winsrv_entry_t *e) {
+  int victim = -1;
+  for (int i = 0; i + 1 < e->event_count; i++) {
+    winsrv_event_t *a = &e->events[(e->event_head + i) % WINSRV_EVENT_QUEUE];
+    winsrv_event_t *b = &e->events[(e->event_head + i + 1) % WINSRV_EVENT_QUEUE];
+    /* Un PTR lleva el estado de los botones: solo sobra si el siguiente es
+     * otro movimiento con los mismos. */
+    if (event_is_motion(a) || (a->type == WINSRV_EV_PTR &&
+                               b->type == WINSRV_EV_PTR && a->data == b->data)) {
+      victim = i;
+      break;
+    }
+    if (victim < 0 && !event_is_state(a->type))
+      victim = i;
   }
+  if (victim < 0)
+    victim = 0;
+  for (int i = victim; i > 0; i--)
+    e->events[(e->event_head + i) % WINSRV_EVENT_QUEUE] =
+        e->events[(e->event_head + i - 1) % WINSRV_EVENT_QUEUE];
+  e->event_head = (e->event_head + 1) % WINSRV_EVENT_QUEUE;
+  e->event_count--;
+}
+
+static void enqueue_event_locked(winsrv_entry_t *e, const winsrv_event_t *ev) {
+  /* Tamaño y posición: solo vale el último. Una app lenta no repinta veinte
+   * tamaños atrasados mientras se arrastra un borde. */
+  if (ev->type == WINSRV_EV_RESIZE || ev->type == WINSRV_EV_MOVE) {
+    for (int i = 1; i <= e->event_count && i <= 64; i++) {
+      winsrv_event_t *q =
+          &e->events[(e->event_tail - i + WINSRV_EVENT_QUEUE) % WINSRV_EVENT_QUEUE];
+      if (q->type == ev->type) {
+        *q = *ev;
+        return;
+      }
+    }
+  }
+  if (e->event_count >= WINSRV_EVENT_QUEUE)
+    drop_one_locked(e);
   e->events[e->event_tail] = *ev;
   e->event_tail = (e->event_tail + 1) % WINSRV_EVENT_QUEUE;
   e->event_count++;
@@ -117,8 +164,7 @@ int winsrv_create_window_ex(task_t *owner, int x, int y, int w, int h,
   }
   // Un popup puede ser mas pequeno que una ventana normal (menus, tooltips).
   int min = (wflags & WIN_FLAGS_POPUP) ? 8 : 64;
-  int big = aurora_kiosk() || (wflags & (WIN_FLAGS_LOCK | WIN_FLAGS_OVERLAY));
-  if (w < min || h < min || w > (big ? 4096 : 2048) || h > (big ? 4096 : 2048))
+  if (w < min || h < min || w > WINDOW_MAX_DIM || h > WINDOW_MAX_DIM)
     return -1;
 
   char ktitle[64];
@@ -529,6 +575,17 @@ void winsrv_console_output(char c) {
   winsrv_post_event(win, WINSRV_EV_OUTPUT, (int32_t)(uint8_t)c, 0, 0);
 }
 
+/* ¿Son las dos ventanas de la misma tarea? */
+int winsrv_same_owner(window_t *a, window_t *b) {
+  if (!g_ready)
+    return 0;
+  unsigned long flags = spin_lock_irqsave(&winsrv_lock);
+  int i = find_slot_by_win_locked(a), j = find_slot_by_win_locked(b);
+  int same = i >= 0 && j >= 0 && g_windows[i].owner == g_windows[j].owner;
+  spin_unlock_irqrestore(&winsrv_lock, flags);
+  return same;
+}
+
 int winsrv_has_window(window_t *win) {
   if (!g_ready)
     return 0;
@@ -730,8 +787,8 @@ int winsrv_set_menu(task_t *owner, int win_id, uint32_t caps) {
 }
 
 int winsrv_request_resize(task_t *owner, int win_id, int w, int h) {
-  if (!g_ready || win_id < 0 || win_id >= WINSRV_MAX_WINDOWS || w < 200 ||
-      h < 100 || w > 2048 || h > 2048)
+  if (!g_ready || win_id < 0 || win_id >= WINSRV_MAX_WINDOWS || w < 64 ||
+      h < 64 || w > WINDOW_MAX_DIM || h > WINDOW_MAX_DIM)
     return -1;
   unsigned long flags = spin_lock_irqsave(&winsrv_lock);
   winsrv_entry_t *e = &g_windows[win_id];
@@ -781,6 +838,16 @@ int winsrv_set_state(task_t *owner, int win_id, int state) {
       win->solid_y1 = b;
     }
     spin_unlock_irqrestore(&winsrv_lock, flags);
+    return 0;
+  }
+  if ((state & WINSRV_STATE_PARENT) && !(state & WINSRV_STATE_MIN_SIZE)) {
+    int pid = state & 0xFF, modal = (state >> 8) & 1;
+    window_t *parent = NULL;
+    if (pid < WINSRV_MAX_WINDOWS && pid != win_id && g_windows[pid].in_use &&
+        g_windows[pid].owner == owner)
+      parent = g_windows[pid].win;
+    spin_unlock_irqrestore(&winsrv_lock, flags);
+    compositor_set_parent(win, parent, modal, pid == WINSRV_PARENT_AUTO);
     return 0;
   }
   if (state & WINSRV_STATE_MIN_SIZE) {

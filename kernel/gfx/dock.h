@@ -57,6 +57,8 @@ int dock_glass_rects(glass_rect_t *out, int max);
 int dock_item_rect(const taskbar_item_t *item, rect_t *out);
 
 // Icono pulsado (se oscurece mientras el botón está abajo). NULL = ninguno.
+void dock_hide_tip(int hide);
+int dock_icons_top(void);
 void dock_set_pressed(taskbar_item_t *item);
 
 // Rebote de "app abriéndose", como macOS al lanzar una aplicación.

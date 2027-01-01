@@ -46,6 +46,11 @@ int compositor_get_wallpaper(char *out, size_t cap);
 void compositor_set_cursor(window_t *win, int shape);
 /* El cliente pide mover (edges=0) o redimensionar (RESIZE_EDGE_*) su ventana. */
 void compositor_begin_grab(window_t *win, int edges);
+/* `win` cuelga de `parent` (NULL = suelta). `automatic`: el padre es la ventana
+ * del mismo dueño que esté más arriba. */
+void compositor_set_parent(window_t *win, window_t *parent, int modal, int automatic);
+/* Ventanas de un icono del Dock sin contar sus diálogos. */
+int compositor_item_windows(const taskbar_item_t *item);
 /* El cliente pide un tamano exterior (con barra de titulo) distinto. */
 void compositor_request_resize(window_t *win, int w, int h);
 // Siguiente peticion de lanzamiento pendiente, o 0 si no hay.

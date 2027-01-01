@@ -704,8 +704,12 @@ static inline int aui__create_fixed_window(int w, int h, const char *title) {
   int x = (sw - w) / 2, y = (sh - h) / 3;
   if (x < 0) x = 0;
   if (y < 28) y = 28;
-  return (int)syscall(ASYS_WIN_CREATE_EX, (uint64_t)x, (uint64_t)y, (uint64_t)w,
-                      (uint64_t)h, (uint64_t)&req);
+  int win = (int)syscall(ASYS_WIN_CREATE_EX, (uint64_t)x, (uint64_t)y, (uint64_t)w,
+                         (uint64_t)h, (uint64_t)&req);
+  // Siempre delante de la ventana que lo abre (si la hay), que queda bloqueada.
+  if (win >= 0)
+    sys_win_set_parent(win, WIN_PARENT_AUTO, 1);
+  return win;
 }
 
 // Muestra un diálogo de tipo `kind` con título `heading` (negrita), detalle

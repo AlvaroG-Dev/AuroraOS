@@ -196,6 +196,14 @@ window_t *window_create(int x, int y, int w, int h, const char *title,
   win->pressed_btn = 0;
 
   win->maximized = 0;
+  win->tiled = 0;
+  win->content_opaque = 0;
+  win->content_spare = NULL;
+  win->spare_cap = 0;
+  win->pending_w = win->pending_h = 0;
+  win->parent = NULL;
+  win->modal = 0;
+  win->min_group = 0;
   win->min_w = win->min_h = 0;
   win->solid_x0 = win->solid_x1 = win->solid_y0 = win->solid_y1 = 0;
   win->pending_max = 0;
@@ -232,6 +240,8 @@ window_t *window_create(int x, int y, int w, int h, const char *title,
     return NULL;
   }
 
+  win->content_cap = (size_t)win->content_w * win->content_h;
+  win->surface_cap = (size_t)win->surface_w * win->surface_h;
   win->dirty = 1;
   win->content_dirty = 0;
   win_clear(win, (flags & WIN_FLAGS_ALPHA) ? 0 : AURORA_SURFACE_CARD);
@@ -281,6 +291,8 @@ void window_destroy(window_t *win) {
   }
   if (win->content_buffer)
     kfree(win->content_buffer);
+  if (win->content_spare)
+    kfree(win->content_spare);
   if (win->surface)
     kfree(win->surface);
   kfree(win);
@@ -1236,73 +1248,97 @@ void window_start_restore_animation(window_t *win, rect_t target) {
 }
 
 // ---------------------------------------------------------------------------
-// Resize atómico: se alocan ambos buffers antes de tocar la ventana, y el
-// intercambio de punteros/dimensiones ocurre bajo content_lock para que
-// winsrv_blit (otra CPU) nunca vea un buffer liberado ni dimensiones a medias.
-// Solo se llama desde el hilo del compositor.
+// Cambio de tamaño. Se reserva todo antes de tocar la ventana; la copia del
+// contenido y el intercambio de buffers van bajo content_lock, así winsrv_blit
+// (otra CPU) nunca ve un buffer liberado ni dimensiones a medias y no se pierde
+// lo que la app pinte mientras tanto. Solo desde el hilo del compositor.
 // ---------------------------------------------------------------------------
-void window_resize(window_t *win, int new_w, int new_h) {
-  if (!win)
-    return;
-  if (new_w < 200 || new_h < 100)
-    return;
-  if (new_w > 2048 || new_h > 2048)
-    return;
-  if (new_w == win->width && new_h == win->height)
-    return;
-
-  int tb = window_titlebar_h(win);
-  int new_content_w = new_w;
-  int new_content_h = new_h - tb;
-  if (new_content_w <= 0 || new_content_h <= 0)
-    return;
-
-  size_t new_buf_size =
-      (size_t)new_content_w * new_content_h * sizeof(uint32_t);
-  int new_surf_w = new_w + SH * 2;
-  int new_surf_h = new_h + SH * 2;
-  size_t new_surf_bytes = (size_t)new_surf_w * new_surf_h * sizeof(uint32_t);
-
-  uint32_t *new_content = (uint32_t *)kmalloc(new_buf_size);
-  if (!new_content)
-    return;
-  uint32_t *new_surface = (uint32_t *)kmalloc(new_surf_bytes);
-  if (!new_surface) {
-    kfree(new_content);
-    return;
+static uint32_t *alloc_px(size_t need, int live, size_t *cap) {
+  size_t n = live ? need + need / 4 : need;
+  uint32_t *p = (uint32_t *)kmalloc(n * sizeof(uint32_t));
+  if (!p && n != need) {
+    n = need;
+    p = (uint32_t *)kmalloc(n * sizeof(uint32_t));
   }
+  *cap = p ? n : 0;
+  return p;
+}
 
-  /* Copia del contenido antiguo (bounded). Puede perder un blit concurrente
-   * en curso; el cliente repinta al recibir WINSRV_EV_RESIZE. */
-  int copy_w = new_content_w < win->content_w ? new_content_w : win->content_w;
-  int copy_h = new_content_h < win->content_h ? new_content_h : win->content_h;
-  for (int y = 0; y < new_content_h; y++) {
-    uint32_t *dst_row = &new_content[y * new_content_w];
-    for (int x = 0; x < new_content_w; x++) {
-      uint32_t c = AURORA_SURFACE_CARD;
-      if (y < copy_h && x < copy_w)
-        c = win->content_buffer[y * win->content_w + x];
-      dst_row[x] = c;
+void window_resize_done(window_t *win) {
+  if (!win || !win->content_spare)
+    return;
+  kfree(win->content_spare);
+  win->content_spare = NULL;
+  win->spare_cap = 0;
+}
+
+int window_resize(window_t *win, int new_w, int new_h, int live) {
+  if (!win)
+    return 0;
+  if (new_w == win->width && new_h == win->height)
+    return 1;
+  int tb = window_titlebar_h(win);
+  int cw = new_w, ch = new_h - tb;
+  if (new_w < 64 || ch < 16 || new_w > WINDOW_MAX_DIM || new_h > WINDOW_MAX_DIM)
+    return 0;
+
+  int sw = new_w + SH * 2, sh = new_h + SH * 2;
+  size_t need_c = (size_t)cw * ch, need_s = (size_t)sw * sh;
+  if (win->spare_cap < need_c) {
+    size_t cap;
+    uint32_t *n = alloc_px(need_c, live, &cap);
+    if (!n)
+      return 0;
+    if (win->content_spare)
+      kfree(win->content_spare);
+    win->content_spare = n;
+    win->spare_cap = cap;
+  }
+  if (win->surface_cap < need_s || (!live && win->surface_cap > need_s * 2)) {
+    size_t cap;
+    uint32_t *n = alloc_px(need_s, live, &cap);
+    if (!n) {
+      window_resize_done(win);
+      return 0;
     }
+    kfree(win->surface); /* solo la usa este hilo */
+    win->surface = n;
+    win->surface_cap = cap;
   }
 
   unsigned long fl = spin_lock_irqsave(&win->content_lock);
-  uint32_t *old_content = win->content_buffer;
-  uint32_t *old_surface = win->surface;
-  win->content_buffer = new_content;
-  win->content_w = new_content_w;
-  win->content_h = new_content_h;
+  const uint32_t *old = win->content_buffer;
+  uint32_t *dst = win->content_spare;
+  int ow = win->content_w, oh = win->content_h;
+  int copy_w = imin(cw, ow), copy_h = imin(ch, oh);
+  for (int y = 0; y < ch; y++) {
+    uint32_t *row = &dst[(size_t)y * cw];
+    if (y >= copy_h) { /* fila nueva: como la última que había */
+      simd_copy_normal(row, row - cw, (size_t)cw);
+      continue;
+    }
+    simd_copy_normal(row, &old[(size_t)y * ow], (size_t)copy_w);
+    if (cw > copy_w)
+      simd_fill_row(row + copy_w, row[copy_w - 1], (size_t)(cw - copy_w));
+  }
+  size_t cap = win->content_cap;
+  win->content_spare = win->content_buffer;
+  win->content_buffer = dst;
+  win->content_cap = win->spare_cap;
+  win->spare_cap = cap;
+  win->content_w = cw;
+  win->content_h = ch;
   win->content_dmg = (rect_t){0, 0, 0, 0};
-  win->surface = new_surface;
-  win->surface_w = new_surf_w;
-  win->surface_h = new_surf_h;
+  win->surface_w = sw;
+  win->surface_h = sh;
   win->width = new_w;
   win->height = new_h;
   spin_unlock_irqrestore(&win->content_lock, fl);
 
-  kfree(old_content);
-  kfree(old_surface);
-
+  if (!live)
+    window_resize_done(win);
+  win->chrome_dmg = (rect_t){0, 0, 0, 0};
   win->dirty = 1;
   window_redraw_surface(win);
+  return 1;
 }

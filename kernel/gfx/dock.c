@@ -5,6 +5,7 @@
 #include "../heap.h"
 #include "../string.h"
 #include "font_manager.h"
+#include "compositor.h"
 #include "gfx_filter.h"
 #include "theme.h"
 #include <stddef.h>
@@ -35,6 +36,7 @@ static struct {
   uint64_t sig, prev_sig;
   int force;
   taskbar_item_t *pressed;
+  int no_tip; /* panel de ventanas abierto: sin tooltip que lo tape */
   struct {
     taskbar_item_t *item;
     int t_ms; /* tiempo transcurrido del rebote */
@@ -95,6 +97,14 @@ int dock_glass_rects(glass_rect_t *out, int max) {
   if (D.tip.w > 0 && n < max)
     out[n++] = (glass_rect_t){D.tip, TIP_BLUR};
   return n;
+}
+
+void dock_hide_tip(int hide) { D.no_tip = hide; }
+
+/* Borde superior que puede alcanzar un icono ampliado. */
+int dock_icons_top(void) {
+  return D.sh - DOCK_MARGIN_BOTTOM - DOCK_HEIGHT + DOCK_PAD_TOP + DOCK_ICON_BASE -
+         DOCK_ICON_MAX;
 }
 
 void dock_set_pressed(taskbar_item_t *item) {
@@ -300,7 +310,7 @@ int dock_update(int dt_ms) {
 
   /* Tooltip sobre el icono bajo el cursor. */
   D.tip = (rect_t){0, 0, 0, 0};
-  if (D.hover >= 0 && D.mag > 128) {
+  if (D.hover >= 0 && D.mag > 128 && !D.no_tip) {
     rect_t ir = D.slots[D.hover].r;
     int w = gfx_text_width(D.slots[D.hover].item->label, FONT_ID_MAIN_REGULAR) +
             22;
@@ -335,10 +345,11 @@ int dock_update(int dt_ms) {
     h = fnv(h, (uint32_t)D.slots[i].r.y);
     h = fnv(h, (uint32_t)D.slots[i].r.w);
     h = fnv(h, (uint32_t)D.slots[i].item->is_active);
-    h = fnv(h, (uint32_t)D.slots[i].item->win_count);
+    h = fnv(h, (uint32_t)compositor_item_windows(D.slots[i].item));
     h = fnv(h, (uint32_t)(D.slots[i].item->launching > 0));
   }
   h = fnv(h, (uint32_t)(uintptr_t)D.pressed);
+  h = fnv(h, (uint32_t)D.tip.w);
   D.sig = h;
 
   return D.mag != D.mag_target || bouncing || launching;
@@ -648,15 +659,18 @@ void dock_render(uint32_t *dst, int stride, rect_t clip) {
       gfx_blit_scaled_premul(dst, stride, clip, r.x, r.y, r.w, r.h,
                              silhouette(it, 0x60), S, S);
 
-    /* Indicador de app abierta: punto blanco bajo el icono (más brillante si
-     * es la activa; tenue mientras un lanzador se está abriendo). Un lanzador
-     * sin ventanas no lleva punto. */
+    /* Un punto blanco bajo el icono por cada ventana abierta, hasta cuatro (más
+     * brillante si es la app activa; tenue mientras un lanzador se abre). Un
+     * lanzador sin ventanas no lleva punto. */
     if ((!it->pinned && !it->recent) || it->win_count > 0 || it->launching > 0) {
       uint32_t col = it->is_active ? 0xFFFFFFFF : 0x90FFFFFF;
       if ((it->pinned || it->recent) && it->win_count == 0)
         col = 0x50FFFFFF;
-      gfx_fill_circle(dst, stride, clip, (float)r.x + r.w / 2.0f,
-                      (float)(p.y + p.h) - 5.0f, 2.0f, col);
+      int dots = imax(1, imin(4, compositor_item_windows(it)));
+      for (int k = 0; k < dots; k++)
+        gfx_fill_circle(dst, stride, clip,
+                        (float)r.x + r.w / 2.0f + (k * 2 - (dots - 1)) * 3.5f,
+                        (float)(p.y + p.h) - 5.0f, 2.0f, col);
     }
   }
 

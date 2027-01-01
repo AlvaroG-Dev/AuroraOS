@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <wayland-server.h>
 #include <xcb/composite.h>
+#include <xcb/sync.h>
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
 #include <xkbcommon/xkbcommon.h>
@@ -54,6 +55,7 @@
 #include "linux-drm-syncobj-v1-server-protocol.h"
 #include "presentation-time-server-protocol.h"
 #include "xdg-activation-v1-server-protocol.h"
+#include "xdg-dialog-v1-server-protocol.h"
 #include "xdg-output-unstable-v1-server-protocol.h"
 #include "xdg-decoration-unstable-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
@@ -85,9 +87,11 @@ static int g_mock;
 static struct { int used, w, h; uint32_t *px; char title[64]; } g_mw[MOCK_MAX_WIN];
 static int mock_dump(int sig, void *data);
 
-#define TITLEBAR_H 32 /* alto de la barra de titulo de Aurora */
+/* AURORA_TITLEBAR_HEIGHT de kernel/gfx/theme.h. Si no coincide, el contenido de
+ * todas las ventanas sale con menos filas de las que dibuja el cliente. */
+#define TITLEBAR_H 38
 #define WIN_MIN 64
-#define WIN_MAX 2048
+#define WIN_MAX 4096 /* WINDOW_MAX_DIM del kernel */
 
 typedef struct {
   uint32_t type;
@@ -120,6 +124,8 @@ static int win_create_ex(int x, int y, int w, int h, const char *title,
   req.flags = flags;
   snprintf(req.title, sizeof(req.title), "%s", title);
   if (g_mock) {
+    if (!(flags & WIN_FLAGS_NODECORATION))
+      h -= TITLEBAR_H; /* solo se guarda el contenido */
     for (int i = 0; i < MOCK_MAX_WIN; i++)
       if (!g_mw[i].used) {
         g_mw[i].used = 1;
@@ -139,6 +145,9 @@ static int win_create_ex(int x, int y, int w, int h, const char *title,
 #define WINSRV_STATE_MINIMIZE 1
 #define WINSRV_STATE_MAXIMIZE 2
 #define WINSRV_STATE_RESTORE 3
+#define WINSRV_STATE_PARENT (1 << 27)   /* | modal << 8 | id de la ventana padre */
+#define WINSRV_PARENT_NONE 0xFF
+#define WINSRV_STATE_MIN_SIZE (1 << 28) /* | ancho << 14 | alto del contenido */
 #define ASYS_DOCK_PIN (ASYS_BASE + 0x1A)
 #define ASYS_DOCK_POLL_LAUNCH (ASYS_BASE + 0x1B)
 #define ASYS_THEME_GET (ASYS_BASE + 0x70)
@@ -155,9 +164,12 @@ enum { MCMD_UNDO = 1, MCMD_CUT, MCMD_COPY, MCMD_PASTE, MCMD_SELALL, MCMD_SAVE };
 #define WINSRV_EV_STATE 12 /* x = 1: la ventana quedo maximizada */
 // Bordes para ASYS_WIN_BEGIN_GRAB (RESIZE_EDGE_* del compositor); 0 = mover.
 // Tamano exterior pedido por el cliente (con la barra de titulo de Aurora).
+static void mock_resize(int id, int w, int h, int live);
 static int win_request_resize(int id, int w, int h) {
-  if (g_mock)
+  if (g_mock) {
+    mock_resize(id, w, h - TITLEBAR_H, 0);
     return 0;
+  }
   return (int)syscall(ASYS_WIN_RESIZE, (long)id, (long)w, (long)h);
 }
 static int win_begin_grab(int id, int edges) {
@@ -194,8 +206,13 @@ static int win_set_title(int id, const char *title) {
   return (int)syscall(ASYS_WIN_SET_TITLE, (long)id, title);
 }
 static int win_set_state(int id, int state) {
-  if (g_mock)
+  if (g_mock) {
+    if (state & WINSRV_STATE_MIN_SIZE)
+      fprintf(stderr, "[mock] ventana %d minimo %dx%d\n", id, (state >> 14) & 0x3FFF, state & 0x3FFF);
+    else if (state & WINSRV_STATE_PARENT)
+      fprintf(stderr, "[mock] ventana %d padre %d modal %d\n", id, state & 0xFF, (state >> 8) & 1);
     return 0;
+  }
   return (int)syscall(ASYS_WIN_SET_STATE, (long)id, (long)state);
 }
 static int win_destroy(int id) {
@@ -215,6 +232,37 @@ static int g_nmev;
 static char *g_mclip;
 static size_t g_mclip_len;
 static uint32_t g_mclip_gen;
+
+static void mock_push(int id, uint32_t type, int x, int y, uint32_t data) {
+  for (int i = 0; i < g_nmev; i++) /* como winsrv: del tamaño solo vale el ultimo */
+    if (g_mev[i].id == id && type == WINSRV_EV_RESIZE && g_mev[i].ev.type == type) {
+      g_mev[i].ev = (winsrv_event_t){type, x, y, data};
+      return;
+    }
+  if (g_nmev < MOCK_MAX_EV) {
+    g_mev[g_nmev].id = id;
+    g_mev[g_nmev++].ev = (winsrv_event_t){type, x, y, data};
+  }
+}
+// Como window_resize() del kernel, pero lo que se descubre queda en rojo: las
+// pruebas buscan ese color para saber si algo se quedo sin pintar.
+static void mock_resize(int id, int w, int h, int live) {
+  if (id < 0 || id >= MOCK_MAX_WIN || !g_mw[id].used || w < 16 || h < 16)
+    return;
+  uint32_t *n = malloc((size_t)w * h * 4);
+  if (!n)
+    return;
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      n[(size_t)y * w + x] = x < g_mw[id].w && y < g_mw[id].h
+                                 ? g_mw[id].px[(size_t)y * g_mw[id].w + x]
+                                 : 0xFFFF0000u;
+  free(g_mw[id].px);
+  g_mw[id].px = n;
+  g_mw[id].w = w;
+  g_mw[id].h = h;
+  mock_push(id, WINSRV_EV_RESIZE, w, h, (uint32_t)live);
+}
 
 static int win_poll(int id, winsrv_event_t *ev) {
   if (g_mock) {
@@ -444,6 +492,14 @@ struct xsurf {
   int win_id; /* -1 = aun no mapeada */
   struct wl_list wlink; /* en g_wins mientras esta mapeada */
   int cw, ch; /* tamano del contenido de la ventana */
+  // Cambio de tamano (ver xs_resized)
+  int resizing;     /* el usuario esta arrastrando un borde */
+  int waiting;      /* configure enviado y el cliente aun no ha pintado ese tamano */
+  int pend;         /* hay un tamano mas nuevo esperando a que conteste */
+  uint32_t conf_ms; /* cuando se envio el ultimo configure */
+  int last_gw, last_gh;       /* tamano visible del ultimo commit */
+  int fill_w, fill_h, fill_gw, fill_gh; /* con que tamanos se relleno el borde */
+  int grow_n;       /* respuestas seguidas mas grandes de lo pedido */
   int wx, wy; /* origen del contenido en pantalla */
   int last_buttons;
   // Popups
@@ -478,6 +534,9 @@ struct toplevel {
   int inset_state;  /* 0 sin decidir, 1 recorte CSD activo, 2 sin recorte */
   int in_l, in_t, in_r, in_b; /* recorte aplicado en el ultimo commit */
   const struct csd_rule *rule;
+  struct toplevel *parent;        /* dialogo: ventana de la que cuelga */
+  int modal;                      /* bloquea a su grupo mientras este abierto */
+  struct wl_resource *dialog_res; /* xdg_dialog_v1 */
 };
 
 struct data_source {
@@ -648,6 +707,7 @@ static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
   wl_array_release(&states);
   uint32_t serial = wl_display_next_serial(g_display);
   tl->xs->last_serial = serial;
+  tl->xs->acked = 0;
   xdg_surface_send_configure(tl->xs->res, serial);
   tl->xs->configured_sent = 1;
 }
@@ -1232,6 +1292,166 @@ static int popup_has_alpha(const struct xsurf *xs) {
   return xs && xs->is_popup && !xs->x_or;
 }
 
+// ---------------------------------------------------------------------------
+// Cambio de tamano
+//
+// La ventana de Aurora sigue al raton en cada fotograma; el cliente tarda lo que
+// tarde en pintar cada tamano. Mientras se arrastra no se le manda otro tamano
+// hasta que conteste al anterior (o pasen CONF_WAIT_MS): si se acumulan, va
+// pintando los atrasados. Lo que aun no cubre se rellena repitiendo su borde.
+// ---------------------------------------------------------------------------
+#define CONF_WAIT_MS 150
+static void root_update(struct surface *root, rc_t d);
+static int xwm_resize_busy(const struct toplevel *tl);
+
+static void xs_configure_now(struct xsurf *xs) {
+  xs->pend = 0;
+  // Si ya tiene ese tamano (lo ha pedido el) no va a pintar nada nuevo: esperar
+  // haria pasar por respuesta su siguiente cambio de tamano propio.
+  xs->waiting = xs->last_gw != xs->cw || xs->last_gh != xs->ch;
+  xs->conf_ms = now_ms();
+  toplevel_send_configure(xs->tl, xs->cw, xs->ch);
+}
+
+static int xs_can_configure(const struct xsurf *xs) {
+  if (!xs->waiting)
+    return 1;
+  if (xs->tl->is_x && xwm_resize_busy(xs->tl))
+    return 0;
+  return now_ms() - xs->conf_ms >= CONF_WAIT_MS;
+}
+
+// La ventana de Aurora tiene un tamano nuevo (live: con el borde agarrado).
+static void xs_resized(struct xsurf *xs, int w, int h, int live) {
+  int grew = w > xs->cw || h > xs->ch, changed = w != xs->cw || h != xs->ch;
+  xs->cw = w;
+  xs->ch = h;
+  xs->resizing = live;
+  if (live)
+    xs->grow_n = 0;
+  if (!changed && !xs->pend)
+    return;
+  if (live && !xs_can_configure(xs))
+    xs->pend = 1;
+  else
+    xs_configure_now(xs);
+  // Si el cliente ya habia pintado ese tamano (lo pidio el), esa parte se
+  // recorto al volcarla y nadie la va a repintar.
+  struct surface *s = xs->surface;
+  if (grew && s && s->has_content)
+    root_update(s, (rc_t){0, 0, s->dw, s->dh});
+}
+
+// El cliente acaba de pintar gw x gh: ¿es la respuesta al ultimo configure, o ha
+// cambiado de tamano por su cuenta (un dialogo que se despliega)?
+static void xs_client_size(struct xsurf *xs, int gw, int gh) {
+  struct toplevel *tl = xs->tl;
+  int reply = xs->waiting;
+  if (tl->is_x ? (gw == xs->cw && gh == xs->ch) : xs->acked)
+    xs->waiting = 0;
+  if (xs->pend && !xs->waiting) {
+    xs_configure_now(xs);
+  } else if (!tl->is_x && !xs->waiting && !xs->pend && !xs->resizing &&
+             !tl->maximized && !tl->fullscreen && (gw != xs->cw || gh != xs->ch)) {
+    // X11 ya lo pide con ConfigureRequest. Si contesta con algo menor no se
+    // encoge la ventana (los terminales redondean a celdas enteras); si es
+    // mayor es que ese es su minimo.
+    int grow = gw > xs->cw || gh > xs->ch;
+    int own = !reply && (gw != xs->last_gw || gh != xs->last_gh);
+    if (own)
+      xs->grow_n = 0;
+    if (own || (reply && grow && xs->grow_n++ < 3)) {
+      int mw = OUT_W, mh = OUT_H - BAR_TOP - DOCK_RESERVE - TITLEBAR_H;
+      int nw = gw < mw ? gw : mw, nh = gh < mh ? gh : mh;
+      if (nw < WIN_MIN) nw = WIN_MIN;
+      if (nh < WIN_MIN - TITLEBAR_H) nh = WIN_MIN - TITLEBAR_H;
+      if (nw != xs->cw || nh != xs->ch)
+        win_request_resize(xs->win_id, nw, nh + TITLEBAR_H);
+    }
+  }
+  xs->last_gw = gw;
+  xs->last_gh = gh;
+}
+
+// Rellena lo que la ventana tiene de mas respecto al cliente (gw x gh, que
+// empieza en `px`) repitiendo su ultima columna y su ultima fila.
+static void xs_fill_rest(struct xsurf *xs, const uint32_t *px, int stride, int gw, int gh) {
+  int ew = xs->cw - gw, eh = xs->ch - gh;
+  xs->fill_w = xs->cw; xs->fill_h = xs->ch;
+  xs->fill_gw = gw; xs->fill_gh = gh;
+  if (ew > 0) {
+    uint32_t *t = malloc((size_t)ew * xs->ch * 4);
+    if (t) {
+      for (int y = 0; y < xs->ch; y++) {
+        uint32_t c = px[(size_t)(y < gh ? y : gh - 1) * stride + gw - 1];
+        for (int x = 0; x < ew; x++)
+          t[(size_t)y * ew + x] = c;
+      }
+      win_blit(xs->win_id, gw, 0, 0, 0, ew, xs->ch, ew, t);
+      free(t);
+    }
+  }
+  if (eh > 0) {
+    int w = gw < xs->cw ? gw : xs->cw;
+    uint32_t *t = malloc((size_t)w * eh * 4);
+    if (t) {
+      for (int y = 0; y < eh; y++)
+        memcpy(t + (size_t)y * w, px + (size_t)(gh - 1) * stride, (size_t)w * 4);
+      win_blit(xs->win_id, 0, gh, 0, 0, w, eh, w, t);
+      free(t);
+    }
+  }
+}
+
+// Minimo del cliente (en contenido de la ventana de Aurora) para el kernel: el
+// borde se para ahi al arrastrar.
+static void tl_push_min(struct toplevel *tl) {
+  struct xsurf *xs = tl->xs;
+  if (!xs || xs->win_id < 0 || xs->is_popup)
+    return;
+  int w = tl->min_w, h = tl->min_h;
+  if (tl->inset_state == 1) {
+    w -= tl->in_l + tl->in_r;
+    h -= tl->in_t + tl->in_b;
+  }
+  if (w < 0) w = 0;
+  if (h < 0) h = 0;
+  if (w > OUT_W) w = OUT_W;
+  if (h > OUT_H) h = OUT_H;
+  win_set_state(xs->win_id, WINSRV_STATE_MIN_SIZE | (w << 14) | h);
+}
+
+// Le dice al kernel de que ventana cuelga esta: siempre encima de ella, y si es
+// modal la de debajo queda bloqueada.
+static void tl_push_parent(struct toplevel *tl) {
+  if (!tl->xs || tl->xs->win_id < 0)
+    return;
+  int pid = tl->parent && tl->parent->xs && tl->parent->xs->win_id >= 0
+                ? tl->parent->xs->win_id : WINSRV_PARENT_NONE;
+  win_set_state(tl->xs->win_id, WINSRV_STATE_PARENT | (tl->modal ? 1 << 8 : 0) | pid);
+}
+
+static void tl_set_parent_modal(struct toplevel *tl, struct toplevel *parent, int modal) {
+  for (struct toplevel *p = parent; p; p = p->parent)
+    if (p == tl)
+      parent = NULL; /* haria un bucle */
+  if (tl->parent == parent && tl->modal == modal)
+    return;
+  tl->parent = parent;
+  tl->modal = modal;
+  tl_push_parent(tl);
+}
+
+// `tl` desaparece: nadie debe seguir apuntando a ella.
+static void tl_forget(struct toplevel *tl) {
+  struct toplevel *o;
+  wl_list_for_each(o, &g_toplevels, link)
+    if (o->parent == tl)
+      o->parent = tl->parent; /* igual que hace el kernel */
+  if (tl->dialog_res)
+    wl_resource_set_user_data(tl->dialog_res, NULL);
+}
+
 // Crea la ventana de Aurora de un toplevel (ventana normal con barra de
 // titulo) o de un popup (sin decoracion, sin Dock, sin foco).
 static void xs_map(struct xsurf *xs, int w, int h) {
@@ -1259,8 +1479,10 @@ static void xs_map(struct xsurf *xs, int w, int h) {
                            (xs->own_margins ? WIN_FLAGS_NOSHADOW : 0) |
                            (xs->remap ? WIN_FLAGS_NOANIM : 0));
   } else {
-    if (xs->tl && xs->tl->min_w > w) w = xs->tl->min_w; /* respeta set_min_size */
-    if (xs->tl && xs->tl->min_h > h) h = xs->tl->min_h;
+    if (xs->tl && !xs->tl->is_x) { /* respeta set_min_size */
+      if (xs->tl->min_w > w) w = xs->tl->min_w;
+      if (xs->tl->min_h > h) h = xs->tl->min_h;
+    }
     if (w < WIN_MIN) w = WIN_MIN;
     if (h < WIN_MIN - TITLEBAR_H) h = WIN_MIN - TITLEBAR_H;
     if (w > WIN_MAX || h + TITLEBAR_H > WIN_MAX) {
@@ -1281,7 +1503,13 @@ static void xs_map(struct xsurf *xs, int w, int h) {
     int n = g_win_count % 5;
     xs->wx = 80 + 260 * n;
     xs->wy = 60 + 50 * n + TITLEBAR_H;
-    if (!g_mock && !(xs->tl && xs->tl->is_x)) {
+    struct xsurf *px = xs->tl && xs->tl->parent ? xs->tl->parent->xs : NULL;
+    int child = px && px->win_id >= 0;
+    if (child) { /* un dialogo sale centrado sobre su ventana */
+      xs->wx = px->wx + (px->cw - w) / 2;
+      xs->wy = px->wy + (px->ch - h) / 2;
+    }
+    if (!g_mock && (child || !(xs->tl && xs->tl->is_x))) {
       // Entera dentro de la pantalla y por encima del Dock.
       if (xs->wx + w > OUT_W) xs->wx = OUT_W - w;
       if (xs->wx < 0) xs->wx = 0;
@@ -1345,9 +1573,22 @@ static void xs_map(struct xsurf *xs, int w, int h) {
   }
   xs->cw = w;
   xs->ch = h;
+  xs->resizing = xs->waiting = xs->pend = xs->grow_n = 0;
+  xs->last_gw = w;
+  xs->last_gh = h;
+  xs->fill_w = xs->fill_h = 0;
   wl_list_insert(&g_wins, &xs->wlink);
+  if (xs->tl) {
+    struct toplevel *o;
+    tl_push_min(xs->tl);
+    if (xs->tl->parent)
+      tl_push_parent(xs->tl);
+    wl_list_for_each(o, &g_toplevels, link)
+      if (o->parent == xs->tl) /* el dialogo se abrio antes que su ventana */
+        tl_push_parent(o);
+  }
   if (shrunk && xs->tl)
-    toplevel_send_configure(xs->tl, w, h);
+    xs_configure_now(xs);
   if (xs->tl && xs->tl->is_x)
     xwm_sync_pos(xs);
   wl_event_source_timer_update(g_pump_timer, 4);
@@ -1552,7 +1793,10 @@ static void present(struct surface *s, const uint32_t *px, int w, int h, rc_t d)
       int b = tl->maximized ? 0 : tl->rule->b, t = tl->rule->t;
       if (gw - l - r >= WIN_MIN && gh - t - b >= WIN_MIN - TITLEBAR_H) {
         gx += l; gy += t; gw -= l + r; gh -= t + b;
-        tl->in_l = l; tl->in_t = t; tl->in_r = r; tl->in_b = b;
+        if (tl->in_l != l || tl->in_t != t || tl->in_r != r || tl->in_b != b) {
+          tl->in_l = l; tl->in_t = t; tl->in_r = r; tl->in_b = b;
+          tl_push_min(tl);
+        }
       }
     }
   }
@@ -1586,8 +1830,11 @@ static void present(struct surface *s, const uint32_t *px, int w, int h, rc_t d)
   }
   rc_t r = fresh ? (rc_t){0, 0, w, h} : d;
   r = rc_clip(r, (rc_t){gx, gy, gx + gw, gy + gh});
-  if (rc_empty(r))
+  if (rc_empty(r)) {
+    if (tl)
+      xs_client_size(xs, gw, gh);
     return;
+  }
   if (popup_has_alpha(xs)) {
     // Wayland entrega el color premultiplicado; el compositor lo espera sin
     // premultiplicar.
@@ -1614,6 +1861,14 @@ static void present(struct surface *s, const uint32_t *px, int w, int h, rc_t d)
   }
   win_blit(xs->win_id, r.x0 - gx, r.y0 - gy, r.x0, r.y0, r.x1 - r.x0,
            r.y1 - r.y0, w, (uint32_t *)px);
+  if (!tl)
+    return;
+  if ((gw < xs->cw || gh < xs->ch) &&
+      (r.x1 == gx + gw || r.y1 == gy + gh || xs->fill_w != xs->cw ||
+       xs->fill_h != xs->ch || xs->fill_gw != gw || xs->fill_gh != gh))
+    xs_fill_rest(xs, px + (size_t)gy * w + gx, w, gw, gh);
+  if (!fresh)
+    xs_client_size(xs, gw, gh);
 }
 
 // `d` (coordenadas de la superficie raiz) ha cambiado: componer y presentar.
@@ -3109,7 +3364,68 @@ static void tl_set_app_id(struct wl_client *c, struct wl_resource *r, const char
     win_set_app_id(tl->xs->win_id, tl->app_id);
 }
 static void tl_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *p) {
-  (void)c; (void)r; (void)p;
+  (void)c;
+  struct toplevel *tl = wl_resource_get_user_data(r);
+  tl_set_parent_modal(tl, p ? wl_resource_get_user_data(p) : NULL, tl->modal);
+}
+
+// xdg_dialog_v1 (GTK4, Qt 6): el cliente dice cuando un dialogo es modal.
+static void dlg_destroy_req(struct wl_client *c, struct wl_resource *r) {
+  (void)c;
+  wl_resource_destroy(r);
+}
+static void dlg_set_modal(struct wl_client *c, struct wl_resource *r) {
+  (void)c;
+  struct toplevel *tl = wl_resource_get_user_data(r);
+  if (tl)
+    tl_set_parent_modal(tl, tl->parent, 1);
+}
+static void dlg_unset_modal(struct wl_client *c, struct wl_resource *r) {
+  (void)c;
+  struct toplevel *tl = wl_resource_get_user_data(r);
+  if (tl)
+    tl_set_parent_modal(tl, tl->parent, 0);
+}
+static void dlg_resource_destroy(struct wl_resource *r) {
+  struct toplevel *tl = wl_resource_get_user_data(r);
+  if (tl) {
+    tl->dialog_res = NULL;
+    tl_set_parent_modal(tl, tl->parent, 0);
+  }
+}
+static const struct xdg_dialog_v1_interface dlg_impl = {
+    .destroy = dlg_destroy_req,
+    .set_modal = dlg_set_modal,
+    .unset_modal = dlg_unset_modal,
+};
+static void dlgm_get(struct wl_client *c, struct wl_resource *m, uint32_t id,
+                     struct wl_resource *top) {
+  struct toplevel *tl = wl_resource_get_user_data(top);
+  if (tl->dialog_res) {
+    wl_resource_post_error(m, XDG_WM_DIALOG_V1_ERROR_ALREADY_USED,
+                           "el toplevel ya tiene un xdg_dialog_v1");
+    return;
+  }
+  struct wl_resource *r = wl_resource_create(c, &xdg_dialog_v1_interface, 1, id);
+  if (!r) {
+    wl_client_post_no_memory(c);
+    return;
+  }
+  wl_resource_set_implementation(r, &dlg_impl, tl, dlg_resource_destroy);
+  tl->dialog_res = r;
+}
+static const struct xdg_wm_dialog_v1_interface dlgm_impl = {
+    .destroy = dlg_destroy_req,
+    .get_xdg_dialog = dlgm_get,
+};
+static void dlgm_bind(struct wl_client *c, void *data, uint32_t ver, uint32_t id) {
+  (void)data; (void)ver;
+  struct wl_resource *r = wl_resource_create(c, &xdg_wm_dialog_v1_interface, 1, id);
+  if (!r) {
+    wl_client_post_no_memory(c);
+    return;
+  }
+  wl_resource_set_implementation(r, &dlgm_impl, NULL, NULL);
 }
 static void tl_show_menu(struct wl_client *c, struct wl_resource *r, struct wl_resource *seat, uint32_t serial, int32_t x, int32_t y) {
   (void)c; (void)r; (void)seat; (void)serial; (void)x; (void)y;
@@ -3138,6 +3454,7 @@ static void tl_set_min_size(struct wl_client *c, struct wl_resource *r, int32_t 
   (void)c;
   struct toplevel *tl = wl_resource_get_user_data(r);
   tl->min_w = w; tl->min_h = h;
+  tl_push_min(tl);
   // Si la ventana ya existe y es mas pequena que el minimo del cliente, se
   // agranda (la geometria de ventana excluye las sombras CSD; el recorte de
   // marcos se suma tambien).
@@ -3230,6 +3547,7 @@ static void toplevel_resource_destroy(struct wl_resource *r) {
     xs_unmap(tl->xs);
     tl->xs->tl = NULL;
   }
+  tl_forget(tl);
   wl_list_remove(&tl->link);
   free(tl);
 }
@@ -3447,6 +3765,16 @@ static void deco_mgr_bind(struct wl_client *c, void *d, uint32_t v, uint32_t id)
   wl_resource_set_implementation(r, &deco_mgr_impl, NULL, NULL);
 }
 
+// La decoracion llega a veces despues del primer configure (GTK3 la pide tras su
+// commit inicial), que ya salio "tiled" por no saberse aun. GTK no cambia de
+// tamano por su cuenta mientras esta tiled: hay que corregirselo.
+static void tl_became_ssd(struct toplevel *tl) {
+  if (!tl || tl->is_x || !tl->xs || !tl->xs->configured_sent)
+    return;
+  int mapped = tl->xs->win_id >= 0;
+  toplevel_send_configure(tl, mapped ? tl->xs->cw : 0, mapped ? tl->xs->ch : 0);
+}
+
 // org_kde_kwin_server_decoration: mismo efecto para toolkits que solo conocen
 // el protocolo de KDE.
 static void kde_release(struct wl_client *c, struct wl_resource *r) {
@@ -3471,10 +3799,13 @@ static void kde_mgr_create(struct wl_client *c, struct wl_resource *r,
   }
   wl_resource_set_implementation(d, &kde_deco_impl, NULL, NULL);
   struct surface *s = wl_resource_get_user_data(surf);
+  int was = s && s->kde_ssd;
   if (s)
     s->kde_ssd = 1;
   org_kde_kwin_server_decoration_send_mode(
       d, ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_MODE_SERVER);
+  if (s && !was && s->xs)
+    tl_became_ssd(s->xs->tl);
 }
 static const struct org_kde_kwin_server_decoration_manager_interface kde_mgr_impl = {
     .create = kde_mgr_create,
@@ -4156,7 +4487,17 @@ struct xwin {
   int take_focus; /* WM_TAKE_FOCUS en WM_PROTOCOLS (Wine, Java...) */
   uint32_t surf_id;
   struct xsurf *xs;
+  // Redimension sincronizada (_NET_WM_SYNC_REQUEST): Xwayland no ensena la
+  // ventana hasta que la app ha terminado de pintar el tamano nuevo.
+  xcb_window_t transient; /* WM_TRANSIENT_FOR */
+  int sync_proto;
+  xcb_sync_counter_t counter;
+  xcb_sync_alarm_t alarm;
+  uint64_t sync_serial;
+  int hold;             /* _XWAYLAND_ALLOW_COMMITS = 0 */
+  uint32_t hold_until;  /* ms */
 };
+static uint8_t g_xsync_base; /* primer evento de la extension SYNC (0 = no hay) */
 static struct wl_list g_xwins;
 static xcb_connection_t *g_xc;
 static xcb_window_t g_xroot;
@@ -4165,7 +4506,8 @@ static struct wl_event_source *g_xwm_src;
 static const char *g_xdisplay_num = "0";
 static xcb_atom_t A_SURF_ID, A_WM_PROTOCOLS, A_DELETE, A_NET_WM_NAME, A_UTF8,
     A_WM_CLASS, A_ALLOW_COMMITS, A_NET_WM_ICON, A_WM_STATE, A_TAKE_FOCUS,
-    A_NET_WM_STATE, A_NET_ACTIVE_WINDOW;
+    A_NET_WM_STATE, A_NET_ACTIVE_WINDOW, A_NET_WM_MODAL, A_NET_WM_MAXV, A_NET_WM_MAXH,
+    A_SYNC_REQUEST, A_SYNC_COUNTER;
 
 // ICCCM 4.1.3.1: el WM pone WM_STATE en cada ventana gestionada al mapearla
 // (NormalState = 1) y al retirarla (WithdrawnState = 0). Wine 10+ espera ese
@@ -4176,6 +4518,7 @@ static void xwm_set_wm_state(xcb_window_t w, uint32_t state) {
   xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, w, A_WM_STATE, A_WM_STATE, 32, 2, v);
 }
 
+static struct xwin *xwin_find(xcb_window_t id);
 // _NET_WM_STATE pedido por el cliente (mensaje a la raiz): el WM confirma
 // actualizando la propiedad, que es lo que el cliente espera ver.
 static void xwm_net_wm_state(xcb_client_message_event_t *e) {
@@ -4207,6 +4550,46 @@ static void xwm_net_wm_state(xcb_client_message_event_t *e) {
   }
   xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->window, A_NET_WM_STATE,
                       XCB_ATOM_ATOM, 32, (uint32_t)n, cur);
+  // Maximizar o restaurar desde la propia app.
+  int ask = 0, v = 0, hz = 0;
+  for (int k = 0; k < 2; k++)
+    ask |= req[k] && (req[k] == A_NET_WM_MAXV || req[k] == A_NET_WM_MAXH);
+  for (int i = 0; i < n; i++) {
+    v |= cur[i] == A_NET_WM_MAXV;
+    hz |= cur[i] == A_NET_WM_MAXH;
+  }
+  struct xwin *xw = xwin_find(e->window);
+  struct toplevel *tl = xw && xw->xs ? xw->xs->tl : NULL;
+  if (!ask || !tl)
+    return;
+  if (xw->xs->win_id < 0)
+    tl->pending_max = v && hz;
+  else if ((v && hz) != tl->maximized)
+    win_set_state(xw->xs->win_id, v && hz ? WINSRV_STATE_MAXIMIZE : WINSRV_STATE_RESTORE);
+}
+
+// Aurora ha maximizado o restaurado la ventana: que la app lo vea en la suya.
+static void xwm_state_changed(struct toplevel *tl) {
+  if (!g_xc)
+    return;
+  xcb_atom_t cur[18];
+  int n = 0;
+  xcb_get_property_reply_t *r = xcb_get_property_reply(
+      g_xc, xcb_get_property(g_xc, 0, tl->xwin, A_NET_WM_STATE, XCB_ATOM_ATOM, 0, 16), NULL);
+  if (r) {
+    xcb_atom_t *a = xcb_get_property_value(r);
+    for (int i = 0; i < xcb_get_property_value_length(r) / 4 && n < 16; i++)
+      if (a[i] != A_NET_WM_MAXV && a[i] != A_NET_WM_MAXH)
+        cur[n++] = a[i];
+    free(r);
+  }
+  if (tl->maximized) {
+    cur[n++] = A_NET_WM_MAXV;
+    cur[n++] = A_NET_WM_MAXH;
+  }
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, tl->xwin, A_NET_WM_STATE,
+                      XCB_ATOM_ATOM, 32, (uint32_t)n, cur);
+  xcb_flush(g_xc);
 }
 
 static xcb_atom_t xatom(const char *name) {
@@ -4256,6 +4639,79 @@ static char *xprop_str(xcb_window_t win, xcb_atom_t prop, xcb_atom_t type, int *
   }
   free(r);
   return out;
+}
+
+static uint32_t xprop_u32(xcb_window_t win, xcb_atom_t prop, xcb_atom_t type, uint32_t *out,
+                          uint32_t max) {
+  uint32_t n = 0;
+  xcb_get_property_reply_t *r =
+      xcb_get_property_reply(g_xc, xcb_get_property(g_xc, 0, win, prop, type, 0, max), NULL);
+  if (r && r->format == 32) {
+    n = (uint32_t)xcb_get_property_value_length(r) / 4;
+    memcpy(out, xcb_get_property_value(r), (size_t)n * 4);
+  }
+  free(r);
+  return n;
+}
+
+// Limites de tamano (WM_NORMAL_HINTS) y ventana de la que cuelga.
+static void xwin_read_relations(struct xwin *xw, struct toplevel *tl) {
+  uint32_t h[18] = {0};
+  uint32_t n = xprop_u32(xw->id, XCB_ATOM_WM_NORMAL_HINTS, XCB_ATOM_WM_SIZE_HINTS, h, 18);
+  int mw = 0, mh = 0;
+  tl->max_w = tl->max_h = 0;
+  if (n >= 9) {
+    if (h[0] & 32) { /* PMaxSize */
+      tl->max_w = (int)h[7];
+      tl->max_h = (int)h[8];
+    }
+    if (h[0] & 16) { /* PMinSize */
+      mw = (int)h[5];
+      mh = (int)h[6];
+    } else if (n >= 17 && (h[0] & 256)) { /* PBaseSize hace de minimo */
+      mw = (int)h[15];
+      mh = (int)h[16];
+    }
+  }
+  if (mw != tl->min_w || mh != tl->min_h) {
+    tl->min_w = mw;
+    tl->min_h = mh;
+    tl_push_min(tl);
+  }
+
+  uint32_t st[16], tr = 0;
+  uint32_t ns = xprop_u32(xw->id, A_NET_WM_STATE, XCB_ATOM_ATOM, st, 16);
+  int modal = 0, maxv = 0, maxh = 0;
+  for (uint32_t i = 0; i < ns; i++) {
+    modal |= st[i] == A_NET_WM_MODAL;
+    maxv |= st[i] == A_NET_WM_MAXV;
+    maxh |= st[i] == A_NET_WM_MAXH;
+  }
+  if (xw->xs->win_id < 0) /* estado inicial: nace maximizada */
+    tl->pending_max = maxv && maxh;
+  int has_tr = xprop_u32(xw->id, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, &tr, 1) == 1;
+  xw->transient = has_tr ? tr : 0;
+  struct toplevel *parent = NULL;
+  struct xwin *pw = has_tr && tr && tr != g_xroot ? xwin_find(tr) : NULL;
+  if (pw && pw != xw && pw->xs && pw->xs->tl)
+    parent = pw->xs->tl;
+  else if (modal || (has_tr && (!tr || tr == g_xroot))) {
+    // De toda la app, sin decir de cual: la que se estaba usando (la lista va de
+    // la mas nueva a la mas vieja).
+    struct toplevel *o;
+    if (tl->parent) { /* ya se eligio una: no saltar de ventana en ventana */
+      parent = tl->parent;
+    } else if (g_kbd_focus && g_kbd_focus != tl && g_kbd_focus->is_x &&
+               !strcmp(g_kbd_focus->app_id, tl->app_id)) {
+      parent = g_kbd_focus;
+    } else {
+      wl_list_for_each(o, &g_toplevels, link)
+        if (!parent && o != tl && o->is_x && o->xs && o->xs->win_id >= 0 &&
+            !strcmp(o->app_id, tl->app_id))
+          parent = o;
+    }
+  }
+  tl_set_parent_modal(tl, parent, modal);
 }
 
 static void xwin_read_props(struct xwin *xw) {
@@ -4325,6 +4781,7 @@ static void xwin_read_props(struct xwin *xw) {
   xcb_get_property_reply_t *pr = xcb_get_property_reply(g_xc, pc, NULL);
   xw->delete_proto = 0;
   xw->take_focus = 0;
+  xw->sync_proto = 0;
   if (pr) {
     xcb_atom_t *at = xcb_get_property_value(pr);
     int na = xcb_get_property_value_length(pr) / (int)sizeof(xcb_atom_t);
@@ -4333,9 +4790,97 @@ static void xwin_read_props(struct xwin *xw) {
         xw->delete_proto = 1;
       if (at[i] == A_TAKE_FOCUS)
         xw->take_focus = 1;
+      if (at[i] == A_SYNC_REQUEST)
+        xw->sync_proto = 1;
     }
     free(pr);
   }
+  uint32_t ctr;
+  if (xw->sync_proto && g_xsync_base && !xw->alarm &&
+      xprop_u32(xw->id, A_SYNC_COUNTER, XCB_ATOM_CARDINAL, &ctr, 1) >= 1 && ctr) {
+    xw->counter = ctr;
+    xw->alarm = xcb_generate_id(g_xc);
+    // Avisa cada vez que el contador llega a 1, 2, 3...
+    uint32_t v[8] = {ctr, XCB_SYNC_VALUETYPE_ABSOLUTE, 0, 1,
+                     XCB_SYNC_TESTTYPE_POSITIVE_COMPARISON, 0, 1, 1};
+    xcb_sync_create_alarm(g_xc, xw->alarm,
+                          XCB_SYNC_CA_COUNTER | XCB_SYNC_CA_VALUE_TYPE | XCB_SYNC_CA_VALUE |
+                              XCB_SYNC_CA_TEST_TYPE | XCB_SYNC_CA_DELTA | XCB_SYNC_CA_EVENTS,
+                          v);
+    xw->sync_serial = 0;
+  }
+  xwin_read_relations(xw, tl);
+}
+
+// ---- Redimension sin fotogramas a medias ----------------------------------
+// Al cambiar de tamano una ventana X11, Xwayland estrena un buffer vacio y lo
+// ensenaria asi (negro) hasta que la app pinte. Se retienen sus commits: con
+// _NET_WM_SYNC_REQUEST hasta que la app avisa de que ha terminado; sin el, un par
+// de fotogramas, que es lo que tarda una app normal.
+#define HOLD_SYNC_MS 1000
+#define HOLD_BLIND_MS 40
+static void xwin_allow_commits(struct xwin *xw, uint32_t allow) {
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, xw->id, A_ALLOW_COMMITS,
+                      XCB_ATOM_CARDINAL, 32, 1, &allow);
+}
+
+static void xwin_release(struct xwin *xw) {
+  if (!xw->hold)
+    return;
+  xw->hold = 0;
+  xwin_allow_commits(xw, 1);
+  xcb_flush(g_xc);
+}
+
+static void xwin_resize(struct xwin *xw, int w, int h) {
+  if (xw->xs && xw->xs->surface && xw->xs->surface->has_content) {
+    xw->hold = 1;
+    xwin_allow_commits(xw, 0);
+    if (xw->sync_proto && xw->alarm) {
+      xw->sync_serial++;
+      xcb_client_message_event_t ev = {0};
+      ev.response_type = XCB_CLIENT_MESSAGE;
+      ev.format = 32;
+      ev.window = xw->id;
+      ev.type = A_WM_PROTOCOLS;
+      ev.data.data32[0] = A_SYNC_REQUEST;
+      ev.data.data32[1] = XCB_CURRENT_TIME;
+      ev.data.data32[2] = (uint32_t)xw->sync_serial;
+      ev.data.data32[3] = (uint32_t)(xw->sync_serial >> 32);
+      xcb_send_event(g_xc, 0, xw->id, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+      xw->hold_until = now_ms() + HOLD_SYNC_MS;
+    } else {
+      xw->hold_until = now_ms() + HOLD_BLIND_MS;
+    }
+  }
+  uint32_t v[2] = {(uint32_t)w, (uint32_t)h};
+  xcb_configure_window(g_xc, xw->id, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, v);
+  xw->w = w;
+  xw->h = h;
+}
+
+static void xwm_alarm(const xcb_sync_alarm_notify_event_t *e) {
+  struct xwin *w;
+  uint64_t v = ((uint64_t)(uint32_t)e->counter_value.hi << 32) | e->counter_value.lo;
+  wl_list_for_each(w, &g_xwins, link)
+    if (w->alarm == e->alarm && e->state != XCB_SYNC_ALARMSTATE_DESTROYED &&
+        v >= w->sync_serial)
+      xwin_release(w);
+}
+
+static int xwm_resize_busy(const struct toplevel *tl) {
+  struct xwin *xw = g_xc ? xwin_find(tl->xwin) : NULL;
+  return xw && xw->hold;
+}
+
+// Apps que no contestan a tiempo: se ensena lo que tengan.
+static void xwm_resize_tick(void) {
+  struct xwin *w;
+  if (!g_xc)
+    return;
+  wl_list_for_each(w, &g_xwins, link)
+    if (w->hold && (int32_t)(now_ms() - w->hold_until) >= 0)
+      xwin_release(w);
 }
 
 // Une la ventana X con su superficie Wayland (WL_SURFACE_ID).
@@ -4388,6 +4933,10 @@ static void xwin_bind(struct xwin *xw) {
   fprintf(stderr, "[aurora-wayland] X11 0x%x -> superficie %u (%s)\n", xw->id,
           xw->surf_id, xw->or_ ? "override-redirect" : "ventana");
   xwin_read_props(xw);
+  struct xwin *o;
+  wl_list_for_each(o, &g_xwins, link) /* dialogos abiertos antes que su ventana */
+    if (o->transient == xw->id && o->xs && o->xs->tl && !o->xs->tl->parent)
+      xwin_read_relations(o, o->xs->tl);
   if (s->has_content)
     root_update(s, (rc_t){0, 0, s->dw, s->dh});
 }
@@ -4404,6 +4953,7 @@ static void xwin_bind_pending(struct wl_client *created_by) {
 }
 
 static void xwin_unmap(struct xwin *xw) {
+  xwin_release(xw);
   xw->mapped = 0;
   xw->surf_id = 0;
   if (!xw->xs)
@@ -4416,9 +4966,13 @@ static void xwin_unmap(struct xwin *xw) {
 }
 
 static void xwin_free(struct xwin *xw) {
+  xw->hold = 0; /* la ventana X ya no existe */
+  if (xw->alarm && g_xc)
+    xcb_sync_destroy_alarm(g_xc, xw->alarm);
   xwin_unmap(xw);
   if (xw->xs) {
     if (xw->xs->tl) {
+      tl_forget(xw->xs->tl);
       wl_list_remove(&xw->xs->tl->link);
       if (g_kbd_focus == xw->xs->tl)
         g_kbd_focus = NULL;
@@ -4451,13 +5005,8 @@ static void xwm_toplevel_configure(struct toplevel *tl, int w, int h) {
   struct xwin *xw = xwin_find(tl->xwin);
   if (!xw)
     return;
-  if (w > 0 && h > 0 && (w != xw->w || h != xw->h)) {
-    uint32_t v[2] = {(uint32_t)w, (uint32_t)h};
-    xcb_configure_window(g_xc, xw->id,
-                         XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, v);
-    xw->w = w;
-    xw->h = h;
-  }
+  if (w > 0 && h > 0 && (w != xw->w || h != xw->h))
+    xwin_resize(xw, w, h);
   if (tl->activated) {
     // Clientes con WM_TAKE_FOCUS (Wine pone input=False en WM_HINTS) solo se
     // activan cuando el WM se lo ofrece con ese mensaje.
@@ -4484,8 +5033,18 @@ static void xwm_toplevel_configure(struct toplevel *tl, int w, int h) {
 static void xwm_raise(struct toplevel *tl) {
   if (!g_xc)
     return;
+  // Como en el compositor: el grupo sube entero, los padres debajo.
+  struct toplevel *chain[16], *o;
+  int n = 0;
+  for (o = tl; o && n < 16; o = o->parent)
+    chain[n++] = o;
   uint32_t above = XCB_STACK_MODE_ABOVE;
-  xcb_configure_window(g_xc, tl->xwin, XCB_CONFIG_WINDOW_STACK_MODE, &above);
+  while (n--)
+    if (chain[n]->is_x)
+      xcb_configure_window(g_xc, chain[n]->xwin, XCB_CONFIG_WINDOW_STACK_MODE, &above);
+  wl_list_for_each_reverse(o, &g_toplevels, link)
+    if (o->is_x && o->parent == tl)
+      xcb_configure_window(g_xc, o->xwin, XCB_CONFIG_WINDOW_STACK_MODE, &above);
   xcb_flush(g_xc);
 }
 
@@ -5222,6 +5781,12 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
       free(ev);
       continue;
     }
+    if (g_xsync_base &&
+        (ev->response_type & 0x7f) == g_xsync_base + XCB_SYNC_ALARM_NOTIFY) {
+      xwm_alarm((xcb_sync_alarm_notify_event_t *)ev);
+      free(ev);
+      continue;
+    }
     switch (ev->response_type & 0x7f) {
     case XCB_CREATE_NOTIFY: {
       xcb_create_notify_event_t *e = (void *)ev;
@@ -5245,8 +5810,23 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
       int n = 0;
       uint16_t mask = e->value_mask;
       int managed = xw && xw->xs && xw->xs->tl && xw->xs->win_id >= 0;
-      if (managed)
+      if (managed) {
         mask &= (uint16_t)~(XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y);
+        // Maximizada o con el borde agarrado manda Aurora: se le recuerda su
+        // tamano (ICCCM 4.1.5) en vez de dejar que la ventana X se descuadre.
+        if ((mask & (XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT)) &&
+            (xw->xs->tl->maximized || xw->xs->resizing)) {
+          mask &= (uint16_t)~(XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT);
+          xcb_configure_notify_event_t cn = {0};
+          cn.response_type = XCB_CONFIGURE_NOTIFY;
+          cn.event = cn.window = xw->id;
+          cn.x = (int16_t)xw->x;
+          cn.y = (int16_t)xw->y;
+          cn.width = (uint16_t)xw->w;
+          cn.height = (uint16_t)xw->h;
+          xcb_send_event(g_xc, 0, xw->id, XCB_EVENT_MASK_STRUCTURE_NOTIFY, (const char *)&cn);
+        }
+      }
       if (mask & XCB_CONFIG_WINDOW_X) v[n++] = (uint32_t)(int32_t)e->x;
       if (mask & XCB_CONFIG_WINDOW_Y) v[n++] = (uint32_t)(int32_t)e->y;
       if (mask & XCB_CONFIG_WINDOW_WIDTH) v[n++] = e->width;
@@ -5258,11 +5838,11 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
       if (xw) {
         if (mask & XCB_CONFIG_WINDOW_X) xw->x = e->x;
         if (mask & XCB_CONFIG_WINDOW_Y) xw->y = e->y;
-        if ((mask & XCB_CONFIG_WINDOW_WIDTH) && (mask & XCB_CONFIG_WINDOW_HEIGHT)) {
-          xw->w = e->width;
-          xw->h = e->height;
-          if (managed && xw->xs->win_id >= 0)
-            win_request_resize(xw->xs->win_id, e->width, e->height + TITLEBAR_H);
+        if (mask & (XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT)) {
+          if (mask & XCB_CONFIG_WINDOW_WIDTH) xw->w = e->width;
+          if (mask & XCB_CONFIG_WINDOW_HEIGHT) xw->h = e->height;
+          if (managed && (xw->w != xw->xs->cw || xw->h != xw->xs->ch))
+            win_request_resize(xw->xs->win_id, xw->w, xw->h + TITLEBAR_H);
         }
         if (xw->or_ && xw->xs) {
           xw->xs->wx = xw->x;
@@ -5457,6 +6037,19 @@ static void xwm_ready(void) {
   A_TAKE_FOCUS = xatom("WM_TAKE_FOCUS");
   A_NET_WM_STATE = xatom("_NET_WM_STATE");
   A_NET_ACTIVE_WINDOW = xatom("_NET_ACTIVE_WINDOW");
+  A_NET_WM_MODAL = xatom("_NET_WM_STATE_MODAL");
+  A_NET_WM_MAXV = xatom("_NET_WM_STATE_MAXIMIZED_VERT");
+  A_NET_WM_MAXH = xatom("_NET_WM_STATE_MAXIMIZED_HORZ");
+  A_SYNC_REQUEST = xatom("_NET_WM_SYNC_REQUEST");
+  A_SYNC_COUNTER = xatom("_NET_WM_SYNC_REQUEST_COUNTER");
+  {
+    const xcb_query_extension_reply_t *ext = xcb_get_extension_data(g_xc, &xcb_sync_id);
+    xcb_sync_initialize_reply_t *ir =
+        ext && ext->present
+            ? xcb_sync_initialize_reply(g_xc, xcb_sync_initialize(g_xc, 3, 1), NULL) : NULL;
+    g_xsync_base = ir ? ext->first_event : 0;
+    free(ir);
+  }
   xsel_init();
   xcb_flush(g_xc);
   g_xwm_src = wl_event_loop_add_fd(g_loop, g_xwm_fd, WL_EVENT_READABLE, xwm_event, NULL);
@@ -5631,11 +6224,8 @@ static void handle_win_event(struct xsurf *xs, const winsrv_event_t *ev) {
     }
     break;
   case WINSRV_EV_RESIZE:
-    if (tl && (ev->x != xs->cw || ev->y != xs->ch)) {
-      xs->cw = ev->x;
-      xs->ch = ev->y;
-      toplevel_send_configure(tl, xs->cw, xs->ch);
-    }
+    if (tl)
+      xs_resized(xs, ev->x, ev->y, ev->data != 0);
     break;
   case WINSRV_EV_MOVE:
     if (tl) {
@@ -5651,7 +6241,10 @@ static void handle_win_event(struct xsurf *xs, const winsrv_event_t *ev) {
       tl->maximized = ev->x != 0;
       if (!tl->maximized)
         tl->fullscreen = 0;
-      toplevel_send_configure(tl, xs->cw, xs->ch);
+      if (tl->is_x)
+        xwm_state_changed(tl);
+      else if (!xs->pend)
+        toplevel_send_configure(tl, xs->cw, xs->ch);
     }
     break;
   case WINSRV_EV_PTR:
@@ -5683,7 +6276,10 @@ static int pump_events(void *data) {
     int id = xs->win_id;
     while (budget-- > 0 && xs->win_id == id && win_poll(id, &ev) > 0)
       handle_win_event(xs, &ev);
+    if (xs->win_id == id && xs->tl && xs->pend && xs_can_configure(xs))
+      xs_configure_now(xs);
   }
+  xwm_resize_tick();
   wl_display_flush_clients(g_display);
   wl_event_source_timer_update(g_pump_timer, mapped ? 4 : 0);
   return 0;
@@ -6186,7 +6782,8 @@ static int mock_dump(int sig, void *data) {
     if (!g_mw[i].used)
       continue;
     char path[64];
-    snprintf(path, sizeof(path), "/tmp/aw-mock-%d.ppm", i);
+    snprintf(path, sizeof(path), "%s/aw-mock-%d.ppm",
+             getenv("AW_MOCK_DIR") ? getenv("AW_MOCK_DIR") : "/tmp", i);
     FILE *f = fopen(path, "wb");
     if (!f)
       continue;
@@ -6208,12 +6805,6 @@ static int mock_dump(int sig, void *data) {
 //   focus ID | blur ID | key COD 0/1 | menu ID CMD | ptr ID X Y DATOS |
 //   clip TEXTO | clipfile RUTA (copia nativa) | getclip RUTA | wins RUTA
 static void kbd_feed(uint32_t code, int down);
-static void mock_push(int id, uint32_t type, int x, int y, uint32_t data) {
-  if (g_nmev < MOCK_MAX_EV) {
-    g_mev[g_nmev].id = id;
-    g_mev[g_nmev++].ev = (winsrv_event_t){.type = type, .x = x, .y = y, .data = data};
-  }
-}
 static void mock_cmd(char *l) {
   int a = 0, b = 0, c = 0;
   unsigned d = 0;
@@ -6228,6 +6819,8 @@ static void mock_cmd(char *l) {
     mock_push(a, WINSRV_EV_MENU, b, 0, 0);
   } else if (sscanf(l, "ptr %d %d %d %u", &a, &b, &c, &d) == 4) {
     mock_push(a, WINSRV_EV_PTR, b, c, d);
+  } else if (sscanf(l, "resize %d %d %d %u", &a, &b, &c, &d) == 4) {
+    mock_resize(a, b, c, (int)d);
   } else if (!strncmp(l, "clip ", 5)) {
     clip_set(l + 5, strlen(l + 5));
   } else if (sscanf(l, "clipfile %255s", path) == 1) {
@@ -6365,6 +6958,7 @@ int main(int argc, char **argv) {
   wl_global_create(g_display, &zwp_idle_inhibit_manager_v1_interface, 1, NULL,
                    iim_bind);
   wl_global_create(g_display, &xdg_activation_v1_interface, 1, NULL, act_bind);
+  wl_global_create(g_display, &xdg_wm_dialog_v1_interface, 1, NULL, dlgm_bind);
   wl_global_create(g_display, &zxdg_decoration_manager_v1_interface, 1, NULL,
                    deco_mgr_bind);
   wl_global_create(g_display, &org_kde_kwin_server_decoration_manager_interface, 1,

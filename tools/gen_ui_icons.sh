@@ -56,5 +56,7 @@ for n in preferences-desktop-appearance preferences-desktop-wallpaper video-disp
   f=$(ls $S/*/$n-symbolic.svg 2>/dev/null | head -1)
   [ -n "$f" ] && conv 64 "$f" "sim-$n"
 done
+# El focus-top-bar de Adwaita es una ventana cortada por abajo: parecía un icono roto.
+conv 64 tools/ui-icon-barra-superior.svg sim-top-bar
 cp assets/brand/aurora-emblem-128.png "$OUT/aurora.png"
 ls "$OUT" | wc -l

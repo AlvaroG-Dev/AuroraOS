@@ -1458,7 +1458,7 @@ static void glyph(int kind, int x, int y, int s, uint32_t bg) {
 // Icono de la sección o del dispositivo: PNG simbólico del initrd, monocromo.
 static void tile(int kind, int x, int y, int s, uint32_t col) {
   static const char *const n[S_COUNT + 2] = {
-      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-focus-top-bar", "sim-video-display",
+      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-top-bar", "sim-video-display",
       "sim-audio-volume-high",
       "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
       "sim-security-high", "sim-computer", "sim-battery-full", "sim-preferences-system-time", "sim-drive-harddisk", "sim-view-refresh", "sim-help-about",
