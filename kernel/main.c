@@ -1366,7 +1366,7 @@ static void system_init_task(void) {
 
   // 12. Espacio de usuario (sin esperar a tests).
   klog_boot_step("[INIT] Cargando /usr/bin/init...");
-  process_t *init_proc = process_load("/usr/bin/init");
+  process_t *init_proc = process_load_init("/usr/bin/init");
   if (!init_proc) {
     klog_boot_warn("[INIT] /usr/bin/init no encontrado, fallback terminal");
     extern void compositor_lock_release(void);

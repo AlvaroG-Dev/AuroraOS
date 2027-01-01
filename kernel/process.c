@@ -75,7 +75,19 @@ void mem_hog_report(void) {
 #define USER_HEAP_MAX 0x0000000048000000ULL // 128 MB max
 #define USER_MMAP_BASE 0x00007e0000000000ULL
 
-static uint32_t next_pid = 1;
+// El pid 1 queda reservado para init (process_load_init): los huerfanos pasan al
+// pid 1, y los drivers .aur, que se cargan antes que init, no llaman a wait().
+static uint32_t next_pid = 2;
+static task_t *pid1_loader; // tarea que esta cargando init
+
+static uint32_t pid_alloc(void) {
+  task_t *me = sched_current();
+  if (me && __atomic_load_n(&pid1_loader, __ATOMIC_ACQUIRE) == me) {
+    __atomic_store_n(&pid1_loader, NULL, __ATOMIC_RELEASE);
+    return 1;
+  }
+  return __sync_fetch_and_add(&next_pid, 1);
+}
 static process_t *process_list = NULL;
 static spinlock_t process_lock;
 static uint64_t next_user_vaddr = 0x0000000000400000ULL;
@@ -915,7 +927,7 @@ static process_t *process_spawn_with_ppid(const char *name,
     return NULL;
   }
 
-  proc->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  proc->pid = pid_alloc();
   proc->ppid = ppid;
   proc->exit_code = 0;
   proc->is_zombie = 0;
@@ -1242,7 +1254,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     return NULL;
   }
 
-  proc->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  proc->pid = pid_alloc();
   proc->ppid = ppid;
   proc->pgid = proc->pid;
   proc->sid = proc->pid;
@@ -1713,8 +1725,8 @@ void process_set_pgid_ns(process_t *p, uint32_t gpgid) {
 // todo salvo KILL/STOP. 1 = descartar la senal.
 int pidns_init_drops(const process_t *sender, process_t *tp, int sig) {
   pidns_t *tns = pidns_of(tp);
-  if (!sender || tns->level == 0 || tns->init_gpid != tp->pid || sig <= 0 ||
-      sig >= SIG_MAX || sender == tp)
+  uint32_t init = tns->level > 0 ? tns->init_gpid : 1; // init del sistema = pid 1
+  if (!sender || init != tp->pid || sig <= 0 || sig >= SIG_MAX || sender == tp)
     return 0;
   int inside = pidns_within(pidns_of((process_t *)sender), tns);
   if (sig == SIGKILL || sig == SIGSTOP)
@@ -2881,7 +2893,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     mm_unlock(parent);
     return -ENOMEM;
   }
-  child->pid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  child->pid = pid_alloc();
   child->ppid = parent->pid;
   pidns_assign(child, parent->pidns_kids ? parent->pidns_kids : pidns_of(parent));
   memcpy(child->comm, parent->comm, sizeof(child->comm)); // pdeath_sig no se hereda
@@ -3116,7 +3128,7 @@ task_t *process_clone_thread(process_t *parent, registers_t *regs,
 
   // El tid sale del mismo contador que los pid (como Linux): asi tkill,
   // tgkill y kill no confunden un hilo con otro proceso. Antes era task->id.
-  uint32_t tid = __sync_add_and_fetch(&next_pid, 1) - 1;
+  uint32_t tid = pid_alloc();
   child_task->tid = tid;
   // El hilo nuevo hereda la mascara del que lo crea.
   child_task->sig_blocked = sched_current() ? sched_current()->sig_blocked : 0;
@@ -3995,6 +4007,14 @@ void process_unpin(process_t *p) {
 process_t *process_load_args(const char *path, int argc,
                              const char *const *argv) {
   return process_load_with_ppid_args(path, argc, argv, 0, NULL, 0);
+}
+
+// El primer proceso de usuario "de verdad": lleva el pid 1 y adopta huerfanos.
+process_t *process_load_init(const char *path) {
+  __atomic_store_n(&pid1_loader, sched_current(), __ATOMIC_RELEASE);
+  process_t *p = process_load(path);
+  __atomic_store_n(&pid1_loader, NULL, __ATOMIC_RELEASE);
+  return p;
 }
 
 process_t *process_launch(const char *path, int argc, const char *const *argv) {

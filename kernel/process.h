@@ -403,6 +403,8 @@ void process_init(void);
 process_t *process_spawn(const char *name, const void *elf_data,
                          size_t elf_size);
 process_t *process_load(const char *path);
+// Carga init con el pid 1 (reservado): es quien adopta y recoge huérfanos.
+process_t *process_load_init(const char *path);
 process_t *process_load_args(const char *path, int argc,
                              const char *const *argv);
 process_t *process_spawn_child(process_t *parent, const char *path);
