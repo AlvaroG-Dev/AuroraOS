@@ -27,6 +27,8 @@
 #include <unistd.h>
 #include <xcb/xcb.h>
 
+// atoi pide la glibc 2.38 y dentro de Flatpak puede haber una más vieja.
+#define NUM(t) ((int)g_ascii_strtoll(t, NULL, 10))
 #define ASYS_THEME_GET 0x1070
 #define ASYS_NOTIFY 0x107A
 #define IMPL "org.freedesktop.impl.portal."
@@ -86,10 +88,10 @@ static int g_light = -1;
 // las de X11 como "x11:<XID>", con el id en la propiedad _AURORA_WINDOW.
 static int parent_window(const char *s) {
   if (g_str_has_prefix(s, "wayland:"))
-    return g_str_has_prefix(s + 8, "aurora:") ? atoi(s + 15) : -1;
+    return g_str_has_prefix(s + 8, "aurora:") ? NUM(s + 15) : -1;
   if (!g_str_has_prefix(s, "x11:"))
     return -1;
-  xcb_window_t w = (xcb_window_t)strtoul(s + 4, NULL, 16);
+  xcb_window_t w = (xcb_window_t)g_ascii_strtoull(s + 4, NULL, 16);
   const char *dpy = g_getenv("DISPLAY");
   xcb_connection_t *c = xcb_connect(dpy && dpy[0] ? dpy : ":0", NULL);
   int id = -1;
@@ -310,8 +312,8 @@ static void file_done(request *r, int st, GPtrArray *a, GVariantBuilder *res) {
       char *u = g_filename_to_uri(v, NULL, NULL);
       if (u)
         g_variant_builder_add_value(&uris, g_variant_new_take_string(u));
-    } else if (!strcmp(s, "filter") && r->filters && atoi(v) < (int)g_variant_n_children(r->filters)) {
-      GVariant *f = g_variant_get_child_value(r->filters, (gsize)atoi(v));
+    } else if (!strcmp(s, "filter") && r->filters && NUM(v) < (int)g_variant_n_children(r->filters)) {
+      GVariant *f = g_variant_get_child_value(r->filters, (gsize)NUM(v));
       g_variant_builder_add(res, "{sv}", "current_filter", f);
       g_variant_unref(f);
     } else if (!strcmp(s, "choice")) {
@@ -418,7 +420,7 @@ static void file_chooser(const char *method, GVariant *args, GDBusMethodInvocati
 static void app_done(request *r, int st, GPtrArray *a, GVariantBuilder *res) {
   (void)st;
   const char *s = a->len ? a->pdata[0] : "";
-  guint i = g_str_has_prefix(s, "item=") ? (guint)atoi(s + 5) : G_MAXUINT;
+  guint i = g_str_has_prefix(s, "item=") ? (guint)NUM(s + 5) : G_MAXUINT;
   if (i < g_strv_length(r->apps))
     g_variant_builder_add(res, "{sv}", "choice", g_variant_new_string(r->apps[i]));
 }
@@ -739,6 +741,117 @@ static void call(GDBusConnection *c, const char *sender, const char *path, const
   else g_dbus_method_invocation_return_value(inv, NULL); // UpdateChoices
 }
 
+// ---- aurora-portal --selector dentro de una caja de arena (Flatpak) ----
+// Ahí no está /usr/bin/selector: la misma petición se hace al portal por D-Bus.
+typedef struct { GMainLoop *loop; guint32 code; GVariant *res; } sandbox_ans;
+static void sandbox_response(GDBusConnection *b, const char *snd, const char *path, const char *ifc, const char *sig,
+                             GVariant *args, gpointer p) {
+  (void)b; (void)snd; (void)path; (void)ifc; (void)sig;
+  sandbox_ans *a = p;
+  g_variant_get(args, "(u@a{sv})", &a->code, &a->res);
+  g_main_loop_quit(a->loop);
+}
+
+static int sandbox_selector(const char *p, const char *end) {
+  GVariantBuilder o, fb, cb, ob;
+  GPtrArray *filters = g_ptr_array_new();
+  const char *title = "", *parent = "", *dir = NULL, *name = NULL, *cid = NULL, *clab = NULL;
+  char *cval = NULL;
+  gboolean save = FALSE, nc = FALSE;
+  int cur = -1;
+  g_variant_builder_init(&o, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_init(&fb, G_VARIANT_TYPE("a(sa(us))"));
+  g_variant_builder_init(&cb, G_VARIANT_TYPE("a(ssa(ss)s)"));
+#define CHOICE_END()                                                                          \
+  do {                                                                                        \
+    if (cid)                                                                                  \
+      g_variant_builder_add(&cb, "(ss@a(ss)s)", cid, clab, g_variant_builder_end(&ob), cval); \
+    cid = NULL;                                                                               \
+  } while (0)
+  for (; p < end; p += strlen(p) + 1) {
+    const char *v = strchr(p, '=');
+    if (!v++)
+      continue;
+    char **f = g_strsplit(v, "\x1f", 3); // se queda hasta el final del proceso
+    if (g_str_has_prefix(p, "title=")) title = v;
+    else if (g_str_has_prefix(p, "parent=")) parent = g_str_has_prefix(v, "x11:") ? v : "";
+    else if (g_str_has_prefix(p, "accept=") && *v) g_variant_builder_add(&o, "{sv}", "accept_label", g_variant_new_string(v));
+    else if (g_str_has_prefix(p, "dir=")) dir = v;
+    else if (g_str_has_prefix(p, "name=")) name = v;
+    else if (!strcmp(p, "save=1")) save = TRUE;
+    else if (!strcmp(p, "multi=1")) g_variant_builder_add(&o, "{sv}", "multiple", g_variant_new_boolean(TRUE));
+    else if (!strcmp(p, "folder=1")) g_variant_builder_add(&o, "{sv}", "directory", g_variant_new_boolean(TRUE));
+    else if (g_str_has_prefix(p, "current=")) cur = NUM(v);
+    else if (g_str_has_prefix(p, "filter=") && f[0] && f[1]) {
+      GVariantBuilder g;
+      char **pat = g_strsplit(f[1], ";", -1);
+      g_variant_builder_init(&g, G_VARIANT_TYPE("a(us)"));
+      for (int i = 0; pat[i]; i++)
+        if (*pat[i])
+          g_variant_builder_add(&g, "(us)", 0u, pat[i]);
+      GVariant *one = g_variant_ref_sink(g_variant_new("(s@a(us))", *f[0] ? f[0] : f[1], g_variant_builder_end(&g)));
+      g_ptr_array_add(filters, one);
+      g_variant_builder_add_value(&fb, one);
+    } else if (g_str_has_prefix(p, "choice=") && f[0] && f[1] && f[2]) {
+      CHOICE_END();
+      cid = f[0], clab = f[1], cval = f[2];
+      nc = TRUE;
+      g_variant_builder_init(&ob, G_VARIANT_TYPE("a(ss)"));
+    } else if (g_str_has_prefix(p, "opt=") && cid && f[0] && f[1])
+      g_variant_builder_add(&ob, "(ss)", f[0], f[1]);
+  }
+  CHOICE_END();
+  GVariant *fv = g_variant_ref_sink(g_variant_builder_end(&fb)), *cv = g_variant_ref_sink(g_variant_builder_end(&cb));
+  if (filters->len)
+    g_variant_builder_add(&o, "{sv}", "filters", fv);
+  if (cur >= 0 && (guint)cur < filters->len)
+    g_variant_builder_add(&o, "{sv}", "current_filter", filters->pdata[cur]);
+  if (nc)
+    g_variant_builder_add(&o, "{sv}", "choices", cv);
+  if (dir)
+    g_variant_builder_add(&o, "{sv}", "current_folder", g_variant_new_bytestring(dir));
+  if (save && name)
+    g_variant_builder_add(&o, "{sv}", "current_name", g_variant_new_string(name));
+
+  GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+  if (!bus)
+    return 2;
+  sandbox_ans a = {g_main_loop_new(NULL, FALSE), 2, NULL};
+  char *token = g_strdup_printf("aurora%d", (int)getpid()), *me = g_strdup(g_dbus_connection_get_unique_name(bus) + 1);
+  char *handle = g_strdup_printf("/org/freedesktop/portal/desktop/request/%s/%s", g_strdelimit(me, ".", '_'), token);
+  g_variant_builder_add(&o, "{sv}", "handle_token", g_variant_new_string(token));
+  g_dbus_connection_signal_subscribe(bus, "org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request", "Response", handle,
+                                     NULL, G_DBUS_SIGNAL_FLAGS_NONE, sandbox_response, &a, NULL);
+  GVariant *r = g_dbus_connection_call_sync(bus, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                            "org.freedesktop.portal.FileChooser", save ? "SaveFile" : "OpenFile",
+                                            g_variant_new("(ssa{sv})", parent, title, &o), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
+  if (!r)
+    return 2;
+  g_main_loop_run(a.loop);
+  if (a.code)
+    return a.code == 1 ? 1 : 2;
+  char **uris = NULL;
+  GVariant *v;
+  g_variant_lookup(a.res, "uris", "^as", &uris);
+  for (int i = 0; uris && uris[i]; i++) {
+    char *path = g_filename_from_uri(uris[i], NULL, NULL);
+    if (path)
+      printf("file=%s", path), putchar(0);
+  }
+  if ((v = g_variant_lookup_value(a.res, "current_filter", G_VARIANT_TYPE("(sa(us))"))))
+    for (guint i = 0; i < filters->len; i++)
+      if (g_variant_equal(v, filters->pdata[i])) {
+        printf("filter=%u", i), putchar(0);
+        break;
+      }
+  GVariantIter *it;
+  const char *id, *val;
+  if (g_variant_lookup(a.res, "choices", "a(ss)", &it))
+    while (g_variant_iter_next(it, "(&s&s)", &id, &val))
+      printf("choice=%s\x1f%s", id, val), putchar(0);
+  return 0;
+}
+
 // aurora-portal --selector: el selector para quien no habla D-Bus (Tk, Java, Wine). La misma
 // petición que /usr/bin/selector, pero la ventana madre puede ser de X11: parent=x11:<hex>.
 // Con --fin escribe al final exit=<código> (un programa de Windows no ve cómo acaba uno de aquí).
@@ -750,6 +863,12 @@ static int run_selector(gboolean end) {
   for (ssize_t n; (n = read(0, b, sizeof(b))) > 0;)
     g_string_append_len(in, b, n);
   g_string_append_c(in, 0);
+  if (g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS)) {
+    int code = sandbox_selector(in->str, in->str + in->len - 1);
+    if (end)
+      printf("exit=%d", code), putchar(0);
+    return code;
+  }
   for (char *p = in->str; p < in->str + in->len - 1; p += strlen(p) + 1) {
     int w = g_str_has_prefix(p, "parent=x11:") ? parent_window(p + 7) : -1;
     if (w >= 0)

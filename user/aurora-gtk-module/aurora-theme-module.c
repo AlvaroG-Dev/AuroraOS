@@ -35,6 +35,8 @@ G_MODULE_EXPORT void gtk_module_init(gint *argc, gchar ***argv) {
   (void)argv;
   aurora_filechooser_init();
 #if GTK_MAJOR_VERSION >= 3 // el tema de Aurora solo existe para GTK3
-  g_timeout_add(400, tick, NULL);
+  // En Flatpak el tema lo pone su runtime: aquí solo interesa el selector.
+  if (!g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS))
+    g_timeout_add(400, tick, NULL);
 #endif
 }

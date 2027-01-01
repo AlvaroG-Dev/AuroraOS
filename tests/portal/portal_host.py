@@ -97,7 +97,7 @@ app = [PY, HERE / "apps.py"]
 only = sys.argv[1] if len(sys.argv) > 1 else ""  # java | resto: la mitad de las pruebas
 try:
     subprocess.run(["javac", "--release", "8", "-Xlint:-options", "-encoding", "UTF-8", "-d", W, HERE / "JavaApp.java"], check=True, capture_output=True)
-    for jv in sorted(p for p in glob.glob("/usr/lib/jvm/java-[0-9]*-openjdk-amd64/bin/java") if "java-1." not in p) if only != "resto" else []:
+    for jv in sorted(p for p in glob.glob("/usr/lib/jvm/java-[0-9]*-openjdk-amd64/bin/java") if "java-1." not in p) if only not in ("resto", "flatpak") else []:
         j, v = [jv, f"-javaagent:{ROOT}/precompiled/usr/share/aurora/java/aurora.jar", "-cp", W, "JavaApp"], "Java " + jv.split("-")[1]
         req, out = ask("", [*j, "save"], ["file=/tmp/otro ñ.zzk", "filter=2"])
         check(f"{v}: guardar", all(r in req for r in ("title=Guardar java", "save=1", "dir=/tmp", "name=a.txt", "filter=Texto\x1f*.txt;*.md", "filter=Propio (*.zzk)\x1f*.png;*.zzk"))
@@ -109,6 +109,15 @@ try:
         req, out = ask("", [*j, "awt"], ["file=/tmp/x/a.csv", "file=/tmp/x/b.csv"])
         check(f"{v}: FileDialog de AWT", "title=Abrir awt" in req and "filter=\x1f*.csv" in req and out == "/tmp/x/ a.csv [/tmp/x/a.csv, /tmp/x/b.csv]", (req, out))
     if only == "java":
+        sys.exit(1 if bad else 0)
+    if only == "flatpak":  # antes: tests/portal/flatpak-app.sh
+        doc = W / "docs"; doc.mkdir(); (doc / "r.txt").write_text("hola")
+        run = ["flatpak", "run", "--system", "org.aurora.Prueba"]
+        for who, more in (("sin permisos", []), ("con acceso a la carpeta", [f"--filesystem={doc}"])):
+            req, out = ask("", [*run[:3], *more, run[3]], [f"file={doc}/r.txt", "choice=aurora-accion\x1f0"], secs=40)
+            l = out.splitlines()
+            check(f"Flatpak {who}: la petición llega al selector", "title=Abrir raro" in req and any(r.startswith("filter=Textos\x1f*.txt;*.pdf") for r in req), (req, out))
+            check(f"Flatpak {who}: la app recibe el archivo", len(l) == 2 and l[0] == "opciones: Abrir raro" and "/r.txt 7 1" in l[1], out)
         sys.exit(1 if bad else 0)
     S = ["org.freedesktop.portal.Desktop", "-o", "/org/freedesktop/portal/desktop", "-m"]
     out = gdbus("-d", *S, "org.freedesktop.portal.Settings.Read", "org.freedesktop.appearance", "color-scheme")

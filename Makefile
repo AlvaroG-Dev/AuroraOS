@@ -617,6 +617,11 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 # El selector de archivos de Aurora en los programas Tk (TK_LIBRARY, ver installer/tk/tk.tcl).
 	@mkdir -p sysroot/usr/share/aurora/tk
 	@install -m 644 installer/tk/tk.tcl sysroot/usr/share/aurora/tk/tk.tcl
+# Lo mismo para las apps de Flatpak, que no ven /usr (ver installer/dbus/aurora-dbus).
+	@mkdir -p sysroot/opt/aurora/caja/gtk sysroot/opt/aurora/caja/tk sysroot/opt/aurora/caja/bin
+	@cp -a precompiled/usr/lib/aurora-gtk/. sysroot/opt/aurora/caja/gtk/
+	@install -m 644 installer/tk/tk.tcl sysroot/opt/aurora/caja/tk/tk.tcl
+	@install -m 755 precompiled/usr/libexec/aurora-portal sysroot/opt/aurora/caja/bin/aurora-portal
 
 # ---------------------------------------------------------------------------
 # Wine 11 de Arch (WoW64: programas Windows de 32 y 64 bits con un solo ntdll.so

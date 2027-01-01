@@ -245,12 +245,6 @@ if [ ! -f "$ok" ] || ! pfx_completo; then
             rm -rf "$WINEPREFIX/drive_c" "$WINEPREFIX/system.reg" "$WINEPREFIX/user.reg" "$WINEPREFIX/userdef.reg"
         fi
     fi
-    # Prefijos de antes de que existiera: la DLL del selector de archivos de Aurora.
-    for d in x86_64:system32 i386:syswow64; do
-        f=aurorafd.dll; t="$WINEPREFIX/drive_c/windows/${d#*:}"
-        [ -d "$t" ] && [ ! -e "$t/$f" ] && [ -e "/usr/lib/wine/${d%%:*}-windows/$f" ] &&
-            ln -s "/usr/lib/wine/${d%%:*}-windows/$f" "$t/$f" 2>/dev/null
-    done
     if [ ! -f "$WINEPREFIX/system.reg" ]; then
         echo "aurora-wine: creando el prefijo de Wine en $WINEPREFIX (la primera vez tarda un poco)..." >&2
         log "creando el prefijo"
@@ -265,6 +259,12 @@ if [ ! -f "$ok" ] || ! pfx_completo; then
         exit 1
     fi
 fi
+# Prefijos de antes de que existiera: la DLL del selector de archivos de Aurora.
+for d in x86_64:system32 i386:syswow64; do
+    f=aurorafd.dll; t="$WINEPREFIX/drive_c/windows/${d#*:}"
+    [ -d "$t" ] && [ ! -e "$t/$f" ] && [ -e "/usr/lib/wine/${d%%:*}-windows/$f" ] &&
+        ln -s "/usr/lib/wine/${d%%:*}-windows/$f" "$t/$f" 2>/dev/null
+done
 # "-3": estilo visual aurora-*.msstyles e Inter suavizada a 120 ppp (los
 # prefijos anteriores se vuelven a importar).
 if [ "$(cat "$WINEPREFIX/.aurora-theme" 2>/dev/null)" != "$mode-3" ] && [ -f "$SHARE/aurora-$mode.reg" ]; then

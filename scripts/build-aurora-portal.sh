@@ -6,7 +6,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/precompiled/usr/libexec"
 mkdir -p "$OUT"
-gcc -O2 -Wall -Wextra -o "$OUT/aurora-portal" "$ROOT/user/aurora-portal/aurora-portal.c" \
+# El portal corre también dentro de Flatpak, con la GLib de cada runtime: nada más nuevo que la 2.66.
+gcc -O2 -Wall -Wextra -DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_66 -DGLIB_VERSION_MAX_ALLOWED=GLIB_VERSION_2_66 -o "$OUT/aurora-portal" "$ROOT/user/aurora-portal/aurora-portal.c" \
     $(pkg-config --cflags --libs gio-unix-2.0 xcb)
 gcc -O2 -Wall -Wextra -o "$ROOT/precompiled/usr/bin/xdg-open" "$ROOT/user/aurora-portal/xdg-open.c" \
     $(pkg-config --cflags --libs gio-unix-2.0)

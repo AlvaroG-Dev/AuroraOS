@@ -1034,7 +1034,7 @@ static void launch(const app_t *a) {
     if (!have) {
       char h[96];
       snprintf(h, sizeof(h), "No se pudo abrir %s", a->name);
-      fail(h, "Las apps de Linux necesitan el escritorio Wayland (aurora-wayland), que aún no está en marcha.");
+      fail(h, "El escritorio aún está arrancando. Inténtalo de nuevo en unos segundos.");
       return;
     }
     // Entorno como el que pone aurora-wayland al lanzar desde el Dock.
