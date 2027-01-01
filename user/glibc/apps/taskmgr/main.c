@@ -201,7 +201,7 @@ static void load_apps(void) {
       {"taskmgr", "Monitor de rendimiento", "monitor"}, {"terminal", "Terminal", "terminal"},
       {"calculadora", "Calculadora", "calculadora"}, {"configuracion", "Configuración", "configuracion"},
       {"imagenes", "Imágenes", "imagenes"}, {"tienda", "Tienda", "tienda"},
-      {"discos", "Discos", "generic"}, {"aurora-installer", "Instalador de AuroraOS", "generic"}};
+      {"discos", "Discos", "discos"}, {"aurora-installer", "Instalador de AuroraOS", "generic"}};
   for (unsigned i = 0; i < sizeof(native) / sizeof(native[0]); i++) {
     char ic[64];
     snprintf(ic, sizeof(ic), "/system/icons/app-%s.bmp", native[i][2]);

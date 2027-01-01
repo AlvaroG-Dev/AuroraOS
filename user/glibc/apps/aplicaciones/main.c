@@ -95,8 +95,9 @@ typedef struct {
   int terminal;  // 1: Terminal=true, se abre dentro del Terminal de Aurora
   uint32_t *pix; // ICON x ICON ARGB (NULL = baldosa con iniciales)
   int icon_tried;
-  int backing;   // icono que no llena su cuadro: 1 = baldosa del tema,
+  int backing;   // glifo plano neutro: 1 = baldosa del tema,
                  // 2 = baldosa clara (glifo oscuro, p. ej. XTerm)
+  int ring;      // filete alrededor: solo si lo que se ve es una baldosa
 } app_t;
 
 static app_t g_apps[MAX_APPS];
@@ -829,23 +830,37 @@ static int icon_step(void) {
     if (a->icon_tried)
       continue;
     a->icon_tried = 1;
+    a->backing = a->ring = 0;
     a->pix = find_icon(a);
     if (!a->pix)
       icon_convert(a); // p. ej. solo SVG: se reintenta cuando acabe
-    if (a->pix) { // como el Dock: baldosa detrás de los iconos "sueltos"
+    // Como el Dock: los iconos dibujados van sin baldosa; solo un glifo plano
+    // de un tono neutro la lleva detrás. Los de Aurora nunca se recortan.
+    if (a->pix && strncmp(a->icon, "/system/icons/", 14)) {
       int opaque = 0;
-      uint64_t lum = 0;
+      long lum = 0, lum2 = 0, chroma = 0;
       for (int i = 0; i < ICON * ICON; i++) {
         uint32_t c = a->pix[i];
         if ((c >> 24) > 128) {
+          int r = (c >> 16) & 0xFF, gr = (c >> 8) & 0xFF, b = c & 0xFF;
+          int mx = r > gr ? r : gr, mn = r < gr ? r : gr;
+          long y = (r * 3 + gr * 6 + b) / 10;
+          if (b > mx) mx = b;
+          if (b < mn) mn = b;
           opaque++;
-          lum += (((c >> 16) & 0xFF) * 3 + ((c >> 8) & 0xFF) * 6 + (c & 0xFF)) / 10;
+          lum += y;
+          lum2 += y * y;
+          chroma += mx - mn;
         }
       }
-      if (opaque < ICON * ICON / 2)
-        a->backing = opaque && lum / opaque < 90 ? 2 : 1;
-      else
+      if (opaque >= ICON * ICON * 7 / 10) {
         tile_mask(a->pix);
+        a->ring = 1;
+      } else if (opaque && chroma / opaque < 40 &&
+                 lum2 / opaque - (lum / opaque) * (lum / opaque) < 50 * 50) {
+        a->backing = lum / opaque < 90 ? 2 : 1;
+        a->ring = 1;
+      }
     }
     return 1;
   }
@@ -1416,7 +1431,8 @@ static void redraw(void) {
       g_clip_y1 = 1 << 30;
       if (a->pix) {
         blit_icon(a->pix, ix, iy, top, bottom);
-        tile_ring(ix, iy, top, bottom);
+        if (a->ring)
+          tile_ring(ix, iy, top, bottom);
       } else {
         tile_initials(a, ix, iy, top, bottom);
         tile_ring(ix, iy, top, bottom);

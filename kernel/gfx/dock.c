@@ -477,9 +477,10 @@ static void bake_shadow_and_premultiply(uint32_t *icon) {
   }
 }
 
-/* Si el icono no es una baldosa a sangre (p. ej. un glifo de GTK/Qt sobre
- * fondo transparente), lo monta sobre una baldosa del color del tema, para que
- * todos los iconos del Dock tengan fondo y respeten el modo claro/oscuro. */
+/* Un icono dibujado (con volumen y varios tonos, como los de Aurora o los de
+ * casi todas las apps) va directamente sobre el cristal. Solo se monta sobre una
+ * baldosa del tema un glifo plano de un unico tono neutro (p. ej. XTerm), que
+ * segun el fondo no se leeria. */
 static void apply_theme_backing(uint32_t *icon, int ours) {
   const int S = DOCK_ICON_SRC;
   static uint32_t glyph[DOCK_ICON_SRC * DOCK_ICON_SRC];
@@ -489,7 +490,8 @@ static void apply_theme_backing(uint32_t *icon, int ours) {
   /* Cobertura media de alfa; una baldosa redondeada a sangre pasa del 80 %. */
   /* Un icono que ya es una baldosa (los de Aurora, con un juego por modo, y los
    * de terceros con fondo propio como xeyes) se deja tal cual. */
-  (void)ours;
+  if (ours)
+    return; /* dibujos de Aurora: silueta propia, ni baldosa ni recorte */
   if (cover * 100 / ((long)S * S * 255) >= 70) {
     /* Ya es una baldosa: se recorta con la misma forma que las demás para
      * que todos los iconos del Dock tengan idénticas esquinas y tamaño. */
@@ -507,6 +509,23 @@ static void apply_theme_backing(uint32_t *icon, int ours) {
     }
     return;
   }
+  /* Color y contraste propios: croma media y dispersion de la luminosidad. */
+  long n = 0, chroma = 0, sy = 0, syy = 0;
+  for (int i = 0; i < S * S; i++) {
+    if ((icon[i] >> 24) < 128)
+      continue;
+    int r = (icon[i] >> 16) & 0xFF, gr = (icon[i] >> 8) & 0xFF, b = icon[i] & 0xFF;
+    int mx = r > gr ? r : gr, mn = r < gr ? r : gr;
+    if (b > mx) mx = b;
+    if (b < mn) mn = b;
+    long y = (r * 3 + gr * 6 + b) / 10;
+    n++;
+    chroma += mx - mn;
+    sy += y;
+    syy += y * y;
+  }
+  if (n && (chroma / n >= 40 || syy / n - (sy / n) * (sy / n) >= 50 * 50))
+    return;
   for (int i = 0; i < S * S; i++) {
     glyph[i] = icon[i];
     icon[i] = 0;
