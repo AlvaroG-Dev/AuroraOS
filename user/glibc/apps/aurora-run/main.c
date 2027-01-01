@@ -245,7 +245,8 @@ static void desktop_env(void) {
   // el plugin xcb (que no existe) y abortaria. Mismos valores que user/glibc/apps/init.
   static const char *const tk[][2] = {
       {"LANG", "C.UTF-8"},
-      {"XDG_DATA_DIRS", "/usr/share"}, {"GTK_CSD", "0"}, {"GDK_BACKEND", "wayland"},
+      {"XDG_DATA_DIRS", "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"},
+      {"GTK_CSD", "0"}, {"GDK_BACKEND", "wayland"},
       {"QT_QPA_PLATFORM", "wayland"}, {"QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"},
       {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},
       {"QT_QPA_PLATFORMTHEME", "aurora"}, {"SDL_VIDEODRIVER", "wayland"},
@@ -272,6 +273,13 @@ static void desktop_env(void) {
       snprintf(b, sizeof(b), "%s%s", home, xdg[i][1]);
       setenv(xdg[i][0], b, 0);
     }
+    // Las apps de "flatpak --user" publican sus lanzadores en la casa.
+    char dirs[768];
+    snprintf(dirs, sizeof(dirs),
+             "%s/.local/share/flatpak/exports/share:"
+             "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share",
+             home);
+    setenv("XDG_DATA_DIRS", dirs, 0);
   }
   for (size_t i = 0; i < sizeof(tk) / sizeof(tk[0]); i++)
     setenv(tk[i][0], tk[i][1], 0);

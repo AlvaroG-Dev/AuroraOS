@@ -10633,6 +10633,52 @@ static int64_t k_process_vm_writev(uint64_t pid, uint64_t lv, uint64_t lc,
   return do_process_vm(pid, lv, lc, rv, rc_, regs ? regs->r9 : 0, 1);
 }
 
+// kcmp(2): ¿dos procesos comparten el mismo objeto? Mesa lo usa (KCMP_FILE)
+// para saber si dos fd de la GPU son el mismo fichero abierto. 0 = iguales;
+// 1 y 2 ordenan los distintos.
+static int may_kcmp(process_t *me, process_t *tp) {
+  return tp == me || capable(CAP_SYS_PTRACE) ||
+         (me->fsuid == tp->uid && me->fsuid == tp->euid &&
+          me->fsuid == tp->suid && me->fsgid == tp->gid &&
+          me->fsgid == tp->egid && me->fsgid == tp->sgid);
+}
+
+static int64_t k_kcmp(uint64_t pid1, uint64_t pid2, uint64_t type,
+                      uint64_t idx1, uint64_t idx2) {
+  enum { KCMP_FILE, KCMP_VM, KCMP_FILES, KCMP_FS };
+  process_t *me = process_current();
+  process_t *a = find_user_pid((uint32_t)pid1);
+  process_t *b = find_user_pid((uint32_t)pid2);
+  if (!me || !a || !b || a->is_zombie || b->is_zombie)
+    return -ESRCH;
+  if (!may_kcmp(me, a) || !may_kcmp(me, b))
+    return -EPERM;
+  uintptr_t x, y;
+  switch ((int)type) {
+  case KCMP_FILE: {
+    // Solo se comparan los punteros: no hace falta sujetar los ficheros.
+    if (idx1 >= MAX_PROCESS_FDS || idx2 >= MAX_PROCESS_FDS)
+      return -EBADF;
+    x = (uintptr_t)a->fds[idx1];
+    y = (uintptr_t)b->fds[idx2];
+    if (!x || !y)
+      return -EBADF;
+    break;
+  }
+  case KCMP_VM:
+    x = (uintptr_t)a->pml4_phys;
+    y = (uintptr_t)b->pml4_phys;
+    break;
+  case KCMP_FS:
+    x = (uintptr_t)a->fs;
+    y = (uintptr_t)b->fs;
+    break;
+  default:
+    return -EINVAL;
+  }
+  return x == y ? 0 : x < y ? 1 : 2;
+}
+
 // ---------- AIO del kernel de Linux: io_setup/destroy/submit/getevents/cancel ----------
 // Implementacion SINCRONA: io_submit ejecuta cada operacion en el momento
 // (pread/pwrite/preadv/pwritev/fsync/fdsync/noop) y deja el resultado en la
@@ -10862,6 +10908,7 @@ static const syscall_entry_t linux_table[] = {
     [210] = {k_io_cancel, "io_cancel"},
     [310] = {k_process_vm_readv, "process_vm_readv"},
     [311] = {k_process_vm_writev, "process_vm_writev"},
+    [312] = {k_kcmp, "kcmp"},
     [274] = {k_get_robust_list, "get_robust_list"},
     [314] = {k_sched_setattr, "sched_setattr"},
     [315] = {k_sched_getattr, "sched_getattr"},
