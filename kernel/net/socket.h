@@ -112,4 +112,7 @@ socket_t *socket_accept(socket_t *listener, uint64_t timeout_ms);
 // inet_socket.c.
 int socket_type(const socket_t *s);
 
+// Bytes que se pueden leer ya (FIONREAD).
+size_t socket_rx_bytes(socket_t *s);
+
 #endif

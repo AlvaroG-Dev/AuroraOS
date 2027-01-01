@@ -902,3 +902,18 @@ socket_t *socket_accept(socket_t *listener, uint64_t timeout_ms) {
   s->connected = 1;
   return s;
 }
+
+// Bytes que se pueden leer ya (FIONREAD): todo lo que está en orden en TCP; en los demás, el
+// primer datagrama.
+size_t socket_rx_bytes(socket_t *s) {
+  if (s->type == SOCK_STREAM && !s->tcp)
+    return 0;
+  int tcp = s->tcp != NULL;
+  spinlock_t *l = tcp ? &s->tcp->rx_lock : &s->lock;
+  unsigned long flags = spin_lock_irqsave(l);
+  size_t n = 0;
+  for (skb_t *b = tcp ? s->tcp->rx_head : s->rx_head; b; b = tcp ? b->next : NULL)
+    n += (size_t)(b->tail - b->head);
+  spin_unlock_irqrestore(l, flags);
+  return n;
+}

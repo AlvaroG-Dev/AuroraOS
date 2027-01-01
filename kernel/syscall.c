@@ -3856,6 +3856,10 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s && !unix_fd_is_socket(proc, (int)fd) && !nl_fd_is_socket(proc, (int)fd))
     return -ENOTTY;
+  if (s && req == 0x541B) { // FIONREAD
+    int n = (int)socket_rx_bytes(s);
+    return !access_ok((void *)arg, 4) || copy_to_user((void *)arg, &n, 4) < 0 ? -EFAULT : 0;
+  }
 
   // ---------------------------------------------------------------------
   // SIOCGIFCONF usa struct ifconf (24 bytes), NO ifreq (40 bytes).

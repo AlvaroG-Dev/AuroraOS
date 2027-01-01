@@ -119,6 +119,15 @@ static int pipe_write_poll(vfs_node_t *node, short events) {
   return ready;
 }
 
+// FIONREAD: cuánto hay sin leer. Java lo pregunta siempre al leer la salida de otro programa.
+static int64_t pipe_ioctl(vfs_node_t *node, unsigned long req, uint64_t arg) {
+  pipe_end_t *end = node ? (pipe_end_t *)node->priv : NULL;
+  if (!end || req != 0x541B)
+    return -ENOTTY;
+  int n = (int)__atomic_load_n(&end->pipe->count, __ATOMIC_ACQUIRE);
+  return !access_ok((void *)arg, 4) || copy_to_user((void *)arg, &n, 4) < 0 ? -EFAULT : 0;
+}
+
 static wait_queue_t *pipe_read_poll_wq(vfs_node_t *node) {
   pipe_end_t *end = node ? (pipe_end_t *)node->priv : NULL;
   return end ? &end->pipe->read_wq : NULL;
@@ -319,6 +328,7 @@ static vfs_ops_t pipe_read_ops = {
     .readable = pipe_readable,
     .poll = pipe_read_poll,
     .poll_wq = pipe_read_poll_wq,
+    .ioctl = pipe_ioctl,
 };
 
 static vfs_ops_t pipe_write_ops = {
@@ -330,6 +340,7 @@ static vfs_ops_t pipe_write_ops = {
     .readable = NULL,
     .poll = pipe_write_poll,
     .poll_wq = pipe_write_poll_wq,
+    .ioctl = pipe_ioctl,
 };
 
 // ---------------------------------------------------------------------------

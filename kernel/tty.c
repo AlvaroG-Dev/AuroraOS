@@ -424,6 +424,12 @@ int64_t tty_ioctl(tty_t *tty, unsigned long req, uint64_t arg) {
     return -ENOTTY;
 
   switch (req) {
+  case 0x541B: { // FIONREAD
+    unsigned long flags = spin_lock_irqsave(&tty->lock);
+    int n = (int)tty->count;
+    spin_unlock_irqrestore(&tty->lock, flags);
+    return !access_ok((void *)arg, 4) || copy_to_user((void *)arg, &n, 4) < 0 ? -EFAULT : 0;
+  }
   case TCGETS: {
     struct ktty_termios t;
     memset(&t, 0, sizeof(t));
