@@ -307,7 +307,9 @@ typedef struct process {
   // pagina / cambios de contexto. Varios hilos del proceso los pueden tocar
   // a la vez: siempre con __atomic_fetch_add.
   uint64_t cpu_ticks_sys;
-  uint8_t autoreap; // el padre ignora SIGCHLD / SA_NOCLDWAIT: lo recoge zombie_reaper
+  uint8_t autoreap; // el padre ignora SIGCHLD / SA_NOCLDWAIT, o lo lanzo el kernel y
+                    // no lo espera nadie: lo recoge zombie_reaper
+  uint64_t exit_rss; // paginas residentes al salir (ru_maxrss de wait4)
   int8_t nice_val; // setpriority/getpriority (-20..19); el planificador no lo usa aun
   uint64_t ru_minflt, ru_majflt, ru_nvcsw, ru_nivcsw;
 
@@ -416,6 +418,9 @@ int process_kill(uint32_t pid, int sig);
 // kernel) si ya es zombi. 0 = recogido (exit_code_out relleno), -EBUSY = sigue
 // vivo, -ESRCH = no existe o tiene padre (lo recoge su waitpid).
 int process_reap_orphan(uint32_t pid, int *exit_code_out);
+// Lanza un programa que el kernel no va a esperar (Dock, menus): al salir lo
+// recoge zombie_reaper.
+process_t *process_launch(const char *path, int argc, const char *const *argv);
 
 // [Fase A] Marca el proceso como zombie, cierra fds y ventanas, y
 // despierta al padre. NO mata la tarea. Es la parte "lógica".

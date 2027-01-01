@@ -55,7 +55,11 @@ int main(void) {
     }
     int st = 0, r;
     for (;;) {
-      r = waitpid(p, &st, WNOHANG);
+      int s1; // tambien los huerfanos, como cualquier init
+      while ((r = waitpid(-1, &s1, WNOHANG)) > 0 && r != p)
+        ;
+      if (r == p)
+        st = s1;
       clock_gettime(CLOCK_MONOTONIC, &b);
       if (r == p || b.tv_sec - a.tv_sec > 200)
         break;

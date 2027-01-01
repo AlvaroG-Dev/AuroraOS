@@ -242,16 +242,19 @@ void vma_free_one(vma_t *v) {
 void vma_destroy_all(struct process *proc) {
   if (!proc)
     return;
+  // Primero se descuelga: /proc puede estar recorriendo la lista (vma_lock).
+  unsigned long f = vma_readers_lock(proc);
   vma_t *v = proc->vma_list;
+  proc->vma_list = NULL;
+  proc->vma_cache = NULL;
+  proc->vma_root = NULL;
+  vma_readers_unlock(proc, f);
   while (v) {
     vma_t *next = v->next;
     vma_release_backing(v);
     kfree(v);
     v = next;
   }
-  proc->vma_list = NULL;
-  proc->vma_cache = NULL;
-  proc->vma_root = NULL;
   while ((v = proc->vma_spare) != NULL) {
     proc->vma_spare = v->next;
     kfree(v);

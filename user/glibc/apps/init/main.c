@@ -355,7 +355,6 @@ static void session_init(const char *name) {
     mkdir(res->pw_dir, 0700);
     chown(res->pw_dir, res->pw_uid, res->pw_gid);
   }
-  fix_home_owner(res);
   write_session_file(res->pw_name);
   printf("init: sesion de usuario %s (uid %u)\n", res->pw_name, res->pw_uid);
 }
@@ -1012,6 +1011,9 @@ int main(void) {
     for (int i = 0; i < 120 && access("/run/aurora-lock-ready", F_OK) != 0; i++)
       usleep(50000);
   }
+  // Recorre toda la casa (solo la primera vez): con el bloqueo ya en pantalla.
+  if (g_sess_ok)
+    fix_home_owner(&g_sess_pw);
   run_fstab();
   run_cowspill();
   if (!testing)
@@ -1071,6 +1073,8 @@ int main(void) {
         term = -1;
         wl = -1;
         session_init(want);
+        if (g_sess_ok)
+          fix_home_owner(&g_sess_pw);
         run_session_bus();
         wl_restarts = 0;
         term = spawn_terminal();

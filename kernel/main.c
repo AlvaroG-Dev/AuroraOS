@@ -1369,6 +1369,8 @@ static void system_init_task(void) {
   process_t *init_proc = process_load("/usr/bin/init");
   if (!init_proc) {
     klog_boot_warn("[INIT] /usr/bin/init no encontrado, fallback terminal");
+    extern void compositor_lock_release(void);
+    compositor_lock_release(); // nadie va a poner la pantalla de bloqueo
     process_load("/usr/bin/terminal");
   } else {
     klog_boot_ok();

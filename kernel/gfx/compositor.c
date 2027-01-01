@@ -396,10 +396,11 @@ static window_t *g_lock_win = NULL;
 
 /* Cortina de arranque: mientras init aun no ha puesto la pantalla de bloqueo
  * (carga lenta del medio) el escritorio no se enseña: ni Dock, ni barra, ni
- * ventanas, ni notificaciones. Se baja con la ventana de bloqueo, con
- * ASYS_LOCK_RELEASE (init: sin bloqueo en esta sesion) o a los 60 s. */
+ * ventanas, ni notificaciones. Se baja con la ventana de bloqueo o con
+ * ASYS_LOCK_RELEASE (init: sin bloqueo en esta sesion, o no arranca; aurora-boot: no
+ * hay raiz). Nunca por tiempo: en un disco lento los 60 s de antes vencian justo
+ * antes del bloqueo y se veia el escritorio sin haber entrado. */
 static int g_curtain = 0;
-static uint64_t g_curtain_deadline = 0;
 
 int aurora_locked(void) { return g_lock_win != NULL; }
 int aurora_lock_or_curtain(void) { return g_lock_win != NULL || g_curtain; }
@@ -883,7 +884,7 @@ static void launch_in_session(int argc, const char *const *argv) {
   int n = 2;
   for (int i = 0; i < argc && n < 8; i++)
     a[n++] = argv[i];
-  if (!process_load_args(a[0], n, a)) /* nunca repetir como root */
+  if (!process_launch(a[0], n, a)) /* nunca repetir como root */
     LOG_ERR("[GUI] no se pudo abrir %s en la sesion", argv[0]);
 }
 static int launch_thread(void *arg) {
@@ -3209,7 +3210,6 @@ void compositor_init(void) {
     /* Con la raiz en el medio (root=) init lanza el bloqueo; aur.lock=0 lo quita. */
     if (cmdline_get("root", b, sizeof(b)) && !(cmdline_get("aur.lock", b, sizeof(b)) && b[0] == '0')) {
       g_curtain = 1;
-      g_curtain_deadline = sched_get_ticks() + 60000;
     }
   }
   menubar_set_provider(&k_menu_provider);
@@ -3424,8 +3424,6 @@ void compositor_thread(void) {
     int win_anim = compositor_tick_animations(dt);
     int dock_anim = dock_update(dt);
     int menu_anim = menubar_tick(dt);
-    if (g_curtain && sched_get_ticks() > g_curtain_deadline)
-      compositor_lock_release();
     int splash_anim = compositor_splash_tick();
     int notif_anim = notify_tick(dt);
     int sw_open = switcher_tick();
