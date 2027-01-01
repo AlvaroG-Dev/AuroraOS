@@ -48,15 +48,37 @@ if kind.startswith("gtk3"):
     GLib.timeout_add(900, go)
     Gtk.main()
 else:
-    if kind == "qt5":
-        from PyQt5.QtWidgets import QApplication, QFileDialog, QWidget
+    if kind.startswith("qt5"):
+        from PyQt5.QtWidgets import QApplication, QCheckBox, QDialog, QFileDialog, QWidget
         from PyQt5.QtCore import QTimer
     else:
-        from PyQt6.QtWidgets import QApplication, QFileDialog, QWidget
+        from PyQt6.QtWidgets import QApplication, QCheckBox, QDialog, QFileDialog, QWidget
         from PyQt6.QtCore import QTimer
     a = QApplication(sys.argv); w = QWidget(); w.resize(400, 300); w.show()
     def go():
         print(QFileDialog.getSaveFileName(w, "Guardar", "/tmp/x.txt", "Texto (*.txt);;PDF (*.pdf)"), flush=True)
         a.quit()
+    def own():  # una app que pide el diálogo propio de Qt y le añade controles
+        class Mine(QFileDialog):
+            pass
+        F = QFileDialog; multi = kind.endswith("multi")
+        d = Mine(w, "Propio", "/tmp", "Texto (*.txt *.md);;PDF (*.pdf)")
+        d.setOption(F.Option.DontUseNativeDialog if kind[2] == "6" else F.DontUseNativeDialog, True)
+        if multi:
+            d.setFileMode(F.FileMode.ExistingFiles if kind[2] == "6" else F.ExistingFiles)
+        else:
+            d.setAcceptMode(F.AcceptMode.AcceptSave if kind[2] == "6" else F.AcceptSave); d.selectFile("x.txt")
+            c = QCheckBox("Capas"); d.layout().addWidget(c, 5, 1)
+            def press():
+                for t in QApplication.topLevelWidgets():
+                    if isinstance(t, QDialog) and t is not d and t.isVisible():
+                        print("opciones", t.windowTitle()); c.setChecked(True); t.accept(); return
+                QTimer.singleShot(50, press)
+            press()
+        r = getattr(d, "exec", getattr(d, "exec_", None))()
+        print(int(r), d.selectedFiles(), d.selectedNameFilter(), multi or (c.isChecked(), c.window() is d), flush=True)
+        a.quit()
+    if "-" in kind:
+        go = own
     QTimer.singleShot(600, go)
     getattr(a, "exec", getattr(a, "exec_", None))()

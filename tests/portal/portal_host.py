@@ -23,6 +23,9 @@ for f in pathlib.Path("/usr/share/dbus-1/services").glob("org.freedesktop.*ortal
     (W / "svc" / f.name).write_text(t + "\n")
 shutil.copy(ROOT / "installer/portal/aurora.portal", W / "portales")
 shutil.copy(ROOT / "installer/portal/portals.conf", W / "portales")
+(W / "qt6/platformthemes").mkdir(parents=True)
+for f in (P5.replace("qt5", "qt6"), ROOT / "precompiled/usr/lib/x86_64-linux-gnu/qt6/plugins/platformthemes/libaurora.so"):
+    shutil.copy(f, W / "qt6/platformthemes")
 for f in (P5, ROOT / "precompiled/usr/lib/x86_64-linux-gnu/qt5/plugins/platformthemes/libaurora.so"):
     shutil.copy(f, W / "qt5/platformthemes")
 (W / "bus.conf").write_text(f"""<busconfig><type>session</type><listen>unix:path={RT}/bus</listen><auth>EXTERNAL</auth>
@@ -35,7 +38,7 @@ ENV = {k: v for k, v in os.environ.items() if k not in ("JAVA_TOOL_OPTIONS", "_J
 ENV.update(XDG_RUNTIME_DIR=str(RT), WAYLAND_DISPLAY="wayland-0", DISPLAY=":" + DISP, HOME=str(W), LC_ALL="C.UTF-8",
            NO_AT_BRIDGE="1", GTK_A11Y="none", DBUS_SESSION_BUS_ADDRESS=f"unix:path={RT}/bus", XDG_CONFIG_HOME=str(W / "cfg"),
            XDG_DESKTOP_PORTAL_DIR=str(W / "portales"), AURORA_SELECTOR=str(sel), AURORA_ARCHIVOS=str(arch),
-           GTK_MODULES="aurora-theme", GTK_PATH=str(ROOT / "precompiled/usr/lib/aurora-gtk"), QT_PLUGIN_PATH=str(W / "qt5"),
+           GTK_MODULES="aurora-theme", GTK_PATH=str(ROOT / "precompiled/usr/lib/aurora-gtk"), QT_PLUGIN_PATH=f"{W}/qt5:{W}/qt6",
            QT_QPA_PLATFORMTHEME="xdgdesktopportal", GSETTINGS_BACKEND="memory", QT_QPA_PLATFORM="wayland", GDK_BACKEND="wayland",
            GDK_DEBUG="portals", TK_LIBRARY=str(ROOT / "installer/tk"), AURORA_PORTAL=str(ROOT / "precompiled/usr/libexec/aurora-portal"))
 PY = next(p for p in ("/usr/bin/python3.12", "/usr/bin/python3") if os.path.exists(p) and
@@ -159,6 +162,14 @@ try:
         req, out = ask("", [*app, q], ["file=/tmp/q.pdf", "filter=1"])
         check(f"{q}: guardar", "save=1" in req and "name=x.txt" in req and "filter=PDF\x1f*.pdf" in req, req)
         check(f"{q}: la app recibe lo elegido", out == "('/tmp/q.pdf', 'PDF (*.pdf)')", out)
+        open("/tmp/aurora-qt-a", "w").close(); open("/tmp/aurora-qt-b", "w").close()
+        req, out = ask("", [*app, q + "-propio"], ["file=/tmp/no existe.pdf", "filter=1"])
+        check(f"{q}: diálogo propio con controles, guardar", all(r in req for r in ("title=Propio", "save=1", "dir=/tmp", "name=x.txt", "filter=Texto\x1f*.txt;*.md", "current=0"))
+              and out.splitlines() == ["opciones Propio", "1 ['/tmp/no existe.pdf'] PDF (*.pdf) (True, True)"], (req, out))
+        req, out = ask("", [*app, q + "-multi"], ["file=/tmp/aurora-qt-a", "file=/tmp/aurora-qt-b"])
+        check(f"{q}: diálogo propio, varios archivos", "multi=1" in req and out == "1 ['/tmp/aurora-qt-a', '/tmp/aurora-qt-b'] Texto (*.txt *.md) True", (req, out))
+        req, out = ask("", [*app, q + "-multi"], [], 1)
+        check(f"{q}: diálogo propio, cancelar", out.startswith("0 "), (req, out))
     out = gdbus("-d", "org.freedesktop.FileManager1", "-o", "/org/freedesktop/FileManager1", "-m", "org.freedesktop.FileManager1.ShowItems", "['file:///tmp/a%20b/c.txt']", "")
     time.sleep(.3)
     f = W / "abiertas"

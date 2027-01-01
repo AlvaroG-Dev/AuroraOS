@@ -6,6 +6,7 @@
 // monoespaciado e iconos del tema Aurora. La barra de titulo la dibuja el
 // compositor. Los diálogos de archivos son los de Aurora: se los pide al escritorio
 // el plugin xdgdesktopportal de la propia Qt.
+#include "aurora-filedialog.h"
 #include <QApplication>
 #include <QFont>
 #include <QPalette>
@@ -221,7 +222,12 @@ private:
 
 static QPlatformTheme *makeTheme() {
   auto *t = new AuroraTheme;
-  QTimer::singleShot(0, [t]() { if (qApp) t->startPolling(); });
+  QTimer::singleShot(0, [t]() {
+    if (!qApp)
+      return;
+    t->startPolling();
+    AuroraFileDialogs::install();
+  });
   return t;
 }
 
