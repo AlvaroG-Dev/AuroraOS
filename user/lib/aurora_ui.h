@@ -96,6 +96,39 @@ static inline void aui_blend(aui_canvas_t *c, int x, int y, uint32_t rgb,
 }
 #include "aurora_icons.h" // iconos del initrd (/system/icons/ui)
 
+// ---- Portapapeles en campos de una línea ----
+// Primera línea del portapapeles sin caracteres de control ni un carácter UTF-8
+// cortado al final. Devuelve los bytes puestos en `out` (acabado en 0).
+static inline int aui_clip_line(char *out, int cap) {
+  int n = sys_clip_get(out, cap - 1), k = 0;
+  if (n > cap - 1)
+    n = cap - 1;
+  for (int i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)out[i];
+    if ((c == '\n' || c == '\r') && k)
+      break;
+    if (c >= 0x20 && c != 0x7F)
+      out[k++] = (char)c;
+  }
+  int s = k;
+  while (s > 0 && ((unsigned char)out[s - 1] & 0xC0) == 0x80)
+    s--;
+  if (s > 0 && (unsigned char)out[s - 1] >= 0xC0) {
+    unsigned char l = (unsigned char)out[s - 1];
+    int need = l >= 0xF0 ? 4 : l >= 0xE0 ? 3 : 2;
+    if (k - (s - 1) < need)
+      k = s - 1;
+  }
+  out[k] = 0;
+  return k;
+}
+// Orden Copiar/Pegar/... de la barra de menús (o Ctrl+Mayús+C/V) como la tecla
+// que ya entienden los campos; 0 si no es de edición.
+static inline int aui_menu_key(int cmd) {
+  return cmd == MENU_CMD_COPY ? 3 : cmd == MENU_CMD_PASTE ? 0x16 : cmd == MENU_CMD_CUT ? 0x18
+         : cmd == MENU_CMD_SELALL ? 1 : 0;
+}
+
 // Mezcla opaca de dos colores: t = 0 devuelve `a`, 255 devuelve `b`.
 static inline uint32_t aui_mix(uint32_t a, uint32_t b, int t) {
   uint32_t r = (((a >> 16) & 0xFF) * (255 - t) + ((b >> 16) & 0xFF) * t) / 255;

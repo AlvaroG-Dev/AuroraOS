@@ -11,6 +11,9 @@
 
 #include "random.h"
 #include "vfs.h"
+#include "fuse.h"
+#include "tmpfs.h"
+#include "unix_socket.h"
 #include "memfd.h"
 #include "sched.h"
 #include "pipe.h"
@@ -122,6 +125,9 @@ struct vfs_mount {
   uint8_t private_fs;   // FS creado en un espacio privado: se libera con su ultimo mount
   uint8_t inherited;    // copiado al crear el espacio
   uint32_t locked;      // ro/nosuid/nodev/noexec que un userns no puede quitar
+  // Bind de un fichero de tmpfs: sujeta el inodo, como Linux, para que se siga
+  // viendo aunque borren el origen (bubblewrap --ro-bind-data hace eso).
+  vfs_node_t *pin;
   struct vfs_mount *next;
 };
 
@@ -358,9 +364,19 @@ int vfs_mount(const char *path, vfs_fs_ops_t *ops, void *fs_priv) {
 // Copia un mount (con g_mounts_lock). NULL sin memoria.
 static struct vfs_mount *mount_dup(const struct vfs_mount *m) {
   struct vfs_mount *c = (struct vfs_mount *)kmalloc(sizeof(*c));
-  if (c)
+  if (c) {
     memcpy(c, m, sizeof(*c));
+    if (c->pin)
+      vfs_node_ref(c->pin);
+  }
   return c;
+}
+
+// Sin g_mounts_lock: soltar el inodo puede liberarlo.
+static void mount_free(struct vfs_mount *m) {
+  if (m->pin)
+    vfs_node_free(m->pin);
+  kfree(m);
 }
 
 static void mount_set_path(struct vfs_mount *m, const char *path) {
@@ -398,14 +414,21 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
   int src_dir = (src->flags & VFS_DIRECTORY) != 0;
   // La ruta ya sin symlinks.
   memcpy(norm_source, src->name, strlen(src->name) + 1);
-  vfs_node_free(src);
+  vfs_node_t *pin = NULL;
+  if (!src_dir && tmpfs_is_file_node(src))
+    pin = src; // la referencia pasa al montaje
+  else
+    vfs_node_free(src);
   vfs_node_t *dst = vfs_lookup_err(norm_mount, 0, &lerr);
   if (dst) {
     int dst_dir = (dst->flags & VFS_DIRECTORY) != 0;
     memcpy(norm_mount, dst->name, strlen(dst->name) + 1);
     vfs_node_free(dst);
-    if (src_dir != dst_dir)
+    if (src_dir != dst_dir) {
+      if (pin)
+        vfs_node_free(pin);
       return -ENOTDIR;
+    }
   }
 
   size_t slen = strlen(norm_source);
@@ -414,12 +437,16 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
     for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next)
       if (strcmp(m->path, norm_mount) == 0) {
         spin_unlock_irqrestore(&g_mounts_lock, flags);
+        if (pin)
+          vfs_node_free(pin);
         return -EEXIST;
       }
 
   struct vfs_mount *base = mount_best(norm_source, slen);
   if (!base) {
     spin_unlock_irqrestore(&g_mounts_lock, flags);
+    if (pin)
+      vfs_node_free(pin);
     return -ENOENT;
   }
   // Primero el propio bind; despues los montajes que cuelgan del origen (por
@@ -427,6 +454,8 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
   struct vfs_mount *head = mount_dup(base);
   if (!head) {
     spin_unlock_irqrestore(&g_mounts_lock, flags);
+    if (pin)
+      vfs_node_free(pin);
     return -ENOMEM;
   }
   const char *rel = base->len == 1 ? norm_source : norm_source + base->len;
@@ -434,7 +463,9 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
     rel = "";
   if (strlen(base->root) + strlen(rel) >= sizeof(head->root)) {
     spin_unlock_irqrestore(&g_mounts_lock, flags);
-    kfree(head);
+    mount_free(head);
+    if (pin)
+      vfs_node_free(pin);
     return -ENAMETOOLONG;
   }
   memcpy(head->root + strlen(base->root), rel, strlen(rel) + 1);
@@ -442,6 +473,9 @@ int vfs_mount_bind(const char *mount_path, const char *source_path) {
   memcpy(head->bind_source, norm_source, slen + 1);
   head->is_bind = 1;
   head->inherited = 0;
+  if (head->pin) // el de `base`, que conserva su referencia
+    vfs_node_free(head->pin);
+  head->pin = pin;
   struct vfs_mount *chain = head, *tail = head;
 
   // Submontajes: se copian en el orden de la lista (el primero manda).
@@ -540,7 +574,7 @@ int vfs_umount(const char *path) {
       *pp = victim->next;
       spin_unlock_irqrestore(&g_mounts_lock, flags);
       LOG_INFO("[VFS] umount '%s'", norm);
-      kfree(victim);
+      mount_free(victim);
       return 0;
     }
     pp = &(*pp)->next;
@@ -568,39 +602,45 @@ struct pivot_ctx {
   int nseen;
 };
 
-// La ruta `p` tras el pivot. po_rel "" = el arbol viejo desaparece (pivot_root(".",".")).
-static void pivot_path(const struct pivot_ctx *c, char *p) {
+// Ruta `p` del arbol viejo tras el pivot: pasa a colgar de put_old. po_rel ""
+// = el arbol viejo desaparece (pivot_root(".",".")).
+static void pivot_path_old(const struct pivot_ctx *c, char *p) {
   char out[VFS_PATH_MAX];
-  if (path_is_under(p, c->nr, c->nrlen)) {
-    const char *suffix = p + c->nrlen;
-    if (!*suffix)
-      suffix = "/";
-    memcpy(out, suffix, strlen(suffix) + 1);
+  size_t pl = strlen(c->po_rel), ml = strlen(p);
+  if (!pl) {
+    // Un /proc abierto en el sigue valiendo en Linux (bubblewrap escribe
+    // uid_map por ese fd despues del pivot): procfs es uno solo, asi que pasa
+    // al /proc de la raiz nueva.
+    const char *proc = NULL;
+    for (const char *q = p; *q && !proc; q++)
+      if (strncmp(q, "/proc", 5) == 0 && (q[5] == '\0' || q[5] == '/'))
+        proc = q;
+    if (proc)
+      memcpy(out, proc, strlen(proc) + 1);
+    else
+      memcpy(out, "/", 2);
   } else {
-    size_t pl = strlen(c->po_rel), ml = strlen(p);
-    if (!pl) {
-      // El arbol viejo desaparece. Un /proc abierto en el sigue valiendo en
-      // Linux (bubblewrap escribe uid_map por ese fd despues del pivot):
-      // procfs es uno solo, asi que pasa al /proc de la raiz nueva.
-      const char *proc = NULL;
-      for (const char *q = p; *q && !proc; q++)
-        if (strncmp(q, "/proc", 5) == 0 && (q[5] == '\0' || q[5] == '/'))
-          proc = q;
-      if (proc)
-        memcpy(out, proc, strlen(proc) + 1);
-      else
-        memcpy(out, "/", 2);
-    } else {
-      if (ml == 1)
-        ml = 0;
-      if (pl + ml >= sizeof(out))
-        return;
-      memcpy(out, c->po_rel, pl);
-      memcpy(out + pl, p, ml);
-      out[pl + ml] = '\0';
-    }
+    if (ml == 1)
+      ml = 0;
+    if (pl + ml >= sizeof(out))
+      return;
+    memcpy(out, c->po_rel, pl);
+    memcpy(out + pl, p, ml);
+    out[pl + ml] = '\0';
   }
   memcpy(p, out, strlen(out) + 1);
+}
+
+// La ruta `p` tras el pivot: lo que esta bajo la raiz nueva sube a "/".
+static void pivot_path(const struct pivot_ctx *c, char *p) {
+  if (!path_is_under(p, c->nr, c->nrlen)) {
+    pivot_path_old(c, p);
+    return;
+  }
+  const char *suffix = p + c->nrlen;
+  if (!*suffix)
+    suffix = "/";
+  memmove(p, suffix, strlen(suffix) + 1);
 }
 
 // cwd y ficheros abiertos de los procesos del espacio: en Linux apuntan a
@@ -610,8 +650,10 @@ static int pivot_proc_cb(process_t *p, void *arg) {
   struct vfs_mnt_ns *ns = p->mntns ? (struct vfs_mnt_ns *)p->mntns : &g_init_ns;
   if (ns != c->ns)
     return 0;
-  if (p->cwd[0] == '/')
-    pivot_path(c, p->cwd);
+  unsigned long ffl = process_fs_lock();
+  if (p->fs->cwd[0] == '/')
+    pivot_path(c, p->fs->cwd);
+  process_fs_unlock(ffl);
   for (int i = 0; i < MAX_PROCESS_FDS; i++) {
     file_descriptor_t *f = p->fds[i];
     vfs_node_t *n = f ? f->node : NULL;
@@ -717,18 +759,35 @@ int vfs_pivot_root(const char *new_root, const char *put_old) {
 
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
   struct vfs_mount **pp = &NS_MOUNTS;
+  // La lista va del mas nuevo al mas viejo. La raiz nueva es el primer montaje
+  // en `nr`; lo mas viejo en `nr` o por debajo queda tapado por ella y es del
+  // arbol viejo (bubblewrap monta su raiz encima de /tmp).
+  int below_new_root = 0;
+  struct vfs_mount *dead = NULL;
   while (*pp) {
     struct vfs_mount *m = *pp;
-    if (discard && !path_is_under(m->path, nr, nrlen)) {
+    int in_new = !below_new_root && path_is_under(m->path, nr, nrlen);
+    if (!below_new_root && strcmp(m->path, nr) == 0)
+      below_new_root = 1;
+    if (discard && !in_new) {
       *pp = m->next;
-      kfree(m);
+      m->next = dead;
+      dead = m;
       continue;
     }
-    pivot_path(c, m->path);
+    if (in_new)
+      pivot_path(c, m->path);
+    else
+      pivot_path_old(c, m->path);
     m->len = strlen(m->path);
     pp = &m->next;
   }
   spin_unlock_irqrestore(&g_mounts_lock, flags);
+  while (dead) {
+    struct vfs_mount *m = dead;
+    dead = m->next;
+    mount_free(m);
+  }
 
   process_for_each(pivot_proc_cb, c);
   kfree(c);
@@ -745,6 +804,10 @@ static void mounts_release(struct vfs_mount *list) {
   while (list) {
     struct vfs_mount *m = list;
     list = m->next;
+    if (m->pin) { // antes de destruir el FS
+      vfs_node_free(m->pin);
+      m->pin = NULL;
+    }
     if (m->private_fs && m->ops && m->ops->umount) {
       unsigned long f = spin_lock_irqsave(&g_mounts_lock);
       int used = fs_referenced(m->ops, m->fs_priv);
@@ -849,6 +912,19 @@ int vfs_umount_detach(const char *path) {
   return 0;
 }
 
+void vfs_set_mount_private(const char *path) {
+  char norm[VFS_PATH_MAX];
+  if (normalize_path(path, norm, sizeof(norm)) != 0)
+    return;
+  unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
+  for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next)
+    if (strcmp(m->path, norm) == 0) {
+      m->private_fs = 1;
+      break;
+    }
+  spin_unlock_irqrestore(&g_mounts_lock, flags);
+}
+
 // Flags del mount de `path`: lo que un userns no puede quitar y si es heredado.
 int vfs_mount_info(const char *path, uint32_t *locked, int *inherited, int *is_bind) {
   char norm[VFS_PATH_MAX];
@@ -902,7 +978,9 @@ int vfs_mount_system(const char *target, const char *from, const char *sub) {
 // Identidad de una ruta (FS + ruta dentro del FS), para los sockets AF_UNIX:
 // dos rutas que llegan al mismo fichero por un bind dan la misma cadena.
 int vfs_canon_path(const char *path, char *out, size_t outlen) {
-  vfs_node_t *n = vfs_lookup_nofollow(path);
+  // Siguiendo el enlace final, como connect() de Linux: flatpak deja en
+  // $XDG_RUNTIME_DIR/wayland-0 un enlace a /run/flatpak/wayland-0.
+  vfs_node_t *n = vfs_lookup(path);
   if (!n)
     return -ENOENT;
   char norm[VFS_PATH_MAX];
@@ -1049,7 +1127,9 @@ static int umount_busy_cb(process_t *p, void *argp) {
   struct vfs_mnt_ns *ns = p->mntns ? (struct vfs_mnt_ns *)p->mntns : &g_init_ns;
   if (ns != cur_ns())
     return 0;
-  if (path_is_under(p->cwd, a->path, a->len)) {
+  char ucwd[VFS_PATH_MAX];
+  process_fs_snapshot(p, ucwd, sizeof(ucwd), NULL, 0);
+  if (path_is_under(ucwd, a->path, a->len)) {
     a->busy = 1;
     return 1;
   }
@@ -1309,6 +1389,23 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
     vfs_fs_ops_t *ops = m->ops;
     void *fs_priv = m->fs_priv;
     vfs_lookup_ex_fn ex = m->lookup_ex;
+    if (m->pin && clen == m->len) { // bind de un fichero: el inodo sujeto
+      vfs_node_t *held = m->pin;
+      vfs_node_ref(held);
+      spin_unlock_irqrestore(&g_mounts_lock, flags);
+      vfs_node_t *node = tmpfs_rewrap(held);
+      vfs_node_free(held);
+      if (!node) {
+        *err = -ENOMEM;
+        return NULL;
+      }
+      memcpy(node->name, norm, nlen + 1);
+      if (!node->fs)
+        node->fs = ops;
+      node->mflags = mflags;
+      node->mntns = cur_ns();
+      return node;
+    }
     const char *rel = m->len == 1 ? cur : cur + m->len;
     size_t rootlen = strlen(m->root);
     if (rootlen) {
@@ -1327,6 +1424,13 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
     if (!*rel)
       rel = "/";
     __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
+    // FUSE puede tardar lo que quiera el demonio: con su propia referencia no
+    // retiene los umount de los demas ni toca memoria liberada.
+    int pinned = ops == fuse_get_vfs_ops();
+    if (pinned) {
+      fuse_pin(fs_priv);
+      fs_op_done();
+    }
     spin_unlock_irqrestore(&g_mounts_lock, flags);
 
     vfs_node_t *node = NULL;
@@ -1334,7 +1438,10 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
     if (ex || ops->lookup) {
       uint64_t t0 = __builtin_ia32_rdtsc();
       node = ex ? ex(fs_priv, rel, link, &lpos) : ops->lookup(fs_priv, rel);
-      fs_op_done();
+      if (pinned)
+        fuse_unpin(fs_priv);
+      else
+        fs_op_done();
       int k = 3;
       if (ops->name) {
         if (ops->name[0] == 't' && ops->name[1] == 'a')
@@ -1345,7 +1452,7 @@ static vfs_node_t *vfs_lookup_x(const char *path, int no_follow, int expand,
           k = 2; // ext2
       }
       prof_lk(node ? k : k + 4, t0);
-    } else {
+    } else if (!pinned) {
       fs_op_done();
     }
 
@@ -1731,12 +1838,20 @@ int vfs_statfs(const char *path, struct vfs_statfs *out) {
   void *fs_priv = best->fs_priv;
   unsigned long mflags = best->mflags;
   __atomic_fetch_add(&g_fs_ops_inflight, 1, __ATOMIC_ACQ_REL);
+  int pinned = ops == fuse_get_vfs_ops();
+  if (pinned) {
+    fuse_pin(fs_priv);
+    fs_op_done();
+  }
   spin_unlock_irqrestore(&g_mounts_lock, flags);
 
   memset(out, 0, sizeof(*out));
   if (ops && ops->statfs) {
     rc = ops->statfs(fs_priv, out);
-    fs_op_done();
+    if (pinned)
+      fuse_unpin(fs_priv);
+    else
+      fs_op_done();
     if (rc != 0)
       return rc;
   } else {
@@ -2348,7 +2463,7 @@ static int check_access_ids(vfs_node_t *node, int mask, uint32_t uid,
                             uint32_t gid) {
   if (!node)
     return -EINVAL;
-  if (mask == VFS_F_OK)
+  if (mask == VFS_F_OK || node->no_perm_check)
     return 0;
 
   process_t *proc = process_current();
@@ -3047,6 +3162,28 @@ static int64_t dev_tty_write(vfs_node_t *n, uint64_t off, size_t sz,
   return tty_write(t, off, sz, buf);
 }
 
+// Con el fd: si es un pty hay que esperar a que el terminal lea (o EAGAIN).
+static int64_t dev_tty_write_fd(file_descriptor_t *f, const void *ubuf, size_t n,
+                                uint64_t *pos) {
+  struct tty *t = dev_tty_resolve();
+  if (!t)
+    return -ENXIO;
+  if (pos != &f->offset)
+    return -ESPIPE;
+  if (t->pty)
+    return pty_slave_write_user((tty_pty_t *)t->pty, ubuf, n, f->flags & 04000);
+  size_t total = 0;
+  while (total < n) {
+    uint8_t tmp[256];
+    size_t c = n - total < sizeof(tmp) ? n - total : sizeof(tmp);
+    if (copy_from_user(tmp, (const uint8_t *)ubuf + total, c) < 0)
+      return total ? (int64_t)total : -EFAULT;
+    tty_write(t, 0, c, tmp);
+    total += c;
+  }
+  return (int64_t)total;
+}
+
 static int dev_tty_poll(vfs_node_t *n, short events) {
   (void)n;
   struct tty *t = dev_tty_resolve();
@@ -3066,6 +3203,7 @@ static int64_t dev_tty_ioctl(vfs_node_t *n, unsigned long req, uint64_t arg) {
 static vfs_ops_t dev_tty_ops = {
     .read = dev_tty_read,
     .write = dev_tty_write,
+    .write_fd = dev_tty_write_fd,
     .poll = dev_tty_poll,
     .ioctl = dev_tty_ioctl,
 };
@@ -3090,6 +3228,7 @@ static vfs_ops_t dev_hidinject_ops = {
 
 static const devfs_entry_t devfs_entries[] = {
     {"hidinject", &dev_hidinject_ops, VFS_CHARDEVICE, (10u << 8) | 206},
+    {"fuse", &fuse_dev_ops, VFS_CHARDEVICE, (10u << 8) | 229},
     {"null", &dev_null_ops, VFS_CHARDEVICE, (1u << 8) | 3},
     {"zero", &dev_zero_ops, VFS_CHARDEVICE, (1u << 8) | 5},
     {"full", &dev_full_ops, VFS_CHARDEVICE, (1u << 8) | 7},
@@ -3150,12 +3289,17 @@ static const devfs_entry_t devfs_entries[] = {
 static vfs_ops_t devfs_block_ops;
 static inline size_t vfs_io_chunk(const vfs_node_t *n, size_t count) {
   size_t c = 4096;
+  // Un mensaje no se trocea; si no cabe, el socket contesta EMSGSIZE.
+  if (unix_node_is_msg(n))
+    return count < 212993 ? count : 212993;
   if (n && n->ops && count > 4096) {
     if (n->ops == &devfs_block_ops)
       c = 512u * 1024u;
     else if (n->fs && n->fs->name && n->fs->name[0] == 'e' &&
              strcmp(n->fs->name, "ext2") == 0)
       c = 256u * 1024u;
+    else if (n->fs && n->fs->name && strcmp(n->fs->name, "fuse") == 0)
+      c = 128u * 1024u; // cada trozo es una ida y vuelta al demonio
   }
   return c < count ? c : count;
 }
@@ -3722,7 +3866,15 @@ void vfs_for_each_mount(vfs_mount_iter_cb_t cb, void *arg) {
   unsigned long flags = spin_lock_irqsave(&g_mounts_lock);
   for (struct vfs_mount *m = NS_MOUNTS; m; m = m->next) {
     const char *name = (m->ops && m->ops->name) ? m->ops->name : "unknown";
-    if (cb(m->path, name, m->is_bind, m->bind_source, arg) != 0)
+    struct vfs_mount_desc d;
+    memset(&d, 0, sizeof(d));
+    if (m->ops == fuse_get_vfs_ops()) {
+      fuse_describe(m->fs_priv, &d);
+      if (d.type[0])
+        name = d.type;
+    }
+    if (cb(m->path, name, m->is_bind, m->bind_source, arg,
+           d.source[0] ? &d : NULL) != 0)
       break;
   }
   spin_unlock_irqrestore(&g_mounts_lock, flags);
@@ -3884,6 +4036,8 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
   }
   if (strcmp(path, "/dev/ptmx") == 0) {
     int rc = pty_open_master_fd(proc, free_fd);
+    if (rc == 0) // O_NONBLOCK del propio open (antes se perdía)
+      proc->fds[free_fd]->flags = flags & (3 | 04000 | 020000);
     return rc == 0 ? free_fd : rc;
   }
   if (strncmp(path, "/dev/pts/", 9) == 0) {
@@ -3900,6 +4054,8 @@ static int vfs_open_impl(void *proc_ptr, const char *path, int flags,
     if (*p != '\0')
       return -ENOENT;
     int rc = pty_open_slave_fd(proc, free_fd, idx);
+    if (rc == 0)
+      proc->fds[free_fd]->flags = flags & (3 | 04000 | 020000);
     if (rc == 0 && !(flags & 0400)) // sin O_NOCTTY: puede pasar a ser su terminal de control
       pty_acquire_ctty(proc, idx);
     return rc == 0 ? free_fd : rc;
@@ -4024,8 +4180,36 @@ int vfs_close_for_proc(void *proc_ptr, int fd) {
     // encontraba el lock en ext2 y apt dejaba /var/lib/dpkg/lock tomado.
     posix_lock_release_file(proc->pid, (void *)vfs_node_sb(f->node),
                             f->node->inode);
+  int rc = f->node ? fuse_flush_node(f->node) : 0;
   fd_put(f);
-  return 0;
+  return rc;
+}
+
+int vfs_fd_is_msg(void *proc_ptr, int fd) {
+  file_descriptor_t *f = fd_get_for_proc((process_t *)proc_ptr, fd);
+  if (!f)
+    return 0;
+  int r = unix_node_is_msg(f->node)                            ? VFS_MSG_SOCKET
+          : f->node && f->node->ops == &fuse_dev_ops ? VFS_MSG_FUSE
+                                                     : 0;
+  fd_put(f);
+  return r;
+}
+
+int64_t vfs_msg_io(void *proc_ptr, int fd, void *kbuf, size_t n, int write) {
+  file_descriptor_t *f = fd_get_for_proc((process_t *)proc_ptr, fd);
+  if (!f)
+    return -EBADF;
+  int64_t r = -EINVAL;
+  if (f->node && f->node->ops == &fuse_dev_ops) {
+    if (write)
+      r = fuse_dev_reply(f->node, kbuf, n);
+  } else if (unix_node_is_msg(f->node)) {
+    r = write ? f->node->ops->write(f->node, 0, n, kbuf)
+              : f->node->ops->read(f->node, 0, n, kbuf);
+  }
+  fd_put(f);
+  return r;
 }
 
 // Helpers para pasar file_descriptor_t entre procesos (SCM_RIGHTS).
@@ -4706,6 +4890,7 @@ int vfs_fstat_for_proc(void *proc_ptr, int fd, vfs_stat_t *st) {
   // por su ruta (tamaño, enlaces, permisos) se trae del inodo.
   tmpfs_refresh_node(n);
   ext2_refresh_node(n);
+  fuse_refresh_node(n);
   *st = (vfs_stat_t){
       .flags = n->flags,
       .size = n->size,

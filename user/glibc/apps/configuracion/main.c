@@ -3482,6 +3482,15 @@ static void on_byte(unsigned char c) {
     g_esc_n = 1;
     return;
   }
+  if (c == 0x16) { // Ctrl+V en el campo abierto
+    if (g_pw_edit || g_fw_editing || g_editing) {
+      char t[256];
+      int k = aui_clip_line(t, (int)sizeof(t));
+      for (int i = 0; i < k; i++)
+        on_byte((unsigned char)t[i]);
+    }
+    return;
+  }
   if (g_pw_edit) {
     int pn = (int)strlen(g_pw);
     if (c == '\r' || c == '\n') {

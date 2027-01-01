@@ -371,16 +371,11 @@ static void usb_storage_worker(void) {
   if (!s)
     return;
   LOG_INFO("[USB-STG] %s: worker iniciado", s->name);
+  int rd_ahead = 0;
   while (1) {
     wait_event(&s->queue_wq, storage_queue_not_empty, s);
     unsigned long flags = spin_lock_irqsave(&s->queue_lock);
-    bio_t *bio = s->queue_head;
-    if (bio) {
-      s->queue_head = bio->next;
-      if (!s->queue_head)
-        s->queue_tail = NULL;
-      bio->next = NULL;
-    }
+    bio_t *bio = bio_queue_take(&s->queue_head, &s->queue_tail, &rd_ahead);
     spin_unlock_irqrestore(&s->queue_lock, flags);
     if (!bio)
       continue;

@@ -80,9 +80,95 @@ static void *azar(void *x) {
   }
   return 0;
 }
+// Con BURST (y el kernel con ext2.burst=1): 2600 directorios cambian a la vez, mucho
+// mas de lo que cabe en una transaccion, con lo de la vuelta anterior aun solo en el
+// log. Si `vuelta` dice i, todos tienen el fichero de la vuelta i (o i+1).
+#define NDIR 2600
+static int rafaga(void) {
+  char a[64], b[64];
+  mkdir("raf", 0755);
+  for (int d = 0; d < NDIR; d++) {
+    snprintf(a, 64, "raf/%04d", d); if (mkdir(a, 0755)) mal("mkdir");
+    snprintf(a, 64, "raf/%04d/v0", d); int f = open(a, O_CREAT | O_WRONLY, 0644); if (f < 0) mal("v0"); close(f);
+  }
+  int v = open("vuelta", O_CREAT | O_RDWR, 0644);
+  for (unsigned i = 0; i < 24; i++) {
+    // Las vueltas impares tocan menos: dejan el log a medias para la siguiente.
+    int n = i % 2 ? NDIR : 700;
+    for (int d = 0; i && d < NDIR; d++) {
+      if (d == n && fsync(v)) mal("fsync medio");
+      snprintf(a, 64, "raf/%04d/v%u", d, i - 1); snprintf(b, 64, "raf/%04d/v%u", d, i);
+      if (rename(a, b)) mal("rename raf");
+    }
+    char r[16]; snprintf(r, 16, "%010u", i);
+    // La promesa se escribe cuando el primer fsync ya ha vuelto.
+    if (fchmod(v, 0600 + i % 2) || fsync(v) || pwrite(v, r, 10, 0) != 10 || fsync(v)) mal("vuelta");
+  }
+  printf("CRASH-LOAD hecho\n");
+  return 0;
+}
+// Con GRANDE (disco de 16 GiB): ficheros de 6 GiB con huecos, que tocan casi todos los
+// grupos; acortarlos y borrarlos va por pasos (ext2_trunc_steps). Y escrituras de 64 MiB.
+static int grandes(void) {
+  static char b[64 << 20];
+  for (int v = 0; v < 3; v++) {
+    int f = open("grande", O_CREAT | O_RDWR, 0644);
+    if (f < 0) mal("grande");
+    for (off_t o = 0; o < 6LL << 30; o += 3 << 20) if (pwrite(f, b, 4096, o) != 4096) mal("hueco");
+    if (pwrite(f, b, sizeof b, 6LL << 30) != sizeof b || fsync(f)) mal("64M");
+    if (ftruncate(f, 2500000000LL) || fsync(f)) mal("acortar");
+    if (v == 1) unlink("grande"); // borrado abierto: huerfano
+    close(f);
+    if (v != 1) unlink("grande");
+    f = open("fin", O_CREAT | O_RDWR, 0644); if (fsync(f)) mal("fin"); close(f);
+  }
+  printf("CRASH-LOAD hecho\n");
+  return 0;
+}
+// Con LLENO: disco casi lleno; borrar y volver a escribir enseguida lo mismo tiene que
+// caber (lo recien borrado se recupera antes de empezar la operacion), y crear hasta que
+// no quepa nada no deja nada a medias.
+static int lleno(void) {
+  static char b[8 << 20];
+  char a[64];
+  int n = 0, f;
+  for (;; n++) {
+    snprintf(a, 64, "ll%d", n);
+    if ((f = open(a, O_CREAT | O_WRONLY, 0644)) < 0) break;
+    ssize_t r = write(f, b, sizeof b); close(f);
+    if (r != sizeof b) { unlink(a); break; }
+  }
+  if (n < 4) mal("llenar");
+  for (int v = 0; v < 40; v++) {
+    snprintf(a, 64, "ll%d", v % n);
+    if (unlink(a)) mal("unlink");
+    if ((f = open(a, O_CREAT | O_WRONLY, 0644)) < 0) mal("open");
+    memset(b, v, sizeof b);
+    if (write(f, b, sizeof b) != sizeof b) mal("reescribir");
+    if (v % 8 == 0 && fsync(f)) mal("fsync");
+    close(f);
+  }
+  for (int i = 0; i < 6000; i++) { // sin sitio: fallan o no, pero enteras
+    snprintf(a, 64, "x%d", i);
+    if (i % 3 == 0) mkdir(a, 0755);
+    else if ((f = open(a, O_CREAT | O_WRONLY, 0644)) >= 0) { write(f, b, 9000); close(f); }
+  }
+  f = open("ll0", O_WRONLY); fsync(f); close(f);
+  printf("CRASH-LOAD hecho\n");
+  return 0;
+}
 int main(void) {
   setvbuf(stdout, 0, _IOLBF, 0);
   if (chdir("/mnt")) return 1;
+#ifdef GRANDE
+  return grandes();
+#endif
+#ifdef LLENO
+  return lleno();
+#endif
+#ifdef BURST
+  return rafaga();
+#endif
   pthread_t t[4];
   pthread_create(&t[0], 0, orden, 0); pthread_create(&t[1], 0, guarda, 0);
   pthread_create(&t[2], 0, azar, (void *)1); pthread_create(&t[3], 0, azar, (void *)2);

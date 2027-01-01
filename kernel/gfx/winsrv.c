@@ -806,11 +806,7 @@ int winsrv_set_state(task_t *owner, int win_id, int state) {
   return 0;
 }
 
-void winsrv_post_to_focused(uint32_t type, int32_t x, int32_t y,
-                            uint32_t data) {
-  if (!g_ready)
-    return;
-
+static window_t *winsrv_focused_window(void) {
   window_t *found = NULL;
   unsigned long flags = spin_lock_irqsave(&winsrv_lock);
   for (int i = 0; i < WINSRV_MAX_WINDOWS; i++) {
@@ -823,7 +819,19 @@ void winsrv_post_to_focused(uint32_t type, int32_t x, int32_t y,
     }
   }
   spin_unlock_irqrestore(&winsrv_lock, flags);
+  return found;
+}
 
+void winsrv_post_to_focused(uint32_t type, int32_t x, int32_t y,
+                            uint32_t data) {
+  if (!g_ready)
+    return;
+  window_t *found = winsrv_focused_window();
   if (found)
     winsrv_post_event(found, type, x, y, data);
+}
+
+bool winsrv_focused_raw_input(void) {
+  window_t *w = g_ready ? winsrv_focused_window() : NULL;
+  return w && (w->flags & WIN_FLAGS_RAW_INPUT);
 }

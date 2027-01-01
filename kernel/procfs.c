@@ -229,6 +229,12 @@ static int fw_write_cb(const char *buf, size_t len) {
   return fw_command(buf, len);
 }
 
+static int lkpi_boot_write_cb(const char *buf, size_t len) {
+  if (!capable(CAP_SYS_MODULE))
+    return -EPERM;
+  return lkpi_boot_command(buf, len);
+}
+
 static vfs_ops_t procfs_sysctl_rw_ops = {
     .read = procfs_read,
     .write = procfs_sysctl_write,
@@ -619,7 +625,8 @@ static char *gen_cpuinfo(size_t *out_len) {
         "apicid\t\t: %d\nfpu\t\t: yes\nwp\t\t: yes\nflags\t\t: %s\n"
         "bogomips\t: %lu.00\nclflush size\t: 64\ncache_alignment\t: 64\n"
         "address sizes\t: 48 bits physical, 48 bits virtual\n\n",
-        i, vendor, family, model, bp, f1a & 0xF, (unsigned long)mhz, ncpu, i,
+        i, vendor, family, model, bp, f1a & 0xF,
+        (unsigned long)(cpu_cur_mhz(i) ? cpu_cur_mhz(i) : mhz), ncpu, i,
         ncpu, i, flags, (unsigned long)(mhz * 2));
   if (o >= cap)
     o = cap - 1;
@@ -915,7 +922,7 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   int64_t tpgid = -1;
 
   // ---- 1. pid ----
-  o += kfmt_u64(buf + o, cap - o, c->tid ? c->tid : p->pid);
+  o += kfmt_u64(buf + o, cap - o, c->tid ? c->tid : process_user_pid(p, process_current()));
   o = kappend(buf, o, cap, " ");
 
   // ---- 2. comm ----
@@ -935,15 +942,15 @@ static int gen_pid_stat_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, " ");
 
   // ---- 4. ppid ----
-  o += kfmt_u64(buf + o, cap - o, p->ppid);
+  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(process_current(), p->ppid));
   o = kappend(buf, o, cap, " ");
 
   // ---- 5. pgrp ----
-  o += kfmt_u64(buf + o, cap - o, p->pgid);
+  o += kfmt_u64(buf + o, cap - o, process_pgid_user(p, process_current()));
   o = kappend(buf, o, cap, " ");
 
   // ---- 6. session ----
-  o += kfmt_u64(buf + o, cap - o, p->sid);
+  o += kfmt_u64(buf + o, cap - o, process_sid_user(p, process_current()));
   o = kappend(buf, o, cap, " ");
 
   // ---- 7. tty_nr ----
@@ -1385,9 +1392,9 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
   {
     char tmp[8];
     tmp[0] = '0';
-    tmp[1] = '0' + ((p->umask >> 6) & 7);
-    tmp[2] = '0' + ((p->umask >> 3) & 7);
-    tmp[3] = '0' + (p->umask & 7);
+    tmp[1] = '0' + ((process_umask(p) >> 6) & 7);
+    tmp[2] = '0' + ((process_umask(p) >> 3) & 7);
+    tmp[3] = '0' + (process_umask(p) & 7);
     tmp[4] = '\0';
     o = kappend(buf, o, cap, tmp);
     buf[o++] = '\n';
@@ -1400,16 +1407,18 @@ static int gen_pid_status_cb(process_t *p, void *arg) {
   o = kappend(buf, o, cap, desc);
   o = kappend(buf, o, cap, ")\n");
 
+  // Los numeros son los del espacio de PID de quien lee (en el inicial, los globales).
+  process_t *viewer = process_current();
   o = kappend(buf, o, cap, "Tgid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->pid);
+  o += kfmt_u64(buf + o, cap - o, process_user_pid(p, viewer));
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "Pid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->pid);
+  o += kfmt_u64(buf + o, cap - o, process_user_pid(p, viewer));
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "PPid:\t");
-  o += kfmt_u64(buf + o, cap - o, p->ppid);
+  o += kfmt_u64(buf + o, cap - o, process_gpid_to_user_locked(viewer, p->ppid));
   buf[o++] = '\n';
 
   o = kappend(buf, o, cap, "TracerPid:\t0\n");
@@ -2266,6 +2275,14 @@ static int procfs_readdir_bus_pci_bus(uint8_t bus, uint64_t index,
 // ===========================================================================
 // Parser de "<digits>"
 // ===========================================================================
+// En un espacio de PID propio, los numeros de /proc son los de ese espacio.
+static uint32_t pfs_user_to_gpid(uint32_t upid) {
+  process_t *c = process_current();
+  if (!c || pidns_of(c)->level == 0)
+    return upid;
+  return process_gpid_from_user(c, upid, 0);
+}
+
 static int parse_pid(const char *s, uint32_t *out) {
   if (!s || !*s)
     return 0;
@@ -2295,18 +2312,24 @@ static int mount_hidden(const char *path) {
 }
 
 static int append_mount_line(const char *path, const char *fs_name, int is_bind,
-                             const char *bind_source, void *arg) {
+                             const char *bind_source, void *arg,
+                             const struct vfs_mount_desc *d) {
   struct mounts_ctx *mc = (struct mounts_ctx *)arg;
   if (mount_hidden(path))
     return 0;
   const char *opts = (strcmp(fs_name, "tarfs") == 0) ? "ro" : "rw";
 
-  mc->len = kappend(mc->buf, mc->len, mc->cap, "none ");
+  mc->len = kappend(mc->buf, mc->len, mc->cap, d ? d->source : "none");
+  mc->len = kappend(mc->buf, mc->len, mc->cap, " ");
   mc->len = kappend(mc->buf, mc->len, mc->cap, path);
   mc->len = kappend(mc->buf, mc->len, mc->cap, " ");
   mc->len = kappend(mc->buf, mc->len, mc->cap, fs_name);
   mc->len = kappend(mc->buf, mc->len, mc->cap, " ");
   mc->len = kappend(mc->buf, mc->len, mc->cap, opts);
+  if (d) {
+    mc->len = kappend(mc->buf, mc->len, mc->cap, ",");
+    mc->len = kappend(mc->buf, mc->len, mc->cap, d->opts);
+  }
   mc->len = kappend(mc->buf, mc->len, mc->cap, " 0 0\n");
 
   if (is_bind && bind_source && bind_source[0]) {
@@ -2346,7 +2369,8 @@ struct mountinfo_collect_ctx {
 
 static int mountinfo_collect_cb(const char *path, const char *fs_name,
                                 int is_bind, const char *bind_source,
-                                void *arg) {
+                                void *arg, const struct vfs_mount_desc *d) {
+  (void)d;
   (void)is_bind;
   (void)bind_source;
   struct mountinfo_collect_ctx *c = (struct mountinfo_collect_ctx *)arg;
@@ -2488,6 +2512,7 @@ static char *gen_filesystems(size_t *out_len) {
                           "nodev\tprocfs\n"
                           "nodev\tsysfs\n"
                           "nodev\ttmpfs\n"
+                          "nodev\tfuse\n"
                           "      \tfat32\n";
   size_t n = sizeof(v) - 1;
   char *buf = (char *)kmalloc(n + 1);
@@ -2744,10 +2769,12 @@ static int procfs_root_pid_cb(process_t *p, void *arg) {
   struct procfs_root_iter *it = (struct procfs_root_iter *)arg;
   if (p->is_zombie)
     return 0;
+  uint32_t v = process_user_pid(p, process_current());
+  if (v == 0)
+    return 0; // fuera del espacio de PID de quien lista
   if (it->current == it->target) {
     int n = 0;
     char tmp[12];
-    uint32_t v = p->pid;
     if (v == 0)
       tmp[n++] = '0';
     while (v > 0) {
@@ -2775,7 +2802,7 @@ static const char *const procfs_ns_names[] = {
 static const char *procfs_pid_entries[] = {
     "stat", "status", "cmdline", "comm",      "statm",  "fd",   "cwd", "exe",
     "root", "maps",   "smaps",   "mountinfo", "cgroup", "ctty", "task",
-    "fdinfo", "uid_map", "gid_map", "setgroups", "ns",     "io",
+    "fdinfo", "uid_map", "gid_map", "setgroups", "ns",     "io",  "mounts",
 };
 #define PROCFS_N_PID_ENTRIES                                                   \
   (sizeof(procfs_pid_entries) / sizeof(procfs_pid_entries[0]))
@@ -2981,6 +3008,8 @@ static int procfs_readdir(vfs_node_t *dir, uint64_t index, vfs_dirent_t *out) {
           }
           pid_v = pid_v * 10 + (uint32_t)(*q - '0');
         }
+        if (has_pid)
+          pid_v = pfs_user_to_gpid(pid_v);
       }
     }
 
@@ -3502,6 +3531,10 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
       pid = cur->pid;
     } else if (!parse_pid(pidbuf, &pid)) {
       return NULL;
+    } else {
+      pid = pfs_user_to_gpid(pid);
+      if (!pid)
+        return NULL;
     }
 
     const char *rest = slash + 1;
@@ -3608,9 +3641,11 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
       if (!p)
         return NULL;
       const char *target = "/";
-      if (strcmp(rest, "cwd") == 0 && p->cwd[0])
-        target = p->cwd;
-      else if (strcmp(rest, "exe") == 0) {
+      char pcwd[VFS_PATH_MAX];
+      if (strcmp(rest, "cwd") == 0) {
+        process_fs_snapshot(p, pcwd, sizeof(pcwd), NULL, 0);
+        target = pcwd;
+      } else if (strcmp(rest, "exe") == 0) {
         if (p->exe_path[0])
           target = p->exe_path;
         else if (p->name[0])
@@ -3753,6 +3788,8 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
       int l = snprintf(b, 128, "pos:\t0\nflags:\t02\n");
       uint32_t target = pidfd_target(proc->fds[fd]->node);
       if (target)
+        target = process_gpid_to_user(process_current(), target);
+      if (target)
         l += snprintf(b + l, 128 - l, "Pid:\t%u\nNSpid:\t%u\n", target, target);
       return make_file_node("fdinfo", b, (size_t)l);
     }
@@ -3771,9 +3808,30 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
         char *nb = proc ? (char *)kmalloc(48) : NULL;
         if (!nb)
           return NULL;
+        // Cada espacio propio tiene su id; el inicial conserva los de Linux.
         unsigned id = 4026531837u;
         if (strcmp(name, "mnt") == 0)
           id = proc->mntns ? (unsigned)((uintptr_t)proc->mntns >> 6) : 4026531840u;
+        else if (strcmp(name, "pid") == 0 || strcmp(name, "pid_for_children") == 0) {
+          pidns_t *pn = (name[3] ? proc->pidns_kids : NULL);
+          pn = pn ? pn : pidns_of(proc);
+          if (pn->level > 0)
+            id = pn->id;
+        } else if (strcmp(name, "user") == 0) {
+          if (proc->userns)
+            id = 4026532200u + (unsigned)(((uintptr_t)proc->userns >> 6) & 0xFFFFF);
+        } else if (strcmp(name, "uts") == 0) {
+          // uts y net aislados vienen siempre con su espacio de usuario: mismo id
+          // para todos los procesos de ese espacio.
+          if (proc->uts_host && proc->userns)
+            id = 4026532200u + (unsigned)(((uintptr_t)proc->userns >> 6) & 0xFFFFF) + 1;
+        } else if (strcmp(name, "ipc") == 0) {
+          if (proc->ipcns)
+            id = 4026532000u + proc->ipcns;
+        } else if (strcmp(name, "net") == 0) {
+          if (proc->netns && proc->userns)
+            id = 4026532200u + (unsigned)(((uintptr_t)proc->userns >> 6) & 0xFFFFF) + 2;
+        }
         int n = snprintf(nb, 48, "%s:[%u]\n", name, id);
         return make_file_node(name, nb, (size_t)n);
       }
@@ -3840,6 +3898,11 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     if (strcmp(file, "smaps") == 0) {
       buf = gen_pid_file_cap(pid, &len, gen_pid_smaps_cb, 8u << 20);
       return buf ? make_file_node("smaps", buf, len) : NULL;
+    }
+    // /etc/mtab apunta a /proc/self/mounts (fusermount, mount).
+    if (strcmp(file, "mounts") == 0) {
+      char *b = gen_mounts(&len);
+      return b ? make_file_node("mounts", b, len) : NULL;
     }
     // [FIX] /proc/<pid>/mountinfo — lo pide coreutils df, findmnt, mount.
     if (strcmp(file, "mountinfo") == 0) {
@@ -3918,7 +3981,25 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
   if (strcmp(name, "lkpi_boot") == 0) {
     size_t len = 0;
     char *b = lkpi_boot_proc_text(&len);
-    return make_file_node("lkpi_boot", b, len);
+    vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    procfs_sysctl_data_t *sd = (procfs_sysctl_data_t *)kzalloc(sizeof(*sd));
+    if (!b || !n || !sd) {
+      kfree(b);
+      kfree(n);
+      kfree(sd);
+      return NULL;
+    }
+    static const sysctl_entry_t lkpi_entry = {"lkpi_boot", 0644, NULL, lkpi_boot_write_cb};
+    strcpy(n->name, "lkpi_boot");
+    n->flags = VFS_FILE;
+    n->ops = &procfs_sysctl_rw_ops;
+    n->mode = S_IFREG | 0644;
+    sd->entry = &lkpi_entry;
+    sd->buf = b;
+    sd->len = len;
+    n->size = len;
+    n->priv = sd;
+    return n;
   }
   if (strcmp(name, "bootdev") == 0) {
     size_t len = 0;
@@ -3954,7 +4035,7 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
     n->is_symlink = 1;
     // Relativo, como en Linux: con el destino absoluto /proc/self/... fallaba
     // en un procfs montado en otro sitio (bubblewrap lo usa en /oldroot/proc).
-    size_t o = kfmt_u64(n->link_target, sizeof(n->link_target), p->pid);
+    size_t o = kfmt_u64(n->link_target, sizeof(n->link_target), process_user_pid(p, p));
     n->link_target[o] = '\0';
     n->mode = S_IFLNK | 0777;
     n->uid = 0;
@@ -3964,7 +4045,7 @@ static vfs_node_t *procfs_lookup_path(void *fs_priv, const char *path) {
 
   uint32_t pid;
   if (parse_pid(name, &pid)) {
-    process_t *p = process_find_by_pid(pid);
+    process_t *p = process_find_by_pid(pfs_user_to_gpid(pid));
     if (!p)
       return NULL;
     vfs_node_t *n = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));

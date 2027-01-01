@@ -95,8 +95,10 @@ static void blit_cell_to_fb(uint32_t col, uint32_t row) {
 // FLUSH_CYCLES ciclos (y al quitar el hook / en panic).
 #define FLUSH_CYCLES 150000000ull
 static int g_dirty = 0;
-// Arranque de prueba (aur.trial=1): cada linea se vuelca al terminar, para que
-// lo ultimo visible antes de un reinicio sea de verdad lo ultimo que paso.
+// Arranque de prueba (aur.trial=1): cada linea se pinta al terminar, para que
+// lo ultimo visible antes de un reinicio sea de verdad lo ultimo que paso. Solo
+// esa fila: volcar la pantalla entera por linea (~4 MB a la VRAM) hacia el
+// arranque varias veces mas lento. El resto sale con el volcado periodico.
 static int g_sync_lines = 0;
 static uint64_t g_last_flush = 0;
 
@@ -223,14 +225,16 @@ void boot_console_putchar(char c, klog_level_t level, klog_fb_style_t style) {
     return;
   }
   if (c == '\n') {
+    uint32_t done = g_row; // fila de la linea que acaba de terminar
     g_col = 0;
     g_row++;
     if (g_row >= g_rows) {
       scroll_one_row();
       g_row = g_rows - 1;
+      done = g_rows > 1 ? g_rows - 2 : 0; // el scroll la ha subido
     }
-    if (g_sync_lines)
-      flush_if_due(1);
+    if (g_sync_lines && g_dirty) // sin scroll pendiente ya se pinto celda a celda
+      blit_rows_to_fb(done * g_cell_h, done * g_cell_h, g_cell_h);
     return;
   }
   if (c == '\t') {

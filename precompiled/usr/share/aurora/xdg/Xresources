@@ -14,3 +14,12 @@ XTerm*foreground: #d3dcdc
 XTerm*cursorColor: #d3dcdc
 XTerm*internalBorder: 8
 XTerm*borderWidth: 0
+! Copiar y pegar como en el Terminal de Aurora: seleccionar ya copia, y
+! Ctrl+Mayus+C / Ctrl+Mayus+V usan el portapapeles del sistema (xterm solo trae
+! la seleccion primaria, y Ctrl+Mayus+C mataba el programa con ^C).
+XTerm*VT100.translations: #override \n\
+  Ctrl Shift <Key>C: copy-selection(CLIPBOARD) \n\
+  Ctrl Shift <Key>V: insert-selection(CLIPBOARD) \n\
+  Shift <Key>Insert: insert-selection(PRIMARY, CLIPBOARD) \n\
+  <Btn1Up>: select-end(PRIMARY, CLIPBOARD, CUT_BUFFER0) \n\
+  <Btn3Up>: select-end(PRIMARY, CLIPBOARD, CUT_BUFFER0)

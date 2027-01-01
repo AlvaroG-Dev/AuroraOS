@@ -5,8 +5,13 @@ El cargador copiaba **todo** el sysroot (initrd.tar, ~1,8 GB) a RAM, y por
 debajo de 4 GiB si podía: hacían falta ~6 GB de RAM y un hueco contiguo enorme.
 
 ## Solución (`ROOT_ON_MEDIA=1`, por omisión)
-* **initrd mínimo** (`build/boot-initrd.tar`, ~47 MB; `scripts/mk-boot-initrd.sh`):
-  `aurora-boot` + drivers .aur/.kur + firmware + /etc (semillas) + /system.
+* **initrd mínimo** (`build/boot-initrd.tar`, ~30 MB; `scripts/mk-boot-initrd.sh`):
+  `aurora-boot` + drivers de almacenamiento y pantalla + /etc (semillas) + /system.
+  Los demás módulos LinuxKPI (Wi-Fi, Bluetooth, sonido, NVIDIA...) y su firmware están solo en la
+  raíz: el kernel los deja pendientes y los carga cuando `aurora-boot` escribe `load` en
+  `/proc/lkpi_boot`, con la raíz montada y antes de `init`. `lib/modules/linuxkpi/id`
+  (`scripts/mk-modules-id.sh`) identifica el juego de módulos; si el de la raíz no es el del initrd
+  no se cargan.
   Es el mismo que ya usaban los sistemas instalados.
 * **Raíz completa** = `build/root.img`, un ext2 de 4 KiB con etiqueta
   `AURORALIVE` (`scripts/mk-root-img.sh`), de solo lectura. Va como fichero de la
@@ -49,9 +54,10 @@ Pendiente: PC real y Portégé; ISO completa con Wine (+680 MB en root.img, no e
 * **No volver a meter el sysroot entero en `initrd.tar`/`efi.img`**: el cargador lo
   copia a RAM (UEFI exigía hueco contiguo <4 GiB y ~6 GB de RAM; FAT16/xorriso
   fallaban con efi.img >4 GiB). El initrd de la ESP es `build/boot-initrd.tar`
-  (~47 MB). Todo lo grande va a `root.img`.
+  (~30 MB, tope de 64 MiB en `mk-boot-initrd.sh`: en la ESP de 512 MiB tienen que caber varias
+  copias para actualizar). Todo lo grande va a `root.img`.
 * Un fichero nuevo del sistema solo hay que ponerlo en `sysroot/`: `root.img` lo
-  recoge. Lo que el kernel necesite **antes** del `pivot_root` (drivers, firmware,
+  recoge. Lo que el kernel necesite **antes** del `pivot_root` (drivers para llegar a la raíz,
   /etc semilla, /system) debe estar en `scripts/mk-boot-initrd.sh`.
 * La raíz del live es de **solo lectura** y `aurora-boot` no puede crear
   directorios en ella: los puntos de montaje (`oldroot`, `proc`, `dev`…) los crea

@@ -150,6 +150,15 @@ int bdev_read(block_device_t *bdev, uint64_t lba, uint32_t count, void *buf);
 int bdev_write(block_device_t *bdev, uint64_t lba, uint32_t count,
                const void *buf);
 int bdev_flush(block_device_t *bdev);
+// Espera a que el disco este libre si la tarea pidio E/S "idle" (sin cerrojos).
+void bdev_idle_gate(block_device_t *bdev);
+// Antes de una escritura que no corre prisa: deja pasar las lecturas en marcha.
+void bdev_bg_gate(block_device_t *bdev);
+// Saca de una cola FIFO de bios (con su cerrojo) el siguiente: una lectura adelanta a
+// las escrituras que no pisa, como mucho BIO_RD_AHEAD veces seguidas (*ahead).
+#define BIO_RD_AHEAD 4
+#define BIO_RD_SCAN 64
+bio_t *bio_queue_take(bio_t **head, bio_t **tail, int *ahead);
 
 static inline uint64_t bdev_size_bytes(const block_device_t *bdev) {
   return bdev->num_sectors * (uint64_t)bdev->sector_size;

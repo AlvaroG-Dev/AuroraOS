@@ -2,8 +2,11 @@
 # Genera el initrd MINIMO del sistema instalado (va en la ESP del disco):
 #   /usr/bin/init = aurora-boot (monta root=, pivot_root, exec del init real),
 #   /etc (semillas del tmpfs de /etc, las lee el kernel antes del pivot),
-#   drivers .aur/.kur y firmware que el kernel necesita ANTES de montar la raiz,
+#   drivers .aur/.kur que el kernel necesita ANTES de montar la raiz (almacenamiento y pantalla),
 #   /system (config, iconos, fondo por defecto).
+# El resto de modulos y TODO el firmware de red, Bluetooth, sonido y NVIDIA se quedan en la raiz: el
+# kernel los carga cuando aurora-boot la ha montado (/proc/lkpi_boot). En la ESP tienen que caber varias
+# copias de kernel+initrd (la que funciona y la que se prueba al actualizar).
 # Uso: scripts/mk-boot-initrd.sh <sysroot> <salida.tar>
 set -e
 SYS=${1:?sysroot}; OUT=${2:?salida}
@@ -26,7 +29,22 @@ for l in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1 libtinfo.so.6; d
 done
 [ -d "$SYS/etc" ] && cp -a "$SYS/etc" "$T/"
 [ -d "$SYS/usr/lib/aur" ] && cp -a "$SYS/usr/lib/aur" "$T/usr/lib/"
-for d in modules firmware; do [ -d "$SYS/lib/$d" ] && cp -a "$SYS/lib/$d" "$T/lib/"; done
+# Modulos previos a la raiz. Uno de la lista no puede depender de otro que no este en ella.
+EARLY="linuxkpi lkpi_drm lkpi_ttm lkpi_drm_display lkpi_i915 lkpi_bochs lkpi_simpledrm
+       lkpi_virtio lkpi_virtio_gpu lkpi_mmc lkpi_sdhci lkpi_rtsx_pci lkpi_rtsx_sdmmc"
+if [ -d "$SYS/lib/modules" ]; then
+  (cd "$SYS" && tar --exclude='lib/modules/linuxkpi/*' -cf - lib/modules) | tar -xf - -C "$T"
+  for m in $EARLY; do
+    [ -f "$SYS/lib/modules/linuxkpi/$m.kur" ] || { echo "[boot-initrd] falta $m.kur" >&2; exit 1; }
+    cp -a "$SYS/lib/modules/linuxkpi/$m.kur" "$T/lib/modules/linuxkpi/"
+  done
+  # Pruebas del kernel (suite en maquina virtual): corren mientras se monta la raiz.
+  [ -d "$SYS/lib/modules/linuxkpi/tests" ] && cp -a "$SYS/lib/modules/linuxkpi/tests" "$T/lib/modules/linuxkpi/"
+  cp "$SYS/lib/modules/linuxkpi/id" "$T/lib/modules/linuxkpi/id"   # scripts/mk-modules-id.sh
+fi
+# Firmware: solo el de los modulos de arriba (i915) y el de la prueba del kernel.
+mkdir -p "$T/lib/firmware"
+for d in i915 aurora; do [ -d "$SYS/lib/firmware/$d" ] && cp -a "$SYS/lib/firmware/$d" "$T/lib/firmware/"; done
 # /system sin el catalogo completo de fondos (solo el de por defecto).
 (cd "$SYS" && tar --exclude='system/wallpapers/*' -cf - system) | tar -xf - -C "$T"
 mkdir -p "$T/system/wallpapers"
@@ -38,3 +56,10 @@ head -c 1048576 /dev/zero > "$T/.aurora-pad"
 tar --format=ustar --owner=0 --group=0 --exclude=./.aurora-pad -cf "$OUT" -C "$T" .
 tar --format=ustar --owner=0 --group=0 -rf "$OUT" -C "$T" ./.aurora-pad
 ls -lh "$OUT"
+# Tope: con mas, kernel+initrd dejarian de caber tres veces en la ESP de 512 MiB y las actualizaciones
+# fallarian en los equipos ya instalados. Lo que no haga falta para montar la raiz no va aqui.
+MAX_MB=${BOOT_INITRD_MAX_MB:-64}
+if [ "$(stat -c %s "$OUT")" -gt $((MAX_MB * 1048576)) ]; then
+  echo "[boot-initrd] ERROR: $OUT pasa de $MAX_MB MiB. Lo mas grande:" >&2
+  tar -tvf "$OUT" | sort -k3 -nr | head -8 >&2; rm -f "$OUT"; exit 1
+fi

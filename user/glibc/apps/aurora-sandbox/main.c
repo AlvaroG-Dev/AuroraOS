@@ -106,7 +106,7 @@ static int t_clone(void) {
   if (c < 0)
     return 1;
   if (c == 0)
-    _exit(0);
+    _exit(getpid() == 1 ? 0 : 3); // en un espacio de PID nuevo somos el pid 1
   int st;
   waitpid((pid_t)c, &st, 0);
   return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : 2;

@@ -182,7 +182,7 @@ typedef struct {
   uint32_t pm_bus_mhz;
   // Rellenados por cpu_apply_pm_policy():
   int hwp_active;    // 1 si HWP quedó habilitado en este boot
-  int pstate_forced; // 1 si forzamos IA32_PERF_CTL
+  int pstate_forced; // IA32_PERF_CTL: 1 = ratio de CPUID.16, 2 = por MSR
   int hwp_lowest;
   int hwp_guaranteed;
   int hwp_highest;
@@ -246,6 +246,10 @@ static inline void *fpu_regs_area(const void *regs) {
 void cpu_detect_pm(void);
 void cpu_apply_pm_policy(void);
 void cpu_hwp_init_ap(void);
+// Desde el tick de cada CPU: P-state maximo (una vez) y medida de frecuencia.
+void cpu_perf_tick(int cpu);
+int cpu_running_in_vm(void);
+uint32_t cpu_cur_mhz(int cpu); // MHz reales del ultimo segundo; 0 = no se sabe
 void cpu_dump_cpuid_diag(void);
 
 static inline int cpu_has_sse2(void) { return g_cpu_features.sse2; }

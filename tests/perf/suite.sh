@@ -2,7 +2,9 @@
 # Pruebas de tests/compat (y otras) en una sola maquina QEMU, sin el initrd grande.
 #   tests/perf/suite.sh mm_wine shmap futex_sync ...    nombres o rutas .c
 #   DISK=1   anade un disco ext2 en /mnt (DISK=ext4: ext4 con journal), que al
-#            acabar se desmonta y se repasa con e2fsck;  SWAP=64  swap de 64 MiB
+#            acabar se desmonta y se repasa con e2fsck; JSIZE=8  journal de 8 MiB
+#            (con el de 4 por omision no se aplazan las escrituras); DSIZE=16G; IOPS=150  como un
+#            disco duro; TREE=1  con un arbol de ficheros;  SWAP=64  swap de 64 MiB
 # KERNEL, SMP, MEM, TMO y WORK como en run.sh.
 set -e
 cd "$(dirname "$0")/../.."
@@ -12,7 +14,7 @@ i=10
 for t in "$@"; do
   f=$t; [ -f "$f" ] || f=tests/compat/${t}_test.c
   X=""; [[ "$t" == *wow64* ]] && X="-O1 -fno-stack-protector -no-pie"
-  gcc -O2 $X -w -static -pthread -o "$W/root/t/$i-$(basename "$f" .c)" "$f"
+  gcc -O2 $X $CFLAGS_T -w -static -pthread -o "$W/root/t/$i-$(basename "$f" .c)" "$f"
   i=$((i+1))
 done
 gcc -O2 -w -static -o "$W/root/usr/bin/init" tests/perf/suite_init.c
@@ -34,10 +36,16 @@ if [ -n "$SWAP" ]; then # un disco entero de swap
 fi
 if [ -n "$DISK" ]; then
   mkdir -p "$W/disk"; head -c 6000000 /dev/urandom > "$W/disk/datos.bin"
-  rm -f "$W/ext2.img"; truncate -s 128M "$W/ext2.img"
+  if [ -n "$TREE" ]; then # 2400 ficheros en 40 directorios (hdd_bench.c)
+    for d in $(seq -w 0 39); do
+      mkdir -p "$W/disk/arbol/d$d"
+      for f in $(seq -w 0 59); do echo "$d $f" > "$W/disk/arbol/d$d/fichero-0$f.txt"; done
+    done
+  fi
+  rm -f "$W/ext2.img"; truncate -s "${DSIZE:-128M}" "$W/ext2.img"
   [ "$DISK" = ext4 ] && T=ext4 || T=ext2
-  mke2fs -q -t $T -b 4096 -d "$W/disk" "$W/ext2.img"
-  EXTRA=(-drive file="$W/ext2.img",format=raw,if=ide)
+  mke2fs -q -t $T -b 4096 ${JSIZE:+-J size=$JSIZE} -d "$W/disk" "$W/ext2.img"
+  EXTRA=(-drive file="$W/ext2.img",format=raw,if=ide${IOPS:+,throttling.iops-total=$IOPS})
   if [ -n "$LOGW" ]; then # registro de escrituras (tests/ext2/crash_log_check.py)
     cp "$W/ext2.img" "$W/base.img"; : > "$W/log.img"
     EXTRA=(-blockdev "driver=blklogwrites,node-name=lw,log-sector-size=512,file.driver=raw,file.file.driver=file,file.file.filename=$W/ext2.img,log.driver=raw,log.file.driver=file,log.file.filename=$W/log.img" -device ide-hd,drive=lw,bus=ide.1)

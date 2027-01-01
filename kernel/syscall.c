@@ -76,6 +76,7 @@ int64_t k_msgctl(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 #include "uaccess.h"
 #include "tmpfs.h"
 #include "vfs.h"
+#include "fuse.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -311,22 +312,22 @@ typedef struct {
 } syscall_entry_t;
 
 // ---------------------------------------------------------------------------
-// [S7] chroot: path jaulado. Con proc->root, las rutas absolutas del usuario
+// [S7] chroot: path jaulado. Con proc->fs->root, las rutas absolutas del usuario
 // cuelgan de la raiz y ".." no la sobrepasa. Los symlinks absolutos NO se
 // reinterpretan dentro de la jaula (limitacion documentada).
 // ---------------------------------------------------------------------------
 static int jail_resolve(process_t *proc, int user_abs, const char *full,
                         char *out, size_t outlen) {
-  if (!proc || !proc->root)
+  char root[VFS_PATH_MAX];
+  if (!proc || !process_fs_snapshot(proc, NULL, 0, root, sizeof(root)))
     return vfs_resolve_path("/", full, out, outlen);
-  const char *root = proc->root;
   size_t rl = strlen(root);
   const char *v = full;
   if (!user_abs) {
     if (strncmp(full, root, rl) == 0 && (full[rl] == '/' || full[rl] == '\0'))
       v = full[rl] ? full + rl : "/";
-    else
-      v = "/";
+    else // directorio (dirfd o cwd) de antes del chroot: como Linux, se resuelve desde el
+      return vfs_resolve_path("/", full, out, outlen);
   }
   char vn[VFS_PATH_MAX];
   int rc = vfs_resolve_path("/", v, vn, sizeof(vn));
@@ -357,8 +358,13 @@ static int resolve_user_path(process_t *proc, const char *uptr, char *out,
     return -EFAULT;
   if (n == 0)
     return -EINVAL;
-  const char *cwd = (proc && proc->cwd[0]) ? proc->cwd : "/";
-  if (proc && proc->root) {
+  char cwd[VFS_PATH_MAX], rootb[VFS_PATH_MAX];
+  int has_root = 0;
+  if (proc)
+    has_root = process_fs_snapshot(proc, cwd, sizeof(cwd), rootb, sizeof(rootb));
+  else
+    strcpy(cwd, "/");
+  if (proc && has_root) {
     char full[VFS_PATH_MAX];
     if (raw[0] == '/') {
       memcpy(full, raw, strlen(raw) + 1);
@@ -610,6 +616,7 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
                : (linux_flags & LINUX_O_ACCMODE) == LINUX_O_RDWR ? O_RDWR
                                                                  : O_RDONLY;
   aflags |= (linux_flags & LINUX_O_NONBLOCK);
+  aflags |= linux_flags & 0x200000; // O_PATH: un socket se abre asi (bubblewrap)
   if (linux_flags & 010000) // O_DSYNC (incluido en O_SYNC)
     aflags |= VFS_O_SYNC;
 
@@ -630,7 +637,7 @@ static int64_t do_open_resolved(process_t *proc, const char *kpath,
       return -EEXIST;
     }
     if (!node && lerr == -ENOENT && (linux_flags & LINUX_O_CREAT) && !want_dir) {
-      uint32_t cm = mode & 07777 & ~proc->umask;
+      uint32_t cm = mode & 07777 & ~process_umask(proc);
       int crc = vfs_create(kpath, cm);
       if (crc == -EEXIST) { // otro se ha adelantado, o un enlace que cuelga
         if (excl)
@@ -1053,7 +1060,7 @@ static int64_t k_mkdir(uint64_t path, uint64_t mode, uint64_t a3, uint64_t a4,
   uint32_t m = (uint32_t)mode;
   if (m == 0)
     m = 0777;
-  m &= ~proc->umask;
+  m &= ~process_umask(proc);
   return vfs_mkdir(p, m);
 }
 
@@ -1106,7 +1113,7 @@ static int64_t k_mkdirat(uint64_t dfd, uint64_t path, uint64_t mode,
   if (rc != 0)
     return rc;
   uint32_t m = (uint32_t)mode ? (uint32_t)mode : 0777;
-  return vfs_mkdir(p, m & ~proc->umask);
+  return vfs_mkdir(p, m & ~process_umask(proc));
 }
 
 static int64_t k_unlinkat(uint64_t dfd, uint64_t path, uint64_t flags,
@@ -1180,26 +1187,6 @@ static int64_t k_rename(uint64_t oldp, uint64_t newp, uint64_t a3, uint64_t a4,
 }
 
 // ---------- chdir / getcwd ----------
-// clone(CLONE_FS) sin CLONE_THREAD se emula con un fork: raiz y directorio actual dejan de
-// compartirse. Chromium lo necesita: su sandbox hace chroot("/proc/self/fdinfo") en un hijo
-// CLONE_FS|CLONE_VM|CLONE_VFORK y espera que el PADRE quede enjaulado (si no, aborta con
-// un CHECK y el zygote muere). Se copia al "par" cada cambio de raiz o cwd.
-static void fs_share_to_peer(process_t *p) {
-  if (!p || !p->fs_peer)
-    return;
-  process_t *q = process_find_by_pid(p->fs_peer);
-  if (!q || q == p)
-    return;
-  char *nr = p->root ? kstrdup(p->root) : NULL;
-  if (p->root && !nr)
-    return;
-  char *old = q->root;
-  q->root = nr;
-  if (old)
-    kfree(old);
-  memcpy(q->cwd, p->cwd, sizeof(q->cwd));
-}
-
 static int64_t k_chdir(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4,
                        uint64_t a5) {
   (void)a2;
@@ -1232,14 +1219,7 @@ static int64_t k_chdir(uint64_t path, uint64_t a2, uint64_t a3, uint64_t a4,
 
   vfs_node_free(node);
 
-  size_t plen = strlen(p);
-  if (plen >= sizeof(proc->cwd))
-    return -ENAMETOOLONG;
-  for (size_t i = 0; i < plen; i++)
-    proc->cwd[i] = p[i];
-  proc->cwd[plen] = '\0';
-  fs_share_to_peer(proc);
-  return 0;
+  return process_fs_set_cwd(proc, p);
 }
 
 static int64_t k_fchdir(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -1258,13 +1238,8 @@ static int64_t k_fchdir(uint64_t fd, uint64_t a2, uint64_t a3, uint64_t a4,
   if (!node || !(node->flags & VFS_DIRECTORY))
     return -ENOTDIR;
 
-  // Copiamos node->name (path completo del directorio) a proc->cwd.
-  size_t len = strlen(node->name);
-  if (len >= sizeof(proc->cwd))
-    return -ENAMETOOLONG;
-  memcpy(proc->cwd, node->name, len + 1);
-  fs_share_to_peer(proc);
-  return 0;
+  // Copiamos node->name (path completo del directorio) a proc->fs->cwd.
+  return process_fs_set_cwd(proc, node->name);
 }
 
 static int64_t k_getcwd(uint64_t buf, uint64_t size, uint64_t a3, uint64_t a4,
@@ -1277,10 +1252,11 @@ static int64_t k_getcwd(uint64_t buf, uint64_t size, uint64_t a3, uint64_t a4,
     return -EFAULT;
   if (!buf || size == 0)
     return -EINVAL;
-  const char *cw = proc->cwd;
-  if (proc->root) {
-    size_t rl = strlen(proc->root);
-    if (strncmp(cw, proc->root, rl) == 0 && (cw[rl] == '/' || cw[rl] == '\0'))
+  char cwb[VFS_PATH_MAX], rtb[VFS_PATH_MAX];
+  const char *cw = cwb;
+  if (process_fs_snapshot(proc, cwb, sizeof(cwb), rtb, sizeof(rtb))) {
+    size_t rl = strlen(rtb);
+    if (strncmp(cw, rtb, rl) == 0 && (cw[rl] == '/' || cw[rl] == '\0'))
       cw = cw[rl] ? cw + rl : "/";
     else
       cw = "/";
@@ -1422,6 +1398,55 @@ static int64_t k_brk(uint64_t addr, uint64_t a2, uint64_t a3, uint64_t a4,
   return (int64_t)addr;
 }
 
+// ---------- espacios de PID: pid de usuario <-> pid global ----------
+// El kernel usa siempre el pid global; las syscalls traducen aqui. Dentro del
+// espacio inicial no cambia nada.
+static int in_pidns(process_t *self) { return self && pidns_of(self)->level > 0; }
+
+// Proceso vivo que el llamante conoce como `upid`.
+static process_t *find_user_pid(uint32_t upid) {
+  process_t *self = process_current();
+  if (!in_pidns(self))
+    return process_find_by_pid(upid);
+  uint32_t g = process_gpid_from_user(self, upid, 0);
+  return g ? process_find_by_pid(g) : NULL;
+}
+
+// Pid global de un pid de usuario (0 = no existe en su espacio).
+static uint32_t user_to_gpid(uint32_t upid) {
+  process_t *self = process_current();
+  if (!in_pidns(self))
+    return upid;
+  return process_gpid_from_user(self, upid, 0);
+}
+
+// Id de hilo recibido de usuario -> tid global. Los lideres se traducen por su
+// pid de espacio; los demas hilos conservan su tid global.
+static uint32_t user_tid_to_global(uint32_t tid) {
+  process_t *self = process_current();
+  if (!in_pidns(self))
+    return tid;
+  uint32_t g = process_gpid_from_user(self, tid, 0);
+  return g ? g : tid;
+}
+
+// tid que ve el llamante de su propio hilo: el lider, su pid en el espacio.
+static uint32_t self_user_tid(task_t *t) {
+  process_t *self = process_current();
+  uint32_t tid = task_tid(t);
+  if (in_pidns(self) && tid == self->pid)
+    return process_user_pid(self, self);
+  return tid;
+}
+
+// pid global (de un pgid/sid guardado) -> el que ve el llamante; 0 si no lo ve.
+static uint32_t gpid_to_user(uint32_t gpid) {
+  process_t *self = process_current();
+  if (!in_pidns(self))
+    return gpid;
+  return process_gpid_to_user(self, gpid);
+}
+
 // ---------- getpid / set_tid_address / gettid ----------
 static int64_t k_getpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                         uint64_t a5) {
@@ -1431,7 +1456,7 @@ static int64_t k_getpid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
   process_t *proc = process_current();
-  return proc ? (int64_t)proc->pid : -EFAULT;
+  return proc ? (int64_t)process_user_pid(proc, proc) : -EFAULT;
 }
 
 static int64_t k_set_tid_address(uint64_t tidptr, uint64_t a2, uint64_t a3,
@@ -1446,7 +1471,7 @@ static int64_t k_set_tid_address(uint64_t tidptr, uint64_t a2, uint64_t a3,
   t->clear_child_tid = (uint32_t *)tidptr;
   // Devuelve el tid (musl lo guarda como tid del hilo principal y raise()
   // hace tkill con el). Antes devolvia task->id, que no es ni pid ni tid.
-  return (int64_t)task_tid(t);
+  return (int64_t)self_user_tid(t);
 }
 
 // ---------- sysinfo (99) ----------
@@ -2006,9 +2031,7 @@ static int64_t k_umask(uint64_t mask, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
-  uint32_t old = p->umask;
-  p->umask = (uint32_t)mask & 0777;
-  return (int64_t)old;
+  return (int64_t)process_umask_set(p, (uint32_t)mask & 0777);
 }
 
 // ---------- getppid ----------
@@ -2020,7 +2043,10 @@ static int64_t k_getppid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a4;
   (void)a5;
   process_t *proc = process_current();
-  return proc ? (int64_t)proc->ppid : -EFAULT;
+  if (!proc)
+    return -EFAULT;
+  // El padre fuera del espacio de PID (init del espacio): 0, como Linux.
+  return (int64_t)gpid_to_user(proc->ppid);
 }
 
 // ---------- process groups / sessions ----------
@@ -2035,15 +2061,20 @@ static int64_t k_setpgid(uint64_t pid, uint64_t pgid, uint64_t a3, uint64_t a4,
   if (!self)
     return -EFAULT;
 
-  uint32_t target_pid = (pid == 0) ? self->pid : (uint32_t)pid;
-  uint32_t target_pgid = (pgid == 0) ? target_pid : (uint32_t)pgid;
+  // pid y pgid llegan en el espacio de PID del llamante; dentro se usan los globales.
+  process_t *target = (pid == 0) ? self : find_user_pid((uint32_t)pid);
+  if (!target)
+    return -ESRCH;
+  uint32_t target_pid = target->pid;
+  uint32_t target_pgid = target_pid;
+  if (pgid != 0 && (!in_pidns(self) || (uint32_t)pgid != process_user_pid(target, self))) {
+    target_pgid = process_pgid_from_user(self, (uint32_t)pgid);
+    if (!target_pgid)
+      return -EPERM;
+  }
 
   if (target_pgid == 0)
     return -EINVAL;
-
-  process_t *target = process_find_by_pid(target_pid);
-  if (!target)
-    return -ESRCH;
 
   // Solo puedes cambiar tu propio grupo, o el de un hijo directo.
   if (target_pid != self->pid && target->ppid != self->pid)
@@ -2066,6 +2097,7 @@ static int64_t k_setpgid(uint64_t pid, uint64_t pgid, uint64_t a3, uint64_t a4,
   }
 
   target->pgid = target_pgid;
+  process_set_pgid_ns(target, target_pgid);
   return 0;
 }
 
@@ -2079,11 +2111,10 @@ static int64_t k_getpgid(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4,
   if (!self)
     return -EFAULT;
 
-  uint32_t target_pid = (pid == 0) ? self->pid : (uint32_t)pid;
-  process_t *target = process_find_by_pid(target_pid);
+  process_t *target = (pid == 0) ? self : find_user_pid((uint32_t)pid);
   if (!target)
     return -ESRCH;
-  return (int64_t)target->pgid;
+  return (int64_t)process_pgid_user(target, self);
 }
 
 static int64_t k_getpgrp(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -2108,8 +2139,9 @@ static int64_t k_setsid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 
   self->sid = self->pid;
   self->pgid = self->pid;
+  process_set_sid_ns(self);
   self->ctty = NULL; // [CTTY] setsid desasocia el terminal de control
-  return (int64_t)self->pid;
+  return (int64_t)process_user_pid(self, self);
 }
 
 static int64_t k_getsid(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -2122,11 +2154,10 @@ static int64_t k_getsid(uint64_t pid, uint64_t a2, uint64_t a3, uint64_t a4,
   if (!self)
     return -EFAULT;
 
-  uint32_t target_pid = (pid == 0) ? self->pid : (uint32_t)pid;
-  process_t *target = process_find_by_pid(target_pid);
+  process_t *target = (pid == 0) ? self : find_user_pid((uint32_t)pid);
   if (!target)
     return -ESRCH;
-  return (int64_t)target->sid;
+  return (int64_t)process_sid_user(target, self);
 }
 
 // ---------- prctl ----------
@@ -2293,6 +2324,27 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
   int32_t kpid = (int32_t)pid;
   int ksig = (int)sig;
 
+  // Dentro de un espacio de PID, el pid o grupo llegan en ese espacio.
+  if (in_pidns(process_current())) {
+    if (kpid > 0) {
+      uint32_t g = user_to_gpid((uint32_t)kpid);
+      if (!g)
+        return -ESRCH;
+      kpid = (int32_t)g;
+    } else if (kpid < -1) {
+      // El lider del grupo puede haber salido ya: vale tambien un zombi.
+      uint32_t g = process_pgid_from_user(process_current(), (uint32_t)(-kpid));
+      if (!g)
+        return -ESRCH;
+      kpid = -(int32_t)g;
+    }
+  }
+  if (kpid == -1 && ksig != 0 && ksig > 0 && ksig < SIG_MAX) {
+    // kill(-1): todos los procesos visibles (los de su espacio de PID), salvo el
+    // propio y el pid 1 global.
+    return process_signal_all_visible(process_current(), ksig);
+  }
+
   // Señal 0 = comprobar existencia, sin enviar. Linux la acepta.
   if (ksig == 0) {
     if (kpid > 0) {
@@ -2314,6 +2366,13 @@ static int64_t k_kill(uint64_t pid, uint64_t sig, uint64_t a3, uint64_t a4,
     process_t *tp = process_find_by_pid((uint32_t)kpid);
     if (tp && !process_may_signal(process_current(), tp))
       return -EPERM;
+    {
+      // El init de un espacio de PID ignora las senales sin manejador que le
+      // llegan desde dentro de su espacio (salvo KILL/STOP desde fuera).
+      process_t *self = process_current();
+      if (tp && self && pidns_init_drops(self, tp, ksig))
+        return 0;
+    }
     int r = process_kill((uint32_t)kpid, ksig);
     if (r == -ESRCH) {
       // Como Linux, kill() con el tid de un hilo secundario va a su proceso.
@@ -2489,6 +2548,60 @@ static int64_t k_dup3(uint64_t oldfd, uint64_t newfd, uint64_t flags,
   return r;
 }
 
+// readv/writev sobre un fd por mensajes (/dev/fuse, socket DGRAM/SEQPACKET):
+// un solo mensaje repartido en los trozos, no uno por trozo.
+static int64_t msg_iov(process_t *proc, int fd, uint64_t iov_uptr,
+                       uint64_t iovcnt, int write) {
+  struct k_iovec *v = (struct k_iovec *)kmalloc(iovcnt * sizeof(*v));
+  if (!v)
+    return -ENOMEM;
+  int64_t r = -EFAULT;
+  uint8_t *buf = NULL;
+  size_t total = 0;
+  if (copy_from_user(v, (void *)iov_uptr, iovcnt * sizeof(*v)) < 0)
+    goto out;
+  for (uint64_t i = 0; i < iovcnt; i++) {
+    if (v[i].iov_len > (1u << 20) || total + v[i].iov_len > (1u << 20)) {
+      r = -EMSGSIZE;
+      goto out;
+    }
+    if (v[i].iov_len &&
+        !access_ok((void *)v[i].iov_base, (size_t)v[i].iov_len))
+      goto out;
+    total += (size_t)v[i].iov_len;
+  }
+  buf = (uint8_t *)kmalloc(total ? total : 1);
+  if (!buf) {
+    r = -ENOMEM;
+    goto out;
+  }
+  if (write) {
+    size_t off = 0;
+    for (uint64_t i = 0; i < iovcnt; off += v[i].iov_len, i++)
+      if (v[i].iov_len && copy_from_user(buf + off, (void *)v[i].iov_base,
+                                         (size_t)v[i].iov_len) < 0)
+        goto out;
+  }
+  r = vfs_msg_io(proc, fd, buf, total, write);
+  if (!write && r > 0) {
+    size_t off = 0;
+    for (uint64_t i = 0; i < iovcnt && off < (size_t)r; i++) {
+      size_t n = (size_t)v[i].iov_len;
+      if (n > (size_t)r - off)
+        n = (size_t)r - off;
+      if (n && copy_to_user((void *)v[i].iov_base, buf + off, n) < 0) {
+        r = -EFAULT;
+        break;
+      }
+      off += n;
+    }
+  }
+out:
+  kfree(buf);
+  kfree(v);
+  return r;
+}
+
 static int64_t k_writev(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
                         uint64_t a4, uint64_t a5) {
   (void)a4;
@@ -2502,6 +2615,9 @@ static int64_t k_writev(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
     return -EINVAL;
   if (!access_ok((void *)iov_uptr, iovcnt * sizeof(struct k_iovec)))
     return -EFAULT;
+
+  if (vfs_fd_is_msg(proc, (int)fd))
+    return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 1);
 
   struct k_iovec local[16];
   int64_t total = 0;
@@ -2548,6 +2664,9 @@ static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
     return -EINVAL;
   if (!access_ok((void *)iov_uptr, iovcnt * sizeof(struct k_iovec)))
     return -EFAULT;
+
+  if (vfs_fd_is_msg(proc, (int)fd) == VFS_MSG_SOCKET)
+    return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 0);
 
   struct k_iovec local[16];
   int64_t total = 0;
@@ -2762,8 +2881,8 @@ static int64_t k_sched_setscheduler(uint64_t pid, uint64_t pol, uint64_t param,
   (void)a4; (void)a5;
   if ((int64_t)pid < 0)
     return -EINVAL;
-  if (pid && !process_find_by_pid((uint32_t)pid)) {
-    task_t *t = sched_find_tid_get((uint32_t)pid);
+  if (pid && !find_user_pid((uint32_t)pid)) {
+    task_t *t = sched_find_tid_get(user_tid_to_global((uint32_t)pid));
     if (!t)
       return -ESRCH;
     task_put(t);
@@ -2850,14 +2969,23 @@ static int64_t k_readahead(uint64_t fd, uint64_t off, uint64_t cnt, uint64_t a4,
 }
 static int64_t k_ioprio_set(uint64_t which, uint64_t who, uint64_t prio,
                             uint64_t a4, uint64_t a5) {
-  (void)who; (void)prio; (void)a4; (void)a5;
-  return (which >= 1 && which <= 3) ? 0 : -EINVAL;
+  (void)a4; (void)a5;
+  if (which < 1 || which > 3)
+    return -EINVAL;
+  // Solo la clase "idle" (3) y para uno mismo cambia algo (bdev_idle_gate).
+  task_t *t = sched_current();
+  if (which == 1 && t && (who == 0 || who == t->id))
+    t->io_idle = (prio >> 13) == 3;
+  return 0;
 }
 static int64_t k_ioprio_get(uint64_t which, uint64_t who, uint64_t a3,
                             uint64_t a4, uint64_t a5) {
-  (void)who; (void)a3; (void)a4; (void)a5;
+  (void)a3; (void)a4; (void)a5;
   if (which < 1 || which > 3)
     return -EINVAL;
+  task_t *t = sched_current();
+  if (which == 1 && t && (who == 0 || who == t->id) && t->io_idle)
+    return 3 << 13; // IOPRIO_CLASS_IDLE
   return (2 << 13) | 4; // IOPRIO_CLASS_BE, nivel 4 (el de Linux por omisión)
 }
 
@@ -3353,6 +3481,20 @@ static int tid_signal_allowed(uint32_t tid) {
   return target ? process_may_signal(process_current(), target) : 1;
 }
 
+// El init de un espacio de PID descarta lo que no maneja (ver pidns_init_drops).
+static int tid_init_drops(uint32_t gtid, int sig) {
+  process_t *tp = NULL;
+  task_t *t = sched_find_tid_get(gtid);
+  if (t) {
+    tp = t->proc;
+    int d = tp ? pidns_init_drops(process_current(), tp, sig) : 0;
+    task_put(t);
+    return d;
+  }
+  tp = process_find_by_pid(gtid);
+  return tp ? pidns_init_drops(process_current(), tp, sig) : 0;
+}
+
 static int64_t k_tkill(uint64_t tid, uint64_t sig, uint64_t a3, uint64_t a4,
                        uint64_t a5) {
   (void)a3;
@@ -3360,6 +3502,7 @@ static int64_t k_tkill(uint64_t tid, uint64_t sig, uint64_t a3, uint64_t a4,
   (void)a5;
   if ((int32_t)tid <= 0)
     return -EINVAL;
+  tid = user_tid_to_global((uint32_t)tid);
   if (sig == 0) {
     task_t *t = sched_find_tid_get((uint32_t)tid);
     if (t) {
@@ -3372,6 +3515,8 @@ static int64_t k_tkill(uint64_t tid, uint64_t sig, uint64_t a3, uint64_t a4,
     return -EINVAL;
   if (!tid_signal_allowed((uint32_t)tid))
     return -EPERM;
+  if (tid_init_drops((uint32_t)tid, (int)sig))
+    return 0;
   return signal_send_tid((uint32_t)tid, (int)sig);
 }
 
@@ -3388,6 +3533,12 @@ static int64_t k_tgkill(uint64_t tgid, uint64_t tid, uint64_t sig, uint64_t a4,
   (void)a5;
   if ((int32_t)tgid <= 0 || (int32_t)tid <= 0 || sig >= SIG_MAX)
     return -EINVAL;
+  if (in_pidns(process_current())) {
+    tgid = user_to_gpid((uint32_t)tgid);
+    if (!tgid)
+      return -ESRCH;
+    tid = user_tid_to_global((uint32_t)tid);
+  }
   uint32_t owner = 0;
   task_t *t = sched_find_tid_get((uint32_t)tid);
   if (t) {
@@ -3401,6 +3552,8 @@ static int64_t k_tgkill(uint64_t tgid, uint64_t tid, uint64_t sig, uint64_t a4,
   if (!tid_signal_allowed((uint32_t)tid))
     return -EPERM;
   if (sig == 0)
+    return 0;
+  if (tid_init_drops((uint32_t)tid, (int)sig))
     return 0;
   return signal_send_tid((uint32_t)tid, (int)sig);
 }
@@ -5450,7 +5603,9 @@ typedef struct {
   void *mntns;
   int new_mnt;
   uint32_t ipcns;
-  uint8_t netns, in_pidns;
+  uint8_t netns;
+  pidns_t *pid_kids;
+  int new_pid;
   uint64_t cap_eff, cap_prm, cap_inh;
   int new_user, new_uts;
 } ns_saved_t;
@@ -5464,6 +5619,8 @@ static int sec_userns_enabled(void) {
 
 extern char g_hostname[64];
 
+static void ns_rollback(process_t *p, ns_saved_t *sv);
+
 static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
   memset(sv, 0, sizeof(*sv));
   flags &= NS_FLAGS_CLONE | CLONE_NEWTIME_F;
@@ -5472,7 +5629,7 @@ static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
   sv->mntns = p->mntns;
   sv->ipcns = p->ipcns;
   sv->netns = p->netns;
-  sv->in_pidns = p->in_pidns;
+  sv->pid_kids = p->pidns_kids;
   sv->cap_eff = p->cap_eff;
   sv->cap_prm = p->cap_prm;
   sv->cap_inh = p->cap_inh;
@@ -5483,7 +5640,7 @@ static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
       LOG_INFO("[SEC] userns denegado (sec.userns=0) pid=%u", (unsigned)p->pid);
       return -EPERM;
     }
-    if (p->root)
+    if (process_fs_has_root(p))
       return -EPERM; // Linux: no se crea userns desde un chroot
     struct user_ns *ns = userns_create(p);
     if (!ns)
@@ -5525,8 +5682,17 @@ static int ns_enter(process_t *p, uint64_t flags, ns_saved_t *sv) {
     p->ipcns = __atomic_add_fetch(&g_ipcns_next, 1, __ATOMIC_RELAXED);
   if (flags & CLONE_NEWNET_F)
     p->netns = 1;
-  if (flags & CLONE_NEWPID_F)
-    p->in_pidns = 1;
+  if (flags & CLONE_NEWPID_F) {
+    // Los hijos que cree p (clone: el hijo; unshare: los siguientes) viven en
+    // un espacio de PID nuevo y el primero es su pid 1.
+    pidns_t *kids = pidns_new(pidns_of(p));
+    if (!kids) {
+      ns_rollback(p, sv);
+      return -ENOMEM;
+    }
+    p->pidns_kids = kids;
+    sv->new_pid = 1;
+  }
   LOG_INFO("[SEC] ns pid=%u flags=0x%lx user=%d", (unsigned)p->pid,
            (unsigned long)flags, sv->new_user);
   return 0;
@@ -5545,7 +5711,9 @@ static void ns_rollback(process_t *p, ns_saved_t *sv) {
   p->uts_host = sv->uts_host;
   p->ipcns = sv->ipcns;
   p->netns = sv->netns;
-  p->in_pidns = sv->in_pidns;
+  if (sv->new_pid)
+    pidns_put(p->pidns_kids);
+  p->pidns_kids = sv->pid_kids;
   p->cap_eff = sv->cap_eff;
   p->cap_prm = sv->cap_prm;
   p->cap_inh = sv->cap_inh;
@@ -5560,6 +5728,8 @@ static void ns_commit(process_t *p, ns_saved_t *sv) {
     kfree(sv->uts_host);
   if (sv->new_mnt)
     vfs_mntns_put(sv->mntns);
+  if (sv->new_pid)
+    pidns_put(sv->pid_kids);
 }
 
 #define CLONE_VM 0x00000100ULL
@@ -5608,22 +5778,13 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
       int nrc = ns_enter(parent, flags, &sv);
       if (nrc < 0)
         return nrc;
-      int64_t frc = sys_clone_process(stack, f_ptid, f_set, f_clear);
+      int64_t frc = sys_clone_process_fs(stack, f_ptid, f_set, f_clear,
+                                         !!(flags & CLONE_FS));
       ns_rollback(parent, &sv);
-      if (frc > 0 && (flags & CLONE_FS)) {
-        process_t *c = process_find_by_pid((uint32_t)frc);
-        if (c)
-          c->fs_peer = parent->pid;
-      }
       return frc;
     }
-    int64_t frc = sys_clone_process(stack, f_ptid, f_set, f_clear);
-    if (frc > 0 && (flags & CLONE_FS)) {
-      process_t *c = process_find_by_pid((uint32_t)frc);
-      if (c)
-        c->fs_peer = parent->pid;
-    }
-    return frc;
+    return sys_clone_process_fs(stack, f_ptid, f_set, f_clear,
+                                !!(flags & CLONE_FS));
   }
   if (flags & NS_FLAGS_CLONE)
     return -EINVAL; // CLONE_NEW* con CLONE_THREAD no existe
@@ -6242,7 +6403,12 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     goto out;
   }
   LOG_INFO("[EXECVE] pid=%u rc=%lld", proc->pid, (long long)rc);
-  proc->fs_peer = 0; // execve deja de compartir raiz y cwd (como Linux)
+  // execve deja de compartir raiz, cwd y umask (como Linux: unshare_fs).
+  if (proc->fs && __atomic_load_n(&proc->fs->refs, __ATOMIC_ACQUIRE) > 1) {
+    fs_t *nfs = fs_dup(proc->fs);
+    if (nfs)
+      process_fs_swap(proc, nfs);
+  }
 
   // execve descarta el registro rseq: el area vivia en la imagen anterior y la
   // nueva libc la registra de nuevo. Si no, rseq_exit_to_user() escribiria en
@@ -6295,7 +6461,7 @@ static int64_t k_gettid(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     return -EFAULT;
   // Hilo principal: tid == pid (abort() de glibc hace tgkill(getpid(),
   // gettid())). Hilos de clone(CLONE_THREAD): su tid propio.
-  return (int64_t)task_tid(t);
+  return (int64_t)self_user_tid(t);
 }
 
 // Copia `count` bytes de `in` a `out` con un buffer del kernel. off_in/off_out
@@ -6854,6 +7020,15 @@ static int64_t k_unshare(uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4, 
   process_t *p = process_current();
   if (!p)
     return -EFAULT;
+  // unshare(CLONE_FS): deja de compartir raiz, cwd y umask.
+  // Con un fs que no comparte nadie no hay nada que separar.
+  if ((flags & CLONE_FS) && p->fs &&
+      __atomic_load_n(&p->fs->refs, __ATOMIC_ACQUIRE) > 1) {
+    fs_t *nfs = fs_dup(p->fs);
+    if (!nfs)
+      return -ENOMEM;
+    process_fs_swap(p, nfs);
+  }
   ns_saved_t sv;
   int rc = ns_enter(p, flags, &sv);
   if (rc < 0)
@@ -6892,12 +7067,8 @@ static int64_t k_chroot(uint64_t path_ptr, uint64_t a2, uint64_t a3,
     if (!nr)
       return -ENOMEM;
   }
-  char *old = p->root;
-  p->root = nr;
-  if (old)
-    kfree(old);
+  fs_set_root(p->fs, nr);
   LOG_INFO("[SEC] chroot pid=%u -> %s", (unsigned)p->pid, nr ? nr : "/");
-  fs_share_to_peer(p);
   return 0;
 }
 
@@ -7070,7 +7241,7 @@ static int64_t do_mknod(process_t *proc, int dfd, uint64_t path_uptr,
                            sizeof(path));
   if (rc != 0)
     return rc;
-  uint32_t perm = ((uint32_t)mode & 0777) & ~proc->umask;
+  uint32_t perm = ((uint32_t)mode & 0777) & ~process_umask(proc);
 
   if (type == S_IFCHR) {
     if (!cap_raised(proc, CAP_MKNOD))
@@ -7085,7 +7256,7 @@ static int64_t do_mknod(process_t *proc, int dfd, uint64_t path_uptr,
     return vfs_mknod_raw(path, (uint32_t)type | perm, 0);
   // [3.4.c] mknod(PATH, mode) usa `mode & 0777` filtrado por umask.
   if (perm == 0)
-    perm = 0666 & ~proc->umask;
+    perm = 0666 & ~process_umask(proc);
   return vfs_create(path, perm);
 }
 
@@ -7143,7 +7314,7 @@ static int64_t k_prlimit64(uint64_t pid, uint64_t resource, uint64_t new_uptr,
 
   process_t *target = self;
   if (pid != 0) {
-    if ((uint32_t)pid != self->pid)
+    if ((uint32_t)pid != process_user_pid(self, self))
       return -ESRCH;
   }
   (void)target;
@@ -7492,6 +7663,18 @@ static int64_t k_waitid(uint64_t idtype, uint64_t id, uint64_t infop,
   case P_PGID_:
     pid_filter = -(int32_t)id;
     break;
+  case 3: { // P_PIDFD: GLib (flatpak) espera asi a sus hijos
+    if (id >= MAX_PROCESS_FDS || !self->fds[id])
+      return -EBADF;
+    uint32_t gpid = pidfd_target(self->fds[id]->node);
+    if (!gpid)
+      return -EBADF;
+    // process_waitpid espera el pid tal como lo ve quien llama.
+    pid_filter = (int32_t)gpid_to_user(gpid);
+    if (pid_filter <= 0)
+      return -ECHILD;
+    break;
+  }
   default:
     return -EINVAL;
   }
@@ -7510,8 +7693,14 @@ static int64_t k_waitid(uint64_t idtype, uint64_t id, uint64_t infop,
   int r = process_waitpid(self, pid_filter, &status, &ru, woptions);
   if (r < 0)
     return r;
-  if (r == 0)
-    return 0; // WNOHANG sin hijos listos
+  if (r == 0) { // WNOHANG sin hijos listos: Linux deja siginfo a cero
+    uint8_t zero[128];
+    memset(zero, 0, sizeof(zero));
+    if (!access_ok((void *)infop, sizeof(zero)) ||
+        copy_to_user((void *)infop, zero, sizeof(zero)) < 0)
+      return -EFAULT;
+    return 0;
+  }
 
   // r es el pid del hijo. Decodificar status Linux.
   int si_code, si_status;
@@ -8544,8 +8733,8 @@ static int64_t k_capget(uint64_t hdr, uint64_t data, uint64_t a3, uint64_t a4,
   process_t *t = self;
   if (h.pid < 0)
     return -EINVAL;
-  if (h.pid != 0 && self && (uint32_t)h.pid != self->pid)
-    t = process_find_by_pid((uint32_t)h.pid);
+  if (h.pid != 0 && self && (uint32_t)h.pid != process_user_pid(self, self))
+    t = find_user_pid((uint32_t)h.pid);
   if (!t)
     return -ESRCH;
   if (data) {
@@ -8791,8 +8980,65 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     return rc;
   }
 
+  // "fuse" o "fuse.<subtipo>" (fusermount3, libfuse).
+  if (strcmp(type, "fuse") == 0 || strncmp(type, "fuse.", 5) == 0) {
+    char opts[256] = "";
+    if (data_ptr &&
+        strncpy_from_user(opts, (const char *)data_ptr, sizeof(opts) - 1) < 0)
+      return -EFAULT;
+    long fd = -1;
+    for (const char *q = opts; *q; q++)
+      if ((q == opts || q[-1] == ',') && !strncmp(q, "fd=", 3)) {
+        for (q += 3, fd = 0; *q >= '0' && *q <= '9' && fd < MAX_PROCESS_FDS; q++)
+          fd = fd * 10 + (*q - '0');
+        break;
+      }
+    if (fd < 0 || fd >= MAX_PROCESS_FDS || !proc->fds[fd])
+      return -EINVAL;
+    void *priv;
+    char source[64] = "";
+    if (src_ptr &&
+        strncpy_from_user(source, (const char *)src_ptr, sizeof(source) - 1) < 0)
+      return -EFAULT;
+    rc = fuse_new(proc->fds[fd]->node, type, source, opts, &priv);
+    if (rc != 0)
+      return rc;
+    rc = vfs_mount(target, fuse_get_vfs_ops(), priv);
+    if (rc != 0) {
+      fuse_discard(priv);
+      return rc;
+    }
+    vfs_set_mount_private(target);
+    vfs_set_mount_flags(target, keep);
+    return 0;
+  }
+
   if (strcmp(type, "tmpfs") == 0 || strcmp(type, "mqueue") == 0) {
-    void *priv = tmpfs_new(64 * 1024 * 1024);
+    // Como Linux: media RAM salvo size=N[kmg%]. Las paginas se piden al usar.
+    uint64_t ram = pmm_total_usable_pages() * 4096ULL, size = ram / 2;
+    if (data_ptr) {
+      char dat[128] = "";
+      if (strncpy_from_user(dat, (const char *)data_ptr, sizeof(dat) - 1) < 0)
+        return -EFAULT;
+      for (const char *q = dat; *q; q++)
+        if (!strncmp(q, "size=", 5) && (q == dat || q[-1] == ',')) {
+          uint64_t v = 0;
+          for (q += 5; *q >= '0' && *q <= '9' && v < (1ULL << 40); q++)
+            v = v * 10 + (uint64_t)(*q - '0');
+          if (*q == 'k' || *q == 'K')
+            v <<= 10;
+          else if (*q == 'm' || *q == 'M')
+            v <<= 20;
+          else if (*q == 'g' || *q == 'G')
+            v <<= 30;
+          else if (*q == '%')
+            v = ram / 100 * (v > 100 ? 100 : v);
+          if (v)
+            size = v;
+          break;
+        }
+    }
+    void *priv = tmpfs_new((size_t)size);
     if (!priv)
       return -ENOMEM;
     if (tmp_mode >= 0)
@@ -9066,8 +9312,8 @@ static int64_t k_getpriority(uint64_t which, uint64_t who, uint64_t a3,
   (void)a5;
   process_t *me = process_current();
   process_t *t = me;
-  if (which == 0 && who && me && who != me->pid) { // PRIO_PROCESS
-    t = process_find_by_pid((uint32_t)who);
+  if (which == 0 && who && me && who != process_user_pid(me, me)) { // PRIO_PROCESS
+    t = find_user_pid((uint32_t)who);
     if (!t)
       return -ESRCH;
   }
@@ -9080,8 +9326,8 @@ static int64_t k_setpriority(uint64_t which, uint64_t who, uint64_t prio,
   (void)a5;
   process_t *me = process_current();
   process_t *t = me;
-  if (which == 0 && who && me && who != me->pid) { // PRIO_PROCESS
-    t = process_find_by_pid((uint32_t)who);
+  if (which == 0 && who && me && who != process_user_pid(me, me)) { // PRIO_PROCESS
+    t = find_user_pid((uint32_t)who);
     if (!t)
       return -ESRCH;
   }
@@ -9204,10 +9450,10 @@ static int64_t a_aur_info(uint64_t pid, uint64_t buf, uint64_t a3, uint64_t a4,
     return -EINVAL;
 
   process_t *target = self;
-  if (pid != 0 && (uint32_t)pid != self->pid) {
+  if (pid != 0 && (uint32_t)pid != process_user_pid(self, self)) {
     if (!cap_raised(self, CAP_SYS_PTRACE))
       return -EPERM;
-    target = process_find_by_pid((uint32_t)pid);
+    target = find_user_pid((uint32_t)pid);
     if (!target)
       return -ESRCH;
   }
@@ -9869,35 +10115,46 @@ static int64_t a_win_set_menu(uint64_t win_id, uint64_t caps, uint64_t a3,
 }
 
 /* Portapapeles de texto del escritorio (apps nativas y aurora-wayland). */
-#define CLIP_MAX (256 * 1024)
-static char *g_clip;
-static size_t g_clip_len;
+#define CLIP_MAX (4 * 1024 * 1024)
+/* El texto no cambia una vez puesto: quien pega coge una referencia con el
+ * cerrojo y copia fuera de él, con las interrupciones abiertas. */
+struct clip_text {
+  int refs;
+  size_t len;
+  char data[];
+};
+static struct clip_text *g_clip;
 static uint32_t g_clip_gen; /* sube con cada copia: aurora-wayland lo vigila */
 static spinlock_t g_clip_lock = {.locked = 0};
+
+static void clip_put(struct clip_text *c) {
+  if (c && __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0)
+    kfree(c);
+}
 
 static int64_t a_clip_set(uint64_t buf, uint64_t len, uint64_t a3, uint64_t a4,
                           uint64_t a5) {
   (void)a3; (void)a4; (void)a5;
   if (len > CLIP_MAX)
     return -E2BIG;
-  char *n = NULL;
+  struct clip_text *n = NULL;
   if (len) {
-    n = (char *)kmalloc(len);
+    n = (struct clip_text *)kmalloc(sizeof(*n) + len);
     if (!n)
       return -ENOMEM;
-    if (!access_ok((void *)buf, len) || copy_from_user(n, (const void *)buf, len) < 0) {
+    n->refs = 1;
+    n->len = len;
+    if (!access_ok((void *)buf, len) || copy_from_user(n->data, (const void *)buf, len) < 0) {
       kfree(n);
       return -EFAULT;
     }
   }
   unsigned long f = spin_lock_irqsave(&g_clip_lock);
-  char *old = g_clip;
+  struct clip_text *old = g_clip;
   g_clip = n;
-  g_clip_len = len;
   uint32_t gen = ++g_clip_gen;
   spin_unlock_irqrestore(&g_clip_lock, f);
-  if (old)
-    kfree(old);
+  clip_put(old);
   return (int64_t)gen;
 }
 
@@ -9905,25 +10162,20 @@ static int64_t a_clip_set(uint64_t buf, uint64_t len, uint64_t a3, uint64_t a4,
 static int64_t a_clip_get(uint64_t buf, uint64_t cap, uint64_t a3, uint64_t a4,
                           uint64_t a5) {
   (void)a4; (void)a5;
-  if (cap > CLIP_MAX)
-    cap = CLIP_MAX;
-  char *tmp = cap ? (char *)kmalloc(cap) : NULL;
-  if (cap && !tmp)
-    return -ENOMEM;
   unsigned long f = spin_lock_irqsave(&g_clip_lock);
-  size_t total = g_clip_len, n = total < cap ? total : cap;
-  if (n)
-    memcpy(tmp, g_clip, n);
+  struct clip_text *c = g_clip;
+  if (c)
+    __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED);
   uint32_t gen = g_clip_gen;
   spin_unlock_irqrestore(&g_clip_lock, f);
+  size_t total = c ? c->len : 0, n = total < cap ? total : cap;
   int64_t r = (int64_t)total;
   if (a3 && (!access_ok((void *)a3, sizeof(gen)) ||
              copy_to_user((void *)a3, &gen, sizeof(gen)) < 0))
     r = -EFAULT;
-  if (n && (!access_ok((void *)buf, n) || copy_to_user((void *)buf, tmp, n) < 0))
+  if (n && (!access_ok((void *)buf, n) || copy_to_user((void *)buf, c->data, n) < 0))
     r = -EFAULT;
-  if (tmp)
-    kfree(tmp);
+  clip_put(c);
   return r;
 }
 
@@ -10174,8 +10426,8 @@ static int64_t k_getdents_old(uint64_t fd, uint64_t dirp, uint64_t count,
 static int64_t sched_attr_check_pid(uint64_t pid) {
   if ((int64_t)pid < 0)
     return -EINVAL;
-  if (pid && !process_find_by_pid((uint32_t)pid)) {
-    task_t *t = sched_find_tid_get((uint32_t)pid);
+  if (pid && !find_user_pid((uint32_t)pid)) {
+    task_t *t = sched_find_tid_get(user_tid_to_global((uint32_t)pid));
     if (!t)
       return -ESRCH;
     task_put(t);
@@ -10234,7 +10486,7 @@ static int64_t k_get_robust_list(uint64_t pid, uint64_t head_pp, uint64_t len_p,
   if (pid == 0 || (uint32_t)pid == task_tid(self)) {
     head = self->robust_list;
   } else {
-    task_t *t = sched_find_tid_get((uint32_t)pid);
+    task_t *t = sched_find_tid_get(user_tid_to_global((uint32_t)pid));
     if (t) {
       head = t->robust_list;
       task_put(t);
@@ -10294,7 +10546,7 @@ static int64_t do_process_vm(uint64_t pid, uint64_t lvec, uint64_t liovcnt,
     return -EINVAL;
   if (liovcnt == 0 || riovcnt == 0)
     return 0;
-  process_t *tp = process_find_by_pid((uint32_t)pid);
+  process_t *tp = find_user_pid((uint32_t)pid);
   if (!tp || tp->is_zombie)
     return -ESRCH;
   if (tp != me && me->euid != tp->uid && me->euid != tp->euid &&
@@ -11146,7 +11398,10 @@ uint64_t syscall_handler_c(registers_t *regs) {
         }
         registers_t *sv = cur->syscall_regs;
         cur->syscall_regs = regs;
-        regs->rax = (uint64_t)sr;
+        // SECCOMP_RET_TRAP: como Linux (syscall_rollback), el contexto que ve el
+        // manejador lleva el numero de la syscall en rax; Chromium comprueba que
+        // coincide con si_syscall. El manejador pone ahi el resultado.
+        regs->rax = trap ? num : (uint64_t)sr;
         if (trap)
           signal_raise_sigsys(regs->rip, (int)num, sdata);
         signal_check_pending();

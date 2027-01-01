@@ -680,6 +680,9 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		test -x sysroot/usr/bin/pulseaudio || exit 1; \
 	fi
 
+	@# Identidad del juego de modulos (aurora-boot la compara antes de cargar los de la raiz).
+	@scripts/mk-modules-id.sh sysroot
+
 # ---------------------------------------------------------------------------
 # ISO instaladora: motor aurora-install + lo necesario para dejar un disco
 # arrancable (kernel, cargador UEFI, initrd minimo con aurora-boot, aurora.conf).

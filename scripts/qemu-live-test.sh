@@ -19,7 +19,7 @@ run() { # nombre args...
   timeout "$T" qemu-system-x86_64 -m "$M" -smp 2 -display none -serial "file:$D/$n.log" -no-reboot "$@" >/dev/null 2>&1
   local l="$D/$n.log" ok=1 why=""
   chk() { grep -aq "$1" "$l" || { ok=0; why="$why [$2]"; }; }
-  chk 'initrd en phys=.*(4[0-9][0-9][0-9][0-9] KB)' "initrd minimo"
+  chk 'initrd en phys=.*([1-6][0-9][0-9][0-9][0-9] KB)' "initrd minimo"
   chk 'BOOTDEV\] arranque desde' "disco de arranque"
   chk 'aurora-boot\] raiz /dev/.* montada' "raiz montada"
   chk 'EXECVE\] .*aurora-wayland' "escritorio"

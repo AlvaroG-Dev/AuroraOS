@@ -391,6 +391,20 @@ static vfs_node_t *wrap_locked(tmpfs_node_t *n) {
   return vn;
 }
 
+int tmpfs_is_file_node(const vfs_node_t *vn) {
+  return vn->ops == &tmpfs_file_ops && vn->priv;
+}
+
+// Otro vfs_node_t para el mismo inodo, tenga o no nombre ya.
+vfs_node_t *tmpfs_rewrap(vfs_node_t *vn) {
+  tmpfs_node_t *n = (tmpfs_node_t *)vn->priv;
+  tmpfs_fs_t *fs = n->fs;
+  mutex_lock(&fs->lock);
+  vfs_node_t *copy = wrap_locked(n);
+  mutex_unlock(&fs->lock);
+  return copy;
+}
+
 // ---------------------------------------------------------------------------
 // Node ops — ficheros
 // ---------------------------------------------------------------------------
@@ -1481,6 +1495,8 @@ void tmpfs_init(void) {
         else if (put_rc != -1)
           LOG_WARN("[TMPFS] seed %s fallo rc=%d", g_etc_seeds[i].path, put_rc);
       }
+      // fusermount (y mount/df) leen /etc/mtab.
+      (void)vfs_symlink("/proc/self/mounts", "/etc/mtab");
       LOG_INFO("[TMPFS] /etc montado (%d seeds, %d de tarfs)", seeded,
                from_tar);
     }

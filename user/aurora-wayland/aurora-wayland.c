@@ -208,10 +208,49 @@ static int win_destroy(int id) {
   }
   return (int)syscall(ASYS_WIN_DESTROY, (long)id);
 }
+// Mock: eventos y portapapeles nativo que inyecta AW_MOCK_CTL (ver mock_ctl).
+#define MOCK_MAX_EV 64
+static struct { int id; winsrv_event_t ev; } g_mev[MOCK_MAX_EV];
+static int g_nmev;
+static char *g_mclip;
+static size_t g_mclip_len;
+static uint32_t g_mclip_gen;
+
 static int win_poll(int id, winsrv_event_t *ev) {
-  if (g_mock)
+  if (g_mock) {
+    for (int i = 0; i < g_nmev; i++)
+      if (g_mev[i].id == id) {
+        *ev = g_mev[i].ev;
+        memmove(&g_mev[i], &g_mev[i + 1], (size_t)(--g_nmev - i) * sizeof(g_mev[0]));
+        return 1;
+      }
     return 0;
+  }
   return (int)syscall(ASYS_WIN_POLL_EVENT, (long)id, ev, 0L);
+}
+// Portapapeles nativo (kernel): bytes totales / generacion nueva, o < 0.
+static long clip_get(char *buf, size_t cap, uint32_t *gen) {
+  if (g_mock) {
+    if (cap)
+      memcpy(buf, g_mclip, cap < g_mclip_len ? cap : g_mclip_len);
+    if (gen)
+      *gen = g_mclip_gen;
+    return (long)g_mclip_len;
+  }
+  return syscall(ASYS_CLIP_GET, buf, (long)cap, gen);
+}
+static long clip_set(const char *buf, size_t len) {
+  if (g_mock) {
+    char *n = malloc(len + 1);
+    if (!n)
+      return -1;
+    memcpy(n, buf, len);
+    free(g_mclip);
+    g_mclip = n;
+    g_mclip_len = len;
+    return (long)++g_mclip_gen;
+  }
+  return syscall(ASYS_CLIP_SET, buf, (long)len);
 }
 // Copia el rectangulo (sx, sy, w, h) del buffer `pixels` (ancho `stride`) a
 // (dx, dy) del contenido de la ventana.
@@ -320,6 +359,8 @@ static struct data_source *g_selection;
 struct data_source;
 static void native_clip_pull(struct data_source *s);
 static void selection_send_to_focus(void);
+static void selection_set(struct data_source *s);
+static struct wl_list g_offers; /* struct data_offer.link */
 static void menu_cmd_to_keys(int cmd);
 enum { XSEL_CLIPBOARD, XSEL_PRIMARY, XSEL_NCHAN };
 static void xsel_wayland_changed(int chan); /* puente del portapapeles X11 */
@@ -442,8 +483,16 @@ struct toplevel {
 struct data_source {
   int x_origin; /* seleccion de un cliente X11 (puente en el xwm): res == NULL */
   int native;   /* portapapeles de las apps nativas de Aurora: res == NULL */
+  uint32_t x_text; /* x_origin: átomo con el que se le pide el texto (0 = no tiene) */
+  int chan;     /* XSEL_CLIPBOARD o XSEL_PRIMARY */
   struct wl_resource *res;
   struct wl_array mimes; /* cadenas contiguas separadas por NUL */
+};
+
+// Oferta viva de un cliente. Su fuente puede morir antes: entonces src = NULL.
+struct data_offer {
+  struct data_source *src;
+  struct wl_list link; /* g_offers */
 };
 
 // ---------------------------------------------------------------------------
@@ -547,7 +596,7 @@ static struct wl_client *xs_client(const struct xsurf *xs) {
 static void xwm_toplevel_configure(struct toplevel *tl, int w, int h);
 static void xwm_close(struct toplevel *tl);
 static void xwm_sync_pos(struct xsurf *xs);
-static void xwm_title(struct toplevel *tl);
+static void xwm_raise(struct toplevel *tl);
 
 static int tl_is_ssd(const struct toplevel *tl) {
   return tl->ssd || tl->is_x || (tl->xs && tl->xs->surface && tl->xs->surface->kde_ssd);
@@ -607,22 +656,46 @@ static void toplevel_send_configure(struct toplevel *tl, int w, int h) {
 // Portapapeles (wl_data_device_manager)
 // ---------------------------------------------------------------------------
 static void native_clip_write(int fd);
+static void offers_forget(struct data_source *s) {
+  struct data_offer *o;
+  wl_list_for_each(o, &g_offers, link)
+    if (o->src == s)
+      o->src = NULL;
+}
+static void offer_resource_destroy(struct wl_resource *r) {
+  struct data_offer *o = wl_resource_get_user_data(r);
+  if (!o)
+    return;
+  wl_list_remove(&o->link);
+  free(o);
+}
+static struct data_offer *offer_new(struct data_source *s) {
+  struct data_offer *o = calloc(1, sizeof(*o));
+  if (o) {
+    o->src = s;
+    wl_list_insert(&g_offers, &o->link);
+  }
+  return o;
+}
+// Un cliente quiere el dato `mime` de la oferta: va por `fd` (se cierra siempre).
 static void offer_receive(struct wl_client *c, struct wl_resource *r,
                           const char *mime, int32_t fd) {
   (void)c;
-  struct data_source *src = wl_resource_get_user_data(r);
-  if (src && src == g_selection && src->native) {
-    (void)mime;
-    native_clip_write(fd); /* cierra fd al terminar */
-    return;
+  struct data_offer *o = wl_resource_get_user_data(r);
+  struct data_source *src = o ? o->src : NULL;
+  if (!src) {
+    close(fd); /* la fuente ya no existe: fin de fichero */
+  } else if (src->native) {
+    native_clip_write(fd);
+  } else if (src->x_origin) {
+    xsel_request(src->chan, mime, fd); /* lo pide al cliente X11 */
+  } else {
+    if (src->chan == XSEL_PRIMARY)
+      zwp_primary_selection_source_v1_send_send(src->res, mime, fd);
+    else
+      wl_data_source_send_send(src->res, mime, fd);
+    close(fd);
   }
-  if (src && src == g_selection && src->x_origin) {
-    xsel_request(XSEL_CLIPBOARD, mime, fd); /* pide el dato al cliente X11; se encarga de cerrar fd */
-    return;
-  }
-  if (src && src == g_selection) /* solo se compara: la fuente puede haber muerto */
-    wl_data_source_send_send(src->res, mime, fd);
-  close(fd);
 }
 static void noop_destroy(struct wl_client *c, struct wl_resource *r) {
   (void)c;
@@ -652,15 +725,20 @@ static const struct wl_data_offer_interface offer_impl = {
 // cliente Wayland o X11 se lee por un pipe y se guarda en el kernel; lo que
 // copia una app nativa se ofrece a los clientes como fuente "native".
 // ---------------------------------------------------------------------------
-#define NCLIP_MAX (256 * 1024)
+#define NCLIP_MAX (4 * 1024 * 1024) /* CLIP_MAX del kernel */
 static uint32_t g_nclip_gen; /* última generación vista o escrita por nosotros */
+static uint32_t g_sel_serial;   /* sube cada vez que alguien copia */
+static uint32_t g_nclip_serial; /* copia (g_sel_serial) que ya está entera en el kernel */
 static struct data_source g_native_src = {.native = 1};
 struct nclip_io {
   int fd;
   char *buf;
   size_t len, off;
+  uint32_t serial; /* g_sel_serial de la copia que se está leyendo */
   struct wl_event_source *src;
 };
+static void native_clip_poll(void);
+static struct data_source *native_source(void);
 
 static void nclip_io_end(struct nclip_io *io) {
   if (io->src)
@@ -684,10 +762,23 @@ static int nclip_read_cb(int fd, uint32_t mask, void *data) {
       return 0;
     break;
   }
-  if (io->len > 0) {
-    long g = syscall(ASYS_CLIP_SET, io->buf, (long)io->len);
-    if (g > 0)
+  native_clip_poll(); /* ¿copió antes una app nativa? Entonces manda la suya */
+  if (io->len > 0 && io->serial == g_sel_serial) {
+    int whole = io->len < NCLIP_MAX;
+    if (!whole) /* cortado: que no quede medio carácter UTF-8 */
+      while (io->len > 0 && ((unsigned char)io->buf[--io->len] & 0xC0) == 0x80)
+        ;
+    long g = clip_set(io->buf, io->len);
+    if (g > 0) {
       g_nclip_gen = (uint32_t)g;
+      if (whole)
+        g_nclip_serial = io->serial;
+      if (whole && !g_selection) { /* la app se cerró mientras se leía */
+        g_selection = native_source();
+        selection_send_to_focus();
+        xsel_wayland_changed(XSEL_CLIPBOARD);
+      }
+    }
   }
   nclip_io_end(io);
   return 0;
@@ -712,7 +803,7 @@ static const char *text_mime(struct data_source *s) {
 
 // Copia al portapapeles nativo el texto de la fuente `s` (Wayland o X11).
 static void native_clip_pull(struct data_source *s) {
-  if (!s || s->native || g_mock)
+  if (!s || s->native)
     return;
   const char *mime = text_mime(s);
   int pfd[2];
@@ -728,6 +819,7 @@ static void native_clip_pull(struct data_source *s) {
   }
   io->fd = pfd[0];
   io->buf = buf;
+  io->serial = g_sel_serial;
   fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
   if (s->x_origin) {
     xsel_request(XSEL_CLIPBOARD, mime, pfd[1]); /* cierra pfd[1] */
@@ -759,7 +851,7 @@ static int nclip_write_cb(int fd, uint32_t mask, void *data) {
 
 // Vuelca el portapapeles nativo a `fd` sin bloquear el bucle (lo cierra).
 static void native_clip_write(int fd) {
-  long total = syscall(ASYS_CLIP_GET, NULL, 0L, NULL);
+  long total = clip_get(NULL, 0, NULL);
   struct nclip_io *io = total > 0 ? calloc(1, sizeof(*io)) : NULL;
   if (io)
     io->buf = malloc((size_t)total);
@@ -769,7 +861,7 @@ static void native_clip_write(int fd) {
     close(fd);
     return;
   }
-  long got = syscall(ASYS_CLIP_GET, io->buf, total, NULL);
+  long got = clip_get(io->buf, (size_t)total, NULL);
   io->len = got < total ? (size_t)(got > 0 ? got : 0) : (size_t)total;
   io->fd = fd;
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
@@ -778,13 +870,7 @@ static void native_clip_write(int fd) {
     nclip_io_end(io);
 }
 
-// ¿Copió algo una app nativa? Entonces pasa a ser la selección de Wayland/X11.
-static void native_clip_poll(void) {
-  uint32_t gen = 0;
-  long total = syscall(ASYS_CLIP_GET, NULL, 0L, &gen);
-  if (total < 0 || gen == g_nclip_gen)
-    return;
-  g_nclip_gen = gen;
+static struct data_source *native_source(void) {
   if (!g_native_src.mimes.size) {
     wl_array_init(&g_native_src.mimes);
     static const char *ms[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING"};
@@ -795,7 +881,35 @@ static void native_clip_poll(void) {
         memcpy(p, ms[i], n);
     }
   }
-  g_selection = total > 0 ? &g_native_src : NULL;
+  return &g_native_src;
+}
+
+// ¿Copió algo una app nativa? Entonces pasa a ser la selección de Wayland/X11.
+static void native_clip_poll(void) {
+  uint32_t gen = 0;
+  long total = clip_get(NULL, 0, &gen);
+  if (total < 0 || gen == g_nclip_gen)
+    return;
+  g_nclip_gen = gen;
+  selection_set(total > 0 ? native_source() : NULL);
+}
+
+// Alguien copió: `s` pasa a ser el portapapeles. A la fuente anterior hay que
+// decirle que ya no lo es (cancelled); si no, GTK, Firefox, Qt... creen que
+// siguen siendo los dueños y al pegar usan su última copia, no la nueva.
+static void selection_set(struct data_source *s) {
+  struct data_source *old = g_selection;
+  g_sel_serial++;
+  g_selection = s;
+  if (old && old != s && old->res)
+    wl_data_source_send_cancelled(old->res);
+  selection_send_to_focus();
+  xsel_wayland_changed(XSEL_CLIPBOARD);
+}
+
+// La app que copió se ha cerrado: queda el texto que se guardó en el kernel.
+static void selection_lost(void) {
+  g_selection = g_nclip_serial == g_sel_serial ? native_source() : NULL;
   selection_send_to_focus();
   xsel_wayland_changed(XSEL_CLIPBOARD);
 }
@@ -817,7 +931,8 @@ static void selection_send_to(struct wl_client *client) {
         client, &wl_data_offer_interface, wl_resource_get_version(d->res), 0);
     if (!offer)
       continue;
-    wl_resource_set_implementation(offer, &offer_impl, g_selection, NULL);
+    wl_resource_set_implementation(offer, &offer_impl, offer_new(g_selection),
+                                   offer_resource_destroy);
     wl_data_device_send_data_offer(d->res, offer);
     const char *p = g_selection->mimes.data;
     size_t left = g_selection->mimes.size;
@@ -855,11 +970,9 @@ static const struct wl_data_source_interface ds_impl = {
 };
 static void ds_resource_destroy(struct wl_resource *r) {
   struct data_source *s = wl_resource_get_user_data(r);
-  if (g_selection == s) {
-    g_selection = NULL;
-    selection_send_to_focus();
-    xsel_wayland_changed(XSEL_CLIPBOARD);
-  }
+  offers_forget(s);
+  if (g_selection == s)
+    selection_lost();
   wl_array_release(&s->mimes);
   free(s);
 }
@@ -889,13 +1002,18 @@ static void dd_set_selection(struct wl_client *c, struct wl_resource *r,
                              struct wl_resource *src, uint32_t serial) {
   (void)r; (void)serial;
   struct data_source *s = src ? wl_resource_get_user_data(src) : NULL;
-  g_selection = s;
+  native_clip_poll(); /* lo copiado antes por una app nativa, primero */
   if (g_debug)
     fprintf(stderr, "[aurora-wayland] set_selection de cliente %p (fuente %p, foco kbd %p)\n",
             (void *)c, (void *)s, g_kbd_focus ? (void *)g_kbd_focus->client : NULL);
-  selection_send_to_focus();
-  xsel_wayland_changed(XSEL_CLIPBOARD);
-  native_clip_pull(s);
+  selection_set(s);
+  if (s) {
+    native_clip_pull(s);
+  } else { /* vaciar a propósito (wl-copy --clear, gestor de contraseñas) */
+    long g = clip_set("", 0);
+    if (g > 0)
+      g_nclip_gen = (uint32_t)g;
+  }
 }
 static const struct wl_data_device_interface dd_impl = {
     .start_drag = dd_start_drag,
@@ -2778,10 +2896,14 @@ static void kbd_focus_set(struct toplevel *tl) {
   g_kbd_focus = tl;
   if (!tl)
     return;
+  if (tl->is_x)
+    xwm_raise(tl);
   struct wl_client *nc = tl->client;
   struct wl_resource *surf = tl->xs->surface ? tl->xs->surface->res : NULL;
   tl->activated = 1;
   toplevel_send_configure(tl, tl->xs->cw, tl->xs->ch);
+  native_clip_poll(); /* copiar en el Terminal y cambiar de ventana en <100 ms */
+  selection_send_to(nc); /* el protocolo la quiere antes que el enter */
   if (surf) {
     uint32_t serial = wl_display_next_serial(g_display);
     struct wl_array keys;
@@ -2793,7 +2915,8 @@ static void kbd_focus_set(struct toplevel *tl) {
     wl_array_release(&keys);
     send_modifiers_to(nc);
   }
-  selection_send_to(nc);
+  // Después del enter, como wlroots y Mutter: GTK descarta la selección primaria
+  // que le llega sin tener todavía el foco del teclado.
   primary_send_to(nc);
 }
 
@@ -3373,20 +3496,8 @@ static void kde_mgr_bind(struct wl_client *c, void *d, uint32_t v, uint32_t id) 
 // Seleccion primaria (zwp_primary_selection_device_manager_v1): el texto
 // seleccionado se pega con el boton central. Misma mecanica que el portapapeles.
 // ---------------------------------------------------------------------------
-static void psoffer_receive(struct wl_client *c, struct wl_resource *r,
-                            const char *mime, int32_t fd) {
-  (void)c;
-  struct data_source *src = wl_resource_get_user_data(r);
-  if (src && src == g_primary && src->x_origin) {
-    xsel_request(XSEL_PRIMARY, mime, fd);
-    return;
-  }
-  if (src && src == g_primary)
-    zwp_primary_selection_source_v1_send_send(src->res, mime, fd);
-  close(fd);
-}
 static const struct zwp_primary_selection_offer_v1_interface psoffer_impl = {
-    .receive = psoffer_receive,
+    .receive = offer_receive,
     .destroy = noop_destroy,
 };
 static void primary_send_to(struct wl_client *client) {
@@ -3403,7 +3514,8 @@ static void primary_send_to(struct wl_client *client) {
         wl_resource_get_version(d->res), 0);
     if (!offer)
       continue;
-    wl_resource_set_implementation(offer, &psoffer_impl, g_primary, NULL);
+    wl_resource_set_implementation(offer, &psoffer_impl, offer_new(g_primary),
+                                   offer_resource_destroy);
     zwp_primary_selection_device_v1_send_data_offer(d->res, offer);
     const char *p = g_primary->mimes.data;
     size_t left = g_primary->mimes.size;
@@ -3429,6 +3541,7 @@ static const struct zwp_primary_selection_source_v1_interface pssrc_impl = {
 };
 static void pssrc_resource_destroy(struct wl_resource *r) {
   struct data_source *s = wl_resource_get_user_data(r);
+  offers_forget(s);
   if (g_primary == s) {
     g_primary = NULL;
     primary_send_to_focus();
@@ -3443,6 +3556,7 @@ static void psm_create_source(struct wl_client *c, struct wl_resource *r, uint32
     wl_client_post_no_memory(c);
     return;
   }
+  s->chan = XSEL_PRIMARY;
   wl_array_init(&s->mimes);
   s->res = wl_resource_create(c, &zwp_primary_selection_source_v1_interface,
                               wl_resource_get_version(r), id);
@@ -3456,7 +3570,10 @@ static void psm_create_source(struct wl_client *c, struct wl_resource *r, uint32
 static void psdev_set_selection(struct wl_client *c, struct wl_resource *r,
                                 struct wl_resource *src, uint32_t serial) {
   (void)c; (void)r; (void)serial;
+  struct data_source *old = g_primary;
   g_primary = src ? wl_resource_get_user_data(src) : NULL;
+  if (old && old != g_primary && old->res)
+    zwp_primary_selection_source_v1_send_cancelled(old->res);
   primary_send_to_focus();
   xsel_wayland_changed(XSEL_PRIMARY);
 }
@@ -4361,6 +4478,17 @@ static void xwm_toplevel_configure(struct toplevel *tl, int w, int h) {
   xcb_flush(g_xc);
 }
 
+// La ventana activa va encima también en el orden de X11: Xwayland reparte los
+// clics por ese orden, y con dos ventanas X11 solapadas (xterm detrás de otra)
+// los recibía la de atrás.
+static void xwm_raise(struct toplevel *tl) {
+  if (!g_xc)
+    return;
+  uint32_t above = XCB_STACK_MODE_ABOVE;
+  xcb_configure_window(g_xc, tl->xwin, XCB_CONFIG_WINDOW_STACK_MODE, &above);
+  xcb_flush(g_xc);
+}
+
 static void xwm_close(struct toplevel *tl) {
   if (!g_xc)
     return;
@@ -4384,7 +4512,7 @@ static void xwm_close(struct toplevel *tl) {
 
 
 // ---------------------------------------------------------------------------
-// Portapapeles X11 <-> Wayland (CLIPBOARD y PRIMARY, solo texto)
+// Portapapeles X11 <-> Wayland (CLIPBOARD y PRIMARY; texto, HTML, imagenes...)
 //
 // Con Xwayland en modo -wm el puente de selecciones lo hace el gestor de
 // ventanas (como el xwm de Weston): una ventana propia (g_selwin) hace de
@@ -4402,22 +4530,27 @@ static void xwm_close(struct toplevel *tl) {
 static xcb_window_t g_selwin;
 static xcb_atom_t A_TARGETS, A_TEXT_ATOM, A_TIMESTAMP;
 static uint8_t g_xfixes_base;
-#define XSEL_MAX (1u << 20)
+#define XSEL_MAX (64u << 20)      /* tope de un dato (imágenes incluidas) */
+#define XSEL_CHUNK (128u * 1024)  /* más que esto se manda a X11 por trozos (INCR) */
+#define XSEL_TIMEOUT 10000        /* ms sin avanzar: se abandona */
 
 struct xchan {
   xcb_atom_t atom;                /* CLIPBOARD o PRIMARY */
-  xcb_atom_t prop;                /* propiedad de g_selwin donde se recibe el dato */
+  xcb_atom_t prop;                /* propiedad de g_selwin donde llega TARGETS */
   struct data_source **sel;       /* seleccion Wayland equivalente */
   void (*to_focus)(void);         /* reenvia la seleccion Wayland al cliente enfocado */
   struct data_source *xsrc;       /* fuente "x_origin" vigente */
   int we_own;                     /* g_selwin es propietaria en X11 */
   int pending_targets;
-  struct { int active; int fd; xcb_atom_t target; } xfer; /* un volcado a la vez */
+  xcb_timestamp_t stamp;          /* desde cuándo lo es */
 };
 static struct xchan g_xch[XSEL_NCHAN] = {
     [XSEL_CLIPBOARD] = {.sel = &g_selection, .to_focus = selection_send_to_focus},
     [XSEL_PRIMARY] = {.sel = &g_primary, .to_focus = primary_send_to_focus},
 };
+static xcb_atom_t A_INCR, A_XFER;
+static struct wl_list g_xin;  /* struct xin.link: X11 -> Wayland en curso */
+static struct wl_list g_xout; /* struct xreq.link: Wayland -> X11 en curso */
 
 static struct xchan *xch_by_atom(xcb_atom_t a) {
   for (int i = 0; i < XSEL_NCHAN; i++)
@@ -4426,12 +4559,40 @@ static struct xchan *xch_by_atom(xcb_atom_t a) {
   return NULL;
 }
 
-static xcb_atom_t xsel_atom_for_mime(const char *mime) {
-  if (!strcmp(mime, "text/plain;charset=utf-8") || !strcmp(mime, "UTF8_STRING"))
-    return A_UTF8;
-  if (!strcmp(mime, "text/plain") || !strcmp(mime, "STRING") || !strcmp(mime, "TEXT"))
-    return XCB_ATOM_STRING;
-  return XCB_ATOM_NONE;
+// El tipo STRING de X11 es Latin-1; Wayland y Aurora usan UTF-8.
+static uint8_t *latin1_to_utf8(const uint8_t *d, size_t n, size_t *out) {
+  uint8_t *b = malloc(n * 2 + 1);
+  size_t o = 0;
+  for (size_t i = 0; b && i < n; i++) {
+    if (d[i] < 0x80) {
+      b[o++] = d[i];
+    } else {
+      b[o++] = 0xC0 | (d[i] >> 6);
+      b[o++] = 0x80 | (d[i] & 0x3F);
+    }
+  }
+  *out = o;
+  return b;
+}
+static size_t utf8_to_latin1(uint8_t *d, size_t n) { /* en el sitio */
+  size_t o = 0;
+  for (size_t i = 0; i < n;) {
+    uint8_t c = d[i++];
+    if (c >= 0x80) {
+      int two = (c == 0xC2 || c == 0xC3) && i < n;
+      uint8_t v = two ? (uint8_t)((c << 6) | (d[i] & 0x3F)) : '?';
+      while (i < n && (d[i] & 0xC0) == 0x80)
+        i++;
+      c = v;
+    }
+    d[o++] = c;
+  }
+  return o;
+}
+
+static int mime_is_text(const char *m) {
+  return !strcasecmp(m, "text/plain;charset=utf-8") || !strcmp(m, "text/plain") ||
+         !strcmp(m, "UTF8_STRING") || !strcmp(m, "STRING") || !strcmp(m, "TEXT");
 }
 
 static int src_has_mime(const struct data_source *s, const char *m) {
@@ -4450,6 +4611,7 @@ static int src_has_mime(const struct data_source *s, const char *m) {
 // --- X11 -> Wayland ---------------------------------------------------------
 static void xsrc_clear(struct xchan *ch) {
   if (ch->xsrc) {
+    offers_forget(ch->xsrc);
     if (*ch->sel == ch->xsrc)
       *ch->sel = NULL;
     wl_array_release(&ch->xsrc->mimes);
@@ -4458,108 +4620,267 @@ static void xsrc_clear(struct xchan *ch) {
   }
 }
 
+// Una copia de X11 hacia el fd de un cliente Wayland. Cada una tiene su ventana
+// solicitante: puede haber varias a la vez (la app que pega y el portapapeles
+// nativo) y los datos grandes llegan por trozos (INCR, ICCCM 2.7.2).
+struct xin {
+  struct wl_list link;
+  xcb_window_t win;
+  int fd, latin1, incr, busy; /* busy: hay un trozo a medio escribir en fd */
+  uint8_t *buf;
+  size_t len, off;
+  struct wl_event_source *src, *timer;
+};
+
+static int x_is_ours(xcb_window_t w) {
+  const xcb_setup_t *st = xcb_get_setup(g_xc);
+  return (w & ~st->resource_id_mask) == st->resource_id_base;
+}
+
+static void xin_end(struct xin *x) {
+  wl_list_remove(&x->link);
+  if (x->src)
+    wl_event_source_remove(x->src);
+  if (x->timer)
+    wl_event_source_remove(x->timer);
+  if (g_xc) {
+    xcb_destroy_window(g_xc, x->win);
+    xcb_flush(g_xc);
+  }
+  close(x->fd);
+  free(x->buf);
+  free(x);
+}
+static int xin_timeout(void *data) {
+  xin_end(data);
+  return 0;
+}
+
+static int xin_write(int fd, uint32_t mask, void *data) {
+  struct xin *x = data;
+  if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) { /* el que pegaba se fue */
+    xin_end(x);
+    return 0;
+  }
+  while (x->off < x->len) {
+    ssize_t n = write(fd, x->buf + x->off, x->len - x->off);
+    if (n > 0) {
+      x->off += (size_t)n;
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && errno == EAGAIN) {
+      wl_event_source_timer_update(x->timer, XSEL_TIMEOUT);
+      return 0;
+    }
+    xin_end(x);
+    return 0;
+  }
+  if (!x->busy)
+    return 0;
+  x->busy = 0;
+  if (!x->incr) {
+    xin_end(x);
+    return 0;
+  }
+  wl_event_source_fd_update(x->src, 0);
+  wl_event_source_timer_update(x->timer, XSEL_TIMEOUT);
+  xcb_delete_property(g_xc, x->win, A_XFER); /* listo para el siguiente trozo */
+  xcb_flush(g_xc);
+  return 0;
+}
+
+// Hay datos en la propiedad: se leen y se empiezan a volcar al fd.
+static void xin_take(struct xin *x) {
+  xcb_get_property_reply_t *r = xcb_get_property_reply(
+      g_xc, xcb_get_property(g_xc, 0, x->win, A_XFER, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1fffffff),
+      NULL);
+  if (r && r->type == A_INCR && !x->incr) {
+    free(r);
+    x->incr = 1;
+    wl_event_source_timer_update(x->timer, XSEL_TIMEOUT);
+    xcb_delete_property(g_xc, x->win, A_XFER); /* el dueño empieza a mandar */
+    xcb_flush(g_xc);
+    return;
+  }
+  size_t n = r ? (size_t)xcb_get_property_value_length(r) : 0;
+  free(x->buf);
+  x->buf = NULL;
+  x->len = x->off = 0;
+  if (n && x->latin1) {
+    x->buf = latin1_to_utf8(xcb_get_property_value(r), n, &x->len);
+  } else if (n && (x->buf = malloc(n))) {
+    memcpy(x->buf, xcb_get_property_value(r), n);
+    x->len = n;
+  }
+  free(r);
+  if (!x->buf) { /* vacío: fin (también el de INCR) */
+    xin_end(x);
+    return;
+  }
+  x->busy = 1;
+  wl_event_source_timer_update(x->timer, XSEL_TIMEOUT);
+  if (!x->src)
+    x->src = wl_event_loop_add_fd(g_loop, x->fd, WL_EVENT_WRITABLE, xin_write, x);
+  else
+    wl_event_source_fd_update(x->src, WL_EVENT_WRITABLE);
+  if (!x->src)
+    xin_end(x);
+}
+
+// Pide `mime` al dueño X11 de la selección; el dato acaba en `fd`, que se cierra.
 static void xsel_request(int chi, const char *mime, int fd) {
   struct xchan *ch = &g_xch[chi];
-  xcb_atom_t t = xsel_atom_for_mime(mime);
-  if (!g_xc || !g_selwin || t == XCB_ATOM_NONE || ch->xfer.active) {
+  struct xin *x = g_xc && g_selwin && ch->xsrc ? calloc(1, sizeof(*x)) : NULL;
+  if (!x) {
     close(fd);
     return;
   }
-  ch->xfer.active = 1;
-  ch->xfer.fd = fd;
-  ch->xfer.target = t;
-  xcb_convert_selection(g_xc, g_selwin, ch->atom, t, ch->prop, XCB_CURRENT_TIME);
+  int text = mime_is_text(mime);
+  xcb_atom_t t = text && ch->xsrc->x_text ? ch->xsrc->x_text : xatom(mime);
+  x->latin1 = text && ch->xsrc->x_text == XCB_ATOM_STRING;
+  x->fd = fd;
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  x->win = xcb_generate_id(g_xc);
+  uint32_t em = XCB_EVENT_MASK_PROPERTY_CHANGE;
+  xcb_create_window(g_xc, XCB_COPY_FROM_PARENT, x->win, g_xroot, -10, -10, 1, 1, 0,
+                    XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT, XCB_CW_EVENT_MASK, &em);
+  wl_list_insert(&g_xin, &x->link);
+  x->timer = wl_event_loop_add_timer(g_loop, xin_timeout, x);
+  wl_event_source_timer_update(x->timer, XSEL_TIMEOUT);
+  xcb_convert_selection(g_xc, x->win, ch->atom, t, A_XFER, XCB_CURRENT_TIME);
   xcb_flush(g_xc);
 }
 
-static void xsel_write_all(int fd, const uint8_t *d, size_t n) {
-  int fl = fcntl(fd, F_GETFL);
-  if (fl >= 0)
-    fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-  size_t off = 0;
-  while (off < n) {
-    ssize_t w = write(fd, d + off, n - off);
-    if (w <= 0) {
-      if (w < 0 && errno == EINTR)
-        continue;
-      break;
-    }
-    off += (size_t)w;
+// Cambia la selección Wayland del canal por la del cliente X11 (o por nada).
+static void xsel_publish(struct xchan *ch, struct data_source *n) {
+  struct data_source *was = ch->xsrc;
+  if (ch == &g_xch[XSEL_CLIPBOARD]) {
+    native_clip_poll();
+    ch->xsrc = n;
+    selection_set(n);
+    native_clip_pull(n); /* también para las apps nativas */
+  } else {
+    struct data_source *old = g_primary;
+    ch->xsrc = n;
+    g_primary = n;
+    if (old && old->res)
+      zwp_primary_selection_source_v1_send_cancelled(old->res);
+    primary_send_to_focus();
+  }
+  if (was) {
+    offers_forget(was);
+    wl_array_release(&was->mimes);
+    free(was);
   }
 }
 
-static void xsel_notify_x11(xcb_selection_notify_event_t *ev) {
-  struct xchan *ch = xch_by_atom(ev->selection);
-  if (!ch)
+static void src_add_mime(struct data_source *s, const char *m) {
+  if (src_has_mime(s, m))
     return;
-  if (ev->target == A_TARGETS && ch->pending_targets) {
-    ch->pending_targets = 0;
-    if (ev->property == XCB_ATOM_NONE)
-      return;
-    xcb_get_property_cookie_t c = xcb_get_property(g_xc, 1, g_selwin, ch->prop,
-                                                   XCB_ATOM_ATOM, 0, 256);
-    xcb_get_property_reply_t *r = xcb_get_property_reply(g_xc, c, NULL);
-    if (!r)
-      return;
+  size_t n = strlen(m) + 1;
+  char *p = wl_array_add(&s->mimes, n);
+  if (p)
+    memcpy(p, m, n);
+}
+
+// Respuesta a TARGETS: qué formatos tiene el nuevo dueño X11.
+static void xsel_targets(struct xchan *ch, xcb_atom_t prop) {
+  ch->pending_targets = 0;
+  struct data_source *s = calloc(1, sizeof(*s));
+  if (!s)
+    return;
+  s->x_origin = 1;
+  s->chan = (int)(ch - g_xch);
+  wl_array_init(&s->mimes);
+  xcb_get_property_reply_t *r =
+      prop == XCB_ATOM_NONE ? NULL
+                            : xcb_get_property_reply(g_xc, xcb_get_property(g_xc, 1, g_selwin, ch->prop,
+                                                                            XCB_ATOM_ATOM, 0, 256), NULL);
+  if (r) {
     xcb_atom_t *at = xcb_get_property_value(r);
     int na = xcb_get_property_value_length(r) / (int)sizeof(xcb_atom_t);
-    int has_utf8 = 0, has_str = 0;
+    xcb_get_atom_name_cookie_t ck[256];
     for (int i = 0; i < na; i++) {
-      if (at[i] == A_UTF8) has_utf8 = 1;
-      if (at[i] == XCB_ATOM_STRING || at[i] == A_TEXT_ATOM) has_str = 1;
+      if (at[i] == A_UTF8)
+        s->x_text = A_UTF8;
+      else if ((at[i] == XCB_ATOM_STRING || at[i] == A_TEXT_ATOM) && !s->x_text)
+        s->x_text = XCB_ATOM_STRING;
+      ck[i] = xcb_get_atom_name(g_xc, at[i]);
+    }
+    if (s->x_text) {
+      src_add_mime(s, "text/plain;charset=utf-8");
+      src_add_mime(s, "text/plain");
+      src_add_mime(s, "UTF8_STRING");
+    }
+    for (int i = 0; i < na; i++) { /* text/html, image/png... tal cual */
+      xcb_get_atom_name_reply_t *nr = xcb_get_atom_name_reply(g_xc, ck[i], NULL);
+      char name[128];
+      int nl = nr ? xcb_get_atom_name_name_length(nr) : 0;
+      if (nl > 0 && nl < (int)sizeof(name)) {
+        memcpy(name, xcb_get_atom_name_name(nr), (size_t)nl);
+        name[nl] = 0;
+        if (strchr(name, '/') && strncmp(name, "chromium/x-internal", 19))
+          src_add_mime(s, name);
+      }
+      free(nr);
     }
     free(r);
-    if (!has_utf8 && !has_str)
-      return; /* sin texto: no se ofrece (imagenes etc. no se puentean) */
-    xsrc_clear(ch);
-    ch->xsrc = calloc(1, sizeof(*ch->xsrc));
-    if (!ch->xsrc)
+  } else { /* cliente X11 antiguo, sin TARGETS: se supone texto */
+    s->x_text = XCB_ATOM_STRING;
+    src_add_mime(s, "text/plain;charset=utf-8");
+    src_add_mime(s, "text/plain");
+  }
+  if (!s->mimes.size) {
+    wl_array_release(&s->mimes);
+    free(s);
+    s = NULL;
+  }
+  if (g_debug)
+    fprintf(stderr, "[aurora-wayland] seleccion X11 %s -> Wayland (%s)\n",
+            ch == &g_xch[XSEL_PRIMARY] ? "PRIMARY" : "CLIPBOARD", s ? "con datos" : "vacia");
+  xsel_publish(ch, s);
+}
+
+static void xsel_notify_x11(xcb_selection_notify_event_t *ev) {
+  if (ev->requestor == g_selwin) {
+    struct xchan *ch = xch_by_atom(ev->selection);
+    if (ch && ev->target == A_TARGETS && ch->pending_targets)
+      xsel_targets(ch, ev->property);
+    return;
+  }
+  struct xin *x;
+  wl_list_for_each(x, &g_xin, link)
+    if (x->win == ev->requestor) {
+      if (ev->property == XCB_ATOM_NONE)
+        xin_end(x);
+      else
+        xin_take(x);
       return;
-    ch->xsrc->x_origin = 1;
-    wl_array_init(&ch->xsrc->mimes);
-    const char *list[2];
-    int nl = 0;
-    if (has_utf8) list[nl++] = "text/plain;charset=utf-8";
-    if (has_str || has_utf8) list[nl++] = "text/plain";
-    for (int i = 0; i < nl; i++) {
-      size_t n = strlen(list[i]) + 1;
-      char *p = wl_array_add(&ch->xsrc->mimes, n);
-      if (p) memcpy(p, list[i], n);
     }
-    *ch->sel = ch->xsrc;
-    if (g_debug)
-      fprintf(stderr, "[aurora-wayland] seleccion X11 %s -> Wayland (%d mimes)\n",
-              ch == &g_xch[XSEL_PRIMARY] ? "PRIMARY" : "CLIPBOARD", nl);
-    ch->to_focus();
-    if (ch == &g_xch[XSEL_CLIPBOARD])
-      native_clip_pull(ch->xsrc); /* también para las apps nativas */
-    return;
-  }
-  if (!ch->xfer.active || ev->target != ch->xfer.target)
-    return;
-  int fd = ch->xfer.fd;
-  ch->xfer.active = 0;
-  if (ev->property == XCB_ATOM_NONE) {
-    close(fd);
-    return;
-  }
-  xcb_get_property_cookie_t c = xcb_get_property(g_xc, 1, g_selwin, ch->prop,
-                                                 XCB_GET_PROPERTY_TYPE_ANY, 0, XSEL_MAX / 4);
-  xcb_get_property_reply_t *r = xcb_get_property_reply(g_xc, c, NULL);
-  if (r && xcb_get_property_value_length(r) > 0)
-    xsel_write_all(fd, xcb_get_property_value(r), (size_t)xcb_get_property_value_length(r));
-  free(r);
-  close(fd);
 }
 
 static void xsel_owner_changed(xcb_xfixes_selection_notify_event_t *ev) {
   struct xchan *ch = xch_by_atom(ev->selection);
-  if (!ch || ev->owner == g_selwin)
+  if (!ch)
     return;
-  if (ev->owner == XCB_NONE) { /* el cliente X solto la seleccion */
+  if (g_debug)
+    fprintf(stderr, "[aurora-wayland] dueño X11 de %s: 0x%x%s, copia en %u, ahora %u\n",
+            ch == &g_xch[XSEL_PRIMARY] ? "PRIMARY" : "CLIPBOARD", ev->owner,
+            ev->owner == g_selwin ? " (nosotros)" : "", ev->selection_timestamp, ev->timestamp);
+  if (ev->owner == g_selwin) {
+    ch->stamp = ev->selection_timestamp;
+    return;
+  }
+  ch->pending_targets = 0;
+  if (ev->owner == XCB_NONE) { /* el cliente X solto la seleccion o se cerro */
     if (ch->xsrc && *ch->sel == ch->xsrc) {
       xsrc_clear(ch);
-      ch->to_focus();
+      if (ch == &g_xch[XSEL_CLIPBOARD])
+        selection_lost();
+      else
+        ch->to_focus();
     }
     return;
   }
@@ -4571,12 +4892,14 @@ static void xsel_owner_changed(xcb_xfixes_selection_notify_event_t *ev) {
 
 // --- Wayland -> X11 ---------------------------------------------------------
 struct xreq {
+  struct wl_list link;
   xcb_window_t requestor;
-  xcb_atom_t selection, target, property;
+  xcb_atom_t selection, target, property, type;
   xcb_timestamp_t time;
   int fd;
+  int incr; /* mandando a trozos: cada uno sale cuando el cliente borra el anterior */
   uint8_t *buf;
-  size_t len;
+  size_t len, cap, off;
   struct wl_event_source *src, *timer;
 };
 
@@ -4593,17 +4916,8 @@ static void xsel_send_notify(const struct xreq *q, xcb_atom_t prop) {
   xcb_flush(g_xc);
 }
 
-static void xreq_finish(struct xreq *q, int ok) {
-  if (g_xc) {
-    if (ok) {
-      xcb_atom_t type = q->target == A_UTF8 ? A_UTF8 : XCB_ATOM_STRING;
-      xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, q->requestor, q->property, type, 8,
-                          (uint32_t)q->len, q->buf ? q->buf : (const uint8_t *)"");
-      xsel_send_notify(q, q->property);
-    } else {
-      xsel_send_notify(q, XCB_ATOM_NONE);
-    }
-  }
+static void xreq_end(struct xreq *q) {
+  wl_list_remove(&q->link);
   if (q->src) wl_event_source_remove(q->src);
   if (q->timer) wl_event_source_remove(q->timer);
   if (q->fd >= 0) close(q->fd);
@@ -4611,114 +4925,201 @@ static void xreq_finish(struct xreq *q, int ok) {
   free(q);
 }
 
-static int xreq_read(int fd, uint32_t mask, void *data) {
+static int xreq_timeout(void *data) {
   struct xreq *q = data;
-  uint8_t tmp[4096];
-  for (;;) {
-    ssize_t n = read(fd, tmp, sizeof(tmp));
-    if (n > 0) {
-      if (q->len + (size_t)n > XSEL_MAX) {
-        xreq_finish(q, 0);
-        return 0;
-      }
-      uint8_t *nb = realloc(q->buf, q->len + (size_t)n);
-      if (!nb) {
-        xreq_finish(q, 0);
-        return 0;
-      }
-      q->buf = nb;
-      memcpy(q->buf + q->len, tmp, (size_t)n);
-      q->len += (size_t)n;
-      continue;
-    }
-    if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
-      if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))
-        break;
-      return 0;
-    }
-    break; /* EOF o error */
-  }
-  xreq_finish(q, 1);
+  if (g_xc && !q->incr)
+    xsel_send_notify(q, XCB_ATOM_NONE);
+  xreq_end(q);
   return 0;
 }
 
-static int xreq_timeout(void *data) {
-  xreq_finish(data, 0);
+// Ya están todos los datos en q->buf: se entregan al cliente X11.
+static void xreq_deliver(struct xreq *q) {
+  if (q->src) {
+    wl_event_source_remove(q->src);
+    q->src = NULL;
+  }
+  if (q->target == XCB_ATOM_STRING)
+    q->len = utf8_to_latin1(q->buf, q->len);
+  if (q->len <= XSEL_CHUNK) {
+    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, q->requestor, q->property, q->type, 8,
+                        (uint32_t)q->len, q->buf ? q->buf : (const uint8_t *)"");
+    xsel_send_notify(q, q->property);
+    xreq_end(q);
+    return;
+  }
+  q->incr = 1;
+  uint32_t em = XCB_EVENT_MASK_PROPERTY_CHANGE, total = (uint32_t)q->len;
+  xcb_change_window_attributes(g_xc, q->requestor, XCB_CW_EVENT_MASK, &em);
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, q->requestor, q->property, A_INCR, 32, 1, &total);
+  wl_event_source_timer_update(q->timer, XSEL_TIMEOUT);
+  xsel_send_notify(q, q->property);
+}
+
+// PropertyNotify que toca a una copia por trozos (en cualquier sentido).
+static int xsel_property(xcb_property_notify_event_t *e) {
+  if (x_is_ours(e->window)) {
+    struct xin *x;
+    wl_list_for_each(x, &g_xin, link)
+      if (x->win == e->window) {
+        if (e->atom == A_XFER && e->state == XCB_PROPERTY_NEW_VALUE && x->incr && !x->busy)
+          xin_take(x);
+        break;
+      }
+    return 1;
+  }
+  if (e->state != XCB_PROPERTY_DELETE)
+    return 0;
+  struct xreq *q;
+  wl_list_for_each(q, &g_xout, link) {
+    if (!q->incr || q->requestor != e->window || q->property != e->atom)
+      continue;
+    size_t n = q->len - q->off;
+    if (n > XSEL_CHUNK)
+      n = XSEL_CHUNK;
+    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, q->requestor, q->property, q->type, 8,
+                        (uint32_t)n, q->buf + q->off); /* el último va vacío: fin */
+    xcb_flush(g_xc);
+    q->off += n;
+    if (n == 0)
+      xreq_end(q);
+    else
+      wl_event_source_timer_update(q->timer, XSEL_TIMEOUT);
+    return 1;
+  }
   return 0;
+}
+
+static void xsel_abort_all(void) {
+  struct xin *x, *xt;
+  wl_list_for_each_safe(x, xt, &g_xin, link)
+    xin_end(x);
+  struct xreq *q, *qt;
+  wl_list_for_each_safe(q, qt, &g_xout, link)
+    xreq_end(q);
+}
+
+static int xreq_read(int fd, uint32_t mask, void *data) {
+  struct xreq *q = data;
+  (void)mask;
+  for (;;) {
+    if (q->len == q->cap) {
+      size_t nc = q->cap ? q->cap * 2 : 16384;
+      uint8_t *nb = nc <= XSEL_MAX ? realloc(q->buf, nc) : NULL;
+      if (!nb) {
+        xreq_timeout(q);
+        return 0;
+      }
+      q->buf = nb;
+      q->cap = nc;
+    }
+    ssize_t n = read(fd, q->buf + q->len, q->cap - q->len);
+    if (n > 0) {
+      q->len += (size_t)n;
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && errno == EAGAIN) {
+      wl_event_source_timer_update(q->timer, XSEL_TIMEOUT);
+      return 0;
+    }
+    if (n < 0) {
+      xreq_timeout(q);
+      return 0;
+    }
+    break; /* fin de fichero */
+  }
+  xreq_deliver(q);
+  return 0;
+}
+
+static void xsel_reply_targets(struct xchan *ch, struct data_source *s, struct xreq *base) {
+  xcb_atom_t at[64];
+  int n = 0;
+  at[n++] = A_TARGETS;
+  if (ch->stamp)
+    at[n++] = A_TIMESTAMP;
+  if (text_mime(s)) {
+    at[n++] = A_UTF8;
+    at[n++] = XCB_ATOM_STRING;
+    at[n++] = A_TEXT_ATOM;
+  }
+  const char *p = s->mimes.data;
+  size_t left = s->mimes.size;
+  while (left > 0 && n < 64) {
+    size_t l = strnlen(p, left);
+    if (strchr(p, '/'))
+      at[n++] = xatom(p);
+    p += l + 1;
+    left -= (l + 1 > left) ? left : l + 1;
+  }
+  xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, base->requestor, base->property,
+                      XCB_ATOM_ATOM, 32, (uint32_t)n, at);
+  xsel_send_notify(base, base->property);
 }
 
 static void xsel_selection_request(xcb_selection_request_event_t *e) {
   struct xreq base = {.requestor = e->requestor, .selection = e->selection, .target = e->target,
                       .property = e->property ? e->property : e->target, .time = e->time, .fd = -1};
   struct xchan *ch = xch_by_atom(e->selection);
+  if (ch == &g_xch[XSEL_CLIPBOARD])
+    native_clip_poll();
   struct data_source *s = ch ? *ch->sel : NULL;
-  if (ch && s && s->native && e->target != A_TARGETS) {
-    /* Texto de una app nativa: se entrega de una vez como propiedad. */
-    long total = syscall(ASYS_CLIP_GET, NULL, 0L, NULL);
-    char *buf = total > 0 && total <= (long)XSEL_MAX ? malloc((size_t)total) : NULL;
-    long got = buf ? syscall(ASYS_CLIP_GET, buf, total, NULL) : -1;
-    if (!buf || got <= 0 || (e->target != A_UTF8 && e->target != XCB_ATOM_STRING &&
-                             e->target != A_TEXT_ATOM)) {
-      free(buf);
-      xsel_send_notify(&base, XCB_ATOM_NONE);
-      return;
-    }
-    if (got > total)
-      got = total;
-    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->requestor, base.property,
-                        e->target == A_TEXT_ATOM ? A_UTF8 : e->target, 8, (uint32_t)got, buf);
-    free(buf);
-    xsel_send_notify(&base, base.property);
-    return;
-  }
-  if (!ch || !s || s->x_origin || (!s->res && !s->native)) {
+  if (!s || s->x_origin) {
     xsel_send_notify(&base, XCB_ATOM_NONE);
     return;
   }
   if (e->target == A_TARGETS) {
-    xcb_atom_t at[5];
-    int n = 0;
-    at[n++] = A_TARGETS;
-    if (src_has_mime(s, "text/plain;charset=utf-8")) at[n++] = A_UTF8;
-    if (src_has_mime(s, "text/plain") || src_has_mime(s, "text/plain;charset=utf-8")) {
-      at[n++] = XCB_ATOM_STRING;
-      at[n++] = A_TEXT_ATOM;
-    }
-    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->requestor, base.property, XCB_ATOM_ATOM,
-                        32, (uint32_t)n, at);
+    xsel_reply_targets(ch, s, &base);
+    return;
+  }
+  if (e->target == A_TIMESTAMP && ch->stamp) {
+    xcb_change_property(g_xc, XCB_PROP_MODE_REPLACE, e->requestor, base.property,
+                        XCB_ATOM_INTEGER, 32, 1, &ch->stamp);
     xsel_send_notify(&base, base.property);
     return;
   }
+  char name[128] = "";
   const char *mime = NULL;
-  if (e->target == A_UTF8) {
-    mime = src_has_mime(s, "text/plain;charset=utf-8") ? "text/plain;charset=utf-8" : NULL;
-  } else if (e->target == XCB_ATOM_STRING || e->target == A_TEXT_ATOM) {
-    mime = src_has_mime(s, "text/plain") ? "text/plain"
-           : src_has_mime(s, "text/plain;charset=utf-8") ? "text/plain;charset=utf-8" : NULL;
+  base.type = e->target;
+  if (e->target == A_UTF8 || e->target == XCB_ATOM_STRING || e->target == A_TEXT_ATOM) {
+    mime = text_mime(s);
+    if (e->target == A_TEXT_ATOM)
+      base.type = A_UTF8;
+  } else { /* un tipo MIME tal cual (text/html, image/png...) */
+    xcb_get_atom_name_reply_t *nr =
+        xcb_get_atom_name_reply(g_xc, xcb_get_atom_name(g_xc, e->target), NULL);
+    int nl = nr ? xcb_get_atom_name_name_length(nr) : 0;
+    if (nl > 0 && nl < (int)sizeof(name))
+      memcpy(name, xcb_get_atom_name_name(nr), (size_t)nl);
+    free(nr);
+    mime = name[0] && src_has_mime(s, name) ? name : NULL;
   }
   int pfd[2];
-  if (!mime || pipe(pfd) < 0) {
-    xsel_send_notify(&base, XCB_ATOM_NONE);
-    return;
-  }
-  struct xreq *q = calloc(1, sizeof(*q));
-  if (!q) {
-    close(pfd[0]); close(pfd[1]);
+  struct xreq *q = mime ? calloc(1, sizeof(*q)) : NULL;
+  if (!q || pipe2(pfd, O_CLOEXEC) < 0) {
+    free(q);
     xsel_send_notify(&base, XCB_ATOM_NONE);
     return;
   }
   *q = base;
   q->fd = pfd[0];
+  wl_list_insert(&g_xout, &q->link);
   fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
-  if (ch == &g_xch[XSEL_PRIMARY])
-    zwp_primary_selection_source_v1_send_send(s->res, mime, pfd[1]);
-  else
-    wl_data_source_send_send(s->res, mime, pfd[1]);
-  wl_client_flush(wl_resource_get_client(s->res));
-  close(pfd[1]);
-  q->src = wl_event_loop_add_fd(g_loop, q->fd, WL_EVENT_READABLE, xreq_read, q);
+  if (s->native) {
+    native_clip_write(pfd[1]); /* lo cierra */
+  } else {
+    if (ch == &g_xch[XSEL_PRIMARY])
+      zwp_primary_selection_source_v1_send_send(s->res, mime, pfd[1]);
+    else
+      wl_data_source_send_send(s->res, mime, pfd[1]);
+    wl_client_flush(wl_resource_get_client(s->res));
+    close(pfd[1]);
+  }
   q->timer = wl_event_loop_add_timer(g_loop, xreq_timeout, q);
-  wl_event_source_timer_update(q->timer, 3000);
+  wl_event_source_timer_update(q->timer, XSEL_TIMEOUT);
+  q->src = wl_event_loop_add_fd(g_loop, q->fd, WL_EVENT_READABLE, xreq_read, q);
 }
 
 // La seleccion Wayland del canal cambio por una accion de un cliente Wayland
@@ -4746,6 +5147,8 @@ static void xsel_init(void) {
   A_TARGETS = xatom("TARGETS");
   A_TEXT_ATOM = xatom("TEXT");
   A_TIMESTAMP = xatom("TIMESTAMP");
+  A_INCR = xatom("INCR");
+  A_XFER = xatom("_AURORA_XFER");
   g_selwin = xcb_generate_id(g_xc);
   uint32_t em = XCB_EVENT_MASK_PROPERTY_CHANGE;
   xcb_create_window(g_xc, XCB_COPY_FROM_PARENT, g_selwin, g_xroot, -10, -10, 1, 1, 0,
@@ -4765,6 +5168,9 @@ static void xsel_init(void) {
     g_selwin = 0;
   }
   free(qv);
+  /* Lo copiado antes de que arrancara X11 también se pega en sus apps. */
+  xsel_wayland_changed(XSEL_CLIPBOARD);
+  xsel_wayland_changed(XSEL_PRIMARY);
 }
 
 
@@ -4773,9 +5179,12 @@ static void xwm_stop(void) {
   for (int i = 0; i < XSEL_NCHAN; i++) {
     g_xch[i].we_own = 0;
     g_xch[i].pending_targets = 0;
-    g_xch[i].xfer.active = 0;
+    int had = g_xch[i].xsrc && *g_xch[i].sel == g_xch[i].xsrc;
     xsrc_clear(&g_xch[i]);
+    if (had && i == XSEL_CLIPBOARD)
+      selection_lost();
   }
+  xsel_abort_all();
   if (g_xwm_src) {
     wl_event_source_remove(g_xwm_src);
     g_xwm_src = NULL;
@@ -4816,7 +5225,7 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
     switch (ev->response_type & 0x7f) {
     case XCB_CREATE_NOTIFY: {
       xcb_create_notify_event_t *e = (void *)ev;
-      if (e->parent != g_xroot || xwin_find(e->window))
+      if (e->parent != g_xroot || xwin_find(e->window) || x_is_ours(e->window))
         break;
       struct xwin *xw = calloc(1, sizeof(*xw));
       if (!xw)
@@ -4943,7 +5352,7 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
       break;
     }
     case XCB_SELECTION_NOTIFY:
-      if (g_selwin && ((xcb_selection_notify_event_t *)ev)->requestor == g_selwin)
+      if (g_selwin)
         xsel_notify_x11((xcb_selection_notify_event_t *)ev);
       break;
     case XCB_SELECTION_REQUEST:
@@ -4952,6 +5361,8 @@ static int xwm_event(int fd, uint32_t mask, void *data) {
       break;
     case XCB_PROPERTY_NOTIFY: {
       xcb_property_notify_event_t *e = (void *)ev;
+      if (xsel_property(e))
+        break;
       struct xwin *xw = xwin_find(e->window);
       if (xw && xw->xs)
         xwin_read_props(xw);
@@ -5188,6 +5599,8 @@ static void xwm_init(void) {
   if (num && *num)
     g_xdisplay_num = num;
   wl_list_init(&g_xwins);
+  wl_list_init(&g_xin);
+  wl_list_init(&g_xout);
   if (access("/usr/bin/Xwayland", X_OK) != 0)
     return;
   mkdir("/tmp/.X11-unix", 01777);
@@ -5303,6 +5716,60 @@ static void kbd_feed(uint32_t code, int down) {
     send_modifiers_to(c);
 }
 
+// ¿Declara `file` (.desktop) ser un emulador de terminal, y es el de `id`?
+static int desktop_terminal_match(const char *path, const char *base, const char *id) {
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return 0;
+  size_t bl = strlen(base) - 8; /* sin ".desktop" */
+  int mine = strlen(id) == bl && !strncasecmp(base, id, bl), term = 0, entry = 0;
+  char line[512];
+  while (fgets(line, sizeof(line), f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (line[0] == '[')
+      entry = !strcmp(line, "[Desktop Entry]");
+    else if (!entry)
+      continue;
+    else if (!strncmp(line, "StartupWMClass=", 15))
+      mine |= !strcasecmp(line + 15, id);
+    else if (!strncmp(line, "Exec=", 5)) {
+      line[5 + strcspn(line + 5, " ")] = 0;
+      const char *b = strrchr(line + 5, '/');
+      mine |= !strcasecmp(b ? b + 1 : line + 5, id);
+    } else if (!strncmp(line, "Categories=", 11))
+      term = strstr(line, "TerminalEmulator") != NULL;
+  }
+  fclose(f);
+  return mine && term;
+}
+
+// En un terminal Ctrl+C corta el programa y Ctrl+V no pega: allí se usa Mayús.
+// Lo dice la propia app en su .desktop (Categories=TerminalEmulator).
+static int is_terminal_app(const char *id) {
+  const char *dirs[] = {getenv("AW_APPS_DIR"), "/usr/share/applications",
+                        "/usr/local/share/applications",
+                        "/var/lib/flatpak/exports/share/applications"};
+  for (size_t i = 0; id[0] && i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+    DIR *d = dirs[i] ? opendir(dirs[i]) : NULL;
+    if (!d)
+      continue;
+    struct dirent *e;
+    int yes = 0;
+    while (!yes && (e = readdir(d)) != NULL) {
+      size_t nl = strlen(e->d_name);
+      char path[512];
+      if (nl < 9 || strcmp(e->d_name + nl - 8, ".desktop") ||
+          snprintf(path, sizeof(path), "%s/%s", dirs[i], e->d_name) >= (int)sizeof(path))
+        continue;
+      yes = desktop_terminal_match(path, e->d_name, id);
+    }
+    closedir(d);
+    if (yes)
+      return 1;
+  }
+  return 0;
+}
+
 // Edición de la barra de menús de Aurora -> Ctrl+tecla, como si se pulsara.
 static void menu_cmd_to_keys(int cmd) {
   static const uint32_t keys[] = {[MCMD_UNDO] = 44 /* Z */, [MCMD_CUT] = 45 /* X */,
@@ -5310,9 +5777,16 @@ static void menu_cmd_to_keys(int cmd) {
                                   [MCMD_SELALL] = 30 /* A */, [MCMD_SAVE] = 31 /* S */};
   if (cmd < MCMD_UNDO || cmd > MCMD_SAVE || !g_kbd_focus)
     return;
+  int term = is_terminal_app(g_kbd_focus->app_id);
+  if (term && cmd != MCMD_COPY && cmd != MCMD_PASTE)
+    return;
   kbd_feed(29 /* Ctrl izq. */, 1);
+  if (term)
+    kbd_feed(42 /* Mayús izq. */, 1);
   kbd_feed(keys[cmd], 1);
   kbd_feed(keys[cmd], 0);
+  if (term)
+    kbd_feed(42, 0);
   kbd_feed(29, 0);
   wl_display_flush_clients(g_display);
 }
@@ -5691,7 +6165,7 @@ static void launch_app(int idx) {
 static int launch_poll(void *data) {
   (void)data;
   long id;
-  while ((id = syscall(ASYS_DOCK_POLL_LAUNCH)) > 0)
+  while (!g_mock && (id = syscall(ASYS_DOCK_POLL_LAUNCH)) > 0)
     if (id <= g_nlaunchers)
       launch_app((int)id - 1);
   native_clip_poll();
@@ -5727,6 +6201,80 @@ static int mock_dump(int sig, void *data) {
     fprintf(stderr, "[aurora-wayland] mock: ventana %d '%s' %dx%d -> %s\n", i,
             g_mw[i].title, g_mw[i].w, g_mw[i].h, path);
   }
+  return 0;
+}
+
+// AW_MOCK_CTL=<fifo>: ordenes de prueba, una por linea (ver tests/wayland/clip-host.py):
+//   focus ID | blur ID | key COD 0/1 | menu ID CMD | ptr ID X Y DATOS |
+//   clip TEXTO | clipfile RUTA (copia nativa) | getclip RUTA | wins RUTA
+static void kbd_feed(uint32_t code, int down);
+static void mock_push(int id, uint32_t type, int x, int y, uint32_t data) {
+  if (g_nmev < MOCK_MAX_EV) {
+    g_mev[g_nmev].id = id;
+    g_mev[g_nmev++].ev = (winsrv_event_t){.type = type, .x = x, .y = y, .data = data};
+  }
+}
+static void mock_cmd(char *l) {
+  int a = 0, b = 0, c = 0;
+  unsigned d = 0;
+  char path[256];
+  if (sscanf(l, "focus %d", &a) == 1) {
+    mock_push(a, WINSRV_EV_FOCUS, 0, 0, 0);
+  } else if (sscanf(l, "blur %d", &a) == 1) {
+    mock_push(a, WINSRV_EV_BLUR, 0, 0, 0);
+  } else if (sscanf(l, "key %d %d", &a, &b) == 2) {
+    kbd_feed((uint32_t)a, b);
+  } else if (sscanf(l, "menu %d %d", &a, &b) == 2) {
+    mock_push(a, WINSRV_EV_MENU, b, 0, 0);
+  } else if (sscanf(l, "ptr %d %d %d %u", &a, &b, &c, &d) == 4) {
+    mock_push(a, WINSRV_EV_PTR, b, c, d);
+  } else if (!strncmp(l, "clip ", 5)) {
+    clip_set(l + 5, strlen(l + 5));
+  } else if (sscanf(l, "clipfile %255s", path) == 1) {
+    FILE *f = fopen(path, "rb");
+    char *buf = f ? malloc(NCLIP_MAX) : NULL;
+    if (buf)
+      clip_set(buf, fread(buf, 1, NCLIP_MAX, f));
+    free(buf);
+    if (f)
+      fclose(f);
+  } else if (sscanf(l, "getclip %255s", path) == 1 || sscanf(l, "wins %255s", path) == 1) {
+    char tmp[264];
+    snprintf(tmp, sizeof(tmp), "%s.t", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f)
+      return;
+    if (l[0] == 'g')
+      fwrite(g_mclip ? g_mclip : "", 1, g_mclip_len, f);
+    else
+      for (int i = 0; i < MOCK_MAX_WIN; i++)
+        if (g_mw[i].used)
+          fprintf(f, "%d %d %d %s\n", i, g_mw[i].w, g_mw[i].h, g_mw[i].title);
+    fclose(f);
+    rename(tmp, path);
+  }
+}
+static int mock_ctl(int fd, uint32_t mask, void *data) {
+  (void)mask; (void)data;
+  static char buf[4096];
+  static size_t n;
+  ssize_t r;
+  while ((r = read(fd, buf + n, sizeof(buf) - 1 - n)) > 0) {
+    n += (size_t)r;
+    buf[n] = 0;
+    char *p = buf, *nl;
+    while ((nl = strchr(p, '\n'))) {
+      *nl = 0;
+      mock_cmd(p);
+      p = nl + 1;
+    }
+    n -= (size_t)(p - buf);
+    memmove(buf, p, n);
+    if (n == sizeof(buf) - 1)
+      n = 0;
+  }
+  wl_event_source_timer_update(g_pump_timer, 1);
+  wl_display_flush_clients(g_display);
   return 0;
 }
 
@@ -5788,6 +6336,7 @@ int main(int argc, char **argv) {
   wl_list_init(&g_keyboards);
   wl_list_init(&g_datadevs);
   wl_list_init(&g_psdevs);
+  wl_list_init(&g_offers);
 
   if (keymap_init() < 0)
     fprintf(stderr, "[aurora-wayland] aviso: sin teclado xkb\n");
@@ -5873,6 +6422,11 @@ int main(int argc, char **argv) {
     launchers_load();
     desktop_launchers_load();
     launchers_pin();
+  }
+  if (g_mock && getenv("AW_MOCK_CTL")) {
+    int cfd = open(getenv("AW_MOCK_CTL"), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (cfd >= 0)
+      wl_event_loop_add_fd(g_loop, cfd, WL_EVENT_READABLE, mock_ctl, NULL);
   }
   g_launch_timer = wl_event_loop_add_timer(g_loop, launch_poll, NULL);
   wl_event_source_timer_update(g_launch_timer, 100);

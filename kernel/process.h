@@ -101,6 +101,32 @@ typedef struct {
       (p)->fd_cloexec_mask.w[_i] = 0;                                          \
   } while (0)
 
+// Espacio de nombres de PID (CLONE_NEWPID). Cada proceso tiene un pid global
+// (process_t.pid, el que usa el kernel por dentro) y, por cada espacio de la
+// cadena hasta el suyo, un pid propio (nspid[nivel]). Las syscalls traducen
+// en la frontera con el usuario: ver process_user_pid().
+#define PIDNS_MAX_LEVEL 7
+typedef struct pidns {
+  struct pidns *parent;
+  uint32_t id;        // id de /proc/N/ns/pid
+  uint8_t dead;       // su init salio: no se pueden crear mas procesos
+  uint32_t level;     // 0 = espacio inicial
+  uint32_t next_pid;  // ultimo pid dado en este espacio
+  uint32_t init_gpid; // pid global del "init" (pid 1) del espacio; 0 = nadie
+  int refs;
+} pidns_t;
+
+// Raiz (chroot), directorio actual y umask de un proceso. Es una estructura
+// con contador de referencias para que clone(CLONE_FS) comparta de verdad lo
+// que uno cambie con chdir/chroot/umask, y unshare(CLONE_FS) o execve la
+// separen. Lo protege g_fs_lock: se lee copiando bajo el cerrojo.
+typedef struct fs_struct {
+  int refs;
+  char *root;           // chroot (NULL = "/")
+  uint32_t umask;
+  char cwd[VFS_PATH_MAX];
+} fs_t;
+
 typedef struct process {
   uint32_t pid;
   uint32_t ppid;
@@ -191,7 +217,7 @@ typedef struct process {
   file_descriptor_t *fds[MAX_PROCESS_FDS];
   struct process *next;
   wait_queue_t child_wq;
-  char cwd[VFS_PATH_MAX];
+  fs_t *fs;             // raiz, cwd y umask (compartidos con CLONE_FS)
 
   // -------------------------------------------------------------------------
   // [3.4.b] Credenciales POSIX.
@@ -213,7 +239,6 @@ typedef struct process {
   uint32_t egid;
   uint32_t sgid;
   uint32_t fsgid;
-  uint32_t umask;
   // [U1.4] prctl(PR_SET_NO_NEW_PRIVS): execve ya no concede setuid/setgid.
   uint8_t no_new_privs;
   // [S7] seccomp: modo (0 sin, 1 estricto, 2 filtro) y cadena de filtros BPF.
@@ -221,12 +246,16 @@ typedef struct process {
   struct seccomp_filter *seccomp;
   struct user_ns *userns; // [S7] NULL = espacio de usuario inicial
   void *mntns;            // espacio de montaje (vfs.c); NULL = el inicial
-  char *root;             // [S7] chroot (NULL = "/")
-  uint32_t fs_peer;       // pid con el que comparte raiz y cwd (clone CLONE_FS); 0 = nadie
   char *uts_host;         // [S7] hostname del espacio UTS propio (NULL = global)
   uint32_t ipcns;         // [S7] espacio IPC (0 = inicial)
   uint8_t netns;          // [S7] espacio de red aislado (sin AF_INET*/PACKET)
-  uint8_t in_pidns;       // [S7] dentro de un espacio PID propio (solo marca)
+  uint8_t in_pidns;       // [S7] dentro de un espacio PID propio (nivel > 0)
+  pidns_t *pidns;         // espacio PID en el que vive (NULL = el inicial)
+  // Grupo y sesion tal como los ven los espacios de PID (por nivel); 0 = no visible.
+  uint32_t pgid_ns[PIDNS_MAX_LEVEL + 1], sid_ns[PIDNS_MAX_LEVEL + 1];
+  uint8_t ns_killed;      // ya se le mando SIGKILL por salir el init de su espacio
+  pidns_t *pidns_kids;    // espacio de sus futuros hijos (unshare NEWPID); NULL = el suyo
+  uint32_t nspid[PIDNS_MAX_LEVEL + 1]; // pid en cada nivel (nspid[0] = pid global)
   struct { uint8_t valid; uint32_t data; int32_t nr; uint64_t addr; } sigsys; // siginfo del SIGSYS de seccomp
   // [U6] Capabilities (Linux): root las tiene todas; el resto, solo las que reciba.
   uint64_t cap_eff, cap_prm, cap_inh, cap_bnd, cap_amb;
@@ -461,6 +490,45 @@ process_t *process_spawn_child_args(process_t *parent, const char *path,
 // con cuidado (procesos solo se liberan desde waitpid).
 process_t *process_find_by_pid(uint32_t pid);
 
+// Espacios de PID.
+fs_t *fs_alloc(void);
+fs_t *fs_dup(const fs_t *src);
+fs_t *fs_get(fs_t *fs);
+void fs_put(fs_t *fs);
+void fs_set_root(fs_t *fs, char *newroot); // toma la propiedad de newroot
+// Todo acceso a proc->fs desde fuera del propio hilo pasa por g_fs_lock: se
+// copia bajo el cerrojo y se usa la copia (nunca se retiene el puntero).
+// Devuelve 1 si hay chroot (y copia la raiz en root).
+int process_fs_snapshot(process_t *p, char *cwd, size_t cn, char *root, size_t rn);
+int process_fs_has_root(process_t *p);
+int process_fs_set_cwd(process_t *p, const char *path); // -ENAMETOOLONG
+uint32_t process_umask(process_t *p);
+uint32_t process_umask_set(process_t *p, uint32_t m);   // devuelve el anterior
+void process_fs_swap(process_t *p, fs_t *nfs);          // cambia p->fs y suelta el viejo
+unsigned long process_fs_lock(void);                    // para recorridos que reescriben cwd
+void process_fs_unlock(unsigned long flags);
+pidns_t *pidns_of(process_t *p);
+pidns_t *pidns_new(pidns_t *parent);
+void pidns_get(pidns_t *ns);
+void pidns_put(pidns_t *ns);
+// Pid que `viewer` ve de `target`; 0 si `target` no es visible desde su espacio.
+uint32_t process_user_pid(process_t *target, process_t *viewer);
+// Pid global del proceso que `viewer` llama `upid` (0 si no existe/no es visible).
+uint32_t process_gpid_from_user(process_t *viewer, uint32_t upid, int with_zombies);
+// Pid que `viewer` ve del proceso de pid global `gpid` (0 si no lo ve).
+uint32_t process_gpid_to_user(process_t *viewer, uint32_t gpid);
+// Igual, desde un callback de process_for_each (process_lock ya tomado).
+uint32_t process_gpid_to_user_locked(process_t *viewer, uint32_t gpid);
+void pidns_unassign(process_t *child);
+uint32_t process_pgid_user(process_t *p, process_t *viewer);
+uint32_t process_sid_user(process_t *p, process_t *viewer);
+// Pgid global del grupo que `viewer` llama `upgid` (lider ya recogido incluido).
+uint32_t process_pgid_from_user(process_t *viewer, uint32_t upgid);
+void process_set_sid_ns(process_t *p);                   // setsid
+void process_set_pgid_ns(process_t *p, uint32_t gpgid);  // setpgid
+int pidns_init_drops(const process_t *sender, process_t *tp, int sig);
+int process_signal_all_visible(process_t *sender, int sig); // kill(-1)
+
 // [SIG] Envía una señal a un PID manteniendo process_lock durante la
 // publicación y devuelve una referencia propia a la tarea destino.
 task_t *process_signal_pid(uint32_t pid, uint64_t signal_mask);
@@ -478,6 +546,9 @@ int64_t sys_fork(void);
 int64_t sys_fork_ex(uint64_t child_rsp);
 // fork con los punteros de clone(2): PARENT_SETTID (en el padre), CHILD_SETTID y
 // CHILD_CLEARTID (en el hijo). NULL = sin el.
+int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
+                             uint32_t *ctid_set, uint32_t *ctid_clear,
+                             int share_fs);
 int64_t sys_clone_process(uint64_t child_rsp, uint32_t *ptid, uint32_t *ctid_set,
                           uint32_t *ctid_clear);
 

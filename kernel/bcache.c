@@ -19,6 +19,9 @@
 #define BC_RA_MAX 128u // bloques por lectura anticipada
 #define BC_HEAP_CAP (512ULL << 20)
 #define BC_BATCH 2048u // bloques por tanda de volcado
+#define BC_HOME_BATCH 64u // bloques a su sitio por cada toma de d->sync
+#define BC_HOME_NS 4000000000ull
+#define BC_HOME_MAX 8192u // pendientes de su sitio antes de escribirlos ya
 
 // Cerrojos, de fuera a dentro:
 //   d->sync    (por dispositivo) un volcado cada vez; se tiene durante la E/S.
@@ -41,12 +44,14 @@ struct bc_buf {
   uint8_t datablk; // contenido de fichero: se escribe antes que los metadatos
   uint8_t loading; // la lectura del disco sigue en curso
   uint8_t err;     // la lectura fallo: el buffer ya no esta en la cache
+  uint8_t home;    // confirmado en el log y pendiente de ir a su sitio
   uint8_t acc;     // usado desde la ultima mirada: no es candidato a salir
   uint8_t *data;
   bc_dev_t *d;
   struct bc_buf *hnext;
   struct bc_buf *prev, *next;   // orden de expulsion: head = más reciente
   struct bc_buf *dprev, *dnext; // lista de sucios
+  struct bc_buf *homep, *homen; // lista de pendientes de su sitio
 };
 
 struct bc_dev {
@@ -65,9 +70,17 @@ struct bc_dev {
   // Journal (bc_set_journal).
   bc_commit_fn commit;
   bc_ckpt_fn ckpt;
-  int bad; // algo confirmado en el log no pudo escribirse en su sitio
+  bc_old_fn old;
+  // Confirmados en el log que aun no se han escrito en su sitio (con `dl`). No
+  // salen de la cache. Lo que hay en memoria es lo confirmado solo si no estan
+  // sucios y se tiene fslock.
+  bc_buf_t *home;
+  uint32_t nhome;
+  uint64_t home_cur; // por que bloque va bc_home_writeback
+  uint64_t home_t; // cuando dejo de estar vacia (ns)
+  int log_full;    // al log le queda poco sitio
   void *jpriv;
-  uint32_t jmax;
+  int fsidle; // quien tiene fslock esta entre dos operaciones (bc_fs_idle)
 };
 
 #define BC_MAX_DEV 32
@@ -123,8 +136,11 @@ static bc_dev_t *dev_get(block_device_t *bdev) {
   return d;
 }
 
+static int bc_home_checkpoint(bc_dev_t *d);
+static int bc_home_old(bc_dev_t *d);
+
 void bc_set_journal(block_device_t *bdev, bc_commit_fn commit, bc_ckpt_fn ckpt,
-                    void *priv, uint32_t max_blocks) {
+                    bc_old_fn old, void *priv) {
   bc_dev_t *d = dev_get(bdev);
   if (!d)
     return;
@@ -134,11 +150,14 @@ void bc_set_journal(block_device_t *bdev, bc_commit_fn commit, bc_ckpt_fn ckpt,
     wake_up_all(&d->fslock->waiters);
   mutex_lock(&d->sync);
   __atomic_fetch_sub(&d->fswait, 1, __ATOMIC_SEQ_CST);
+  if (d->nhome && bc_home_checkpoint(d) != 0)
+    LOG_ERR("[BCACHE] %s: se cierra el journal con bloques sin escribir",
+            bdev->name);
+  d->log_full = 0;
   d->commit = commit;
   d->ckpt = ckpt;
-  d->bad = 0;
+  d->old = old;
   d->jpriv = priv;
-  d->jmax = max_blocks;
   mutex_unlock(&d->sync);
 }
 
@@ -241,6 +260,7 @@ static int bc_unhash_locked(bc_buf_t *b, int idle) {
   // lo hace ANTES de soltar.
   if (idle && (__atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) != 0 ||
                __atomic_load_n(&b->dirty, __ATOMIC_ACQUIRE) || b->loading ||
+               __atomic_load_n(&b->home, __ATOMIC_ACQUIRE) ||
                __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) != 0)) {
     spin_unlock_irqrestore(hlk(h), fl);
     return 0;
@@ -290,7 +310,7 @@ static size_t bc_evict_locked(size_t want) {
   uint64_t left = g_stats.bufs * 2; // como mucho, dos vueltas
   while (freed < want && left-- && g_lru_tail) {
     bc_buf_t *b = g_lru_tail;
-    if (b->acc || b->refs || b->dirty || b->loading) {
+    if (b->acc || b->refs || b->dirty || b->home || b->loading) {
       b->acc = 0;
       lru_unlink(b);
       lru_push_front(b);
@@ -808,6 +828,43 @@ static int bc_write_run(bc_dev_t *d, bc_buf_t **a, bc_buf_t **src, uint32_t n,
   return rc;
 }
 
+// Lista de pendientes de su sitio (con d->dl).
+static void home_add(bc_dev_t *d, bc_buf_t *b) {
+  if (b->home)
+    return;
+  b->homep = NULL;
+  b->homen = d->home;
+  if (d->home)
+    d->home->homep = b;
+  else
+    d->home_t = ktime_ns();
+  d->home = b;
+  d->nhome++;
+  __atomic_store_n(&b->home, 1, __ATOMIC_SEQ_CST);
+}
+static void home_del(bc_dev_t *d, bc_buf_t *b) {
+  if (!b->home)
+    return;
+  if (b->homep)
+    b->homep->homen = b->homen;
+  else
+    d->home = b->homen;
+  if (b->homen)
+    b->homen->homep = b->homep;
+  b->homep = b->homen = NULL;
+  d->nhome--;
+  __atomic_store_n(&b->home, 0, __ATOMIC_SEQ_CST);
+}
+static void home_mark(bc_dev_t *d, bc_buf_t **a, uint32_t n, int on) {
+  unsigned long fl = spin_lock_irqsave(&d->dl);
+  for (uint32_t i = 0; i < n; i++)
+    if (on)
+      home_add(d, a[i]);
+    else
+      home_del(d, a[i]);
+  spin_unlock_irqrestore(&d->dl, fl);
+}
+
 static int dev_flush(bc_dev_t *d) {
   if (!d->unflushed)
     return 0;
@@ -849,17 +906,25 @@ static int fslock_take(bc_dev_t *d) {
   return rc;
 }
 
-// Metadatos con journal: se retratan (con el FS quieto), se confirman como una
-// transacción y se escriben en su sitio. Con ellos salen antes los datos que
-// hayan entrado desde el último volcado.
-static int bc_sync_meta_locked(bc_dev_t *d, bc_buf_t **arr) {
-  uint32_t cap = d->commit && d->jmax < BC_BATCH ? d->jmax : BC_BATCH;
-  bc_buf_t **snap = kmalloc(sizeof(*snap) * cap);
-  bc_buf_t *sh = kzalloc(sizeof(*sh) * cap);
+// Metadatos con journal: se retratan TODOS a la vez (con el FS quieto entre dos
+// operaciones) y se confirman en UNA transaccion. Repartirlos en varias dejaria
+// reproducir un estado a medias tras un corte (un directorio sin su descriptor de
+// grupo, p. ej.); quien los ensucia cuida de que quepan (ext2_begin_write). A su
+// sitio van mas tarde y juntos (lista `home`): hacerlo en cada volcado eran cientos de
+// escrituras sueltas cada 5 s, y en un disco duro cada una cuesta ~5 ms. Con poco
+// sitio en el log van en el momento. Con ellos salen antes los datos que hayan
+// entrado desde el último volcado. Sin journal van por tandas.
+static int bc_sync_meta_locked(bc_dev_t *d) {
+  bc_buf_t **arr = NULL, **snap = NULL, *sh = NULL;
   bc_buf_t **darr = kmalloc(sizeof(*darr) * BC_BATCH);
-  int rc = (snap && sh && darr) ? 0 : -ENOMEM;
-  uint32_t left = UINT32_MAX;
+  int rc = darr ? 0 : -ENOMEM;
+  uint32_t left = UINT32_MAX, cap = 0;
   while (rc == 0) {
+    // Con el log casi lleno, lo confirmado va a su sitio y el log se vacia ANTES de
+    // retratar (despues, lo retratado ya no figura sucio y saldria sin confirmar).
+    if (d->commit && d->log_full && d->nhome &&
+        (rc = bc_home_checkpoint(d)) != 0)
+      break;
     int took = fslock_take(d);
     // Con quien escribe sin parar puede haber otra vez muchos datos: fuera antes.
     for (int i = 0; i < 4 && took > 0 && d->ndirty[1] > BC_BATCH && rc == 0; i++) {
@@ -871,17 +936,31 @@ static int bc_sync_meta_locked(bc_dev_t *d, bc_buf_t **arr) {
       rc = -EBUSY;
     if (d->ndirty[1] > BC_BATCH && rc == 0)
       rc = bc_sync_data_locked(d, darr);
+    if (rc == 0 && d->fspre)
+      d->fspre(d->fsarg);
+    uint32_t want = d->ndirty[0];
+    if (left == UINT32_MAX)
+      left = want;
+    if (!d->commit)
+      want = left < BC_BATCH ? left : BC_BATCH;
+    if (rc == 0 && want > cap) {
+      kfree(arr);
+      kfree(snap);
+      kfree(sh);
+      cap = want < 256 ? 256 : want;
+      arr = kmalloc(sizeof(*arr) * cap);
+      snap = kmalloc(sizeof(*snap) * cap);
+      sh = kmalloc(sizeof(*sh) * cap);
+      if (!arr || !snap || !sh)
+        rc = -ENOMEM;
+    }
     if (rc != 0) {
       if (took > 0)
         mutex_unlock(d->fslock);
       break;
     }
-    if (d->fspre)
-      d->fspre(d->fsarg);
-    if (left == UINT32_MAX)
-      left = d->ndirty[0];
     uint32_t nd = dirty_take(d, 1, darr, BC_BATCH);
-    uint32_t n = dirty_take(d, 0, arr, left < cap ? left : cap);
+    uint32_t n = want ? dirty_take(d, 0, arr, want) : 0;
     bc_sort(arr, n);
     uint32_t ns = 0;
     for (; ns < n; ns++) {
@@ -893,14 +972,13 @@ static int bc_sync_meta_locked(bc_dev_t *d, bc_buf_t **arr) {
       sh[ns].data = c;
       snap[ns] = &sh[ns];
     }
-    if (took > 0)
+    // Sin memoria para retratar el resto no se parte: se escribe lo de verdad, sin
+    // soltar el cerrojo del FS hasta acabar.
+    int live = ns < n;
+    for (uint32_t i = ns; i < n; i++)
+      snap[i] = arr[i];
+    if (took > 0 && !live)
       mutex_unlock(d->fslock);
-    for (uint32_t i = ns; i < n; i++) { // sin memoria: para otra vuelta
-      bc_dirty(arr[i], 0);
-      bc_put(arr[i]);
-    }
-    if (ns < n && ns == 0)
-      rc = -ENOMEM;
     if (nd) {
       bc_sort(darr, nd);
       if (bc_write_run(d, darr, darr, nd, 1) != 0)
@@ -908,42 +986,69 @@ static int bc_sync_meta_locked(bc_dev_t *d, bc_buf_t **arr) {
       for (uint32_t i = 0; i < nd; i++)
         bc_put(darr[i]);
     }
-    if (ns) {
+    if (n) {
       if (rc == 0 && d->commit) {
-        rc = d->commit(d->jpriv, snap, ns); // hace sus barreras
-        if (rc == -ENOSPC && !d->bad && (rc = d->ckpt(d->jpriv)) == 0)
-          rc = d->commit(d->jpriv, snap, ns);
-        if (rc == 0)
+        rc = d->commit(d->jpriv, snap, n); // hace sus barreras
+        if (rc == -ENOSPC) {
+          // La unica copia firme de lo que este en `home` es la del log, tambien la
+          // de los bloques de esta tanda: a su sitio antes de vaciarlo.
+          if ((rc = bc_home_old(d)) == 0 && (rc = d->ckpt(d->jpriv)) == 0)
+            rc = d->commit(d->jpriv, snap, n);
+        }
+        if (rc >= 0) {
+          d->log_full = rc > 0;
+          rc = 0;
           d->unflushed = 0;
+        }
       } else if (rc == 0) {
         rc = dev_flush(d); // los datos antes que quien los apunta
       }
-      if (rc == 0)
-        rc = bc_write_run(d, arr, snap, ns, 0);
-      else
-        for (uint32_t i = 0; i < ns; i++)
+      if (rc == 0 && d->commit && !d->log_full) {
+        home_mark(d, arr, n, 1);
+      } else if (rc == 0) {
+        home_mark(d, arr, n, 0);
+        rc = bc_write_run(d, arr, snap, n, 0);
+        if (rc != 0 && d->commit)
+          home_mark(d, arr, n, 1);
+      } else
+        for (uint32_t i = 0; i < n; i++)
           bc_dirty(arr[i], 0);
-      if (rc != 0)
-        d->bad = 1;
-      for (uint32_t i = 0; i < ns; i++) {
-        kfree(sh[i].data);
+      for (uint32_t i = 0; i < n; i++) {
+        if (i < ns)
+          kfree(sh[i].data);
         bc_put(arr[i]);
       }
     }
+    if (took > 0 && live)
+      mutex_unlock(d->fslock);
     left -= n < left ? n : left;
-    if (!left || !n)
+    if (!left || !n || d->commit)
       break;
   }
-  if (rc == 0)
-    d->bad = 0;
+  kfree(arr);
   kfree(snap);
   kfree(sh);
   kfree(darr);
   return rc;
 }
 
-static void sync_lock(bc_dev_t *d) {
+// Quien tiene el cerrojo del FS avisa de que esta entre dos operaciones: entonces (y
+// solo entonces) puede volcar los metadatos. Devuelve lo que habia.
+int bc_fs_idle(block_device_t *bdev, int on) {
+  bc_dev_t *d = dev_find(bdev);
+  if (!d)
+    return 0;
+  int old = d->fsidle;
+  d->fsidle = on;
+  return old;
+}
+
+// -EBUSY: tenemos el cerrojo del FS a mitad de una operacion (una reserva de memoria,
+// un fallo de pagina): ni se retrata ni se espera, que podria ser a quien nos espera.
+static int sync_lock(bc_dev_t *d) {
   int mine = fslock_mine(d);
+  if (mine && d->commit && !d->fsidle)
+    return -EBUSY;
   if (mine) {
     __atomic_fetch_add(&d->fswait, 1, __ATOMIC_SEQ_CST);
     wake_up_all(&d->fslock->waiters);
@@ -951,11 +1056,13 @@ static void sync_lock(bc_dev_t *d) {
   mutex_lock(&d->sync);
   if (mine)
     __atomic_fetch_sub(&d->fswait, 1, __ATOMIC_SEQ_CST);
+  return 0;
 }
 
 static int bc_sync_dev_ex(bc_dev_t *d, int data_only) {
-  sync_lock(d);
-  int rc = 0;
+  int rc = sync_lock(d);
+  if (rc != 0)
+    return rc;
   if (d->bdev && (d->ndirty[1] || (!data_only && d->ndirty[0]))) {
     bc_buf_t **arr = kmalloc(sizeof(*arr) * BC_BATCH);
     if (!arr) {
@@ -963,14 +1070,173 @@ static int bc_sync_dev_ex(bc_dev_t *d, int data_only) {
     } else {
       rc = bc_sync_data_locked(d, arr);
       if (!data_only && rc == 0)
-        rc = bc_sync_meta_locked(d, arr);
+        rc = bc_sync_meta_locked(d);
       kfree(arr);
     }
   }
   if (!data_only && rc == 0)
     rc = dev_flush(d);
+  if (!data_only && rc == 0 && d->nhome && d->log_full)
+    bc_home_checkpoint(d); // si falla se reintenta; lo confirmado ya esta a salvo
   mutex_unlock(&d->sync);
   return rc;
+}
+
+// Escribe en su sitio lo de `home` que no tenga cambios sin confirmar (d->sync).
+// Al volver con 0, lo que quede en la lista estaba sucio en ese momento.
+// `max` != 0: solo una tanda de `max` bloques, siguiendo por donde iba el disco
+// (d->home_cur); devuelve cuantos.
+static int bc_home_write(bc_dev_t *d, uint32_t max) {
+  uint32_t cap = max && d->nhome > BC_BATCH ? d->nhome : BC_BATCH;
+  bc_buf_t **a = kmalloc(sizeof(*a) * cap);
+  bc_buf_t **snap = kmalloc(sizeof(*snap) * BC_BATCH);
+  bc_buf_t *sh = kzalloc(sizeof(*sh) * BC_BATCH);
+  int rc = a && snap && sh ? 0 : -ENOMEM;
+  while (rc == 0) {
+    int took = fslock_take(d);
+    if (took < 0) {
+      rc = -EBUSY;
+      break;
+    }
+    uint32_t n = 0, ns = 0;
+    unsigned long fl = spin_lock_irqsave(&d->dl);
+    for (bc_buf_t *b = d->home, *nx; b && n < cap; b = nx) {
+      nx = b->homen;
+      if (b->dirty)
+        continue;
+      __atomic_fetch_add(&b->refs, 1, __ATOMIC_ACQUIRE);
+      if (!max)
+        home_del(d, b);
+      a[n++] = b;
+    }
+    spin_unlock_irqrestore(&d->dl, fl);
+    bc_sort(a, n);
+    if (max) { // los `max` siguientes al ultimo escrito; los demas se quedan
+      uint32_t from = 0, keep = 0;
+      while (from < n && a[from]->blk < d->home_cur)
+        from++;
+      if (from == n)
+        from = 0;
+      for (uint32_t i = 0; i < n; i++)
+        if (i >= from && i - from < max)
+          a[keep++] = a[i];
+        else
+          bc_put(a[i]);
+      n = keep;
+      home_mark(d, a, n, 0);
+      if (n)
+        d->home_cur = a[n - 1]->blk + 1;
+    }
+    for (; ns < n; ns++) {
+      uint8_t *c = kmalloc_dirty(a[ns]->bs);
+      if (!c)
+        break;
+      memcpy(c, a[ns]->data, a[ns]->bs);
+      sh[ns] = *a[ns];
+      sh[ns].data = c;
+      snap[ns] = &sh[ns];
+    }
+    if (took > 0)
+      mutex_unlock(d->fslock);
+    if (ns < n) {
+      home_mark(d, a + ns, n - ns, 1);
+      if (!ns)
+        rc = -ENOMEM;
+    }
+    if (ns && (rc = bc_write_run(d, a, snap, ns, 0)) != 0) {
+      home_mark(d, a, ns, 1);
+    }
+    for (uint32_t i = 0; i < ns; i++)
+      kfree(sh[i].data);
+    for (uint32_t i = 0; i < n; i++)
+      bc_put(a[i]);
+    if (max && rc == 0) {
+      rc = (int)n;
+      break;
+    }
+    if (!n)
+      break;
+  }
+  kfree(a);
+  kfree(snap);
+  kfree(sh);
+  return rc;
+}
+
+// Lleva a su sitio lo que quede en `home` tal como se confirmo, leyendolo del log: lo
+// que hay en memoria puede tener cambios sin confirmar (d->sync).
+static int bc_home_old(bc_dev_t *d) {
+  uint8_t *p = d->nhome ? kmalloc_dirty(BC_MAX_BS) : NULL;
+  if (d->nhome && !p)
+    return -ENOMEM;
+  int rc = 0;
+  while (rc == 0) {
+    unsigned long fl = spin_lock_irqsave(&d->dl);
+    bc_buf_t *b = d->home;
+    if (b)
+      __atomic_fetch_add(&b->refs, 1, __ATOMIC_ACQUIRE);
+    spin_unlock_irqrestore(&d->dl, fl);
+    if (!b)
+      break;
+    uint32_t n = b->bs / d->bdev->sector_size;
+    if (d->old(d->jpriv, (uint32_t)b->blk, p) != 0 ||
+        bdev_write(d->bdev, b->blk * (uint64_t)n, n, p) != 0)
+      rc = -EIO;
+    else
+      home_mark(d, &b, 1, 0);
+    bc_put(b);
+  }
+  kfree(p);
+  if (rc != 0)
+    LOG_ERR("[BCACHE] %s: %u bloques siguen solo en el log: no se vacia",
+            d->bdev->name, d->nhome);
+  return rc;
+}
+
+// Todo a su sitio y log vacio (d->sync). Lo que tenga cambios sin confirmar va como
+// estaba al confirmarlo.
+static int bc_home_checkpoint(bc_dev_t *d) {
+  int rc = 0;
+  if (d->nhome) {
+    rc = bc_home_write(d, 0);
+    if (rc == 0)
+      rc = bc_home_old(d);
+  }
+  if (rc == 0)
+    rc = !d->ckpt ? 0 : d->ckpt(d->jpriv);
+  if (rc == 0)
+    d->log_full = 0;
+  return rc;
+}
+
+// Del hilo de volcado: a su sitio lo que lleve `age_ns` esperando, o ya si es mucho.
+void bc_home_writeback(block_device_t *bdev, uint64_t age_ns) {
+  bc_dev_t *d = dev_find(bdev);
+  if (!d || !d->nhome)
+    return;
+  if (ktime_ns() - d->home_t < age_ns && d->nhome < BC_HOME_MAX &&
+      (size_t)d->nhome * BC_MAX_BS < g_limit / 8)
+    return;
+  // Por tandas, sin cerrojos entre medias: un fsync o quien lea pasan antes.
+  // Como mucho BC_HOME_NS seguidos; el resto, en la siguiente llamada.
+  uint64_t t0 = ktime_ns();
+  for (uint32_t left = d->nhome; left && d->nhome;) {
+    if (ktime_ns() - t0 > BC_HOME_NS)
+      return;
+    bdev_bg_gate(bdev);
+    if (sync_lock(d) != 0)
+      break;
+    int n = d->commit ? bc_home_write(d, BC_HOME_BATCH) : 0;
+    mutex_unlock(&d->sync);
+    if (n <= 0)
+      break;
+    left -= (uint32_t)n < left ? (uint32_t)n : left;
+  }
+  d->home_t = ktime_ns(); // lo que quede se ensucio entretanto: a la siguiente
+  d->home_cur = 0;
+  // Casi todo en su sitio: vaciar el log cuesta poco ahora, y asi no se llena.
+  if (d->nhome <= BC_HOME_BATCH)
+    bc_checkpoint(bdev);
 }
 
 // Solo bloques de datos de ficheros. Lo usan sync(2) y el volcado periódico para
@@ -995,8 +1261,10 @@ int bc_checkpoint(block_device_t *bdev) {
   bc_dev_t *d = dev_find(bdev);
   if (!d)
     return 0;
-  sync_lock(d);
-  int rc = !d->ckpt ? 0 : d->bad ? -EIO : d->ckpt(d->jpriv);
+  int rc = sync_lock(d);
+  if (rc != 0)
+    return rc;
+  rc = bc_home_checkpoint(d);
   mutex_unlock(&d->sync);
   return rc;
 }
@@ -1022,6 +1290,8 @@ int bc_invalidate_dev(block_device_t *bdev) {
   bc_dev_t *d = dev_find(bdev);
   if (!d)
     return rc;
+  if (rc == 0 && d->nhome)
+    rc = bc_checkpoint(bdev);
   mutex_lock(&g_bc_lock);
   for (bc_buf_t *b = g_lru_head; b; b = b->next)
     if (b->d == d && __atomic_load_n(&b->refs, __ATOMIC_ACQUIRE) > 0) {
@@ -1082,6 +1352,18 @@ size_t bc_reclaim(size_t bytes) {
   // reintenta una vez.
   if (freed < bytes / 2) {
     bc_sync_all();
+    // Los pendientes de su sitio no salen: escribirlos, salvo a mitad de una
+    // operacion de este mismo FS (lo que hay en memoria puede estar a medias).
+    for (int i = 0; i < BC_MAX_DEV; i++) {
+      bc_dev_t *d = &g_dev[i];
+      if (!d->nhome || fslock_mine(d) ||
+          d->sync.owner == (struct task *)this_cpu_current_task())
+        continue;
+      if (sync_lock(d) != 0)
+        continue;
+      bc_home_write(d, 0);
+      mutex_unlock(&d->sync);
+    }
     mutex_lock(&g_bc_lock);
     freed += bc_evict_locked(bytes - freed);
     mutex_unlock(&g_bc_lock);

@@ -121,5 +121,7 @@ tar_node_t *winsrv_load_icon_node(const char *path);
 // enfocada, no hace nada. Se usa para input de teclado: el TTY recibe
 // los bytes del PS/2 y los enruta al terminal que tiene el foco.
 void winsrv_post_to_focused(uint32_t type, int32_t x, int32_t y, uint32_t data);
+// ¿La ventana con el foco es de un cliente que lee /dev/input (Wayland/X11)?
+bool winsrv_focused_raw_input(void);
 
 #endif

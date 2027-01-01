@@ -241,7 +241,7 @@ static void desktop_env(void) {
   // El Dock/Aplicaciones lanzan sin el entorno de init: sin esto Qt buscaria
   // el plugin xcb (que no existe) y abortaria. Mismos valores que user/glibc/apps/init.
   static const char *const tk[][2] = {
-      {"LANG", "C.UTF-8"}, {"FONTCONFIG_FILE", "/usr/share/fontconfig/fonts.conf"},
+      {"LANG", "C.UTF-8"},
       {"XDG_DATA_DIRS", "/usr/share"}, {"GTK_CSD", "0"}, {"GDK_BACKEND", "wayland"},
       {"QT_QPA_PLATFORM", "wayland"}, {"QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"},
       {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},

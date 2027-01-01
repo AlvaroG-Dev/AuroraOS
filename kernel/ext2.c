@@ -18,6 +18,7 @@
 #include "bcache.h"
 #include "heap.h"
 #include "klog.h"
+#include "cmdline.h"
 #include "completion.h"
 #include "kthread.h"
 #include "mutex.h"
@@ -232,7 +233,9 @@ typedef struct ext2_fs {
   int rd_inflight; // lecturas copiando bloques sin fs->lock
   // Con fs->lock: si no es NULL, ext2_map no lee del disco; apunta aqui el bloque
   // de indices que le falta y falla (ext2_map_load lo trae sin el cerrojo).
+  // Lo mismo hacen las busquedas en directorios y la lectura de inodos.
   uint32_t *map_miss;
+  uint32_t miss_run; // bloques seguidos que conviene traer con *map_miss
   // Liberaciones diferidas hasta que el inodo/dir que dejó de apuntar esté en
   // disco (barrera): evita que un corte deje un bloque libre y reutilizado
   // mientras otro inodo sin volcar aún lo referencia.
@@ -275,6 +278,56 @@ static inline uint16_t u16(const void *p) {
 // ---------------------------------------------------------------------------
 // Inodos
 // ---------------------------------------------------------------------------
+#define EXT2_ITABLE_RA 16u // bloques de la tabla de inodos por lectura
+// Bloque de metadatos (indices, directorio, tabla de inodos).
+static bc_buf_t *ext2_map_get(ext2_fs_t *fs, uint32_t blk) {
+  if (!fs->map_miss)
+    return bc_get(fs->bdev, blk, fs->bs);
+  bc_buf_t *b = bc_get_cached(fs->bdev, blk, fs->bs);
+  if (!b) {
+    *fs->map_miss = blk;
+    fs->miss_run = 1;
+  }
+  return b;
+}
+// Lo ultimo fallo solo porque habia que leer del disco: repetir tras ext2_map_load.
+static inline int ext2_missed(const ext2_fs_t *fs) {
+  return fs->map_miss && *fs->map_miss;
+}
+
+// Lee `blk` (y los miss_run - 1 siguientes) SIN fs->lock (se suelta y se vuelve a
+// coger).
+static void ext2_map_load(ext2_fs_t *fs, uint32_t blk) {
+  uint32_t run = fs->miss_run;
+  __atomic_fetch_add(&fs->rd_inflight, 1, __ATOMIC_ACQUIRE);
+  mutex_unlock(&fs->lock);
+  if (run > 1)
+    bc_readahead(fs->bdev, blk, run, fs->bs);
+  bc_buf_t *b = bc_get(fs->bdev, blk, fs->bs);
+  if (b)
+    bc_put(b);
+  __atomic_fetch_sub(&fs->rd_inflight, 1, __ATOMIC_RELEASE);
+  mutex_lock(&fs->lock);
+}
+
+// Ejecuta `expr` sin leer del disco con fs->lock: si falta un bloque lo trae sin
+// el y repite. Tras EXT2_NL_TRIES (la cache lo ha vuelto a echar) lo hace con el
+// cerrojo. Todo lo leido antes del cerrojo puede haber cambiado al volver.
+#define EXT2_NL_TRIES 256
+#define EXT2_NOLOCK_IO(fs, expr)                                               \
+  do {                                                                         \
+    int tries_ = 0;                                                            \
+    for (;; tries_++) {                                                        \
+      uint32_t miss_ = 0;                                                      \
+      (fs)->map_miss = tries_ < EXT2_NL_TRIES ? &miss_ : NULL;                 \
+      expr;                                                                    \
+      (fs)->map_miss = NULL;                                                   \
+      if (!miss_)                                                              \
+        break;                                                                 \
+      ext2_map_load(fs, miss_);                                                \
+    }                                                                          \
+  } while (0)
+
 static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
   if (ino == 0 || ino > fs->inodes_count)
     return -EINVAL;
@@ -287,33 +340,32 @@ static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
   uint32_t off = (uint32_t)(byte % fs->bs);
   if (blk >= fs->blocks_count || off + sizeof(*out) > fs->bs)
     return -EIO;
-  bc_buf_t *b = bc_get(fs->bdev, blk, fs->bs);
-  if (!b)
+  bc_buf_t *b = ext2_map_get(fs, (uint32_t)blk);
+  if (!b) {
+    // Los inodos de un directorio estan juntos: se trae el trozo de la tabla.
+    if (ext2_missed(fs)) {
+      uint32_t t = fs->groups[grp].inode_table, rel = (uint32_t)(blk - t);
+      uint32_t first = t + (rel & ~(EXT2_ITABLE_RA - 1));
+      uint32_t end = first + EXT2_ITABLE_RA, tend = t + fs->itable_blocks;
+      if (end > tend)
+        end = tend;
+      if (blk < end) {
+        *fs->map_miss = bc_present(fs->bdev, first) ? (uint32_t)blk : first;
+        fs->miss_run = end - *fs->map_miss;
+        // Que el tramo llegue al bloque pedido aunque haya otros ya en memoria.
+        for (uint32_t x = *fs->map_miss; x < blk; x++)
+          if (bc_present(fs->bdev, x)) {
+            *fs->map_miss = (uint32_t)blk;
+            fs->miss_run = end - (uint32_t)blk;
+            break;
+          }
+      }
+    }
     return -EIO;
+  }
   memcpy(out, (uint8_t *)bc_data(b) + off, sizeof(*out));
   bc_put(b);
   return 0;
-}
-
-// Bloque de indices de un fichero (indirecto o de extents).
-static bc_buf_t *ext2_map_get(ext2_fs_t *fs, uint32_t blk) {
-  if (!fs->map_miss)
-    return bc_get(fs->bdev, blk, fs->bs);
-  bc_buf_t *b = bc_get_cached(fs->bdev, blk, fs->bs);
-  if (!b)
-    *fs->map_miss = blk;
-  return b;
-}
-
-// Lee `blk` SIN fs->lock (se suelta y se vuelve a coger).
-static void ext2_map_load(ext2_fs_t *fs, uint32_t blk) {
-  __atomic_fetch_add(&fs->rd_inflight, 1, __ATOMIC_ACQUIRE);
-  mutex_unlock(&fs->lock);
-  bc_buf_t *b = bc_get(fs->bdev, blk, fs->bs);
-  if (b)
-    bc_put(b);
-  __atomic_fetch_sub(&fs->rd_inflight, 1, __ATOMIC_RELEASE);
-  mutex_lock(&fs->lock);
 }
 
 // ext4: busca `lblk` en el árbol de extents (cabecera en i_block o en un
@@ -572,6 +624,11 @@ static int64_t ext2_read_data_x(ext2_fs_t *fs, ext2_ino_t *ip,
       memset(dst + done, 0, n);
     } else {
       bc_buf_t *b = bc_get_cached(fs->bdev, pblk, fs->bs);
+      if (!b && fs->map_miss) {
+        *fs->map_miss = pblk;
+        fs->miss_run = 1;
+        return -EIO;
+      }
       if (!b) {
         uint64_t want = ((size - done) + boff + fs->bs - 1) / fs->bs + extra;
         if (want > flast - lblk)
@@ -629,7 +686,7 @@ static int ext2_blk_search(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t l,
     return rc;
   if (pblk == 0)
     return 0;
-  bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
+  bc_buf_t *b = ext2_map_get(fs, pblk);
   if (!b)
     return -EIO;
   const uint8_t *blk = bc_data(b);
@@ -813,7 +870,7 @@ static int ext2_dx_find(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t dsize,
   uint32_t pblk;
   if (ext2_bmap(fs, di, 0, &pblk) != 0 || pblk == 0)
     return -1;
-  bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
+  bc_buf_t *b = ext2_map_get(fs, pblk);
   if (!b)
     return -EIO;
   const uint8_t *root = bc_data(b);
@@ -878,7 +935,7 @@ static int ext2_dx_find(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t dsize,
     uint32_t ipb;
     if (ext2_bmap(fs, di, bl, &ipb) != 0 || ipb == 0)
       return -1;
-    cur = bc_get(fs->bdev, ipb, fs->bs);
+    cur = ext2_map_get(fs, ipb);
     if (!cur)
       return -EIO;
     node = bc_data(cur);
@@ -914,7 +971,7 @@ static int ext2_dir_find(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t dsize,
       fs->dx_hits++;
       return 0;
     }
-    if (r == -EIO)
+    if (r == -EIO || ext2_missed(fs))
       return -EIO;
     if (r == 0) {
       // Contraste de seguridad: los primeros negativos de cada montaje se
@@ -922,7 +979,6 @@ static int ext2_dir_find(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t dsize,
       // coincide con el del disco y el índice se deja de usar en este FS.
       if (fs->dx_neg_checked >= 256)
         return -ENOENT;
-      fs->dx_neg_checked++;
       uint64_t nb = (dsize + fs->bs - 1) / fs->bs;
       for (uint64_t l = 0; l < nb; l++) {
         int rc = ext2_blk_search(fs, di, l, name, nlen, ino_out);
@@ -936,6 +992,7 @@ static int ext2_dir_find(ext2_fs_t *fs, const ext2_inode_t *di, uint64_t dsize,
         if (rc < 0)
           return rc;
       }
+      fs->dx_neg_checked++;
       return -ENOENT;
     }
     // r == -1: cae al escaneo lineal
@@ -1057,13 +1114,27 @@ static void ext2_didx_del(ext2_ino_t *dp, const char *name, size_t nl,
 }
 
 static void ext2_prefetch(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t lb, uint64_t n);
+static int ext2_prefetch_collect(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t lb,
+                                 uint64_t n, struct ext2_run *out, int max,
+                                 uint64_t *next);
 
 static int ext2_didx_build(ext2_fs_t *fs, ext2_ino_t *dp) {
   uint64_t nblocks = (dp->size + fs->bs - 1) / fs->bs;
   if (nblocks * fs->bs / 4 >= UINT32_MAX)
     return -EFBIG;
-  if (nblocks > 1)
-    ext2_prefetch(fs, dp, 0, nblocks);
+  if (nblocks > 1) {
+    if (fs->map_miss) { // quien llama lo lee sin el cerrojo y repite
+      struct ext2_run r;
+      if (ext2_prefetch_collect(fs, dp, 0, nblocks, &r, 1, NULL) > 0) {
+        *fs->map_miss = r.pblk;
+        fs->miss_run = r.run;
+      }
+      if (ext2_missed(fs))
+        return -EIO;
+    } else {
+      ext2_prefetch(fs, dp, 0, nblocks);
+    }
+  }
   uint32_t cap = 32;
   while (cap < nblocks * fs->bs / 64 && cap < EXT2_DX_MAX)
     cap *= 2;
@@ -1073,7 +1144,7 @@ static int ext2_didx_build(ext2_fs_t *fs, ext2_ino_t *dp) {
     rc = ext2_imap(fs, dp, l, &pblk);
     if (rc != 0 || pblk == 0)
       continue;
-    bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
+    bc_buf_t *b = ext2_map_get(fs, pblk);
     if (!b) {
       rc = -EIO;
       break;
@@ -1095,7 +1166,8 @@ static int ext2_didx_build(ext2_fs_t *fs, ext2_ino_t *dp) {
   }
   if (rc != 0) {
     ext2_didx_drop(fs, dp);
-    dp->dx_cold = 255; // no se reintenta
+    if (!ext2_missed(fs))
+      dp->dx_cold = 255; // no se reintenta
   }
   return rc;
 }
@@ -1112,7 +1184,7 @@ static int ext2_didx_find(ext2_fs_t *fs, ext2_ino_t *dp, const char *name,
     int rc = ext2_imap(fs, dp, at / fs->bs, &pblk);
     if (rc != 0 || pblk == 0)
       return -EIO;
-    bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
+    bc_buf_t *b = ext2_map_get(fs, pblk);
     if (!b)
       return -EIO;
     const uint8_t *blk = bc_data(b);
@@ -1139,10 +1211,14 @@ static int ext2_dir_lookup(ext2_fs_t *fs, ext2_ino_t *dp, const char *name,
     // antes de leerlo entero.
     int cold = fs->dx_ok && (dp->di.i_flags & EXT2_INDEX_FL) &&
                dp->size > (uint64_t)EXT2_DX_COLD_BLOCKS * fs->bs && dp->dx_cold < 16;
-    if (cold)
-      dp->dx_cold++;
-    if (cold || dp->dx_cold == 255 || ext2_didx_build(fs, dp) != 0)
-      return ext2_dir_find(fs, &dp->di, dp->size, name, nlen, ino_out);
+    if (cold || dp->dx_cold == 255 || ext2_didx_build(fs, dp) != 0) {
+      if (ext2_missed(fs))
+        return -EIO;
+      int rc = ext2_dir_find(fs, &dp->di, dp->size, name, nlen, ino_out);
+      if (cold && !ext2_missed(fs))
+        dp->dx_cold++;
+      return rc;
+    }
   }
   uint64_t pos;
   return ext2_didx_find(fs, dp, name, nlen, &pos, ino_out);
@@ -1247,44 +1323,67 @@ static int ext2_sb_commit(ext2_fs_t *fs, int clean) {
   uint16_t st = (uint16_t)(fs->s_state & ~EXT2_STATE_VALID);
   if (clean)
     st |= EXT2_STATE_VALID;
+  int idle = bc_fs_idle(fs->bdev, 1); // siempre se llama entre dos operaciones
   int rc = ext2_sb_store(fs, st);
   if (rc == 0)
     rc = bc_sync_dev(fs->bdev);
+  // needs_recovery tiene que estar en el propio superbloque, no solo en el log: es
+  // lo que hace que alguien mire el log tras un corte.
+  if (rc == 0 && !clean && fs->jn)
+    rc = bc_checkpoint(fs->bdev);
   if (rc == 0)
     fs->disk_clean = clean;
+  bc_fs_idle(fs->bdev, idle);
   return rc;
 }
 
 // Antes de cualquier cambio: el FS debe ser escribible y el disco marcado
 // como sucio (con barrera) por si cae la corriente a mitad.
 static uint32_t ext2_jnl_cap(const ext2_fs_t *fs);
+static uint32_t ext2_jnl_room(const ext2_fs_t *fs);
 static void ext2_commit_frees(ext2_fs_t *fs);
 static void ext2_kick_flushd(void);
-static int ext2_begin_write(ext2_fs_t *fs) {
+// ext2.burst=1 (solo pruebas de cortes): deja juntar mucho mas antes de volcar.
+static int g_burst;
+// Con tantos metadatos sucios hay que confirmar antes de seguir ensuciando.
+static uint32_t ext2_jnl_high(const ext2_fs_t *fs) {
+  uint32_t cap = ext2_jnl_cap(fs);
+  return g_burst ? ext2_jnl_room(fs) / 2 : cap - cap / 4;
+}
+// Punto entre dos operaciones: todo lo sucio cuenta algo coherente. Aqui, y no en otro
+// sitio, puede cerrarse la transaccion con fs->lock tomado. `blocks`: cuantos bloques
+// puede pedir la operacion que empieza.
+static int ext2_begin_write_n(ext2_fs_t *fs, uint64_t blocks) {
   if (!fs->rw)
     return -EROFS;
+  int idle = bc_fs_idle(fs->bdev, 1), rc = 0;
   if (fs->jn) { // que una transacción nunca desborde el journal
-    uint32_t cap = ext2_jnl_cap(fs), d = bc_dirty_meta(fs->bdev);
-    if (d > cap - cap / 4)
-      bc_sync_dev(fs->bdev);
-    else if (d > cap / 3)
+    uint32_t high = ext2_jnl_high(fs), d = bc_dirty_meta(fs->bdev);
+    if (d > high)
+      rc = bc_sync_dev(fs->bdev);
+    else if (d > high / 2 && !g_burst)
       ext2_kick_flushd(); // que lo haga el hilo, sin parar a nadie
     // Quedan pocos bloques sin contar los recien liberados: recuperarlos aqui, entre
     // dos operaciones, y no a mitad de una (la partiria en dos transacciones).
-    if (fs->nbusy && fs->nbusy >= fs->free_blocks - fs->nbusy)
+    uint32_t real = fs->free_blocks > fs->nbusy ? fs->free_blocks - fs->nbusy : 0;
+    if (rc == 0 && fs->nbusy && (fs->nbusy >= real || real < blocks))
       ext2_commit_frees(fs);
+    if (rc != 0)
+      rc = -EIO; // no ensuciar mas de lo que cabe
   }
-  if (fs->disk_clean) {
-    int rc = ext2_sb_commit(fs, 0);
+  if (rc == 0 && fs->disk_clean) {
+    rc = ext2_sb_commit(fs, 0);
     if (rc != 0) {
       LOG_ERR("[EXT2] %s: no se pudo marcar el FS como sucio (%d)",
               fs->bdev->name, rc);
       fs->rw = 0;
-      return -EIO;
+      rc = -EIO;
     }
   }
-  return 0;
+  bc_fs_idle(fs->bdev, idle);
+  return rc;
 }
+static int ext2_begin_write(ext2_fs_t *fs) { return ext2_begin_write_n(fs, 64); }
 
 // Los descriptores (contadores y crc de los dos bitmaps, 8 KiB de crc) se ponen al
 // dia una sola vez por volcado: ext2_gd_flush() corre justo antes de cada retrato
@@ -1642,7 +1741,9 @@ static void ext2_free_block(ext2_fs_t *fs, uint32_t blk) {
 // barrera para recuperarlas y se reintenta.
 static int ext2_alloc_block(ext2_fs_t *fs, uint32_t goal, uint32_t *out) {
   int rc = ext2_alloc_block_try(fs, goal, out);
-  if (rc == -ENOSPC && fs->npend_blk) {
+  // Con journal no: cerraria la transaccion a mitad de la operacion. Lo liberado se
+  // recupera antes de empezarla (ext2_begin_write_n).
+  if (rc == -ENOSPC && fs->npend_blk && !fs->jn) {
     ext2_commit_frees(fs);
     rc = ext2_alloc_block_try(fs, goal, out);
   }
@@ -1786,7 +1887,7 @@ static void ext2_free_inode(ext2_fs_t *fs, uint32_t ino, int is_dir) {
 static int ext2_alloc_inode(ext2_fs_t *fs, uint32_t parent_ino, int is_dir,
                             uint32_t *out) {
   int rc = ext2_alloc_inode_try(fs, parent_ino, is_dir, out);
-  if (rc == -ENOSPC && fs->npend_ino) {
+  if (rc == -ENOSPC && fs->npend_ino && !fs->jn) {
     ext2_commit_frees(fs);
     rc = ext2_alloc_inode_try(fs, parent_ino, is_dir, out);
   }
@@ -1816,11 +1917,13 @@ static void ext2_reap_pend(ext2_fs_t *fs, uint32_t nb, uint32_t ni) {
 }
 
 // Barrera + liberación real de lo diferido. Con fs->lock tomado.
+static int ext2_frees_logged(ext2_fs_t *fs, uint32_t nb);
 static void ext2_commit_frees(ext2_fs_t *fs) {
   if (!fs->npend_blk && !fs->npend_ino)
     return;
   if (bc_sync_dev(fs->bdev) != 0 || // inodos/directorios ya en disco
-      bc_checkpoint(fs->bdev) != 0) // y nada en el log que los reescriba
+      // y nada en el log que los reescriba
+      (ext2_frees_logged(fs, fs->npend_blk) && bc_checkpoint(fs->bdev) != 0))
     return;                         // si falla, se reintenta más tarde
   // Una lectura en marcha puede estar copiando estos bloques.
   for (int i = 0; i < 1000 && __atomic_load_n(&fs->rd_inflight, __ATOMIC_ACQUIRE); i++)
@@ -1840,7 +1943,13 @@ static int ext2_flush_unlocked(ext2_fs_t *fs) {
   }
   mutex_unlock(&fs->lock);
   int rc = bc_sync_dev(fs->bdev);
-  if ((nb || ni) && rc == 0 && bc_checkpoint(fs->bdev) == 0) {
+  int logged = 0;
+  if (nb && rc == 0) {
+    mutex_lock(&fs->lock);
+    logged = fs->pend_gen == gen && ext2_frees_logged(fs, nb);
+    mutex_unlock(&fs->lock);
+  }
+  if ((nb || ni) && rc == 0 && (!logged || bc_checkpoint(fs->bdev) == 0)) {
     mutex_lock(&fs->lock);
     if (fs->rw && fs->pend_gen == gen &&
         !__atomic_load_n(&fs->rd_inflight, __ATOMIC_ACQUIRE))
@@ -2607,6 +2716,35 @@ static void ext2_orphan_del(ext2_fs_t *fs, ext2_ino_t *ip) {
   ip->orphan = 0;
 }
 
+// Soltar un fichero enorme ensucia dos bitmaps por grupo: si eso no cabe en lo que
+// deja libre ext2_begin_write, se acorta por pasos, cada uno coherente (los dos usos
+// llaman aqui con lo demas de su operacion ya escrito). `gone`: ya no tiene nombre, y
+// entre pasos tiene que constar como huerfano.
+static int ext2_trunc_steps(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t keep, int gone) {
+  const uint64_t step = 32768;
+  uint64_t end = (ip->size + fs->bs - 1) / fs->bs;
+  if (!fs->jn || fs->ngroups <= ext2_jnl_cap(fs) / 8 || end <= keep + step ||
+      !ext2_has_blocks(fs, &ip->di))
+    return 0;
+  if (gone) {
+    ext2_orphan_add(fs, ip);
+    if (!ip->orphan)
+      return 0;
+  }
+  int rc = 0;
+  while (rc == 0 && end > keep + step) {
+    end -= step;
+    ext2_trunc_blocks(fs, ip, end);
+    ext2_set_size(fs, ip, end * fs->bs);
+    if (!gone)
+      ip->di.i_mtime = ip->di.i_ctime = ext2_now();
+    rc = ext2_ip_flush(fs, ip);
+    if (rc == 0)
+      rc = ext2_begin_write(fs);
+  }
+  return rc;
+}
+
 // El último nodo soltó un inodo sin enlaces: liberar bloques e inodo.
 static void ext2_evict(ext2_fs_t *fs, ext2_ino_t *ip) {
   // A mitad de un unlink o rename no se puede cerrar la transaccion: quedaria en
@@ -2615,6 +2753,7 @@ static void ext2_evict(ext2_fs_t *fs, ext2_ino_t *ip) {
   if (!fs->rw || (fs->disk_clean && ext2_begin_write(fs) != 0))
     return;
   int is_dir = (ip->di.i_mode & S_IFMT) == S_IFDIR;
+  ext2_trunc_steps(fs, ip, 0, 1);
   ext2_orphan_del(fs, ip);
   ext2_trunc_blocks(fs, ip, 0);
   ext2_free_xattr(fs, ip);
@@ -3233,6 +3372,42 @@ static void ext2_refresh_vnode(vfs_node_t *n, const ext2_ino_t *ip) {
   n->blocks = di->i_blocks ? di->i_blocks : VFS_BLOCKS_NONE;
 }
 
+// Suelta un inodo entre dos operaciones. Si mientras tanto lo borraron, soltarlo
+// libera sus bloques: eso es una escritura.
+static void ext2_iput_op(ext2_fs_t *fs, ext2_ino_t *ip) {
+  if (ip && ip->refs == 1 && ip->di.i_links_count == 0 && fs->rw)
+    ext2_begin_write(fs);
+  ext2_iput(fs, ip);
+}
+
+// Inodo `name` del directorio `dp`, sin leer del disco con fs->lock. NULL y
+// *err = 0 si existe pero no se pudo leer.
+static ext2_ino_t *ext2_walk_step(ext2_fs_t *fs, ext2_ino_t *dp, const char *name,
+                                  size_t nl, int *err) {
+  for (int i = 0;; i++) {
+    uint32_t ino = 0;
+    EXT2_NOLOCK_IO(fs, *err = ext2_dir_lookup(fs, dp, name, nl, &ino));
+    if (*err != 0)
+      return NULL;
+    uint32_t gen = fs->gen;
+    ext2_ino_t *ip;
+    if (i >= 8)
+      return ext2_iget(fs, ino);
+    EXT2_NOLOCK_IO(fs, ip = ext2_iget(fs, ino));
+    // Al soltar el cerrojo pudieron borrar el nombre y reutilizar el inodo.
+    if (fs->gen == gen)
+      return ip;
+    ext2_iput_op(fs, ip);
+  }
+}
+
+// Trae el destino de un enlace simbolico lento sin fs->lock.
+static void ext2_warm_link(ext2_fs_t *fs, ext2_ino_t *ip) {
+  char c;
+  if ((ip->di.i_mode & S_IFMT) == S_IFLNK)
+    EXT2_NOLOCK_IO(fs, (void)ext2_read_link(fs, ip, &c, 1));
+}
+
 // Nodo VFS de `ip`; se queda con su referencia (la suelta si falla).
 static vfs_node_t *ext2_make_node(ext2_fs_t *fs, ext2_ino_t *ip) {
   const ext2_inode_t *di = &ip->di;
@@ -3283,12 +3458,18 @@ static vfs_node_t *ext2_lookup_ex(void *fs_priv, const char *path, char *link,
   vfs_node_t *n = NULL;
   size_t end = 0; // fin del componente de `ip` en la ruta
   mutex_lock(&fs->lock);
-  ext2_ino_t *ip = ext2_iget(fs, EXT2_ROOT_INO);
+  ext2_ino_t *ip;
+  EXT2_NOLOCK_IO(fs, ip = ext2_iget(fs, EXT2_ROOT_INO));
   const char *p = path;
   while (ip) {
     while (*p == '/')
       p++;
     if (!*p) {
+      ext2_warm_link(fs, ip);
+      if (ip->refs == 1 && ip->di.i_links_count == 0 && ip->ino != EXT2_ROOT_INO) {
+        ext2_iput_op(fs, ip); // borrado mientras se leia
+        break;
+      }
       n = ext2_make_node(fs, ip);
       break;
     }
@@ -3296,8 +3477,9 @@ static vfs_node_t *ext2_lookup_ex(void *fs_priv, const char *path, char *link,
     while (*p && *p != '/')
       p++;
     size_t nl = (size_t)(p - seg);
-    uint32_t next, type = ip->di.i_mode & S_IFMT;
+    uint32_t type = ip->di.i_mode & S_IFMT;
     if (type == S_IFLNK && link) { // sigue el VFS con su destino
+      ext2_warm_link(fs, ip);
       int len = ext2_read_link(fs, ip, link, VFS_PATH_MAX - 1);
       if (len > 0) {
         link[len] = '\0';
@@ -3308,13 +3490,14 @@ static vfs_node_t *ext2_lookup_ex(void *fs_priv, const char *path, char *link,
       *pos = VFS_LK_ERR(ENOTDIR);
     else if (nl > EXT2_NAME_LEN && type == S_IFDIR)
       *pos = VFS_LK_ERR(ENAMETOOLONG);
-    if (type != S_IFDIR || nl > EXT2_NAME_LEN ||
-        ext2_dir_lookup(fs, ip, seg, nl, &next) != 0) {
-      ext2_iput(fs, ip);
+    ext2_ino_t *nip = NULL;
+    int err = -ENOENT;
+    if (type == S_IFDIR && nl <= EXT2_NAME_LEN)
+      nip = ext2_walk_step(fs, ip, seg, nl, &err);
+    ext2_iput_op(fs, ip);
+    ip = nip;
+    if (err != 0)
       break;
-    }
-    ext2_iput(fs, ip);
-    ip = ext2_iget(fs, next);
     end = (size_t)(p - path);
   }
   mutex_unlock(&fs->lock);
@@ -3453,6 +3636,7 @@ static int64_t ext2_node_read(vfs_node_t *node, uint64_t offset, size_t size,
     uint32_t pb[EXT2_RD_BATCH], nb = 0;
     uint64_t pos = offset + done, lb = pos >> shift;
     uint32_t boff = (uint32_t)pos & (bs - 1);
+    bdev_idle_gate(fs->bdev); // ioprio "idle": solo con el disco libre
     mutex_lock(&fs->lock);
     if (!done && ip->wpages) // lo escrito por mmap debe verse en read()
       ext2_pg_sync_range(fs, ip, offset, size);
@@ -3547,6 +3731,7 @@ static int ext2_node_readlink(vfs_node_t *node, char *buf, size_t bufsize) {
   if (!en || (en->ip->di.i_mode & S_IFMT) != S_IFLNK || bufsize < 2)
     return -EINVAL;
   mutex_lock(&en->fs->lock);
+  ext2_warm_link(en->fs, en->ip);
   int n = ext2_read_link(en->fs, en->ip, buf, bufsize - 1);
   mutex_unlock(&en->fs->lock);
   if (n < 0)
@@ -3692,20 +3877,34 @@ static int ext2_iterate(vfs_node_t *dir, vfs_dirctx_t *c) {
   ext2_fs_t *fs = en->fs;
   int rc = 0;
   mutex_lock(&fs->lock);
-  if (c->pos == 0 && ip->size > fs->bs)
-    ext2_prefetch(fs, ip, 0, ip->size / fs->bs);
+  for (uint64_t lb = 0; c->pos == 0 && ip->size > fs->bs && lb < ip->size / fs->bs;) {
+    struct ext2_run r[8];
+    uint64_t next = lb;
+    int k = 0;
+    EXT2_NOLOCK_IO(fs, k = ext2_prefetch_collect(fs, ip, lb, ip->size / fs->bs - lb,
+                                                 r, 8, &next));
+    if (k) {
+      mutex_unlock(&fs->lock);
+      for (int i = 0; i < k; i++)
+        bc_readahead(fs->bdev, r[i].pblk, r[i].run, fs->bs);
+      mutex_lock(&fs->lock);
+    }
+    if (k < 8 || next <= lb)
+      break;
+    lb = next;
+  }
   while (rc == 0 && c->pos < ip->size) {
     uint64_t l = c->pos / fs->bs;
     uint32_t want = (uint32_t)(c->pos % fs->bs), pblk;
-    rc = ext2_imap(fs, ip, l, &pblk);
+    bc_buf_t *b = NULL;
+    EXT2_NOLOCK_IO(fs, {
+      rc = ext2_imap(fs, ip, l, &pblk);
+      if (rc == 0 && pblk && !(b = ext2_map_get(fs, pblk)))
+        rc = -EIO;
+    });
     if (rc != 0)
       break;
-    if (pblk) {
-      bc_buf_t *b = bc_get(fs->bdev, pblk, fs->bs);
-      if (!b) {
-        rc = -EIO;
-        break;
-      }
+    if (b) {
       const uint8_t *blk = bc_data(b);
       for (uint32_t off = 0; off < fs->bs;) {
         uint16_t rl;
@@ -3781,14 +3980,28 @@ static int64_t ext2_node_write(vfs_node_t *node, uint64_t offset, size_t size,
     return 0;
 
   mutex_lock(&fs->lock);
-  if (offset == (uint64_t)-1) // O_APPEND: al final real del inodo compartido
+  int was_append = offset == (uint64_t)-1;
+  if (was_append) // O_APPEND: al final real del inodo compartido
     offset = ip->size;
   int64_t done = 0;
   if (offset + size < offset) {
     mutex_unlock(&fs->lock);
     return -EFBIG;
   }
-  int rc = ext2_begin_write(fs);
+  // Los bloques de los extremos se cambian a medias: hay que leerlos antes, y eso
+  // sin el cerrojo.
+  for (int k = 0; k < 2 && (ip->di.i_mode & S_IFMT) == S_IFREG; k++) {
+    uint64_t at = k ? offset + size : offset;
+    if (at % fs->bs && at / fs->bs * fs->bs < ip->size)
+      EXT2_NOLOCK_IO(fs, {
+        uint32_t p;
+        if (ext2_imap(fs, ip, at / fs->bs, &p) == 0 && p)
+          bc_put(ext2_map_get(fs, p));
+      });
+  }
+  if (was_append) // otro pudo alargarlo mientras tanto
+    offset = ip->size;
+  int rc = ext2_begin_write_n(fs, 64 + size / fs->bs + size / fs->bs / 64);
   if (rc != 0)
     goto out;
   if ((ip->di.i_mode & S_IFMT) != S_IFREG) {
@@ -3819,6 +4032,18 @@ static int64_t ext2_node_write(vfs_node_t *node, uint64_t offset, size_t size,
       n = size - (size_t)done;
     uint32_t pblk;
     int fresh;
+    // Una escritura enorme puede no caber en una transaccion: se cierra aqui, con el
+    // inodo contando lo escrito hasta ahora.
+    if (fs->jn && done && bc_dirty_meta(fs->bdev) > ext2_jnl_high(fs)) {
+      if (pos > ip->size)
+        ext2_set_size(fs, ip, pos);
+      touched = 1;
+      rc = ext2_ip_flush(fs, ip);
+      if (rc == 0)
+        rc = ext2_begin_write_n(fs, 64 + (size - (size_t)done) / fs->bs);
+      if (rc != 0)
+        break;
+    }
     rc = ext2_bmap_create(fs, ip, lblk, EXT2_NEW_RAW, &pblk, &fresh);
     if (rc != 0) {
       touched = 1; // puede haber cambiado el arbol antes de fallar
@@ -3900,6 +4125,8 @@ static int ext2_node_truncate(vfs_node_t *node, uint64_t new_size) {
   if (ip->pages)
     ext2_pg_sync_ino(fs, ip); // antes de cambiar el tamaño
   if (new_size < ip->size) {
+    if ((rc = ext2_trunc_steps(fs, ip, (new_size + fs->bs - 1) / fs->bs, 0)) != 0)
+      goto out;
     ext2_trunc_blocks(fs, ip, (new_size + fs->bs - 1) / fs->bs);
     uint32_t tail = (uint32_t)(new_size % fs->bs);
     if (tail) { // el resto del último bloque debe quedar a ceros
@@ -4337,6 +4564,31 @@ static int ext2_fsync_op(vfs_node_t *node) {
   return bc_sync_dev(en->fs->bdev) == 0 ? 0 : -EIO;
 }
 
+// Todo lo de la pagina `po` esta en el bcache (o es hueco): copiarla no lee del disco.
+// Si no, *need = bloque del disco que falta (0 = error).
+static int ext2_pg_ready(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t po, uint32_t *need) {
+  uint32_t miss = 0;
+  int ok = 1;
+  uint64_t lb = po * EXT2_PG / fs->bs, end = lb + EXT2_PG / fs->bs;
+  uint64_t last = (ip->size + fs->bs - 1) / fs->bs;
+  if (end > last)
+    end = last;
+  fs->map_miss = &miss;
+  for (; ok && lb < end; lb++) {
+    uint32_t p;
+    if (ext2_imap(fs, ip, lb, &p) != 0) {
+      ok = 0;
+    } else if (p && !bc_present(fs->bdev, p)) {
+      ok = 0;
+      miss = p;
+      fs->miss_run = 1;
+    }
+  }
+  fs->map_miss = NULL;
+  *need = miss;
+  return ok;
+}
+
 // mmap(MAP_SHARED): página `pgoff` (4 KiB) del fichero. Más allá del final
 // -> -EFAULT (el proceso recibe SIGBUS). La página vive mientras el inodo.
 static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out) {
@@ -4363,6 +4615,14 @@ static int ext2_get_page_op(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out
       bc_readahead(fs->bdev, runs[i].pblk, runs[i].run, fs->bs);
   }
   mutex_lock(&fs->lock);
+  // Lo que siga faltando (la cache lo ha echado, o la lectura fallo), sin el cerrojo.
+  for (int i = 0; i < 16; i++) {
+    uint32_t need;
+    if ((ip->di.i_mode & S_IFMT) != S_IFREG || pgoff * EXT2_PG >= ip->size ||
+        ext2_pg_find(ip, pgoff) || ext2_pg_ready(fs, ip, pgoff, &need) || !need)
+      break;
+    ext2_map_load(fs, need);
+  }
   int rc = 0;
   if ((ip->di.i_mode & S_IFMT) != S_IFREG) {
     rc = -ENODEV;
@@ -4432,23 +4692,6 @@ int ext2_peek_page(vfs_node_t *node, uint64_t pgoff, uint64_t *phys_out) {
 }
 
 
-// Todo lo de la pagina `po` esta en el bcache (o es hueco): copiarla no lee del disco.
-static int ext2_pg_ready(ext2_fs_t *fs, ext2_ino_t *ip, uint64_t po) {
-  uint32_t miss = 0;
-  int ok = 1;
-  uint64_t lb = po * EXT2_PG / fs->bs, end = lb + EXT2_PG / fs->bs;
-  uint64_t last = (ip->size + fs->bs - 1) / fs->bs;
-  if (end > last)
-    end = last;
-  fs->map_miss = &miss;
-  for (; ok && lb < end; lb++) {
-    uint32_t p;
-    if (ext2_imap(fs, ip, lb, &p) != 0 || (p && !bc_present(fs->bdev, p)))
-      ok = 0;
-  }
-  fs->map_miss = NULL;
-  return ok;
-}
 
 // Fault-around con creacion: para las paginas [pgoff, pgoff+n) del fichero
 // devuelve la fisica de cada una (0 si no existe o no se pudo), CREANDO las que
@@ -4478,7 +4721,8 @@ int ext2_get_pages_around(vfs_node_t *node, uint64_t pgoff, uint32_t n,
     if (po * EXT2_PG >= ip->size)
       break;
     ext2_pg_t *pg = ext2_pg_find(ip, po);
-    if (!pg && create && ext2_pg_ready(fs, ip, po)) {
+    uint32_t need;
+    if (!pg && create && ext2_pg_ready(fs, ip, po, &need)) {
       if (!ip->pg_hash) {
         ip->pg_hash = kzalloc(EXT2_PG_HASH * sizeof(ext2_pg_t *));
         if (!ip->pg_hash)
@@ -5254,6 +5498,16 @@ static void ext2_rw_register(ext2_fs_t *fs, int add) {
 // sync/umount.
 static int ext2_flushd(void *arg) {
   (void)arg;
+  // Cuanto pueden esperar los metadatos ya confirmados para ir a su sitio
+  // (ext2.home=<s>; las pruebas de cortes usan 1).
+  uint64_t home_s = 30;
+  char v[8];
+  g_burst = cmdline_get("ext2.burst", v, sizeof(v)) && v[0] == '1';
+  if (cmdline_get("ext2.home", v, sizeof(v))) {
+    home_s = 0;
+    for (const char *p = v; *p >= '0' && *p <= '9'; p++)
+      home_s = home_s * 10 + (uint64_t)(*p - '0');
+  }
   while (!kthread_should_stop()) {
     wait_for_completion_timeout(&g_flushd_cv, 5000);
     __atomic_store_n(&g_flushd_kick, 0, __ATOMIC_RELEASE);
@@ -5263,6 +5517,7 @@ static int ext2_flushd(void *arg) {
       if (!fs)
         continue;
       ext2_flush_unlocked(fs);
+      bc_home_writeback(fs->bdev, home_s * 1000000000ull);
     }
     mutex_unlock(&g_rw_lock);
     bc_sync_all();
@@ -5422,7 +5677,7 @@ static int ext2_set_rw_locked(ext2_fs_t *fs) {
 }
 
 // Todo a disco y, si estaba escribible, marca el FS como limpio.
-static int ext2_flush_clean_locked(ext2_fs_t *fs) {
+static int ext2_flush_clean_locked2(ext2_fs_t *fs) {
   if (!fs->rw)
     return bc_sync_dev(fs->bdev) == 0 ? 0 : -EIO;
   ext2_pg_sync_all(fs); // páginas mmap
@@ -5438,6 +5693,12 @@ static int ext2_flush_clean_locked(ext2_fs_t *fs) {
   return rc == 0 ? 0 : -EIO;
 }
 
+static int ext2_flush_clean_locked(ext2_fs_t *fs) {
+  int idle = bc_fs_idle(fs->bdev, 1), rc = ext2_flush_clean_locked2(fs);
+  bc_fs_idle(fs->bdev, idle);
+  return rc;
+}
+
 int g_ext2_final_sync; // apagado en marcha (power.c)
 static int ext2_sync_op(void *fs_priv) {
   ext2_fs_t *fs = fs_priv;
@@ -5446,6 +5707,10 @@ static int ext2_sync_op(void *fs_priv) {
   // Con journal, lo confirmado ya es recuperable: no hace falta marcar el FS como
   // limpio (y volver a marcarlo sucio con la siguiente escritura) en cada sync.
   int rc0 = ext2_flush_unlocked(fs);
+  // sync(2) deja ademas cada cosa en su sitio: quien lea el disco sin pasar por
+  // el journal (un cargador de arranque) lo ve al dia.
+  if (rc0 == 0 && fs->jn)
+    rc0 = bc_checkpoint(fs->bdev);
   if (fs->jn && !g_ext2_final_sync)
     return rc0 == 0 ? 0 : -EIO;
   mutex_lock(&fs->lock);
@@ -5951,10 +6216,11 @@ static int ext2_journal_replay(ext2_fs_t *fs) {
 // ---------------------------------------------------------------------------
 // E9 (L4): escritura por el journal. Cada volcado de metadatos es una
 // transacción jbd2 completa (descriptores + bloques + commit) que se añade al
-// final del log; después los bloques se escriben en su sitio sin barrera. Son dos
+// final del log; a su sitio van más tarde y juntos (bcache, lista `home`). Son dos
 // vaciados de la caché del disco por transacción. El log se vacía (start = 0, con
-// los bloques ya firmes en su sitio) cuando no cabe otra, al desmontar y antes de
-// reutilizar bloques liberados: así no hacen falta registros de revocación. Si se
+// los bloques ya firmes en su sitio) cuando queda poco sitio, en sync(2), al
+// desmontar y antes de reutilizar bloques liberados que esten en el log (`logged`):
+// así no hacen falta registros de revocación. Si se
 // va la luz, el siguiente montaje reproduce las transacciones confirmadas.
 // ---------------------------------------------------------------------------
 #define JNL_STAGE 128u // bloques por escritura
@@ -5968,9 +6234,14 @@ typedef struct ext2_jnl {
   int v3;
   uint8_t uuid[16];
   uint8_t *jsb, *desc;
+  // Bloques con copia en el log desde que se vacio: tabla abierta, 0 = libre.
+  // logpos: donde esta su ultima copia confirmada (bit 31: empezaba por el numero
+  // magico del journal, que en el log va a cero).
+  uint32_t *logged, *logpos, logmask, nlogged;
 } ext2_jnl_t;
 
 static uint32_t ext2_jnl_cap(const ext2_fs_t *fs) { return fs->jn->cap; }
+static uint32_t ext2_jnl_room(const ext2_fs_t *fs) { return fs->jn->maxlen - fs->jn->first; }
 
 static void put_be16(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t)(v >> 8);
@@ -6056,18 +6327,70 @@ static uint8_t *jnl_add(ext2_jnl_t *j, uint32_t *idx, const void *data) {
   return p;
 }
 
-// Escribe `n` bloques de metadatos como una transacción y la confirma.
+// Entrada de `blk` en la tabla, o la libre donde iria.
+static uint32_t jnl_slot(const ext2_jnl_t *j, uint32_t blk) {
+  uint32_t i = blk * 2654435761u & j->logmask;
+  while (j->logged[i] && j->logged[i] != blk)
+    i = (i + 1) & j->logmask;
+  return i;
+}
+#define JNL_NOTE_FULL(j) ((j)->nlogged > (j)->logmask / 4 * 3)
+static void jnl_note(ext2_jnl_t *j, uint32_t blk) {
+  if (JNL_NOTE_FULL(j)) // solo tras muchos errores: jnl_has dira que si a todo
+    return;
+  uint32_t i = jnl_slot(j, blk);
+  if (!j->logged[i]) {
+    __atomic_store_n(&j->logged[i], blk, __ATOMIC_RELEASE);
+    j->nlogged++;
+  }
+}
+// Alguno de [blk, blk+n) tiene copia en el log: reproducirlo lo pisaria.
+static int jnl_has(const ext2_jnl_t *j, uint32_t blk, uint32_t n) {
+  if (!j->used)
+    return 0;
+  if (JNL_NOTE_FULL(j))
+    return 1;
+  if (n > j->logmask) {
+    for (uint32_t i = 0; i <= j->logmask; i++)
+      if (j->logged[i] && j->logged[i] - blk < n)
+        return 1;
+    return 0;
+  }
+  for (uint32_t k = 0; k < n; k++)
+    for (uint32_t i = (blk + k) * 2654435761u & j->logmask; j->logged[i];
+         i = (i + 1) & j->logmask)
+      if (j->logged[i] == blk + k)
+        return 1;
+  return 0;
+}
+// Los `nb` primeros tramos liberados se pueden volver a dar sin vaciar el log.
+// Con fs->lock, y ya volcado lo que los solto.
+static int ext2_frees_logged(ext2_fs_t *fs, uint32_t nb) {
+  for (uint32_t i = 0; fs->jn && i < nb; i++)
+    if (jnl_has(fs->jn, fs->pend_blk[i].pblk, fs->pend_blk[i].run & ~EXT2_RUN_BUSY))
+      return 1;
+  return 0;
+}
+
+// Escribe `n` bloques de metadatos como una transacción y la confirma. 1 = hecho,
+// pero queda poco log: lo confirmado debe ir ya a su sitio.
 static int jnl_commit(void *priv, bc_buf_t **bufs, uint32_t n) {
   ext2_jnl_t *j = priv;
   ext2_fs_t *fs = j->fs;
   uint32_t bs = fs->bs, tb = j->tag_bytes, tail = j->v3 ? 4 : 0;
   uint32_t per = (bs - 12 - tail - 16) / tb;
   uint32_t need = n + (n + per - 1) / per + 1;
-  if (need > j->maxlen - j->first)
-    return -EIO;
+  if (need > j->maxlen - j->first) { // ni a medias ni repartida: no se confirma
+    LOG_ERR("[EXT2] %s: %u bloques de metadatos no caben en el journal",
+            fs->bdev->name, n);
+    return -EFBIG;
+  }
   if (j->used + need > j->maxlen - j->first)
     return -ENOSPC;
   uint32_t seq = j->seq, idx = j->head, i = 0;
+  // Antes de escribir: nunca hay menos bloques apuntados que copias en el log.
+  for (uint32_t k = 0; k < n; k++)
+    jnl_note(j, (uint32_t)bc_block_no(bufs[k]));
   uint8_t seqb[4];
   put_be32(seqb, seq);
   j->sn = 0;
@@ -6134,9 +6457,33 @@ static int jnl_commit(void *priv, bc_buf_t **bufs, uint32_t n) {
     put_be32(cb + 16, ext4_crc32c(j->seed, cb, bs));
   if (jnl_wr(j, idx, cb) != 0 || bdev_flush(fs->bdev) != 0)
     return -EIO;
+  // Confirmada: desde ahora la copia buena de cada bloque es esta.
+  idx = j->head;
+  for (i = 0; i < n; i++) {
+    if (i % per == 0)
+      idx = jnl_next(j, idx); // descriptor
+    uint32_t s = jnl_slot(j, (uint32_t)bc_block_no(bufs[i]));
+    if (j->logged[s])
+      j->logpos[s] = idx | (be32(bc_data(bufs[i])) == JBD2_MAGIC ? 1u << 31 : 0);
+    idx = jnl_next(j, idx);
+  }
   j->head = jnl_next(j, idx);
   j->used += need;
   j->seq++;
+  uint32_t room = j->maxlen - j->first;
+  return room < 4 * j->cap || room - j->used < 2 * j->cap + 64;
+}
+
+// Lee del log la ultima copia confirmada de `blk`.
+static int jnl_old(void *priv, uint32_t blk, void *buf) {
+  ext2_jnl_t *j = priv;
+  ext2_fs_t *fs = j->fs;
+  uint32_t s = jnl_slot(j, blk), spb = fs->bs / fs->bdev->sector_size;
+  uint32_t pos = j->logged[s] ? j->logpos[s] : 0;
+  if (!pos || bdev_read(fs->bdev, (uint64_t)j->map[pos & ~(1u << 31)] * spb, spb, buf) != 0)
+    return -EIO;
+  if (pos >> 31)
+    put_be32(buf, JBD2_MAGIC);
   return 0;
 }
 
@@ -6151,6 +6498,9 @@ static int jnl_ckpt(void *priv) {
     return -EIO;
   j->used = 0;
   j->head = j->first;
+  memset(j->logged, 0, ((size_t)j->logmask + 1) * 4);
+  memset(j->logpos, 0, ((size_t)j->logmask + 1) * 4);
+  j->nlogged = 0;
   return 0;
 }
 
@@ -6179,7 +6529,13 @@ static int ext2_jnl_open(ext2_fs_t *fs) {
   j->jsb = kmalloc(fs->bs);
   j->desc = kmalloc(fs->bs);
   j->stage = kmalloc_dirty((size_t)JNL_STAGE * fs->bs);
-  if (!j->map || !j->jsb || !j->desc || !j->stage) {
+  j->logmask = 1024;
+  while (j->logmask < j->maxlen * 2 && j->logmask < 1u << 30)
+    j->logmask *= 2;
+  j->logged = kzalloc((size_t)j->logmask * 4);
+  j->logpos = kzalloc((size_t)j->logmask * 4);
+  j->logmask--;
+  if (!j->map || !j->jsb || !j->desc || !j->stage || !j->logged || !j->logpos) {
     rc = -ENOMEM;
     goto fail;
   }
@@ -6200,7 +6556,7 @@ static int ext2_jnl_open(ext2_fs_t *fs) {
     memcpy(j->jsb, bc_data(h), fs->bs);
     bc_put(h);
   }
-  // Una transacción debe caber entera (descriptores + bloques + commit).
+  // cap: tamaño que se busca por transacción; el tope de verdad es el log entero.
   uint32_t room = j->maxlen - j->first - 2;
   uint32_t per_desc = (fs->bs - 12 - (j->v3 ? 4 : 0) - 16) / j->tag_bytes;
   if (per_desc == 0) {
@@ -6208,7 +6564,9 @@ static int ext2_jnl_open(ext2_fs_t *fs) {
     goto fail;
   }
   j->cap = (uint32_t)((uint64_t)room * per_desc / (per_desc + 1));
-  if (j->cap > room / 2 && room / 2 >= 256)
+  if (j->cap > room / 5 && room / 5 >= 256)
+    j->cap = room / 5; // sitio para ir dejando transacciones (ver jnl_commit)
+  else if (j->cap > room / 2 && room / 2 >= 256)
     j->cap = room / 2; // que quepan al menos dos
   if (j->cap > 2048)
     j->cap = 2048;
@@ -6218,7 +6576,7 @@ static int ext2_jnl_open(ext2_fs_t *fs) {
   }
   fs->jn = j;
   j->head = j->first;
-  bc_set_journal(fs->bdev, jnl_commit, jnl_ckpt, j, j->cap);
+  bc_set_journal(fs->bdev, jnl_commit, jnl_ckpt, jnl_old, j);
   LOG_INFO("[EXT2] %s: escrituras por el journal (%u bloques, transacciones de hasta %u)",
            fs->bdev->name, j->maxlen, j->cap);
   return 0;
@@ -6227,6 +6585,8 @@ fail:
   kfree(j->jsb);
   kfree(j->desc);
   kfree(j->stage);
+  kfree(j->logged);
+  kfree(j->logpos);
   kfree(j);
   return rc;
 }
@@ -6235,12 +6595,14 @@ static void ext2_jnl_close(ext2_fs_t *fs) {
   ext2_jnl_t *j = fs->jn;
   if (!j)
     return;
-  bc_set_journal(fs->bdev, NULL, NULL, NULL, 0);
+  bc_set_journal(fs->bdev, NULL, NULL, NULL, NULL);
   fs->jn = NULL;
   kfree(j->map);
   kfree(j->jsb);
   kfree(j->desc);
   kfree(j->stage);
+  kfree(j->logged);
+  kfree(j->logpos);
   kfree(j);
 }
 

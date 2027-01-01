@@ -7,6 +7,7 @@
 #include "sched.h"
 #include "string.h"
 #include "uaccess.h"
+#include "wait.h"
 
 // ---------------------------------------------------------------------------
 // Estado global
@@ -225,6 +226,50 @@ static int validate_io(block_device_t *bdev, uint64_t lba, uint32_t count) {
   return 0;
 }
 
+// Lecturas en marcha de quien no es "idle", y cuando acabo la ultima, por disco
+// entero. Tabla aparte: block_device_t es parte de la ABI de los .kur. Si dos discos
+// caen en la misma entrada solo se ceden el paso de mas.
+static struct fg_reads {
+  int n;
+  uint64_t last;
+} g_fg[32];
+static struct fg_reads *fg_of(block_device_t *bdev) {
+  while (bdev->is_partition && bdev->parent)
+    bdev = bdev->parent;
+  return &g_fg[((uint64_t)(uintptr_t)bdev * 0x9E3779B97F4A7C15ull) >> 59];
+}
+
+bio_t *bio_queue_take(bio_t **head, bio_t **tail, int *ahead) {
+  bio_t *h = *head, *got = h, *prev = NULL;
+  if (!h)
+    return NULL;
+  if (h->op != BIO_READ && *ahead < BIO_RD_AHEAD) {
+    int n = 0;
+    for (bio_t *p = h, *b = h->next; b && n < BIO_RD_SCAN; p = b, b = b->next, n++) {
+      if (b->op != BIO_READ)
+        continue;
+      int clash = 0;
+      for (bio_t *w = h; w != b && !clash; w = w->next)
+        clash = w->op == BIO_WRITE && w->lba < b->lba + b->count &&
+                b->lba < w->lba + w->count;
+      if (!clash) {
+        got = b;
+        prev = p;
+        break;
+      }
+    }
+  }
+  *ahead = prev ? *ahead + 1 : 0;
+  if (prev)
+    prev->next = got->next;
+  else
+    *head = got->next;
+  if (*tail == got)
+    *tail = prev;
+  got->next = NULL;
+  return got;
+}
+
 int bdev_read(block_device_t *bdev, uint64_t lba, uint32_t count, void *buf) {
   if (!bdev || !buf)
     return -EINVAL;
@@ -247,15 +292,54 @@ int bdev_read(block_device_t *bdev, uint64_t lba, uint32_t count, void *buf) {
   task_t *t = sched_current();
   if (!t || t->io_depth)
     return blk_submit_wait(&bio);
+  struct fg_reads *fg = fg_of(bdev);
   uint64_t t0 = ktime_ns();
+  if (!t->io_idle)
+    __atomic_fetch_add(&fg->n, 1, __ATOMIC_RELAXED);
   if (t->proc)
     __atomic_fetch_add(&t->proc->io_rbytes, (uint64_t)count * bdev->sector_size,
                        __ATOMIC_RELAXED);
   t->io_depth = 1;
   rc = blk_submit_wait(&bio);
   t->io_depth = 0;
-  t->io_ns += ktime_ns() - t0;
+  uint64_t t1 = ktime_ns();
+  t->io_ns += t1 - t0;
+  if (!t->io_idle) {
+    __atomic_store_n(&fg->last, t1, __ATOMIC_RELAXED);
+    __atomic_fetch_sub(&fg->n, 1, __ATOMIC_RELAXED);
+  }
   return rc;
+}
+
+#define BG_MAX_NS 50000000ull
+void bdev_bg_gate(block_device_t *bdev) {
+  struct fg_reads *fg = fg_of(bdev);
+  uint64_t t0 = ktime_ns(), now = t0;
+  while (__atomic_load_n(&fg->n, __ATOMIC_RELAXED) > 0 && now - t0 < BG_MAX_NS) {
+    if (sleep_until_interruptible(now + 2000000ull) != 0)
+      return;
+    now = ktime_ns();
+  }
+}
+
+// Quien pidio la clase de E/S "idle" (la precarga del arranque) espera a que nadie
+// mas haya leido del disco en los ultimos IDLE_GAP_NS. Como mucho IDLE_MAX_NS, para
+// que siempre avance. Llamar SIN cerrojos y antes de pedir nada.
+#define IDLE_GAP_NS 30000000ull
+#define IDLE_MAX_NS 1000000000ull
+void bdev_idle_gate(block_device_t *bdev) {
+  task_t *t = sched_current();
+  if (!t || !t->io_idle || !bdev)
+    return;
+  struct fg_reads *fg = fg_of(bdev);
+  uint64_t t0 = ktime_ns(), now = t0;
+  while (now - t0 < IDLE_MAX_NS &&
+         (__atomic_load_n(&fg->n, __ATOMIC_RELAXED) > 0 ||
+          now - __atomic_load_n(&fg->last, __ATOMIC_RELAXED) < IDLE_GAP_NS)) {
+    if (sleep_until_interruptible(now + 10000000ull) != 0)
+      return; // hay una señal
+    now = ktime_ns();
+  }
 }
 
 int bdev_write(block_device_t *bdev, uint64_t lba, uint32_t count,

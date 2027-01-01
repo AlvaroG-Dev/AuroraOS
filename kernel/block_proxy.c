@@ -98,15 +98,46 @@ static void pend_push(blkp_io_t *io) {
   g_pend_tail = io;
 }
 
-static blkp_io_t *pend_pop(void) {
-  blkp_io_t *io = g_pend_head;
-  if (io) {
-    g_pend_head = io->next;
-    if (!g_pend_head)
-      g_pend_tail = NULL;
-    io->next = NULL;
+// Lecturas que pueden adelantar a una escritura pendiente antes de que pase esta.
+#define BLKP_RD_AHEAD 4
+#define BLKP_RD_SCAN 64
+static uint32_t g_rd_ahead;
+
+// La siguiente peticion a entregar (sigue en la cola). Una lectura tiene a alguien
+// esperando y casi todas las escrituras son del volcado: pasan antes, salvo que
+// pisen una escritura anterior del mismo disco. Cada BLKP_RD_AHEAD adelantos va la
+// primera de la cola, para que un fsync no espere sin fin.
+static blkp_io_t *pend_next(void) {
+  blkp_io_t *head = g_pend_head;
+  if (!head || head->bio->op == BIO_READ || g_rd_ahead >= BLKP_RD_AHEAD)
+    return head;
+  int n = 0;
+  for (blkp_io_t *io = head->next; io && n < BLKP_RD_SCAN; io = io->next, n++) {
+    if (io->bio->op != BIO_READ)
+      continue;
+    int clash = 0;
+    for (blkp_io_t *w = head; w != io && !clash; w = w->next)
+      clash = w->bio->op == BIO_WRITE && w->disk == io->disk &&
+              w->bio->lba < io->bio->lba + io->bio->count &&
+              io->bio->lba < w->bio->lba + w->bio->count;
+    if (!clash)
+      return io;
   }
-  return io;
+  return head;
+}
+
+static void pend_remove(blkp_io_t *io) {
+  blkp_io_t *prev = NULL;
+  for (blkp_io_t *p = g_pend_head; p && p != io; p = p->next)
+    prev = p;
+  g_rd_ahead = prev ? g_rd_ahead + 1 : 0;
+  if (prev)
+    prev->next = io->next;
+  else
+    g_pend_head = io->next;
+  if (g_pend_tail == io)
+    g_pend_tail = prev;
+  io->next = NULL;
 }
 
 static void inflight_add(blkp_io_t *io) {
@@ -398,7 +429,7 @@ static int64_t blkp_fetch(uint64_t arg) {
 
   for (;;) {
     unsigned long fl = spin_lock_irqsave(&g_lock);
-    io = g_pend_head;
+    io = pend_next();
     if (io) {
       ss = io->disk->bdev.sector_size;
       bio_t *bio = io->bio;
@@ -413,7 +444,7 @@ static int64_t blkp_fetch(uint64_t arg) {
         spin_unlock_irqrestore(&g_lock, fl);
         return -EMSGSIZE; // sin sacar de la cola: reintentar con más buffer
       }
-      pend_pop();
+      pend_remove(io);
       io->chunk = chunk;
       io->tag = ++g_next_tag;
       io_arm(io);

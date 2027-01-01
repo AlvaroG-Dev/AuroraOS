@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -53,7 +54,6 @@ static char *default_envp[] = {
     "XDG_RUNTIME_DIR=/run/user/0",
     "WAYLAND_DISPLAY=wayland-0",
     "LANG=C.UTF-8",
-    "FONTCONFIG_FILE=/usr/share/fontconfig/fonts.conf",
     "XDG_DATA_DIRS=/var/lib/flatpak/exports/share:/usr/share",
     // Que ningun toolkit dibuje su propia barra de titulo: la unica es la de
     // Aurora (los que no lo respetan se recortan en aurora-wayland, ver
@@ -446,7 +446,7 @@ static int lock_wanted(void) {
 // Precarga: mientras se ve el bloqueo se leen las apps y bibliotecas del
 // escritorio para que la cache de bloques las tenga (el medio puede ser una ISO
 // fria: cada fallo de pagina costaba decenas de ms). Hijo con prioridad minima;
-// aur.preload=0 lo desactiva. Tope de 384 MiB.
+// aur.preload=0 lo desactiva. Tope de 384 MiB en total.
 static long long g_preload_max = 12 << 20; // tamano maximo por fichero
 
 static void preload_file(const char *path, long long *budget) {
@@ -492,7 +492,18 @@ static void spawn_preload(void) {
   if (fork() != 0)
     return;
   nice(19);
+  // Solo con el disco libre (IOPRIO_CLASS_IDLE): en un disco duro la precarga le
+  // quitaba el sitio a lo que el usuario abria en los primeros 45 s.
+  syscall(SYS_ioprio_set, 1, 0, 3 << 13);
+  // La cache de bloques es un cuarto de la RAM, hasta 512 MiB (bc_autosize). Pasar
+  // de ahi seria echar lo primero que se leyo: como mucho, tres cuartos.
   long long budget = 384LL << 20;
+  struct sysinfo si;
+  if (sysinfo(&si) == 0) {
+    long long lim = (long long)si.totalram * si.mem_unit / 4 * 3 / 4;
+    if (lim < budget)
+      budget = lim;
+  }
   static const char *bins[] = {
       "/usr/bin/aurora-wayland", "/usr/bin/Xwayland", "/usr/bin/xkbcomp",
       "/usr/bin/terminal", "/usr/bin/bash", "/bin/sh", "/usr/bin/ls",
@@ -501,6 +512,21 @@ static void spawn_preload(void) {
       "/usr/bin/monitor", NULL};
   for (int i = 0; bins[i]; i++)
     preload_file(bins[i], &budget);
+  // Firefox: libxul (~190 MB) y omni.ja; sin esto el primer arranque lee todo del
+  // disco por fallos de pagina (10-15 s en el sistema instalado). Antes que Wine y
+  // el resto de bibliotecas: es lo que mas tarda en abrirse.
+  if (access("/usr/lib/firefox/libxul.so", R_OK) == 0) {
+    g_preload_max = 256 << 20;
+    static const char *ff[] = {
+        "/usr/lib/firefox/libxul.so", "/usr/lib/firefox/firefox-bin",
+        "/usr/lib/firefox/omni.ja", "/usr/lib/firefox/browser/omni.ja",
+        "/usr/lib/firefox/libmozsandbox.so", "/usr/lib/firefox/libmozgtk.so",
+        "/usr/lib/firefox/libnss3.so", "/usr/lib/firefox/libmozsqlite3.so",
+        "/usr/lib/firefox/libnspr4.so", "/usr/lib/firefox/liblgpllibs.so", NULL};
+    for (int i = 0; ff[i]; i++)
+      preload_file(ff[i], &budget);
+    g_preload_max = 12 << 20;
+  }
   // Wine: lo que cargan su escritorio (explorer) y una app sencilla. Desde un
   // pendrive cada fallo de pagina cuesta ~20 ms y abrir la primera app de
   // Wine tardaba minutos (Portege, 2026-12-03). Mesa por software (Wine va
@@ -549,21 +575,6 @@ static void spawn_preload(void) {
       }
     if (d)
       closedir(d);
-    g_preload_max = 12 << 20;
-  }
-  // Firefox: libxul (~190 MB) y omni.ja; sin esto el primer arranque lee todo del
-  // disco por fallos de pagina (10-15 s en el sistema instalado). Presupuesto aparte.
-  if (access("/usr/lib/firefox/libxul.so", R_OK) == 0) {
-    long long fb = 320LL << 20;
-    g_preload_max = 256 << 20;
-    static const char *ff[] = {
-        "/usr/lib/firefox/libxul.so", "/usr/lib/firefox/firefox-bin",
-        "/usr/lib/firefox/omni.ja", "/usr/lib/firefox/browser/omni.ja",
-        "/usr/lib/firefox/libmozsandbox.so", "/usr/lib/firefox/libmozgtk.so",
-        "/usr/lib/firefox/libnss3.so", "/usr/lib/firefox/libmozsqlite3.so",
-        "/usr/lib/firefox/libnspr4.so", "/usr/lib/firefox/liblgpllibs.so", NULL};
-    for (int i = 0; ff[i]; i++)
-      preload_file(ff[i], &fb);
     g_preload_max = 12 << 20;
   }
   preload_dir("/lib/x86_64-linux-gnu", &budget);
@@ -674,6 +685,7 @@ struct svc {
   time_t retry_at;     // 0 = sin reintento pendiente
   const char *need;    // paquete opcional: se arranca cuando aparezca este fichero
   int started_once;
+  int session;         // corre como el usuario de la sesion y con su entorno
 };
 static struct svc g_svcs[] = {
     // Servicio Bluetooth: espera a /dev/hci0 y reconecta teclados/ratones emparejados.
@@ -685,6 +697,12 @@ static struct svc g_svcs[] = {
     // Bus de sistema D-Bus (Flatpak, polkit...). Puede instalarse con apt sin reiniciar.
     {"/usr/sbin/aurora-dbus", "exec /usr/sbin/aurora-dbus > /dev/kmsg 2>&1", 0, 0, 0, 0,
      "/usr/bin/dbus-daemon", 0},
+    // Bus de sesion (no hay systemd --user): apps de GNOME, Flatpak y portales
+    // lo buscan en $XDG_RUNTIME_DIR/bus. Lo que el active hereda la sesion.
+    {"/usr/bin/dbus-daemon",
+     "exec /usr/bin/dbus-daemon --session --address=unix:path=$XDG_RUNTIME_DIR/bus"
+     " --nofork --nopidfile",
+     0, 0, 0, 0, "/usr/bin/dbus-daemon", 0, 1},
 };
 #define SVC_N ((int)(sizeof(g_svcs) / sizeof(g_svcs[0])))
 
@@ -693,10 +711,32 @@ static void svc_start(struct svc *v) {
   if (access(v->bin, X_OK) != 0 || (v->need && access(v->need, X_OK) != 0))
     return;
   v->started_once = 1;
+  if (v->session) {
+    char dir[64], sock[80];
+    unsigned uid = g_sess_ok ? (unsigned)g_sess_pw.pw_uid : 0;
+    snprintf(dir, sizeof(dir), "/run/user/%u", uid);
+    snprintf(sock, sizeof(sock), "%s/bus", dir);
+    mkdir(dir, 0700);
+    unlink(sock); // el de un bus muerto
+  }
   pid_t pid = fork();
   if (pid == 0) {
     char *argv[] = {"sh", "-c", (char *)v->cmd, NULL};
-    execve("/bin/bash", argv, default_envp);
+    if (v->session) {
+      int k = open("/dev/kmsg", O_WRONLY); // antes de perder privilegios
+      if (k >= 0) {
+        dup2(k, 1);
+        dup2(k, 2);
+        if (k > 2)
+          close(k);
+      }
+      setsid();
+      if (g_sess_ok &&
+          (initgroups(g_sess_pw.pw_name, g_sess_pw.pw_gid) != 0 ||
+           setgid(g_sess_pw.pw_gid) != 0 || setuid(g_sess_pw.pw_uid) != 0))
+        _exit(127);
+    }
+    execve("/bin/bash", argv, v->session ? session_envp() : default_envp);
     _exit(127);
   }
   if (pid > 0) {
@@ -758,6 +798,19 @@ static void run_bluetooth(void) { svc_start(&g_svcs[0]); }
 static void run_wifi(void) { svc_start(&g_svcs[1]); }
 static void run_escritorio(void) { svc_start(&g_svcs[2]); }
 static void run_dbus(void) { svc_start(&g_svcs[3]); }
+// Al arrancar y en cada cambio de usuario: el bus es de la sesion actual.
+static void run_session_bus(void) {
+  struct svc *v = &g_svcs[4];
+  if (v->pid > 0) {
+    kill(v->pid, SIGTERM);
+    waitpid(v->pid, NULL, 0);
+  }
+  v->pid = 0;
+  v->fails = 0;
+  v->retry_at = 0;
+  v->started_once = 0;
+  svc_start(v);
+}
 
 // aurora-update U1/U3: daemon = boot-check + comprobacion periodica. Tras un arranque de prueba confirma el slot (o, si el cargador
 // volvio al slot anterior, restaura la raiz). Va en segundo plano y espera por dentro.
@@ -926,6 +979,13 @@ static void read_switch_request(char *name, size_t cap) {
 }
 
 int main(void) {
+  // fusermount (Flatpak, AppImage), mount y df leen /etc/mtab. La raiz real no
+  // lo trae y aurora-update no lo pondria en un sistema ya instalado.
+  (void)symlink("/proc/self/mounts", "/etc/mtab");
+  // fontconfig lee /etc/fonts/fonts.conf. Puesto ahi y no con FONTCONFIG_FILE:
+  // la variable se heredaba dentro de Flatpak, donde esa ruta no existe.
+  (void)mkdir("/etc/fonts", 0755);
+  (void)symlink("/usr/share/fontconfig/fonts.conf", "/etc/fonts/fonts.conf");
   setup_gtk4_config();
   gpu_env_setup();
   {
@@ -960,6 +1020,7 @@ int main(void) {
   run_wifi();
   run_escritorio();
   run_dbus();
+  run_session_bus();
   if (!testing)
     run_firstboot_packages();
   if (!testing)
@@ -1010,6 +1071,7 @@ int main(void) {
         term = -1;
         wl = -1;
         session_init(want);
+        run_session_bus();
         wl_restarts = 0;
         term = spawn_terminal();
         wl = testing ? -1 : spawn_wayland();

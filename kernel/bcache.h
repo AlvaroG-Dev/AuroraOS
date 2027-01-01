@@ -70,16 +70,24 @@ void bc_balance(block_device_t *bdev, uint32_t bs); // tras escribir, sin cerroj
 
 // Journal (jbd2) de un dispositivo: los metadatos sucios (los que no son datos de
 // ficheros) se escriben como UNA transacción por commit(), que al volver la ha
-// dejado firme en el disco (y con ella los datos escritos antes); luego van a su
-// sitio sin barrera. commit() devuelve -ENOSPC si el log está lleno: entonces se
-// llama a ckpt(), que lo vacía cuando lo confirmado ya está firme en su sitio.
+// dejado firme en el disco (y con ella los datos escritos antes). A su sitio van
+// más tarde (bc_home_writeback, bc_checkpoint) y sin barrera. commit() devuelve 1
+// si va quedando poco log (entonces van enseguida) y -ENOSPC si está lleno; ckpt()
+// lo vacía cuando lo confirmado ya está firme en su sitio.
 // `bufs` es un retrato privado. Ninguna de las dos puede llamar a bc_sync_*.
-// max_blocks = bloques por transacción.
+// Cada commit() lleva TODOS los metadatos sucios: el FS cuida de que quepan en el log.
 typedef int (*bc_commit_fn)(void *priv, bc_buf_t **bufs, uint32_t n);
 typedef int (*bc_ckpt_fn)(void *priv);
+// Lee del log la ultima copia confirmada del bloque `blk`.
+typedef int (*bc_old_fn)(void *priv, uint32_t blk, void *buf);
 void bc_set_journal(block_device_t *bdev, bc_commit_fn commit, bc_ckpt_fn ckpt,
-                    void *priv, uint32_t max_blocks); // commit == NULL: quitarlo
-// Vacía el log. Hace falta tras bc_sync_dev() y ANTES de dar otro uso a un bloque
+                    bc_old_fn old, void *priv); // commit == NULL: quitarlo
+// Con el cerrojo del FS tomado solo se puede volcar entre dos operaciones: se avisa con
+// bc_fs_idle(b, 1) y despues se repone lo que devolvio.
+int bc_fs_idle(block_device_t *bdev, int on);
+// Escribe en su sitio lo confirmado hace mas de `age_ns` (o ya, si es mucho).
+void bc_home_writeback(block_device_t *bdev, uint64_t age_ns);
+// Escribe en su sitio todo lo confirmado y vacía el log. Hace falta tras bc_sync_dev() y ANTES de dar otro uso a un bloque
 // de metadatos liberado: si no, reproducir el log pisaría su contenido nuevo.
 int bc_checkpoint(block_device_t *bdev);
 

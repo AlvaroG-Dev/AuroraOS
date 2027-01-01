@@ -1008,8 +1008,10 @@ static int run_store(void) {
         }
         sys_win_destroy(g_win);
         _exit(0);
-      } else if (ev.type == WINSRV_EV_TTY_INPUT && g_focus_search) {
-        int c = (int)(ev.x & 0xFF);
+      } else if ((ev.type == WINSRV_EV_TTY_INPUT ||
+                  (ev.type == WINSRV_EV_MENU && aui_menu_key(ev.x))) &&
+                 g_focus_search) {
+        int c = ev.type == WINSRV_EV_MENU ? aui_menu_key(ev.x) : (int)(ev.x & 0xFF);
         if (c == '\r' || c == '\n')
           do_search_or_catalog();
         else if (c == 0x1B) {
@@ -1017,7 +1019,7 @@ static int run_store(void) {
           g_qf.len = 0;
           do_search_or_catalog();
         } else if (c != '\t') {
-          aui_field_key(&g_qf, (int)ev.x);
+          aui_field_key(&g_qf, c);
           g_scroll = 0;
           g_cat = 0;
           if (g_searching)

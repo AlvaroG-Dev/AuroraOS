@@ -128,13 +128,15 @@ int64_t k_pidfd_open(uint64_t pid, uint64_t flags, uint64_t a3, uint64_t a4,
     return -EINVAL;
   if (pid == 0 || pid > 0xFFFFFFFFULL)
     return -EINVAL;
-  if (!process_find_by_pid((uint32_t)pid))
+  // El pid llega en el espacio de quien llama; dentro del nucleo es el global.
+  uint32_t gpid = process_gpid_from_user(proc, (uint32_t)pid, 0);
+  if (!gpid || !process_find_by_pid(gpid))
     return -ESRCH;
   exit_wq_ensure();
   pidfd_ctx_t *c = (pidfd_ctx_t *)kzalloc(sizeof(*c));
   if (!c)
     return -ENOMEM;
-  c->pid = (uint32_t)pid;
+  c->pid = gpid;
   // pidfd_open siempre es close-on-exec.
   int64_t fd = install_anon(proc, "anon_inode:[pidfd]", &pidfd_ops, c, 0, true);
   if (fd < 0)
@@ -261,7 +263,8 @@ int64_t k_inotify_add_watch(uint64_t fd, uint64_t path_uptr, uint64_t mask,
     vfs_fd_put_ref(f);
     return -EFAULT;
   }
-  const char *cwd = proc->cwd[0] ? proc->cwd : "/";
+  char cwd[VFS_PATH_MAX];
+  process_fs_snapshot(proc, cwd, sizeof(cwd), NULL, 0);
   int rc = vfs_resolve_path(cwd, raw, abs, sizeof(abs));
   int64_t ret;
   if (rc != 0) {

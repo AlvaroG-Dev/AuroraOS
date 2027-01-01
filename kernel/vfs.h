@@ -294,6 +294,8 @@ struct vfs_node {
   int64_t atime_sec;
   int64_t ctime_sec;
   uint64_t blocks; // unidades de 512 bytes
+  // FUSE sin "default_permissions": los permisos los decide el demonio.
+  int no_perm_check;
   // Espacio de montaje por cuyo arbol se llego (su `name` es relativo a el).
   void *mntns;
 };
@@ -311,6 +313,24 @@ struct vfs_node {
 //   - Devuelve un vfs_node_t recién kmalloc'd (que el VFS liberará con
 //     kfree cuando el último fd se cierre), o NULL si no existe.
 // ---------------------------------------------------------------------------
+// El ultimo montaje de `path` es dueño de su FS: al desaparecer el ultimo
+// (umount, fin del espacio de montaje) se llama a ops->umount.
+void vfs_set_mount_private(const char *path);
+
+// Como se ve un montaje en /proc/mounts (FS con tipo, origen u opciones
+// propios; FUSE).
+// Descriptores por mensajes: readv/writev son UN mensaje.
+#define VFS_MSG_SOCKET 1
+#define VFS_MSG_FUSE 2
+int vfs_fd_is_msg(void *proc, int fd);
+int64_t vfs_msg_io(void *proc, int fd, void *kbuf, size_t n, int write);
+
+struct vfs_mount_desc {
+  char type[32];
+  char source[64];
+  char opts[64];
+};
+
 struct vfs_fs_ops {
   vfs_node_t *(*lookup)(void *fs_priv, const char *path);
   const char *name; // para logs
@@ -631,9 +651,11 @@ int64_t vfs_node_ioctl(vfs_node_t *node, unsigned long req, uint64_t arg);
 
 // Callback para vfs_for_each_mount. Devuelve 0 para continuar,
 // != 0 para parar. Los punteros solo son válidos durante la llamada.
+struct vfs_mount_desc;
 typedef int (*vfs_mount_iter_cb_t)(const char *path, const char *fs_name,
                                    int is_bind, const char *bind_source,
-                                   void *arg);
+                                   void *arg,
+                                   const struct vfs_mount_desc *desc);
 void vfs_for_each_mount(vfs_mount_iter_cb_t cb, void *arg);
 
 // [3.3.c] Variante de vfs_readdir que opera sobre un nodo ya resuelto.

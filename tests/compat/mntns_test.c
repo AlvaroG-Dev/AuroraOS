@@ -74,6 +74,8 @@ static int sandbox(uid_t uid, gid_t gid) {
   int procfd = open("/proc", O_PATH);
   OK(syscall(SYS_pivot_root, "/tmp", "oldroot") == 0, "pivot_root base");
   OK(chdir("/") == 0, "chdir /");
+  // La raiz nueva se monto encima de /tmp: lo de debajo es del arbol viejo.
+  OK(has("/oldroot/tmp/mntns-host", "en el tmp"), "/tmp tapado sigue en oldroot");
   OK(openat(procfd, "self/status", O_RDONLY) >= 0, "dirfd abierto antes del pivot");
   OK(openat(hostproc, "self/mountinfo", O_RDONLY) >= 0, "dirfd abierto antes del unshare");
 
@@ -99,6 +101,11 @@ static int sandbox(uid_t uid, gid_t gid) {
   put("/newroot/run/sock", "");
   OK(mount("/oldroot/var/tmp/mntns-sock", "/newroot/run/sock", NULL, MS_BIND, NULL) == 0, "bind socket");
   put("/newroot/info", "[Application]\n");
+  // Como bwrap --ro-bind-data: fichero temporal, bind, y se borra el temporal.
+  put("/bindfile", "datos del bind\n");
+  put("/newroot/conf", "");
+  OK(mount("/bindfile", "/newroot/conf", NULL, MS_BIND, NULL) == 0, "bind del temporal");
+  OK(unlink("/bindfile") == 0, "borrar el temporal");
 
   OK(mount("oldroot", "oldroot", NULL, MS_REC | MS_PRIVATE, NULL) == 0, "oldroot private");
   OK(umount2("oldroot", MNT_DETACH) == 0, "umount oldroot");
@@ -112,6 +119,7 @@ static int sandbox(uid_t uid, gid_t gid) {
   OK(openat(hostproc, "self/status", O_RDONLY) >= 0, "dirfd de /proc tras soltar la raiz vieja");
   OK(has("/app/hola", "desde fuera"), "fichero del bind");
   OK(has("/info", "[Application]"), "fichero del tmpfs base");
+  OK(has("/conf", "datos del bind"), "bind de fichero borrado sigue legible");
   OK(access("/usr/bin/env", X_OK) == 0, "/usr visible");
   OK(put("/usr/mntns-x", "x") != 0 && errno == EROFS, "/usr es ro");
   OK(access("/oldroot", F_OK) != 0 && access("/newroot", F_OK) != 0, "sin restos");
@@ -144,12 +152,29 @@ int main(void) {
   if (uid == 0 && chown("/var/tmp/mntns-app", 0, 0) != 0)
     perror("chown");
   put("/var/tmp/mntns-app/hola", "desde fuera\n");
+  put("/tmp/mntns-host", "en el tmp\n");
   unlink("/var/tmp/mntns-app/desde-dentro");
   unlink("/var/tmp/mntns-sock");
   int ls = socket(AF_UNIX, SOCK_STREAM, 0);
   struct sockaddr_un a = {.sun_family = AF_UNIX};
   strcpy(a.sun_path, "/var/tmp/mntns-sock");
   OK(bind(ls, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(ls, 4) == 0, "socket fuera");
+  // En tmpfs (como el de Wayland): abrirlo con O_PATH vale, sin O_PATH no.
+  struct sockaddr_un t = {.sun_family = AF_UNIX};
+  strcpy(t.sun_path, "/tmp/mntns-sock-tmp");
+  unlink(t.sun_path);
+  int ts = socket(AF_UNIX, SOCK_STREAM, 0);
+  OK(bind(ts, (struct sockaddr *)&t, sizeof(t)) == 0, "socket en tmpfs");
+  OK(open(t.sun_path, O_PATH) >= 0, "O_PATH sobre un socket");
+  OK(open(t.sun_path, O_RDONLY) < 0 && errno == ENXIO, "sin O_PATH da ENXIO");
+  OK(listen(ts, 1) == 0, "listen en tmpfs");
+  unlink("/tmp/mntns-sock-enlace");
+  struct sockaddr_un l = {.sun_family = AF_UNIX};
+  strcpy(l.sun_path, "/tmp/mntns-sock-enlace");
+  int cs = socket(AF_UNIX, SOCK_STREAM, 0);
+  OK(symlink(t.sun_path, l.sun_path) == 0 &&
+         connect(cs, (struct sockaddr *)&l, sizeof(l)) == 0,
+     "connect por un enlace");
 
   fflush(stdout);
   pid_t p = fork();

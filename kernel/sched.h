@@ -162,6 +162,7 @@ typedef struct task {
   // Tiempo esperando lecturas de disco (block.c); lo resta el aviso PF-SLOW (pf.c).
   int io_depth;
   uint64_t io_ns;
+  uint8_t io_idle; // ioprio_set(IOPRIO_CLASS_IDLE): ver bdev_idle_gate
 } task_t;
 
 void sched_init(void);

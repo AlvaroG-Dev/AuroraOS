@@ -7,6 +7,7 @@
 #   aurora-update rollback             deshace la ultima actualizacion aplicada
 #   aurora-update etc [--yes]          que cambiaria en /etc; con --yes, lo aplica
 #   aurora-update bootloader           instala el cargador UEFI nuevo (con soporte de slots)
+#   aurora-update boot-restore         (lo lanza aurora-boot) deshace una actualizacion fallida
 #   aurora-update boot-check           confirma o revierte tras un arranque de prueba
 #   aurora-update daemon               (lo lanza init) boot-check + comprobacion periodica
 #
@@ -25,7 +26,9 @@
 # U0: raiz (apps, librerias, scripts). U1: kernel+initrd en slots A/B de la ESP
 # (\aurora\slots\<ver>\), con contador de arranque en \aurora\boot.state: el cargador
 # prueba el slot nuevo hasta 3 veces y, si no se confirma, vuelve al anterior; entonces
-# boot-check restaura tambien la raiz (rollback). Requiere el cargador con slots.
+# aurora-boot restaura tambien la raiz (boot-restore) antes de cargar nada de ella. Los modulos de
+# Wi-Fi, sonido, NVIDIA... estan en la raiz y solo valen para su kernel: kernel y raiz se actualizan
+# y se deshacen SIEMPRE juntos. Requiere el cargador con slots.
 set -u
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 ROOT=${AURORA_UPDATE_ROOT:-}                       # solo para pruebas en el host
@@ -196,30 +199,42 @@ loader_fetch() {   # descarga y verifica el cargador de este firmware a $STAGE; 
   grep -aq 'AURORA-SLOTS-1' "$STAGE/$n" || { say "ese cargador no tiene soporte de slots"; return 1; }
 }
 boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del slot en $SLOT
-  SLOT=$(slot_name "$NEW_VER")
-  local d=$ESPDIR/aurora/slots/$SLOT keep x need avail
+  SLOT=$(slot_name "$NEW_VER"); SLOT_ERR="no se pudo escribir el kernel nuevo en la particion de arranque"
+  local d=$ESPDIR/aurora/slots/$SLOT keep back= x need avail
   keep=$(st_get default)
-  # La ESP es pequena: solo se conservan el slot por defecto y el nuevo (el que corre ya esta en RAM).
+  # Se conservan el slot por defecto, el nuevo y el de la copia de seguridad (el que usa rollback).
   # Tambien se borran restos de copias a medias (*.new) de intentos fallidos.
+  [ -f "$STATE/backup/slot" ] && back=$(cat "$STATE/backup/slot")
   for x in "$ESPDIR"/aurora/slots/*; do
     [ -d "$x" ] || continue; rm -f "$x"/*.new; x=${x##*/}
     case $x in "$SLOT"|"$keep") continue ;; esac
+    [ -n "$back" ] && [ "$x" = "$back" ] && continue
     rm -rf "$ESPDIR/aurora/slots/$x"
   done
   sync
   need=$(( ( $(wc -c < "$STAGE/boot/kernel.elf") + $(wc -c < "$STAGE/boot/initrd.tar") ) / 1024 + 2048 ))
   [ -d "$d" ] && need=$(( need - $(du -sk "$d" | cut -f1) ))
   avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+  if [ -n "$avail" ] && [ "$avail" -lt "$need" ] && [ -n "$back" ] && [ "$back" != "$keep" ] \
+     && [ "$back" != "$SLOT" ] && [ -d "$ESPDIR/aurora/slots/$back" ]; then
+    # Sin su kernel esa copia de seguridad ya no se puede restaurar (esta actualizacion hace otra).
+    say "ESP justa: borro el slot $back y su copia de seguridad"
+    rm -rf "$ESPDIR/aurora/slots/$back" "$STATE/backup"; sync
+    avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+  fi
   if [ -n "$avail" ] && [ "$avail" -lt "$need" ] && [ -n "$keep" ] \
      && [ -s "$ESPDIR/aurora/slots/$keep/kernel.elf" ] && [ -s "$ESPDIR/aurora/slots/$keep/initrd.tar" ] \
      && [ -f "$ESPDIR/aurora/initrd.tar" ]; then
-    # Con un initrd de ~240 MB no caben base + dos slots en 512 MiB. El slot por defecto ya
-    # arranco bien (esta confirmado), asi que sirve de base: se libera la copia original.
+    # El slot por defecto ya arranco bien (esta confirmado), asi que sirve de base: se libera la
+    # copia original.
     say "ESP justa: borro el arranque base (aurora/kernel.elf e initrd.tar); queda el slot $keep"
-    rm -f "$ESPDIR/aurora/kernel.elf" "$ESPDIR/aurora/initrd.tar"; sync
+    rm -f "$ESPDIR/aurora/kernel.elf" "$ESPDIR/aurora/initrd.tar"
+    [ -f "$STATE/backup/slot" ] && [ -z "$back" ] && rm -rf "$STATE/backup"
+    sync
     avail=$(df -Pk "$ESPDIR" 2>/dev/null | awk 'NR==2{print $4}')
   fi
   if [ -n "$avail" ] && [ "$avail" -lt "$need" ]; then
+    SLOT_ERR="faltan $(( (need - avail + 1023) / 1024 )) MiB en la particion de arranque"
     say "ESP sin espacio: libre $((avail / 1024)) MiB, hacen falta $((need / 1024)) MiB. Contenido de aurora/:"
     du -sk "$ESPDIR"/aurora/* "$ESPDIR"/aurora/slots/* 2>/dev/null | awk '{printf "  %d MiB  %s\n", $1/1024, $2}' | while read -r l; do say "$l"; done
     return 1
@@ -335,12 +350,13 @@ case $cmd in
     [ "$bad" = 0 ] || { cleanup_new; die "verificacion fallida; no se ha cambiado nada"; }
     # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
     if [ "$BOOTCHG" = 1 ]; then
-      if ! esp_mount; then say "AVISO: no se pudo montar la ESP; kernel/initrd no se actualizan"; BOOTCHG=0
+      if ! esp_mount; then cleanup_new; die "no se pudo montar la particion de arranque; no se ha cambiado nada"
       elif ! { loader_fetch && { loader_same || { say "actualizo el cargador de arranque (menu de arranque nuevo)"; install_loader || say "AVISO: no se pudo escribir el cargador nuevo"; }; }; } && ! loader_has_slots; then
-        say "AVISO: no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles); kernel/initrd no se actualizan"; esp_umount; BOOTCHG=0
+        cleanup_new; esp_umount
+        die "no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles); no se ha cambiado nada"
       else
         boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }
-        boot_slot_copy || { cleanup_new; esp_umount; die "no se pudo escribir el slot en la ESP; no se ha cambiado nada"; }
+        boot_slot_copy || { cleanup_new; esp_umount; die "$SLOT_ERR; no se ha cambiado nada"; }
         boot_slot_verify || { cleanup_new; esp_umount; die "el slot $SLOT de la ESP no coincide al releerlo del disco; no se ha cambiado nada"; }
       fi
     fi
@@ -354,6 +370,8 @@ case $cmd in
       || { cleanup_new; die "no se pudo hacer la copia de seguridad; no se ha cambiado nada"; }
     echo "$INST_VER" > "$STATE/backup/version"
     [ -f "$INST_MAN" ] && cp "$INST_MAN" "$STATE/backup/installed.manifest"
+    # Marca de "a medias": si se corta la luz antes de armar el slot, boot-restore deshace lo aplicado.
+    sync; : > "$STATE/backup/applying"; sync
     # 3) aplicar (rename atomico por fichero)
     while IFS=$'\t' read -r t h m o r; do
       d=$ROOT/$r
@@ -371,10 +389,16 @@ case $cmd in
     etc_merge apply || say "AVISO: no se pudo actualizar todo /etc (lo pendiente queda como estaba)"
     sync
     if [ "$BOOTCHG" = 1 ]; then
-      boot_arm && cp "$STAGE/BOOT.manifest" "$SHARE/boot.installed" && say "kernel/initrd nuevos en el slot $SLOT: se probaran en el proximo reinicio (hasta $SLOTS_MAX_TRIES intentos; si no arrancan, vuelve el anterior y se restaura la raiz)" \
-        || say "AVISO: no se pudo activar el slot de prueba"
-      esp_umount
+      if boot_arm && cp "$STAGE/BOOT.manifest" "$SHARE/boot.installed"; then
+        say "kernel/initrd nuevos en el slot $SLOT: se probaran en el proximo reinicio (hasta $SLOTS_MAX_TRIES intentos; si no arrancan, vuelve el anterior y se restaura la raiz)"
+        esp_umount
+      else
+        # La raiz nueva no vale para el kernel viejo.
+        esp_umount; rm -rf "$LOCK"; "$0" rollback
+        die "no se pudo activar el kernel nuevo; se ha restaurado la version anterior"
+      fi
     fi
+    rm -f "$STATE/backup/applying"; sync
     # Sin kernel/initrd nuevos el cargador tambien puede haber cambiado (p. ej. un arreglo de lectura).
     if [ "$BOOTCHG" = 0 ] && loader_stale; then
       say "el cargador de arranque de la ESP no es el publicado: lo actualizo"
@@ -480,33 +504,71 @@ case $cmd in
     cur=$(printf '%s\n' "$CL" | tr ' ' '\n' | sed -n 's/^aur\.slot=//p' | head -1)
     case " $CL " in
       *" aur.trial=1 "*)
+        # Si mientras tanto se ha hecho rollback, este kernel ya no es el de la raiz: no se confirma.
+        [ "$(st_get trial)" = "$cur" ] || { say "boot-check: el slot $cur ya no esta en prueba"; esp_umount; exit 0; }
         old=$(st_get default)
         st_write "$cur" "" 0 "" && say "slot $cur CONFIRMADO (escritorio estable)"
+        # El slot anterior es el del kernel que va con la copia de seguridad: rollback vuelve a el.
+        if [ "$old" != "$cur" ] && [ -f "$STATE/backup/files.tar" ]; then echo "$old" > "$STATE/backup/slot"; fi
         # limpiar slots antiguos (se conserva el confirmado y el anterior)
         for d in "$ESPDIR"/aurora/slots/*/; do n=$(basename "$d"); [ "$n" = "$cur" ] || [ "$n" = "$old" ] || rm -rf "$d"; done ;;
       *" aur.slotfailed=1 "*)
-        say "el slot de prueba no arranco: se vuelve al kernel anterior; restaurando la raiz"
-        failed=$(st_get failed); st_write "$(st_get default)" "" 0 ""
-        [ -f "$STATE/backup/files.tar" ] && "$0" rollback
-        rm -f "$SHARE/boot.installed"
-        echo "slot $failed no arranco; sistema restaurado" > "$STATE/last-failure" ;;
+        # Lo normal es que aurora-boot ya lo haya hecho (boot-restore) antes de init.
+        if [ -n "$(st_get failed)" ]; then esp_umount; "$0" boot-restore; exit; fi ;;
     esac
     esp_umount ;;
+  boot-restore)
+    # Lo lanza aurora-boot con la raiz ya montada y antes de cargar sus modulos y de ejecutar init.
+    if [ -f "$STATE/backup/rolling" ]; then
+      say "la vuelta a la version anterior se corto a medias: la termino"
+      "$0" rollback || exit 1
+    fi
+    case " $(cat "${AURORA_UPDATE_CMDLINE:-/proc/cmdline}" 2>/dev/null) " in
+      *" aur.slotfailed=1 "*)
+        esp_mount || { say "boot-restore: no se pudo montar la ESP"; exit 1; }
+        failed=$(st_get failed)
+        if [ -n "$failed" ]; then
+          say "el slot $failed no arranco: se vuelve al kernel anterior; restaurando la raiz"
+          esp_umount
+          # El estado se limpia al final: si se corta la luz ahora, el proximo arranque lo repite.
+          if [ -f "$STATE/backup/files.tar" ]; then "$0" rollback || exit 1; fi
+          esp_mount && st_write "$(st_get default)" "" 0 ""
+          rm -f "$SHARE/boot.installed"
+          echo "slot $failed no arranco; sistema restaurado" > "$STATE/last-failure"
+        fi
+        esp_umount ;;
+      *" aur.trial=1 "*) rm -f "$STATE/backup/applying" ;;   # se llego a armar: estaba completa
+      *)
+        [ -f "$STATE/backup/applying" ] || exit 0
+        say "la actualizacion se corto a medias: restaurando la version anterior"
+        "$0" rollback ;;
+    esac ;;
 
   rollback)
     B=$STATE/backup
     [ -f "$B/files.tar" ] || die "no hay copia de seguridad que restaurar"
+    # Kernel que va con esa raiz. Sin $B/slot: aun en prueba (basta con cancelarla) o copia antigua.
+    BACK=; HAVE=0; if [ -f "$B/slot" ]; then BACK=$(cat "$B/slot"); HAVE=1; fi
+    if [ "$HAVE" = 1 ]; then
+      esp_mount || die "no se pudo montar la particion de arranque; no se ha cambiado nada"
+      K=$ESPDIR/aurora${BACK:+/slots/$BACK}
+      [ -s "$K/kernel.elf" ] && [ -s "$K/initrd.tar" ] || { esp_umount; die "ya no esta el kernel de la version anterior; no se ha cambiado nada"; }
+    fi
     say "restaurando $(cat "$B/version")"
+    : > "$B/rolling"; sync   # si se corta a medias, boot-restore lo repite
     [ ! -f "$B/etc-merged" ] || etc_merge rollback || say "AVISO: no se pudo restaurar /etc"
     tar -C "${ROOT:-/}" --numeric-owner -xpf "$B/files.tar" || die "fallo al restaurar"
     while IFS= read -r r; do rm -f "$ROOT/$r"; done < "$B/added"
     if [ -f "$B/installed.manifest" ]; then cp "$B/installed.manifest" "$INST_MAN"; else rm -f "$INST_MAN"; fi
-    cat "$B/version" > "$SHARE/version"; rm -rf "$B"; sync
-    # si habia un slot de kernel en prueba, se cancela (la raiz vuelve a ser la anterior)
+    cat "$B/version" > "$SHARE/version"
+    rm -f "$SHARE/boot.installed"; sync   # la proxima actualizacion vuelve a instalar su kernel
+    # El kernel vuelve con la raiz: se cancela el slot en prueba, o se deja por defecto el anterior.
     if esp_mount 2>/dev/null; then
-      [ -z "$(st_get trial)" ] || { st_write "$(st_get default)" "" 0 ""; rm -f "$SHARE/boot.installed"; say "prueba de kernel cancelada"; }
+      if [ -n "$(st_get trial)" ]; then st_write "$(st_get default)" "" 0 ""; say "prueba de kernel cancelada"
+      elif [ "$HAVE" = 1 ]; then st_write "$BACK" "" 0 ""; say "kernel anterior (${BACK:-el instalado}) por defecto desde el proximo reinicio"; fi
       esp_umount
     fi
+    rm -rf "$B"; sync
     say "restaurado." ;;
   *) sed -n 2,20p "$0"; exit 2 ;;
 esac
