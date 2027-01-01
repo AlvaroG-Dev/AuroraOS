@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Iconos de las apps de Aurora.
 
-Reglas: cada icono es un OBJETO dibujado (carpeta, cuaderno, foto...) sobre fondo
-transparente, sin baldosa. Todos comparten materiales: papel blanco azulado, tinta
-azul noche, y los tonos del fondo de Aurora (azul, violeta, turquesa). Ninguno es
-de un solo color: llevan luz arriba, canto claro y sombra entre sus piezas. Los
-calidos solo salen como detalle pequeno (el sol de la foto, la madera del lapiz).
-El mismo dibujo vale para el modo oscuro y el claro.
+Reglas: cada icono es un OBJETO sobre fondo transparente, sin baldosa, con aspecto
+de herramienta: esquinas firmes (radio 12-26 sobre 512, nunca capsulas), caras
+planas separadas por un corte de luz neto, cantos finos y detalle tecnico. Nada de
+formas hinchadas, tonos pastel ni trazos gordos de punta redonda. Materiales:
+grafito azulado, aluminio, papel frio; un azul profundo como color principal y el
+turquesa solo como senal. El mismo dibujo vale para el modo oscuro y el claro.
 Salida: assets/brand/appicons/<nombre>.svg y .png (512) y hoja de muestra; con --bmp
 tambien assets/system/icons/app-<nombre>{,-claro}.bmp (128, 32 bpp con alfa)."""
 import io, math, os, subprocess, sys
@@ -27,17 +27,13 @@ def lg(i, *cols, d="v"):
 
 
 DEFS = "".join([
-    lg("paper", "#FFFFFF", "#DDE6FB"), lg("paper2", "#E3EAFC", "#B9C7EC"),
-    lg("ink", "#34437F", "#161D42"), lg("ink2", "#4A5CA4", "#2A3770"),
-    lg("blue", "#6DB4FF", "#2A66F2"), lg("blueD", "#3B7BEE", "#1C44B8"),
-    lg("violet", "#A48BFF", "#5A3FE0"), lg("turq", "#62E8E2", "#0FA3C4"),
-    lg("steel", "#F4F7FF", "#9FB0DC"), lg("steelD", "#8496C9", "#4C5D97"),
-    lg("sky", "#2B2F8F", "#6A45D6", "#B98CF5"),
-    lg("w1", "#5B7CFF", "#2F48D0"), lg("w2", "#45B4FF", "#1B6FDC"), lg("w3", "#55E3D2", "#0C8FA8"),
-    lg("arc", "#43E3CF", "#3D9BFF", "#8C63FF", d="h"),
-    lg("rim", "#FFFFFF", "#FFFFFF00"),
-    '<filter id="s" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur stdDeviation="9"/></filter>',
-    '<filter id="s2" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur stdDeviation="5"/></filter>',
+    lg("paper", "#F7F9FD", "#D3DAE8"), lg("paper2", "#C3CCDE", "#98A4BE"),
+    lg("ink", "#2B3450", "#0E1326"), lg("ink2", "#46516F", "#272F49"), lg("ink3", "#1A2036", "#090D1B"),
+    lg("blue", "#3D8BFF", "#1550C8"), lg("blueL", "#6FB0FF", "#2C74EA"), lg("blueD", "#1B4FB4", "#0C2C74"),
+    lg("turq", "#35D6D9", "#0A8BA3"), lg("alu", "#EEF1F7", "#A3AEC6"), lg("aluD", "#8E9AB6", "#525E7E"),
+    lg("bar", "#35D6D9", "#3D8BFF", d="h"), lg("sky", "#0B1640", "#1F4FB0", "#58B4E8"),
+    lg("edge", "#FFFFFF", "#FFFFFF00"),
+    '<filter id="s" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur stdDeviation="7"/></filter>',
 ])
 
 
@@ -45,218 +41,245 @@ def rr(x, y, w, h, r, fill, extra=""):
     return '<rect x="%g" y="%g" width="%g" height="%g" rx="%g" fill="%s" %s/>' % (x, y, w, h, r, fill, extra)
 
 
-def rim(x, y, w, h, r, o=.6, k=5):
-    """Canto iluminado por arriba."""
-    return rr(x + k / 2, y + k / 2, w - k, h - k, r - k / 2, "none",
-              'stroke="url(#rim)" stroke-width="%g" stroke-opacity="%g"' % (k, o))
+def path(d, fill="none", extra=""):
+    return '<path d="%s" fill="%s" %s/>' % (d, fill, extra)
 
 
-def shadow(x, y, w, h, r, o=.35, f="s"):
-    return rr(x, y, w, h, r, "#0B1236", 'opacity="%g" filter="url(#%s)"' % (o, f))
+def edge(x, y, w, h, r, o=.8, k=4):
+    """Canto fino iluminado por arriba."""
+    return rr(x + k / 2, y + k / 2, w - k, h - k, max(r - k / 2, 0), "none",
+              'stroke="url(#edge)" stroke-width="%g" stroke-opacity="%g"' % (k, o))
 
 
-def gear(cx, cy, ro, ri, n, top=.46, bot=.62):
-    """Rueda dentada con dientes trapezoidales de esquinas suaves (por el trazo)."""
-    p = []
+def shadow(x, y, w, h, r, o=.45):
+    return rr(x, y, w, h, r, "#050A1C", 'opacity="%g" filter="url(#s)"' % o)
+
+
+_n = [0]
+
+
+def clip(shape, body):
+    _n[0] += 1
+    return '<clipPath id="k%d">%s</clipPath><g clip-path="url(#k%d)">%s</g>' % (_n[0], shape, _n[0], body)
+
+
+def cut(x, y, w, h, r, o=.10):
+    """Corte de luz diagonal y neto sobre una cara."""
+    return clip(rr(x, y, w, h, r, "#000"),
+                path("M%g %gH%gL%g %gH%gZ" % (x, y, x + w * .72, x + w * .34, y + h, x), "#FFFFFF", 'opacity="%g"' % o))
+
+
+def gear(cx, cy, ro, ri, n, top=.40, bot=.56):
+    """Rueda dentada mecanizada: dientes trapezoidales y fondo en arco."""
+    p = ""
+    st = math.pi / n
     for k in range(n):
-        a = 2 * math.pi * k / n
-        st = math.pi / n
-        for r, da in ((ri, -st * bot), (ro, -st * top), (ro, st * top), (ri, st * bot)):
-            p.append((cx + r * math.sin(a + da), cy - r * math.cos(a + da)))
-    return "M" + "L".join("%.1f %.1f" % q for q in p) + "Z"
+        a = 2 * st * k
+        q = [(cx + r * math.sin(a + d), cy - r * math.cos(a + d))
+             for r, d in ((ri, -st * bot), (ro, -st * top), (ro, st * top), (ri, st * bot))]
+        p += ("M" if k == 0 else "A%g %g 0 0 1 " % (ri, ri)) + "%.1f %.1f" % q[0]
+        p += "L%.1f %.1f" % q[1] + "A%g %g 0 0 1 %.1f %.1f" % ((ro, ro) + q[2]) + "L%.1f %.1f" % q[3]
+    return p + "Z"
 
 
 def i_aplicaciones():
     s = ""
-    for x, y, c in ((52, 52, "blue"), (268, 52, "violet"), (52, 268, "turq"), (268, 268, "paper")):
-        s += shadow(x + 4, y + 16, 184, 180, 50, .3, "s2") + rr(x, y, 192, 192, 54, "url(#%s)" % c)
-        s += rim(x, y, 192, 192, 54, .75, 6)
-    # dentro de cada pieza, un trozo de app: ventana, rueda, grafica y lista
-    s += rr(94, 104, 108, 88, 18, "#FFFFFF", 'opacity=".95"') + rr(94, 104, 108, 28, 14, "#BFDcFF")
-    s += rr(110, 148, 56, 10, 5, "#4C8BFA") + rr(110, 168, 36, 10, 5, "#9CC4FF")
-    s += '<circle cx="364" cy="148" r="38" fill="none" stroke="#FFFFFF" stroke-opacity=".35" stroke-width="20"/>'
-    s += '<path d="M364 110a38 38 0 0 1 33 57" fill="none" stroke="#FFFFFF" stroke-width="20" stroke-linecap="round"/>'
-    for x, h, o in ((100, 44, .7), (137, 72, .85), (174, 98, 1)):
-        s += rr(x, 412 - h, 24, h, 10, "#FFFFFF", 'opacity="%g"' % o)
-    for y, c, w in ((318, "#3D7BFF", 76), (354, "#7B5CF5", 58), (390, "#12B5CF", 68)):
-        s += '<circle cx="318" cy="%d" r="11" fill="%s"/>' % (y + 6, c) + rr(342, y, w, 12, 6, "#A9B8E2")
+    for x, y, c in ((44, 44, "blue"), (264, 44, "ink"), (44, 264, "ink"), (264, 264, "alu")):
+        s += rr(x, y, 204, 204, 24, "url(#%s)" % c) + cut(x, y, 204, 204, 24, .12 if c != "alu" else .35)
+        s += edge(x, y, 204, 204, 24, .75)
+    s += rr(92, 96, 108, 100, 8, "#FFFFFF") + rr(92, 96, 108, 26, 0, "#9CC6FF") + rr(106, 140, 48, 8, 0, "#1550C8") + rr(106, 160, 72, 8, 0, "#8FA6CF")
+    for k, (h, c) in enumerate(((42, "#3D8BFF"), (70, "#3D8BFF"), (104, "#35D6D9"))):
+        s += rr(94 + k * 38, 418 - h, 26, h, 3, c)
+    s += path("M314 176l34-44 30 26 40-58", "none", 'stroke="#35D6D9" stroke-width="13" stroke-linejoin="miter"')
+    s += path("M312 196h108", "none", 'stroke="#7C89AB" stroke-width="7"')
+    for j in range(3):
+        for i in range(3):
+            s += rr(316 + i * 37, 316 + j * 37, 26, 26, 4, "#1550C8" if (i, j) == (2, 0) else "#39445F")
     return s
 
 
 def i_archivos():
-    s = '<path d="M36 138c0-25 19-44 44-44h104c13 0 24 5 33 14l28 30h187c25 0 44 19 44 44v200H36Z" fill="url(#blueD)"/>'
-    s += '<path d="M39 140c0-24 18-43 41-43h104c12 0 22 4 31 13l29 31h188c23 0 41 17 41 40" fill="none" stroke="#9CC8FF" stroke-opacity=".7" stroke-width="5"/>'
-    s += shadow(84, 150, 344, 200, 20, .3, "s2")
-    s += '<g transform="rotate(-3 256 260)">' + rr(88, 142, 330, 230, 20, "url(#paper2)") + "</g>"
-    s += rr(78, 164, 356, 220, 20, "url(#paper)")
-    s += rr(106, 184, 120, 10, 5, "#9DB2E8")
-    s += shadow(30, 200, 452, 200, 44, .35, "s2")
-    s += '<path d="M28 250c0-25 19-44 44-44h368c25 0 44 19 44 44v128c0 29-21 50-50 50H78c-29 0-50-21-50-50Z" fill="url(#blue)"/>'
-    s += '<path d="M31 250c0-23 18-41 41-41h368c23 0 41 18 41 41v128c0 27-20 47-47 47H78c-27 0-47-20-47-47Z" fill="none" stroke="url(#rim)" stroke-opacity=".8" stroke-width="6"/>'
-    s += rr(190, 372, 132, 16, 8, "#FFFFFF", 'opacity=".55"')
+    s = path("M34 108a16 16 0 0 1 16-16h136l40 42h236a16 16 0 0 1 16 16v240H34Z", "url(#blueD)")
+    s += path("M36 110a16 16 0 0 1 14-16h135l40 42h237a16 16 0 0 1 14 14", "none", 'stroke="#6FA4F5" stroke-width="4"')
+    s += rr(74, 152, 364, 200, 6, "url(#paper2)") + rr(62, 172, 388, 200, 6, "url(#paper)")
+    s += rr(86, 188, 96, 8, 0, "#6C7CA0")
+    s += shadow(30, 200, 452, 190, 10, .55)
+    f = "M26 212h460v200a18 18 0 0 1-18 18H44a18 18 0 0 1-18-18Z"
+    s += path(f, "url(#blue)") + clip(path(f, "#000"), path("M26 212H354L190 430H26Z", "#FFFFFF", 'opacity=".11"') + rr(26, 404, 460, 26, 0, "#0C2C74", 'opacity=".45"'))
+    s += path("M26 214.5h460", "none", 'stroke="#B9D7FF" stroke-width="5"')
+    s += rr(374, 352, 76, 30, 4, "#0C2C74", 'opacity=".55"') + rr(384, 363, 56, 8, 0, "#9CC6FF")
     return s
 
 
 def i_terminal():
-    x, y, w, h, r = 30, 66, 452, 380, 58
-    s = rr(x, y, w, h, r, "url(#ink)")
-    s += '<path d="M30 148v-24c0-34 24-58 58-58h336c34 0 58 24 58 58v24Z" fill="url(#steel)"/>'
-    s += rr(30, 146, 452, 5, 0, "#0B1236", 'opacity=".35"')
-    for cx, c in ((88, "#FF6A3D"), (126, "#4DA3FF"), (164, "#3EE89B")):
-        s += '<circle cx="%d" cy="107" r="13" fill="%s"/>' % (cx, c)
-    s += rr(214, 99, 84, 15, 7.5, "#A9B8E2")
-    s += '<path d="M84 206l52 46-52 46" fill="none" stroke="#5FE9DF" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>'
-    s += rr(168, 284, 104, 26, 13, "#FFFFFF")
-    s += rr(84, 348, 150, 18, 9, "#6F84D6") + rr(250, 348, 72, 18, 9, "#9C86FF")
-    s += rr(84, 384, 92, 18, 9, "#4B5DA8") + rr(192, 384, 168, 18, 9, "#4B5DA8")
-    s += rim(x, y, w, h, r, .9, 6)
-    s += rr(33, 69, 446, 374, 55, "none", 'stroke="#8FA4F0" stroke-opacity=".45" stroke-width="5"')
+    x, y, w, h, r = 28, 62, 456, 388, 24
+    s = rr(x, y, w, h, r, "url(#ink3)")
+    s += path("M28 126v-40a24 24 0 0 1 24-24h408a24 24 0 0 1 24 24v40Z", "url(#ink2)")
+    s += cut(x, y, w, h, r, .055) + rr(28, 126, 456, 4, 0, "#050A1C")
+    for k, c in enumerate(("#FF6A3D", "#4DA3FF", "#3EE89B")):
+        s += '<circle cx="%d" cy="95" r="10" fill="%s"/>' % (66 + k * 34, c)
+    s += path("M78 186l62 50-62 50", "none", 'stroke="#35D6D9" stroke-width="24" stroke-linejoin="miter"')
+    s += rr(166, 268, 92, 20, 0, "#F2F5FB")
+    for bx, by, bw, c in ((78, 338, 118, "#3D8BFF"), (208, 338, 64, "#7C89AB"), (284, 338, 92, "#7C89AB"),
+                          (78, 372, 56, "#7C89AB"), (146, 372, 166, "#4A5676"), (78, 406, 204, "#4A5676")):
+        s += rr(bx, by, bw, 12, 0, c)
+    s += rr(x + 2, y + 2, w - 4, h - 4, r - 2, "none", 'stroke="#8693B8" stroke-opacity=".65" stroke-width="4"') + edge(x, y, w, h, r, .6)
     return s
 
 
 def i_notas():
-    s = shadow(84, 76, 320, 392, 44, .3)
-    s += rr(70, 62, 330, 404, 46, "url(#violet)")                      # tapa
-    s += rr(88, 76, 316, 384, 34, "url(#paper2)") + rr(84, 70, 316, 380, 34, "url(#paper)")
-    s += '<path d="M84 142v-38c0-20 14-34 34-34h248c20 0 34 14 34 34v38Z" fill="url(#violet)"/>'
-    s += rr(84, 142, 316, 8, 0, "#2B1E8C", 'opacity=".22"')
-    for k in range(5):                                                 # anillas
-        x = 122 + k * 56
-        s += '<circle cx="%d" cy="112" r="12" fill="#2B1E8C" opacity=".55"/>' % (x + 8)
-        s += rr(x, 40, 16, 76, 8, "url(#steel)", 'stroke="#5C6DA6" stroke-opacity=".45" stroke-width="2"')
-    for y, w in ((196, 232), (244, 200), (292, 232), (340, 128), (388, 92)):
-        s += rr(122, y, w, 14, 7, "#B7C5EC")
-    s += rr(122, 196, 120, 14, 7, "#5A7BEA")
-    # lapiz
-    s += '<g transform="translate(300 300) rotate(42)">'
-    s += rr(-20, -186, 52, 330, 12, "#0B1236", 'opacity=".35" filter="url(#s2)"')
-    s += '<path d="M-28-190c0-14 10-24 28-24s28 10 28 24v26h-56Z" fill="url(#violet)"/>'
-    s += rr(-28, -168, 56, 26, 3, "url(#steel)")
-    s += rr(-28, -144, 19, 258, 0, "#7FF0E6") + rr(-9, -144, 18, 258, 0, "#2CC4D2") + rr(9, -144, 19, 258, 0, "#1192B4")
-    s += '<path d="M-28 112h56L0 184Z" fill="#FFE3BD"/><path d="M9 112h19L0 184Z" fill="#E9BC8A"/><path d="M-10 158h20L0 184Z" fill="#1A2350"/>'
+    s = rr(76, 44, 332, 430, 18, "url(#ink3)")                            # contratapa
+    s += rr(92, 50, 318, 412, 8, "url(#paper2)") + rr(88, 46, 318, 410, 8, "url(#paper)")
+    s += path("M70 56a18 18 0 0 1 18-18h42v440H88a18 18 0 0 1-18-18Z", "url(#blue)")   # lomo
+    s += rr(126, 38, 4, 440, 0, "#0C2C74") + path("M72.500 56a16 16 0 0 1 16-15.500h40", "none", 'stroke="#B9D7FF" stroke-width="4"')
+    for yy in (92, 168, 244, 320, 396):
+        s += rr(84, yy, 30, 14, 2, "#0C2C74")
+    s += rr(160, 92, 148, 18, 0, "#1F2A48")
+    for yy in range(146, 430, 36):
+        s += rr(160, yy, 218, 4, 0, "#A9B5CC")
+    for yy, w in ((134, 196), (170, 172), (206, 130)):
+        s += rr(160, yy, w, 8, 0, "#55648A")
+    # portaminas metalico
+    s += '<g transform="translate(330 300) rotate(38)">'
+    s += path("M-20-196H32V120L6 180Z", "#050A1C", 'opacity=".45" filter="url(#s)"')
+    s += rr(-12, -232, 24, 34, 3, "url(#aluD)") + rr(-22, -200, 44, 308, 4, "#1A2340")
+    s += rr(-22, -200, 15, 308, 0, "#4A587F") + rr(8, -200, 14, 308, 0, "#0C1124")
+    s += rr(-22, -168, 44, 12, 0, "#35D6D9") + rr(-22, 40, 44, 68, 0, "#AEB9D0") + rr(8, 40, 14, 68, 0, "#717E9E") + rr(-22, 40, 15, 68, 0, "#E8ECF5")
+    for yy in (52, 66, 80, 94):
+        s += rr(-22, yy, 44, 5, 0, "#525E7E")
+    s += path("M-22 108H22L5 166H-5Z", "#C7D0E2") + path("M8 108H22L5 166H1Z", "#7F8CAB") + rr(-3, 166, 6, 20, 0, "#1A2340")
     return s + "</g>"
 
 
 def i_imagenes():
-    s = '<g transform="rotate(9 256 256)">' + rr(62, 84, 388, 340, 44, "url(#steelD)") + rr(62, 84, 388, 340, 44, "url(#paper2)", 'opacity=".75"') + "</g>"
-    s += shadow(40, 104, 432, 340, 46, .4, "s2")
-    s += '<g transform="rotate(-4 256 256)">' + rr(36, 88, 440, 344, 48, "url(#paper)")
-    s += '<clipPath id="c"><rect x="62" y="114" width="388" height="292" rx="28"/></clipPath><g clip-path="url(#c)">'
-    s += rr(62, 114, 388, 292, 0, "url(#sky)")
-    s += '<circle cx="342" cy="196" r="62" fill="#FFE9C7" opacity=".22"/><circle cx="342" cy="196" r="38" fill="#FFF1D8"/>'
-    s += '<path d="M62 272C150 190 226 226 300 268S410 270 450 232V406H62Z" fill="url(#w1)"/>'
-    s += '<path d="M62 322C130 270 210 262 290 304S400 330 450 296V406H62Z" fill="url(#w2)"/>'
-    s += '<path d="M62 372C150 322 236 334 312 358S410 372 450 352V406H62Z" fill="url(#w3)"/>'
-    s += '<path d="M62 272C150 190 226 226 300 268S410 270 450 232M62 322C130 270 210 262 290 304S400 330 450 296M62 372C150 322 236 334 312 358S410 372 450 352" fill="none" stroke="#FFFFFF" stroke-opacity=".45" stroke-width="4"/>'
-    s += "</g>" + rr(62, 114, 388, 292, 28, "none", 'stroke="#1A2350" stroke-opacity=".18" stroke-width="4"')
-    return s + "</g>"
+    s = '<g transform="rotate(7 256 256)">' + rr(70, 78, 372, 356, 8, "url(#aluD)") + edge(70, 78, 372, 356, 8, .5) + "</g>"
+    s += shadow(44, 92, 424, 350, 10, .5) + rr(40, 78, 432, 356, 10, "url(#paper)") + edge(40, 78, 432, 356, 10, 1)
+    b = rr(62, 100, 388, 282, 0, "url(#sky)") + '<circle cx="346" cy="176" r="30" fill="#F7F9FD"/>'
+    b += path("M62 330L176 190L262 300V382H62Z", "#16306E") + path("M176 190L262 300V382H204Z", "#0E1F4C")   # montes: cara de luz y de sombra
+    b += path("M176 190L142 232L164 244L180 228L200 246L212 236Z", "#E6EEFB")
+    b += path("M210 382L330 232L450 356V382Z", "#2C63C4") + path("M330 232L450 356V382H348Z", "#173A85")
+    b += path("M330 232L300 270L322 282L338 266L356 284L368 272Z", "#F7F9FD")
+    b += path("M62 352L150 336L268 360L450 340V382H62Z", "#0A8BA3") + path("M62 368L210 356L450 370V382H62Z", "#35D6D9")
+    s += clip(rr(62, 100, 388, 282, 2, "#000"), b) + rr(62, 100, 388, 282, 2, "none", 'stroke="#0E1326" stroke-opacity=".45" stroke-width="4"')
+    s += rr(62, 402, 84, 10, 0, "#6C7CA0") + rr(394, 402, 56, 10, 0, "#A9B5CC")
+    return s
 
 
 def i_configuracion():
-    g = gear(256, 256, 214, 168, 10)
-    s = '<path d="%s" fill="url(#steelD)" stroke="url(#steelD)" stroke-width="30" stroke-linejoin="round" transform="translate(0 7)"/>' % g
-    s += '<path d="%s" fill="url(#steel)" stroke="url(#steel)" stroke-width="28" stroke-linejoin="round"/>' % g
-    s += '<circle cx="256" cy="256" r="146" fill="url(#steelD)"/><circle cx="256" cy="260" r="140" fill="url(#ink)"/>'
-    g2 = gear(256, 256, 104, 80, 8)                                    # engranaje interior
-    s += '<path d="%s" fill="#0B1236" opacity=".5" filter="url(#s2)" transform="translate(0 8)"/>' % g2
-    s += '<path d="%s" fill="url(#blue)" stroke="url(#blue)" stroke-width="18" stroke-linejoin="round"/>' % g2
-    s += '<circle cx="256" cy="256" r="44" fill="url(#blueD)"/><circle cx="256" cy="259" r="38" fill="url(#ink)"/>'
-    s += '<path d="M134 196a136 136 0 0 1 244 0" fill="none" stroke="#FFFFFF" stroke-opacity=".28" stroke-width="5" stroke-linecap="round"/>'
+    g = gear(256, 256, 232, 186, 12)
+    s = path(g, "url(#aluD)", 'transform="translate(0 6)"') + path(g, "url(#alu)")
+    s += clip(path(g, "#000"), path("M0 0H330L170 512H0Z", "#FFFFFF", 'opacity=".28"'))
+    s += path(g, "none", 'stroke="url(#edge)" stroke-width="4"')
+    s += '<circle cx="256" cy="256" r="152" fill="#39445F"/><circle cx="256" cy="259" r="148" fill="url(#ink)"/>'
+    s += '<circle cx="256" cy="256" r="122" fill="none" stroke="#55648A" stroke-width="3"/>'
+    for k in range(6):                                                  # radios mecanizados
+        s += '<g transform="rotate(%d 256 256)">' % (k * 60) + path("M244 110H268L274 200H238Z", "url(#alu)") + path("M256 110H268L274 200H256Z", "#7F8CAB") + "</g>"
+    s += '<circle cx="256" cy="256" r="76" fill="url(#alu)"/><circle cx="256" cy="256" r="62" fill="url(#blue)"/>'
+    s += clip('<circle cx="256" cy="256" r="62"/>', path("M180 180H290L230 330H180Z", "#FFFFFF", 'opacity=".16"'))
+    s += '<circle cx="256" cy="256" r="26" fill="#0C2C74"/><circle cx="256" cy="259" r="22" fill="url(#ink3)"/>'
     return s
 
 
 def i_calculadora():
-    x, y, w, h, r = 82, 30, 348, 452, 60
-    s = rr(x, y + 4, w, h, r, "url(#steelD)") + rr(x, y, w, h - 6, r, "url(#steel)") + rim(x, y, w, h - 6, r, 1, 6)
-    s += rr(114, 64, 284, 104, 26, "url(#ink)") + rr(116, 66, 280, 100, 24, "none", 'stroke="#0B1236" stroke-opacity=".5" stroke-width="4"')
-    dig = {1: "M24 0V52", 2: "M0 0H24V26H0V52H24", 8: "M0 0H24V52H0ZM0 26H24"}  # visor: 128
+    x, y, w, h, r = 84, 26, 344, 460, 22
+    s = rr(x, y + 5, w, h, r, "#090D1B") + rr(x, y, w, h - 4, r, "url(#ink2)") + cut(x, y, w, h - 4, r, .06) + edge(x, y, w, h - 4, r, .8)
+    s += rr(108, 52, 296, 104, 8, "#090D1B") + rr(112, 56, 288, 96, 5, "url(#paper)") + path("M112 56H300L236 152H112Z", "#FFFFFF", 'opacity=".5"')
+    dig = {1: "M26 0V54", 2: "M0 0H26V27H0V54H26", 8: "M0 0H26V54H0ZM0 27H26"}   # visor: 128
     for k, n in enumerate((1, 2, 8)):
-        s += '<path d="%s" transform="translate(%d 90)" fill="none" stroke="#5FE9DF" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>' % (dig[n], 258 + k * 44)
+        s += path(dig[n], "none", 'transform="translate(%d 77)" stroke="#141B33" stroke-width="9" stroke-linecap="square"' % (262 + k * 44))
     for j in range(4):
         for i in range(4):
             if i == 3 and j == 3:
                 continue
-            kx, ky = 114 + i * 74, 192 + j * 66
-            hh = 50 if not (i == 3 and j == 2) else 116
-            f = "url(#paper)" if i < 3 else ("url(#violet)" if j < 2 else "url(#blue)")
-            if j == 0 and i < 3:
-                f = "url(#ink2)"
-            s += shadow(kx, ky + 7, 62, hh, 16, .32, "s2") + rr(kx, ky, 62, hh, 16, f) + rim(kx, ky, 62, hh, 16, .7, 4)
+            kx, ky = 108 + i * 76, 180 + j * 72
+            hh = 130 if i == 3 and j == 2 else 58
+            f = "url(#blue)" if i == 3 and j == 2 else "url(#aluD)" if j == 0 or i == 3 else "url(#alu)"
+            s += rr(kx, ky + 5, 68, hh, 7, "#090D1B") + rr(kx, ky, 68, hh, 7, f) + edge(kx, ky, 68, hh, 7, .8, 3)
+    s += rr(368 - 8 + 0, 377, 36, 7, 0, "#FFFFFF") + rr(360, 393, 36, 7, 0, "#FFFFFF")
     return s
 
 
 def i_monitor():
-    s = '<circle cx="256" cy="262" r="220" fill="url(#steelD)"/><circle cx="256" cy="256" r="220" fill="url(#steel)"/>'
-    s += '<circle cx="256" cy="256" r="190" fill="url(#steelD)"/><circle cx="256" cy="259" r="186" fill="url(#ink)"/>'
+    s = '<circle cx="256" cy="260" r="228" fill="url(#aluD)"/><circle cx="256" cy="255" r="228" fill="url(#alu)"/>'
+    s += clip('<circle cx="256" cy="255" r="228"/>', path("M0 0H330L170 512H0Z", "#FFFFFF", 'opacity=".3"'))
+    s += '<circle cx="256" cy="256" r="204" fill="#39445F"/><circle cx="256" cy="258" r="200" fill="url(#ink3)"/>'
 
     def pt(r, a):
         a = math.radians(a)
         return 256 + r * math.sin(a), 262 - r * math.cos(a)
 
-    def arc(r, a0, a1):
+    def arc(r, a0, a1, w, c):
         (x0, y0), (x1, y1) = pt(r, a0), pt(r, a1)
-        return "M%.1f %.1fA%g %g 0 %d 1 %.1f %.1f" % (x0, y0, r, r, a1 - a0 > 180, x1, y1)
-    s += '<path d="%s" fill="none" stroke="#4B5DA8" stroke-opacity=".6" stroke-width="34" stroke-linecap="round"/>' % arc(138, -125, 125)
-    s += '<path d="%s" fill="none" stroke="url(#arc)" stroke-width="34" stroke-linecap="round"/>' % arc(138, -125, 58)
-    for a in range(-125, 126, 25):
-        (x0, y0), (x1, y1) = pt(96, a), pt(108, a)
-        s += '<path d="M%.1f %.1fL%.1f %.1f" stroke="#A9B8E2" stroke-width="7" stroke-linecap="round"/>' % (x0, y0, x1, y1)
-    s += '<g transform="rotate(58 256 262)"><path d="M244 262L252 146a4 4 0 0 1 8 0L268 262Z" fill="#FFFFFF"/><path d="M256 142a4 4 0 0 1 4 4L268 262H256Z" fill="#C3D0F4"/></g>'
-    s += '<circle cx="256" cy="262" r="30" fill="url(#steel)"/><circle cx="256" cy="262" r="13" fill="url(#blue)"/>'
-    s += rr(206, 366, 100, 24, 12, "#5FE9DF")
-    s += '<circle cx="256" cy="256" r="216" fill="none" stroke="url(#rim)" stroke-width="6"/>'
+        return path("M%.1f %.1fA%g %g 0 %d 1 %.1f %.1f" % (x0, y0, r, r, a1 - a0 > 180, x1, y1), "none", 'stroke="%s" stroke-width="%d"' % (c, w))
+    s += arc(168, -125, 125, 16, "#2B3450") + arc(168, -125, 44, 16, "url(#bar)") + arc(168, 92, 125, 16, "#FF6A3D")
+    for k in range(21):
+        a = -125 + k * 12.5
+        big = k % 4 == 0
+        (x0, y0), (x1, y1) = pt(120 if big else 134, a), pt(150, a)
+        s += path("M%.1f %.1fL%.1f %.1f" % (x0, y0, x1, y1), "none", 'stroke="%s" stroke-width="%d"' % ("#F2F5FB" if big else "#7C89AB", 9 if big else 4))
+    s += '<g transform="rotate(44 256 262)">' + path("M245 300L253 122H256V300Z", "#FFFFFF") + path("M256 122H259L267 300H256Z", "#AEB9D0") + "</g>"
+    s += '<circle cx="256" cy="262" r="30" fill="url(#aluD)"/><circle cx="256" cy="260" r="24" fill="url(#ink2)"/>'
+    s += rr(204, 358, 104, 44, 4, "#050A1C") + rr(206, 360, 100, 40, 3, "none", 'stroke="#46516F" stroke-width="3"')
+    for k in range(5):
+        s += rr(216 + k * 17, 370, 11, 20, 0, "#35D6D9" if k < 3 else "#2B3450")
     return s
 
 
 def i_tienda():
-    s = '<path d="M172 176v-44a84 84 0 0 1 168 0v44" fill="none" stroke="url(#steelD)" stroke-width="26" stroke-linecap="round" transform="translate(0 -8)"/>'
-    s += '<path d="M90 138h332c20 0 35 14 37 34l21 254c3 34-22 58-54 58H86c-32 0-57-24-54-58l21-254c2-20 17-34 37-34Z" fill="url(#blue)"/>'
-    s += '<path d="M32 420l2-24h444l2 30c3 34-22 58-54 58H86c-32 0-57-24-54-58Z" fill="#1C44B8" opacity=".35"/>'
-    s += '<path d="M90 141h332c18 0 32 13 34 31l21 254c3 32-20 55-51 55H86c-31 0-54-23-51-55l21-254c2-18 16-31 34-31Z" fill="none" stroke="url(#rim)" stroke-opacity=".8" stroke-width="6"/>'
-    for x in (172, 340):
-        s += '<circle cx="%d" cy="186" r="17" fill="#1C44B8"/>' % x
-    s += '<path d="M172 186v-54a84 84 0 0 1 168 0v54" fill="none" stroke="url(#steel)" stroke-width="22" stroke-linecap="round"/>'
-    a = "M256 226v120M200 302l56 56 56-56"
-    s += '<path d="%s" fill="none" stroke="#0B1236" stroke-opacity=".3" stroke-width="36" stroke-linecap="round" stroke-linejoin="round" transform="translate(0 8)" filter="url(#s2)"/>' % a
-    s += '<path d="%s" fill="none" stroke="#FFFFFF" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>' % a
-    s += rr(174, 406, 164, 28, 14, "#7FF0E6")
+    s = path("M170 190V104a20 20 0 0 1 20-20H322a20 20 0 0 1 20 20V190", "none", 'stroke="url(#aluD)" stroke-width="20" transform="translate(0 -28)"')
+    f = "M70 138H442L474 452a24 24 0 0 1-24 26H62a24 24 0 0 1-24-26Z"
+    s += path(f, "url(#blue)") + clip(path(f, "#000"),
+        path("M70 138H342L196 478H30Z", "#FFFFFF", 'opacity=".11"') + path("M442 138L474 478H512V138Z M442 138L404 478H480Z", "#0C2C74", 'opacity=".42"'))
+    s += path("M71 140.500H441", "none", 'stroke="#B9D7FF" stroke-width="5"')
+    for x in (170, 342):
+        s += rr(x - 17, 170, 34, 34, 5, "#0C2C74")
+    s += path("M170 190V88a20 20 0 0 1 20-20H322a20 20 0 0 1 20 20V190", "none", 'stroke="url(#alu)" stroke-width="18"')
+    a = "M238 240H274V326H318L256 392L194 326H238Z"
+    s += path(a, "#050A1C", 'opacity=".4" filter="url(#s)" transform="translate(0 7)"') + path(a, "#FFFFFF") + path("M256 240H274V326H318L256 392Z", "#D3DAE8")
+    s += rr(184, 418, 144, 16, 0, "#35D6D9")
     return s
 
 
 def i_discos():
-    s = '<path d="M112 92h288c22 0 39 12 46 33l38 167H28l38-167c7-21 24-33 46-33Z" fill="url(#steel)"/>'
-    s += '<path d="M112 95h288c20 0 36 11 43 31" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round"/>'
-    s += '<ellipse cx="256" cy="192" rx="142" ry="70" fill="url(#steelD)"/><ellipse cx="256" cy="188" rx="138" ry="66" fill="url(#paper)"/>'
-    s += '<path d="M118 188a138 66 0 0 1 90-62l48 62Z" fill="#62E8E2" opacity=".55"/><path d="M394 188a138 66 0 0 1-90 62l-48-62Z" fill="#8C63FF" opacity=".4"/>'
-    s += '<ellipse cx="256" cy="188" rx="40" ry="19" fill="url(#steelD)"/><ellipse cx="256" cy="186" rx="18" ry="8" fill="#F4F7FF"/>'
-    s += rr(28, 268, 456, 152, 42, "url(#ink)") + rim(28, 268, 456, 152, 42, .6, 6)
-    s += rr(68, 330, 210, 28, 14, "#0B1236") + rr(68, 330, 132, 28, 14, "url(#arc)")
-    s += '<circle cx="378" cy="344" r="15" fill="#4DA3FF"/><circle cx="430" cy="344" r="15" fill="#5FE9DF"/>'
+    s = path("M104 84H408L484 282H28Z", "url(#alu)") + path("M104 84H300L214 282H28Z", "#FFFFFF", 'opacity=".3"')
+    s += path("M105 86H407", "none", 'stroke="#FFFFFF" stroke-width="4"')
+    s += path("M136 110H376L424 252H88Z", "#39445F") + path("M139 114H373L419 249H93Z", "url(#ink3)")
+    s += '<ellipse cx="252" cy="184" rx="122" ry="56" fill="url(#aluD)"/><ellipse cx="252" cy="181" rx="122" ry="56" fill="url(#alu)"/>'
+    s += path("M252 181L146 153A122 56 0 0 1 200 130Z", "#FFFFFF", 'opacity=".8"') + path("M252 181L358 209A122 56 0 0 1 304 232Z", "#717E9E", 'opacity=".7"')
+    s += '<ellipse cx="252" cy="181" rx="36" ry="17" fill="#525E7E"/><ellipse cx="252" cy="179" rx="18" ry="8" fill="#EEF1F7"/>'
+    s += path("M396 232L372 214L282 186L286 180L384 200L412 224Z", "#F2F5FB") + path("M396 232L372 214L282 186L380 206L412 224Z", "#8E9AB6")
+    s += path("M28 282H484V398a18 18 0 0 1-18 18H46a18 18 0 0 1-18-18Z", "url(#ink2)") + path("M28 284H484", "none", 'stroke="#8693B8" stroke-width="4"')
+    s += clip(rr(28, 282, 456, 134, 10, "#000"), path("M28 282H330L270 416H28Z", "#FFFFFF", 'opacity=".06"'))
+    s += rr(62, 330, 236, 22, 2, "#090D1B") + rr(62, 330, 150, 22, 2, "url(#bar)")
+    for k in range(6):
+        s += rr(62 + k * 24, 372, 14, 8, 0, "#55648A")
+    for k, c in enumerate(("#3D8BFF", "#35D6D9")):
+        s += rr(392 + k * 32, 330, 20, 22, 2, c)
     return s
 
 
 def i_generic():
-    x, y, w, h, r = 36, 62, 440, 388, 56
-    s = rr(x, y + 5, w, h, r, "url(#steelD)") + rr(x, y, w, h, r, "url(#paper)")
-    s += '<path d="M36 150v-32c0-33 23-56 56-56h328c33 0 56 23 56 56v32Z" fill="url(#blue)"/>' + rim(x, y, w, h, r, .8, 6)
-    for cx in (92, 130, 168):
-        s += '<circle cx="%d" cy="107" r="12" fill="#FFFFFF" opacity=".9"/>' % cx
-    s += rr(72, 184, 122, 228, 24, "url(#paper2)") + rr(92, 208, 82, 14, 7, "#5A7BEA")
-    for yy in (242, 276, 310):
-        s += rr(92, yy, 66, 14, 7, "#94A6D8")
-    s += rr(218, 184, 222, 128, 24, "url(#violet)") + '<circle cx="280" cy="248" r="30" fill="#FFFFFF" opacity=".9"/>'
-    s += rr(328, 226, 84, 14, 7, "#FFFFFF", 'opacity=".9"') + rr(328, 256, 56, 14, 7, "#FFFFFF", 'opacity=".6"')
-    s += rr(218, 334, 102, 78, 22, "url(#turq)") + rr(338, 334, 102, 78, 22, "url(#blue)")
+    x, y, w, h, r = 32, 58, 448, 396, 24
+    s = rr(x, y + 5, w, h, r, "#525E7E") + rr(x, y, w, h, r, "url(#paper)")
+    s += path("M32 124V82a24 24 0 0 1 24-24H456a24 24 0 0 1 24 24v42Z", "url(#ink2)") + edge(x, y, w, h, r, .8)
+    for k in range(3):
+        s += rr(60 + k * 30, 83, 17, 17, 3, "#AEB9D0")
+    s += rr(56, 148, 116, 282, 5, "url(#ink)") + rr(74, 168, 80, 12, 0, "#3D8BFF")
+    for yy in (200, 226, 252, 278):
+        s += rr(74, yy, 58, 8, 0, "#7C89AB")
+    s += rr(192, 148, 264, 150, 5, "url(#blue)") + cut(192, 148, 264, 150, 5, .14)
+    s += path("M214 272l58-66 42 34 68-60 52 44", "none", 'stroke="#FFFFFF" stroke-width="12"')
+    s += rr(192, 318, 122, 112, 5, "url(#turq)") + rr(334, 318, 122, 112, 5, "url(#aluD)")
     return s
 
 
 def i_documento():
-    s = shadow(104, 180, 304, 302, 40, .3, "s2")
-    s += '<path d="M138 30h166l114 114v294c0 26-18 44-44 44H138c-26 0-44-18-44-44V74c0-26 18-44 44-44Z" fill="url(#paper)" stroke="#8FA0D0" stroke-opacity=".55" stroke-width="4"/>'
-    s += '<path d="M304 30v76c0 24 14 38 38 38h76Z" fill="url(#paper2)"/>'
-    s += rr(144, 196, 150, 20, 10, "url(#blue)")
-    for y, w in ((248, 224), (296, 224), (344, 176), (392, 110)):
-        s += rr(144, y, w, 18, 9, "#AFBEE8")
+    f = "M96 30H300L416 146V466a16 16 0 0 1-16 16H112a16 16 0 0 1-16-16V46a16 16 0 0 1 16-16Z"
+    f = f.replace("M96 30H300", "M112 30H300")
+    s = path(f, "url(#paper)", 'stroke="#6C7CA0" stroke-opacity=".7" stroke-width="4"') + path("M300 30V146H416Z", "url(#paper2)")
+    s += rr(132, 92, 84, 64, 3, "url(#blue)") + rr(132, 190, 168, 14, 0, "#1F2A48")
+    for y, w in ((236, 248), (270, 248), (304, 212), (354, 248), (388, 248), (422, 130)):
+        s += rr(132, y, w, 9, 0, "#8794B3")
     return s
 
 
