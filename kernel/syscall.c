@@ -5982,7 +5982,7 @@ static int exec_needs_gui_lib(const char *name) {
       "libwayland-client", "libX11.so", "libxcb.so", "libgtk-", "libgdk-",
       "libQt5Gui", "libQt6Gui", "libSDL2", "libSDL3", "libglfw", "libEGL.so",
       "libGL.so", "libvulkan",
-      "libjli.so", // java: aurora-run le añade el agente del selector de archivos
+      "libjli.so", // java: aurora-run le pone el nombre del sistema y el agente del selector
       NULL};
   for (int i = 0; pre[i]; i++)
     if (!strncmp(name, pre[i], strlen(pre[i])))
@@ -6369,7 +6369,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       }
     for (int i = 0; !skip && i < argc; i++)
       if (!strncmp(kargv[i], "--type=", 7) ||
-          !strncmp(kargv[i], "-javaagent:/usr/share/aurora/", 29)) // ya pasó por aurora-run
+          !strcmp(kargv[i], "-Dos.name=Linux") || !strcmp(kargv[i], "-J-Dos.name=Linux")) // Java que ya pasó por aurora-run
         skip = 1;
     size_t pl = strlen(path);
     if (!skip && pl > 1 && argc + 1 <= PROCESS_ARGV_MAX &&
@@ -6831,6 +6831,22 @@ static int utimes_permitted(process_t *proc, vfs_node_t *node, int explicit_time
   return vfs_check_access(node, 2) == 0 ? 0 : -EACCES;
 }
 
+// Pone la fecha de `path`: la del propio enlace con no_follow (cp -a, tar), si no la del
+// archivo al que lleva.
+static int64_t set_times(process_t *proc, const char *path, int no_follow, int64_t mtime, int explicit_time) {
+  int rc = -ENOENT;
+  vfs_node_t *n = vfs_lookup_err(path, no_follow != 0, &rc);
+  if (!n)
+    return rc;
+  rc = utimes_permitted(proc, n, explicit_time);
+  if (!rc && ((vfs_mount_flags(path) | n->mflags) & VFS_MS_RDONLY))
+    rc = -EROFS;
+  if (!rc && n->ops && n->ops->utimes)
+    rc = n->ops->utimes(n, mtime);
+  vfs_node_free(n);
+  return rc;
+}
+
 static int64_t k_utimensat(uint64_t dfd, uint64_t path_uptr,
                            uint64_t times_uptr, uint64_t flags, uint64_t a5) {
   (void)a5;
@@ -6890,16 +6906,7 @@ static int64_t k_utimensat(uint64_t dfd, uint64_t path_uptr,
   if (rc != 0) {
     return rc;
   }
-  {
-    vfs_node_t *un = vfs_lookup(path);
-    if (un) {
-      int prc = utimes_permitted(proc, un, ut_explicit);
-      vfs_node_free(un);
-      if (prc)
-        return prc;
-    }
-  }
-  return vfs_utimes(path, mtime_sec);
+  return set_times(proc, path, flags & AT_SYMLINK_NOFOLLOW, mtime_sec, ut_explicit);
 }
 
 // ---------- utime / utimes / futimesat ----------
@@ -6911,14 +6918,7 @@ static int64_t set_mtime_path(process_t *proc, int dfd, uint64_t path_uptr, int6
   int rc = resolve_at_path(proc, dfd, (const char *)path_uptr, path, sizeof(path));
   if (rc != 0)
     return rc;
-  vfs_node_t *un = vfs_lookup(path);
-  if (un) {
-    int prc = utimes_permitted(proc, un, explicit_time);
-    vfs_node_free(un);
-    if (prc)
-      return prc;
-  }
-  return vfs_utimes(path, mtime);
+  return set_times(proc, path, 0, mtime, explicit_time);
 }
 
 static int64_t do_utimes_tv(int dfd, uint64_t path_uptr, uint64_t tv_uptr) {

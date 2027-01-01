@@ -1393,7 +1393,7 @@ static void redraw(void) {
     int hy = top + y - SECTION_H - g_scroll;
     if (hy + fh > top && hy < bottom) {
       char h[48];
-      snprintf(h, sizeof(h), "%s  (%d)", sec == 0 ? "Aurora" : "Apps de Linux", last - first);
+      snprintf(h, sizeof(h), "%s  (%d)", sec == 0 ? "Aurora" : "Más aplicaciones", last - first);
       text(grid_x0() + 10, hy + 8, h, P->dim);
       fill(grid_x0() + 10, hy + 8 + fh + 6, cols() * CELL_W - 20, 1, P->line);
     }

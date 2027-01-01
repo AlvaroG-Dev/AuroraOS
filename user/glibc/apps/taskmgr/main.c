@@ -261,9 +261,9 @@ static const char *service_name(const char *n) {
   static const char *const m[][2] = {
       {"init", "Arranque del sistema"}, {"escritorio", "Servicio del escritorio"},
       {"aplicaciones", "Panel de aplicaciones"}, {"bloqueo", "Pantalla de bloqueo"},
-      {"aurora-wayland", "Ventanas de apps de Linux"}, {"Xwayland", "Ventanas de apps X11"},
+      {"aurora-wayland", "Ventanas de aplicaciones"}, {"Xwayland", "Ventanas de apps X11"},
       {"pulseaudio", "Sonido"}, {"dbus-daemon", "Mensajes entre aplicaciones"},
-      {"aurora-run", "Lanzador de apps de Linux"}, {"aurora-bt", "Bluetooth"},
+      {"aurora-run", "Lanzador de aplicaciones"}, {"aurora-bt", "Bluetooth"},
       {"wpa_supplicant", "Conexión Wi-Fi"}, {"aurora-notify", "Notificaciones"},
       {"wineserver", "Servidor de Wine"}, {"bash", "Consola (bash)"}, {"sh", "Consola (sh)"}};
   for (unsigned i = 0; i < sizeof(m) / sizeof(m[0]); i++)
