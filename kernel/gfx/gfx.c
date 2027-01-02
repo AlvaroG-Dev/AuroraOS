@@ -1032,8 +1032,8 @@ void gfx_backdrop_blur_rounded(uint32_t *dst, int dst_stride, rect_t clip,
 //   1. fondo desenfocado y más saturado (solo dentro de la forma redondeada)
 //   2. tinte
 //   3. brillo suave en la mitad superior
-//   4. borde especular: 1 px, intenso arriba, tenue en los lados, algo de luz
-//      abajo; más un segundo filete interior muy sutil
+//   4. contorno oscuro de 1 px y, por dentro, un filo de luz algo más visible
+//      arriba
 // ============================================================================
 static inline int lerp_i(int a, int b, int t256) {
   return a + (((b - a) * t256) >> 8);
@@ -1055,12 +1055,12 @@ void gfx_glass_panel(uint32_t *dst, int dst_stride, rect_t clip, rect_t r,
 
   gfx_fill_rounded_rect(dst, dst_stride, clip, r, cr, tint);
 
-  /* Brillo superior: filas de blanco que se desvanece hacia el centro,
+  /* Luz superior, apenas perceptible: blanco que se desvanece hacia el centro,
    * recortadas por el contorno redondeado. (gfx_fill_rounded_rect_gradient_v
    * ignora el alfa, por eso no se usa aquí.) */
   int gh = (r.h / 2 > 6) ? r.h / 2 : r.h;
   for (int dy = 0; dy < gh; dy++) {
-    int a = 0x24 * (gh - dy) / gh;
+    int a = 0x0E * (gh - dy) / gh;
     if (a == 0)
       break;
     int inset = 0;
@@ -1076,25 +1076,25 @@ void gfx_glass_panel(uint32_t *dst, int dst_stride, rect_t clip, rect_t r,
   }
 
   /* Borde especular por bandas verticales (el gradiente va en el clip). */
+  const rect_t in = {r.x + 1, r.y + 1, r.w - 2, r.h - 2};
   const int bands = r.h < 48 ? 4 : 8;
   for (int i = 0; i < bands; i++) {
     int y0 = r.y + (r.h * i) / bands;
     int y1 = r.y + (r.h * (i + 1)) / bands;
     int t = ((i * 2 + 1) * 256) / (bands * 2); /* 0..256 al centro de la banda */
-    int a = (t < 128) ? lerp_i(0x88, 0x30, t * 2)
-                      : lerp_i(0x30, 0x50, (t - 128) * 2);
+    int a = (t < 128) ? lerp_i(0x40, 0x22, t * 2) : 0x22;
+    if (g_theme->light)
+      a = a * 5 / 2; /* sobre papel claro el filo blanco necesita mas cuerpo */
     rect_t bc = rect_clip(clip, (rect_t){r.x - 1, y0, r.w + 2, y1 - y0});
     if (bc.w > 0 && bc.h > 0)
-      gfx_draw_rounded_border(dst, dst_stride, bc, r, cr,
+      gfx_draw_rounded_border(dst, dst_stride, bc, in, cr > 1 ? cr - 1 : 0,
                               ((uint32_t)a << 24) |
                                   (g_theme->glass_rim & 0x00FFFFFF));
   }
-  /* Filete interior, apenas visible, que da grosor al cristal. */
-  if (r.w > 8 && r.h > 8)
-    gfx_draw_rounded_border(dst, dst_stride, clip,
-                            (rect_t){r.x + 1, r.y + 1, r.w - 2, r.h - 2},
-                            cr > 1 ? cr - 1 : 0,
-                            0x14000000 | (g_theme->glass_rim & 0x00FFFFFF));
+  /* Contorno fino y oscuro: recorta el panel del fondo sin aro blanco. Va dentro
+   * de r, que es justo lo que cada panel declara como zona dañada. */
+  gfx_draw_rounded_border(dst, dst_stride, clip, r, cr,
+                          g_theme->light ? 0x18101830 : 0x50060A18);
 }
 
 // ============================================================================

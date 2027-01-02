@@ -118,14 +118,21 @@ typedef struct {
 typedef struct {
   uint64_t vaddr_start;
   uint64_t vaddr_end;
-  uint32_t flags;
-  // Segmento grande de solo lectura que NO se copia al cargar: el llamador
-  // crea un VMA_SHARED|PRIVRO que comparte las paginas del fichero (page
-  // cache) y las trae por demanda. file_off = offset del fichero (alineado a
-  // pagina) que corresponde a vaddr_start.
-  int lazy;
+  uint32_t flags : 8;
+  // Segmento que NO se copia al cargar: el llamador crea un VMA_SHARED|PRIVRO
+  // en [vaddr_start, file_end) que comparte las paginas del fichero (page cache),
+  // las trae por demanda y copia las que se escriben; [file_end, vaddr_end) es
+  // memoria a cero (.bss). file_off = offset del fichero (alineado a pagina) que
+  // corresponde a vaddr_start. Solo la pagina donde acaban los datos y empieza el
+  // .bss queda ya puesta, con el resto a cero.
+  uint32_t lazy : 1;
+  uint32_t file_pages; // paginas de [vaddr_start, file_end)
   uint64_t file_off;
 } elf_segment_t;
+
+static inline uint64_t elf_seg_file_end(const elf_segment_t *s) {
+  return s->vaddr_start + ((uint64_t)s->file_pages << 12);
+}
 
 #define ELF_MAX_SEGMENTS 8
 
@@ -142,7 +149,7 @@ int elf_load_streaming(elf_read_fn read, void *ctx, uint64_t file_size,
                        size_t interp_max, size_t *interp_len_out,
                        elf_segment_t *segs_out, int *n_segs_out, int max_segs);
 
-// Igual, pero con allow_lazy los PT_LOAD grandes de solo lectura quedan sin
+// Igual, pero con allow_lazy los PT_LOAD quedan sin
 // copiar (ver elf_segment_t.lazy). Solo para un binario cuyo nodo tenga get_page.
 int elf_load_streaming_lazy(elf_read_fn read, void *ctx, uint64_t file_size,
                             uint64_t *pml4, uint64_t load_base,

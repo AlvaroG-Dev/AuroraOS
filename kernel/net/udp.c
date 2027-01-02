@@ -123,7 +123,7 @@ static void udp_input(skb_t *skb, uint32_t src_ip, uint32_t dst_ip,
   }
 
   // Checksum 0 = "no calculado" (RFC 768, IPv4 only).
-  if (udp_csum != 0) {
+  if (udp_csum != 0 && !(skb->flags & SKB_F_CSUM_LATER)) {
     if (inet_csum_pseudo_verify(src_ip, dst_ip, IP_PROTO_UDP, h, udp_len) !=
         0) {
       LOG_DEBUG("[UDP] drop: checksum malo (sport=%u dport=%u)", src_port,
@@ -196,10 +196,7 @@ int udp_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint16_t src_port,
   } else {
     h[6] = 0;
     h[7] = 0;
-    uint16_t csum = inet_csum_pseudo(src_ip, dst_ip, IP_PROTO_UDP, h, udp_len);
-    if (csum == 0)
-      csum = 0xFFFF;
-    wr16be(h + 6, csum);
+    skb->flags |= SKB_F_CSUM_LATER; // lo pone ip_output
   }
 
   return ip_output(skb, src_ip, dst_ip, IP_PROTO_UDP);

@@ -62,4 +62,6 @@ int ip_output(skb_t *skb, uint32_t src_ip, uint32_t dst_ip, uint8_t proto);
 // header IP.
 uint32_t ip_pick_src(uint32_t dst_ip, uint32_t requested_src);
 
+int ip_is_local(uint32_t ip); // 1 si es una IP de este equipo
+
 #endif

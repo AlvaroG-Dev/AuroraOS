@@ -3,8 +3,9 @@
 #
 #   scripts/mk-update-bundle.sh --genkey [--key RUTA]        (una sola vez)
 #   ... --archive [--prev-manifest F --prev-version V]   formato para GitHub Releases: sin
-#        espejo files/; delta.tar.xz (cambios respecto a la version previa) + full-NN.tar.xz
-#        (trozos <1,5 GiB) + boot-kernel.elf/boot-initrd.tar/BOOTX64.EFI como ficheros sueltos
+#        espejo files/; full-NN.tar.xz + INDEX.xz (el cliente baja solo los tramos de lo que le
+#        falta, venga de la version que venga; ver mk-update-packs.py), delta.tar.xz (para clientes
+#        antiguos) + boot-kernel.elf.xz/boot-initrd.tar.xz (y sin comprimir, tambien para ellos)
 #   scripts/mk-update-bundle.sh --embed --sysroot sysroot    (lo llama make: deja en el
 #        sysroot el manifiesto 'instalado' para que el primer update solo mande diferencias)
 #   scripts/mk-update-bundle.sh --sysroot sysroot --out build/update
@@ -100,27 +101,15 @@ tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.list
 rm -f "$OUT/.list"
 else
 rmdir "$OUT/files"
-echo "[bundle] archivos para release (full en trozos, xz -${XZ_LEVEL:-6}) ..."
-awk -F'\t' '$1=="f"{print $5}' "$OUT/MANIFEST" > "$OUT/.files"
-# trozos de <1,5 GiB sin comprimir (los assets de GitHub admiten <2 GiB)
-n=0; acc=0; : > "$OUT/.chunk"
-while IFS= read -r r; do
-  sz=$(stat -c %s "$SYSROOT/$r")
-  if [ $((acc + sz)) -gt 1610612736 ] && [ "$acc" -gt 0 ]; then
-    tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); acc=0; : > "$OUT/.chunk"
-  fi
-  echo "$r" >> "$OUT/.chunk"; acc=$((acc + sz))
-done < "$OUT/.files"
-[ "$acc" -eq 0 ] || { tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.chunk" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/full-$(printf %02d $n).tar.xz"; n=$((n+1)); }
-FULLS=$(cd "$OUT" && ls full-*.tar.xz | sed 's/.*/"&"/' | paste -sd,)
-DELTA_JSON=
+echo "[bundle] archivos para release (xz -${XZ_LEVEL:-6}) ..."
+DELTA_JSON=; PREV=()
 if [ -n "$PREV_MAN" ] && [ -f "$PREV_MAN" ]; then
-  awk -F'\t' 'NR==FNR{a[$5]=$0; next} $1=="f" && a[$5]!=$0 {print $5}' "$PREV_MAN" "$OUT/MANIFEST" > "$OUT/.delta"
-  tar -C "$SYSROOT" $TAROWN --hard-dereference --no-recursion -cf - -T "$OUT/.delta" | xz -T0 -${XZ_LEVEL:-6} > "$OUT/delta.tar.xz"
-  DELTA_JSON=",\"delta_from\":\"$PREV_VER\",\"delta\":\"delta.tar.xz\""
-  echo "[bundle] delta: $(wc -l < "$OUT/.delta") ficheros"
+  PREV=("$PREV_MAN"); DELTA_JSON=",\"delta_from\":\"$PREV_VER\",\"delta\":\"delta.tar.xz\""
 fi
-rm -f "$OUT/.files" "$OUT/.chunk" "$OUT/.delta"
+python3 -I scripts/mk-update-packs.py "$SYSROOT" "$OUT/MANIFEST" "$OUT" "${PREV[@]}"
+FULLS=$(cd "$OUT" && ls full-*.tar.xz | sed 's/.*/"&"/' | paste -sd,)
+# El indice va firmado a traves de channel.json.
+INDEX_JSON=",\"index\":\"$(sha256sum "$OUT/INDEX.xz" | cut -d' ' -f1)\""
 fi
 if [ -n "$KERNEL$INITRD$LOADER$LOADER_BIOS" ]; then
   BD="$OUT/boot"; [ "$ARCHIVE" = 0 ] || BD="$OUT"; PFX=; [ "$ARCHIVE" = 0 ] || PFX=boot-
@@ -136,7 +125,8 @@ if [ -n "$KERNEL$INITRD$LOADER$LOADER_BIOS" ]; then
   [ "$ARCHIVE" = 0 ] || rmdir "$OUT/boot" 2>/dev/null || true
 fi
 if [ "$ARCHIVE" = 1 ]; then
-  printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1,"mode":"archive","full":[%s]%s}\n' "$VERSION" "$(date -u +%FT%TZ)" "$FULLS" "$DELTA_JSON" > "$OUT/channel.json"
+  for f in MANIFEST boot-kernel.elf boot-initrd.tar; do [ ! -f "$OUT/$f" ] || xz -k -T0 -"${XZ_LEVEL:-6}" "$OUT/$f"; done
+  printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1,"mode":"archive","full":[%s]%s%s}\n' "$VERSION" "$(date -u +%FT%TZ)" "$FULLS" "$DELTA_JSON" "$INDEX_JSON" > "$OUT/channel.json"
 else
   printf '{"channel":"dev","version":"%s","date":"%s","min_updater":1}\n' "$VERSION" "$(date -u +%FT%TZ)" > "$OUT/channel.json"
 fi

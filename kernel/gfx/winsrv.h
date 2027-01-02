@@ -20,6 +20,8 @@
 #define WINSRV_EV_MOUSE 6
 #define WINSRV_EV_OUTPUT 7
 #define WINSRV_EV_TTY_INPUT 8
+// x, y = tamaño del contenido; data = 1 mientras se arrastra un borde (llegará
+// otro), 0 = tamaño definitivo. En la cola solo queda el último.
 #define WINSRV_EV_RESIZE 9
 // Puntero "crudo" (solo ventanas con WIN_FLAGS_RAW_INPUT, ver
 // winsrv_set_raw_input): x,y = posicion en el contenido de la ventana,
@@ -84,6 +86,7 @@ void winsrv_post_event(window_t *win, uint32_t type, int32_t x, int32_t y,
 void winsrv_console_output(char c);
 
 int winsrv_has_window(window_t *win);
+int winsrv_same_owner(window_t *a, window_t *b);
 
 void winsrv_cleanup_task(task_t *owner);
 
@@ -94,12 +97,21 @@ int winsrv_set_title(task_t *owner, int win_id, const char *title);
 #define WINSRV_STATE_MINIMIZE 1
 #define WINSRV_STATE_MAXIMIZE 2
 #define WINSRV_STATE_RESTORE 3
+// La ventana admite que un diálogo de OTRO proceso cuelgue de ella (xdg-foreign: el
+// selector de archivos de Aurora sobre la app que lo pide). Sin esto, solo los suyos.
+#define WINSRV_STATE_EXPORT 4
 // Tamaño mínimo del contenido al redimensionar: bit 28 | ancho << 14 | alto.
 #define WINSRV_STATE_MIN_SIZE (1 << 28)
 // Zona del contenido que nunca se vuelve cristal (una foto): bit 29 | y0 << 14 | y1
 // y bit 30 | x0 << 14 | x1. Vacía (x0 >= x1 o y0 >= y1) = ninguna.
 #define WINSRV_STATE_SOLID_Y (1 << 29)
 #define WINSRV_STATE_SOLID_X (1 << 30)
+// Ventana de la que cuelga (diálogo): bit 27 | modal << 8 | id de la ventana
+// padre, del mismo dueño o que se haya exportado. AUTO = la que esté delante de las suyas; NONE = suelta.
+#define WINSRV_STATE_PARENT (1 << 27)
+#define WINSRV_PARENT_AUTO 0xFE
+#define WINSRV_PARENT_FRONT 0xFD /* la de delante, de cualquier proceso; sin bloquearla */
+#define WINSRV_PARENT_NONE 0xFF
 int winsrv_set_state(task_t *owner, int win_id, int state);
 // app_id de la ventana (ASYS_WIN_SET_APP_ID): la agrupa en el Dock.
 int winsrv_set_app_id(task_t *owner, int win_id, const char *app_id);

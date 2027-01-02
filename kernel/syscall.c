@@ -1332,7 +1332,7 @@ static int64_t k_msync(uint64_t addr, uint64_t len, uint64_t flags, uint64_t a4,
                        uint64_t a5) {
   (void)a4;
   (void)a5;
-  process_t *proc = process_current();
+  process_t *proc = mm_proc(process_current());
   if (!proc)
     return -EFAULT;
   if ((addr & 0xFFF) || (flags & ~7ULL))
@@ -1380,7 +1380,7 @@ static int64_t k_brk(uint64_t addr, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a3;
   (void)a4;
   (void)a5;
-  process_t *proc = process_current();
+  process_t *proc = mm_proc(process_current());
   if (!proc)
     return -EFAULT;
 
@@ -2616,6 +2616,13 @@ static int64_t k_writev(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
   if (!access_ok((void *)iov_uptr, iovcnt * sizeof(struct k_iovec)))
     return -EFAULT;
 
+  if (unix_fd_is_socket(proc, (int)fd)) {
+    int64_t r = unix_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, true);
+    if (r != -ENOTSOCK)
+      return r;
+  }
+  if (inet_socket_from_fd(proc, (int)fd))
+    return inet_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, true);
   if (vfs_fd_is_msg(proc, (int)fd))
     return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 1);
 
@@ -2665,6 +2672,13 @@ static int64_t k_readv(uint64_t fd, uint64_t iov_uptr, uint64_t iovcnt,
   if (!access_ok((void *)iov_uptr, iovcnt * sizeof(struct k_iovec)))
     return -EFAULT;
 
+  if (unix_fd_is_socket(proc, (int)fd)) {
+    int64_t r = unix_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, false);
+    if (r != -ENOTSOCK)
+      return r;
+  }
+  if (inet_socket_from_fd(proc, (int)fd))
+    return inet_sys_rwv(proc, (int)fd, iov_uptr, iovcnt, false);
   if (vfs_fd_is_msg(proc, (int)fd) == VFS_MSG_SOCKET)
     return msg_iov(proc, (int)fd, iov_uptr, iovcnt, 0);
 
@@ -3003,7 +3017,7 @@ static int64_t k_mincore(uint64_t addr, uint64_t len, uint64_t vec, uint64_t a4,
   // Como Linux: ENOMEM si alguna pagina del rango no esta mapeada (sin VMA).
   // Wine y libunwind sondean asi si una direccion esta libre; con "todo
   // mapeado" Wine recorria 2^25 paginas una a una en cada proceso.
-  process_t *proc = process_current();
+  process_t *proc = mm_proc(process_current());
   if (!proc)
     return -ENOMEM;
   uint8_t buf[64];
@@ -3856,6 +3870,10 @@ static int64_t k_ioctl_netif(uint64_t fd, unsigned long req, uint64_t arg) {
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s && !unix_fd_is_socket(proc, (int)fd) && !nl_fd_is_socket(proc, (int)fd))
     return -ENOTTY;
+  if (s && req == 0x541B) { // FIONREAD
+    int n = (int)socket_rx_bytes(s);
+    return !access_ok((void *)arg, 4) || copy_to_user((void *)arg, &n, 4) < 0 ? -EFAULT : 0;
+  }
 
   // ---------------------------------------------------------------------
   // SIOCGIFCONF usa struct ifconf (24 bytes), NO ifreq (40 bytes).
@@ -4560,7 +4578,7 @@ static int64_t k_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags,
 
   // Nunca bloquea: el generador se siembra al arrancar (ver random.c).
   size_t written = 0;
-  uint8_t out[256];
+  uint8_t out[1024];
   while (written < buflen) {
     size_t n = buflen - written;
     if (n > sizeof(out))
@@ -4572,7 +4590,7 @@ static int64_t k_getrandom(uint64_t buf, uint64_t buflen, uint64_t flags,
     }
     written += n;
   }
-  memset(out, 0, sizeof(out));
+  memset(out, 0, buflen < sizeof(out) ? buflen : sizeof(out));
   return (int64_t)buflen;
 }
 
@@ -5481,18 +5499,8 @@ static int64_t k_fork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 // ---------------------------------------------------------------------------
 // vfork (syscall 58).
 //
-// En Linux comparte el address space del padre y lo bloquea hasta que
-// el hijo hace execve() o _exit(). Busybox lo usa en `time`, `nice`,
-// y el spawn de ash para ahorrar la copia de memoria en el caso
-// "fork + execve inmediato".
-//
-// Aquí lo implementamos como fork(), que ahora es copy-on-write: no se copia
-// memoria hasta que alguien escribe, así que el patrón fork+execve cuesta casi
-// lo mismo que un vfork real (solo se clonan las tablas de páginas).
-//
-// La diferencia real (padre bloqueado hasta execve) la omitimos por
-// ahora: busybox `time` espera con wait4 inmediatamente después, así
-// que no depende de ese bloqueo.
+// El hijo usa la memoria del padre hasta su execve() o _exit(), y el hilo que lo llama
+// no sigue hasta entonces.
 // ---------------------------------------------------------------------------
 static int64_t k_vfork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                        uint64_t a5) {
@@ -5501,7 +5509,7 @@ static int64_t k_vfork(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   (void)a3;
   (void)a4;
   (void)a5;
-  return sys_fork();
+  return sys_vfork_process(0, NULL, NULL, NULL, 0);
 }
 
 // ¿Puede montar/desmontar? En la tabla inicial, solo root de verdad; en un
@@ -5764,10 +5772,15 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
     return -EINVAL;
   }
 
-  // posix_spawn de glibc: clone(CLONE_VM|CLONE_VFORK|SIGCHLD, pila_nueva).
-  // Se emula con fork COW arrancando el hijo en la pila indicada (el padre no
-  // se bloquea; si el exec del hijo falla, sale con 127 como en vfork).
+  // CLONE_VM|CLONE_VFORK (posix_spawn de glibc, Go): memoria compartida hasta el
+  // exec. CLONE_VM a secas, o con espacios nuevos (que se aplican un momento al
+  // padre), sigue siendo una copia (COW).
   if (!(flags & CLONE_THREAD)) {
+    int64_t (*const cl)(uint64_t, uint32_t *, uint32_t *, uint32_t *, int) =
+        (flags & (CLONE_VM | CLONE_VFORK | NS_FLAGS_CLONE)) ==
+                (CLONE_VM | CLONE_VFORK)
+            ? sys_vfork_process
+            : sys_clone_process_fs;
     uint32_t *f_ptid = (flags & CLONE_PARENT_SETTID) ? (uint32_t *)ptid : NULL;
     uint32_t *f_set = (flags & CLONE_CHILD_SETTID) ? (uint32_t *)ctid : NULL;
     uint32_t *f_clear = (flags & CLONE_CHILD_CLEARTID) ? (uint32_t *)ctid : NULL;
@@ -5783,11 +5796,12 @@ static int64_t k_clone(uint64_t flags, uint64_t stack, uint64_t ptid,
       ns_rollback(parent, &sv);
       return frc;
     }
-    return sys_clone_process_fs(stack, f_ptid, f_set, f_clear,
-                                !!(flags & CLONE_FS));
+    return cl(stack, f_ptid, f_set, f_clear, !!(flags & CLONE_FS));
   }
   if (flags & NS_FLAGS_CLONE)
     return -EINVAL; // CLONE_NEW* con CLONE_THREAD no existe
+  if (parent->mm_from)
+    return -EAGAIN; // hijo de vfork: sin memoria propia, no puede tener hilos
   if (!(flags & CLONE_VM))
     return -EINVAL;
 
@@ -5955,24 +5969,6 @@ static int64_t k_wait4(uint64_t pid, uint64_t status_ptr, uint64_t options,
   return r;
 }
 
-// [EXECVE-LOCK] process_execve_prepare cambia el address space del
-// proceso actual y toca estructuras VMA/PMM compartidas. Mantener los
-// execve serializados evita que dos CPUs entren simultáneamente en esa
-// ruta. El lock se inicializa estáticamente: NO puede haber un "lazy init"
-// concurrente que reinicialice el spinlock mientras otra CPU ya lo está
-// usando.
-// [Plan_GCC] MUTEX, no spinlock: process_execve_prepare lee el ELF del disco
-// (ext2 -> driver AHCI de usuario) y duerme. Con un spinlock con IRQs
-// desactivadas, dos CPUs hacian execve a la vez, la segunda giraba sin
-// interrupciones y el que dormia con el cerrojo nunca despertaba: cuelgue total
-// (visto en `./configure`, que lanza muchos procesos).
-static mutex_t g_execve_lock = {0};
-// Diagnostico: quien tiene el cerrojo de execve y desde cuando (ticks). Lo
-// vigila execve_hold_watchdog() desde el tick de 5 s.
-extern volatile uint64_t tick_count;
-volatile uint64_t g_execve_since = 0;
-volatile uint32_t g_execve_holder = 0;
-
 // ¿Es una app grafica? (kernel -> aurora-run). Reconoce Chromium/Electron por el
 // icudtl.dat de su carpeta y el resto de apps por las bibliotecas graficas de sus
 // DT_NEEDED (Wayland, X11, GTK, Qt, SDL, EGL/GL, Vulkan). Los comandos (ls, bash...)
@@ -5981,7 +5977,9 @@ static int exec_needs_gui_lib(const char *name) {
   static const char *const pre[] = {
       "libwayland-client", "libX11.so", "libxcb.so", "libgtk-", "libgdk-",
       "libQt5Gui", "libQt6Gui", "libSDL2", "libSDL3", "libglfw", "libEGL.so",
-      "libGL.so", "libvulkan", NULL};
+      "libGL.so", "libvulkan",
+      "libjli.so", // java: aurora-run le pone el nombre del sistema y el agente del selector
+      NULL};
   for (int i = 0; pre[i]; i++)
     if (!strncmp(name, pre[i], strlen(pre[i])))
       return 1;
@@ -6013,7 +6011,7 @@ static int exec_is_gui_app(const char *path) {
   uint8_t *buf = NULL;
   if ((n->flags & VFS_DIRECTORY) || !n->ops || !n->ops->read)
     goto out;
-  buf = (uint8_t *)kmalloc(4096 + 8192 + 8192);
+  buf = (uint8_t *)kmalloc_dirty(4096 + 8192 + 8192);
   if (!buf)
     goto out;
   uint8_t *ph = buf, *dyn = buf + 4096, *str = buf + 4096 + 8192;
@@ -6094,9 +6092,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   if (!proc)
     return -EFAULT;
 
-  mutex_lock(&g_execve_lock);
-  g_execve_holder = proc->pid;
-  g_execve_since = tick_count;
   int64_t ret = -EFAULT;
 
   char path[VFS_PATH_MAX];
@@ -6106,8 +6101,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
     goto out;
   }
   // execve("/proc/self/exe") (Chromium/Electron relanzan asi sus procesos
-  // hijo): hay que resolverlo ANTES de guardar exe_path, o el enlace
-  // /proc/self/exe pasa a apuntarse a si mismo y el exec da ENOENT.
+  // hijo). exe_path cambia solo cuando el exec ya no puede fallar.
   {
     char pidpath[40];
     snprintf(pidpath, sizeof(pidpath), "/proc/%u/exe", (unsigned)proc->pid);
@@ -6120,7 +6114,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       path[el] = '\0';
     }
   }
-  process_set_exe_path(proc, path); // ← NUEVO
   LOG_INFO("[EXECVE] pid=%u path=%s", proc->pid, path);
 
   // [Plan_GCC] argv/envp en un pool compacto de heap (antes: 16 argumentos
@@ -6129,7 +6122,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   // PROCESS_ARGV_MAX/PROCESS_ENVP_MAX entradas y PROCESS_ARGENV_POOL bytes en
   // total (E2BIG si se superan, como Linux).
   size_t ptr_bytes = (size_t)(PROCESS_ARGV_MAX + PROCESS_ENVP_MAX) * sizeof(char *);
-  char *buf = (char *)kmalloc(ptr_bytes + PROCESS_ARGENV_POOL);
+  char *buf = (char *)kmalloc_dirty(ptr_bytes + PROCESS_ARGENV_POOL);
   if (!buf) {
     ret = -ENOMEM;
     goto out;
@@ -6266,7 +6259,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       kargv[1] = fpool;
       argc += 2;
       memcpy(path, runner, sizeof(runner));
-      process_set_exe_path(proc, path);
       LOG_INFO("[EXECVE] MZ -> %s", path);
       break; // aurora-run es ELF
     }
@@ -6338,7 +6330,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
       kargv[1] = opool;
     argc += extra;
     memcpy(path, ip, il + 1);
-    process_set_exe_path(proc, path);
     LOG_INFO("[EXECVE] #! -> %s", path);
   }
 
@@ -6366,7 +6357,8 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
           skip = 1;
       }
     for (int i = 0; !skip && i < argc; i++)
-      if (!strncmp(kargv[i], "--type=", 7))
+      if (!strncmp(kargv[i], "--type=", 7) ||
+          !strcmp(kargv[i], "-Dos.name=Linux") || !strcmp(kargv[i], "-J-Dos.name=Linux")) // Java que ya pasó por aurora-run
         skip = 1;
     size_t pl = strlen(path);
     if (!skip && pl > 1 && argc + 1 <= PROCESS_ARGV_MAX &&
@@ -6388,8 +6380,7 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
         kargv[1] = spath; // aurora-run PROGRAMA args...
         argc += 1;
         memcpy(path, runner, sizeof(runner));
-        process_set_exe_path(proc, path);
-        LOG_INFO("[EXECVE] app grafica -> %s", path);
+          LOG_INFO("[EXECVE] app grafica -> %s", path);
       }
     }
   }
@@ -6442,9 +6433,6 @@ static int64_t k_execve(uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
   ret = 0;
 
 out:
-  g_execve_since = 0;
-  g_execve_holder = 0;
-  mutex_unlock(&g_execve_lock);
   return ret;
 }
 
@@ -6828,6 +6816,22 @@ static int utimes_permitted(process_t *proc, vfs_node_t *node, int explicit_time
   return vfs_check_access(node, 2) == 0 ? 0 : -EACCES;
 }
 
+// Pone la fecha de `path`: la del propio enlace con no_follow (cp -a, tar), si no la del
+// archivo al que lleva.
+static int64_t set_times(process_t *proc, const char *path, int no_follow, int64_t mtime, int explicit_time) {
+  int rc = -ENOENT;
+  vfs_node_t *n = vfs_lookup_err(path, no_follow != 0, &rc);
+  if (!n)
+    return rc;
+  rc = utimes_permitted(proc, n, explicit_time);
+  if (!rc && ((vfs_mount_flags(path) | n->mflags) & VFS_MS_RDONLY))
+    rc = -EROFS;
+  if (!rc && n->ops && n->ops->utimes)
+    rc = n->ops->utimes(n, mtime);
+  vfs_node_free(n);
+  return rc;
+}
+
 static int64_t k_utimensat(uint64_t dfd, uint64_t path_uptr,
                            uint64_t times_uptr, uint64_t flags, uint64_t a5) {
   (void)a5;
@@ -6887,16 +6891,7 @@ static int64_t k_utimensat(uint64_t dfd, uint64_t path_uptr,
   if (rc != 0) {
     return rc;
   }
-  {
-    vfs_node_t *un = vfs_lookup(path);
-    if (un) {
-      int prc = utimes_permitted(proc, un, ut_explicit);
-      vfs_node_free(un);
-      if (prc)
-        return prc;
-    }
-  }
-  return vfs_utimes(path, mtime_sec);
+  return set_times(proc, path, flags & AT_SYMLINK_NOFOLLOW, mtime_sec, ut_explicit);
 }
 
 // ---------- utime / utimes / futimesat ----------
@@ -6908,14 +6903,7 @@ static int64_t set_mtime_path(process_t *proc, int dfd, uint64_t path_uptr, int6
   int rc = resolve_at_path(proc, dfd, (const char *)path_uptr, path, sizeof(path));
   if (rc != 0)
     return rc;
-  vfs_node_t *un = vfs_lookup(path);
-  if (un) {
-    int prc = utimes_permitted(proc, un, explicit_time);
-    vfs_node_free(un);
-    if (prc)
-      return prc;
-  }
-  return vfs_utimes(path, mtime);
+  return set_times(proc, path, 0, mtime, explicit_time);
 }
 
 static int64_t do_utimes_tv(int dfd, uint64_t path_uptr, uint64_t tv_uptr) {
@@ -7136,6 +7124,55 @@ static int64_t k_mprotect(uint64_t addr, uint64_t length, uint64_t prot,
   if (!proc)
     return -EFAULT;
   return sys_mprotect(proc, addr, length, prot);
+}
+
+// ---------- claves de proteccion de memoria (329..331) ----------
+// Sin PKU activado (CR4.PKE) no hay claves que dar: es lo que responde Linux en una
+// CPU sin ellas, y V8/glibc siguen con mprotect.
+static int64_t k_pkey_alloc(uint64_t flags, uint64_t rights, uint64_t a3,
+                            uint64_t a4, uint64_t a5) {
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return flags || (rights & ~3ULL) ? -EINVAL : -ENOSPC;
+}
+static int64_t k_pkey_free(uint64_t key, uint64_t a2, uint64_t a3, uint64_t a4,
+                           uint64_t a5) {
+  (void)key;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return -EINVAL; // ninguna esta dada
+}
+static int64_t k_pkey_mprotect(uint64_t addr, uint64_t length, uint64_t prot,
+                               uint64_t key, uint64_t a5) {
+  if ((int)key != -1) // -1 = sin clave: un mprotect normal
+    return -EINVAL;
+  return k_mprotect(addr, length, prot, 0, a5);
+}
+
+// ---------- io_uring (425..427) y Landlock (444..446) ----------
+// No estan hechos. Responden como un Linux que los tiene desactivados
+// (kernel.io_uring_disabled=2, Landlock fuera de lsm=): es el caso que los programas
+// ya tratan, y pasan a epoll o a seguir sin ese aislamiento.
+static int64_t k_io_uring_off(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                              uint64_t a5) {
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return -EPERM;
+}
+static int64_t k_landlock_off(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                              uint64_t a5) {
+  (void)a1;
+  (void)a2;
+  (void)a3;
+  (void)a4;
+  (void)a5;
+  return -EOPNOTSUPP;
 }
 
 // ---------- [4.4] mknod ----------
@@ -7983,45 +8020,36 @@ static int64_t k_sendto(uint64_t fd, uint64_t buf, uint64_t len, uint64_t flags,
     return unix_sys_sendto(proc, (int)fd, buf, len, flags, addr, addrlen);
   if (nl_fd_is_socket(proc, (int)fd))
     return nl_sys_sendto(proc, (int)fd, buf, len);
-  socket_t *s = inet_socket_from_fd(proc, (int)fd);
-  if (!s)
+  if (!inet_socket_from_fd(proc, (int)fd))
     return -ENOTSOCK;
+  if (len > 0x7ffff000ULL)
+    len = 0x7ffff000ULL;
   if (!access_ok((void *)buf, (size_t)len))
     return -EFAULT;
-  void *k = kmalloc(len);
-  if (!k)
-    return -ENOMEM;
-  if (copy_from_user(k, (void *)buf, len) < 0) {
-    kfree(k);
-    return -EFAULT;
-  }
-
-  if (socket_type(s) == SOCK_STREAM) {
-    if (addr) {
-      kfree(k);
-      return -EISCONN;
-    }
-    int rc = socket_send(s, k, len);
-    kfree(k);
-    return rc < 0 ? rc : (int64_t)rc;
-  }
-
   uint32_t dip = 0;
   uint16_t dport = 0;
-  if (addr) {
+  if (addr) { // en TCP Linux no lo mira
     int rc = copy_sockaddr_in_from_user(addr, addrlen, &dip, &dport);
-    if (rc != 0) {
-      kfree(k);
+    if (rc != 0)
       return rc;
-    }
-  } else {
-    dip = socket_remote_ip(s);
-    dport = socket_remote_port(s);
   }
+  struct u_iovec v = {buf, len};
+  uiter_t it = {&v, 1, 0, false};
+  return inet_sys_send(proc, (int)fd, &it, (size_t)len, (int)flags,
+                       addr ? &dip : NULL, dport);
+}
 
-  int rc = socket_sendto(s, k, len, dip, dport);
-  kfree(k);
-  return rc < 0 ? rc : (int64_t)len;
+// Deja en `addr` de quien es lo recibido, como mucho en `cap` bytes.
+static void put_sockaddr_in(uint64_t addr, uint32_t cap, uint32_t ip,
+                            uint16_t port) {
+  struct k_sockaddr_in sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(port);
+  sa.sin_addr = htonl(ip);
+  size_t n = cap < sizeof(sa) ? cap : sizeof(sa);
+  if (n && access_ok((void *)addr, n))
+    (void)copy_to_user((void *)addr, &sa, n);
 }
 
 static int64_t k_recvfrom(uint64_t fd, uint64_t buf, uint64_t len,
@@ -8038,50 +8066,33 @@ static int64_t k_recvfrom(uint64_t fd, uint64_t buf, uint64_t len,
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
+  int stream = socket_type(s) == SOCK_STREAM;
+  if (len > 0x7ffff000ULL)
+    len = 0x7ffff000ULL;
   if (!access_ok((void *)buf, (size_t)len))
     return -EFAULT;
-
-  // [FIX-PERF] Buffer en pila para reads pequeños (<= 512 B), kmalloc
-  // para el resto. Antes era una pila fija de 4 KB que rompía
-  // -Wframe-larger-than y no aportaba nada en reads grandes de TLS.
-  uint8_t stack_buf[512];
-  void *k = (len <= sizeof(stack_buf)) ? (void *)stack_buf : kmalloc(len);
-  if (!k)
-    return -ENOMEM;
-
-  uint32_t sip = 0;
-  uint16_t sp = 0;
-  int wb = 0;
-  int n = socket_recvfrom_flags(s, k, len, flags, &sip, &sp, &wb);
-  if (n < 0) {
-    if (k != stack_buf)
-      kfree(k);
-    return (wb && socket_is_nonblock(s)) ? -EAGAIN : n;
-  }
-
-  if (copy_to_user((void *)buf, k, n) < 0) {
-    if (k != stack_buf)
-      kfree(k);
+  uint32_t alen = sizeof(struct k_sockaddr_in);
+  if (addr && addrlen_ptr &&
+      copy_from_user(&alen, (void *)addrlen_ptr, sizeof(alen)) < 0)
     return -EFAULT;
-  }
-  if (k != stack_buf)
-    kfree(k);
 
-  if (addr) {
-    struct k_sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(sp);
-    sa.sin_addr = htonl(sip);
-    if (access_ok((void *)addr, sizeof(sa)))
-      (void)copy_to_user((void *)addr, &sa, sizeof(sa));
-  }
-  if (addrlen_ptr) {
-    uint32_t alen = sizeof(struct k_sockaddr_in);
-    if (access_ok((void *)addrlen_ptr, sizeof(alen)))
+  struct u_iovec v = {buf, len};
+  uiter_t it = {&v, 1, 0, false};
+  sock_rx_t ri;
+  int64_t n = inet_sys_recv(proc, (int)fd, &it, (size_t)len, (int)flags, &ri, NULL);
+  if (n < 0)
+    return n;
+  if (addr && !stream) { // TCP no toca la direccion
+    put_sockaddr_in(addr, alen, ri.ip, ri.port);
+    if (addrlen_ptr) {
+      alen = sizeof(struct k_sockaddr_in);
       (void)copy_to_user((void *)addrlen_ptr, &alen, sizeof(alen));
+    }
+  } else if (addr && addrlen_ptr) {
+    alen = 0;
+    (void)copy_to_user((void *)addrlen_ptr, &alen, sizeof(alen));
   }
-  return n;
+  return (flags & 0x20 /* MSG_TRUNC */) && !stream ? (int64_t)ri.full_len : n;
 }
 
 // struct timeval de Linux x86_64 = 16 bytes.
@@ -8119,9 +8130,12 @@ static int64_t k_setsockopt(uint64_t fd, uint64_t level, uint64_t optname,
       return -EINVAL;
     uint64_t ms =
         (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)tv.tv_usec / 1000ULL;
+    if (!ms && tv.tv_usec)
+      ms = 1; // 0 seria sin plazo
     if (optname == SO_RCVTIMEO_)
       socket_set_rcvtimeo(s, ms);
-    // SO_SNDTIMEO: no aplica a UDP síncrono. Ignorar.
+    else
+      socket_set_sndtimeo(s, ms);
     return 0;
   }
 
@@ -8359,102 +8373,29 @@ static int64_t k_sendmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
     return unix_sys_sendmsg(proc, (int)fd, msg_uptr, flags);
   if (nl_fd_is_socket(proc, (int)fd))
     return nl_sys_sendmsg(proc, (int)fd, msg_uptr, flags);
-  socket_t *s = inet_socket_from_fd(proc, (int)fd);
-  if (!s)
+  if (!inet_socket_from_fd(proc, (int)fd))
     return -ENOTSOCK;
-  if (!msg_uptr || !access_ok((void *)msg_uptr, sizeof(struct k_msghdr)))
-    return -EFAULT;
-
   struct k_msghdr mh;
-  if (copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
+  if (!msg_uptr || copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
     return -EFAULT;
-
-  uint64_t iovcnt = mh.msg_iovlen;
-  if (iovcnt == 0)
-    return 0;
-  if (iovcnt > 1024)
-    return -EMSGSIZE;
-
-  // Calcular total y copiar a un buffer del kernel.
-  struct k_iovec iovs[16];
-  size_t total = 0;
-  for (uint64_t done = 0; done < iovcnt;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0)
-      return -EFAULT;
-    for (uint64_t i = 0; i < batch; i++) {
-      if (iovs[i].iov_len > MSG_BUFFER_MAX - total)
-        return -EMSGSIZE;
-      total += iovs[i].iov_len;
-    }
-    done += batch;
-  }
-  if (total == 0)
-    return 0;
-
-  void *kbuf = kmalloc(total);
-  if (!kbuf)
-    return -ENOMEM;
-
-  size_t off = 0;
-  for (uint64_t done = 0; done < iovcnt;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0) {
-      kfree(kbuf);
-      return -EFAULT;
-    }
-    for (uint64_t i = 0; i < batch; i++) {
-      if (iovs[i].iov_len == 0)
-        continue;
-      if (!access_ok((void *)iovs[i].iov_base, iovs[i].iov_len)) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      if (copy_from_user((char *)kbuf + off, (void *)iovs[i].iov_base,
-                         iovs[i].iov_len) < 0) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      off += iovs[i].iov_len;
-    }
-    done += batch;
-  }
-
-  if (socket_type(s) == SOCK_STREAM) {
-    if (mh.msg_name) {
-      kfree(kbuf);
-      return -EISCONN;
-    }
-    int rc = socket_send(s, kbuf, total);
-    kfree(kbuf);
-    return rc < 0 ? rc : (int64_t)rc;
-  }
-
   uint32_t dip = 0;
   uint16_t dport = 0;
   if (mh.msg_name) {
     int rc =
         copy_sockaddr_in_from_user(mh.msg_name, mh.msg_namelen, &dip, &dport);
-    if (rc != 0) {
-      kfree(kbuf);
+    if (rc != 0)
       return rc;
-    }
-  } else {
-    dip = socket_remote_ip(s);
-    dport = socket_remote_port(s);
   }
-
-  int rc = socket_sendto(s, kbuf, total, dip, dport);
-  kfree(kbuf);
-  return rc < 0 ? rc : (int64_t)total;
+  size_t total;
+  struct u_iovec fast[UIO_FAST], *iov;
+  int64_t r = uio_load(mh.msg_iov, mh.msg_iovlen, fast, &iov, &total);
+  if (r < 0)
+    return r;
+  uiter_t it = {iov, (size_t)mh.msg_iovlen, 0, false};
+  r = inet_sys_send(proc, (int)fd, &it, total, (int)flags,
+                    mh.msg_name ? &dip : NULL, dport);
+  uio_drop(iov, fast);
+  return r;
 }
 
 static int64_t k_recvmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
@@ -8471,94 +8412,31 @@ static int64_t k_recvmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
   socket_t *s = inet_socket_from_fd(proc, (int)fd);
   if (!s)
     return -ENOTSOCK;
-  if (!msg_uptr || !access_ok((void *)msg_uptr, sizeof(struct k_msghdr)))
-    return -EFAULT;
-
   struct k_msghdr mh;
-  if (copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
+  if (!msg_uptr || copy_from_user(&mh, (void *)msg_uptr, sizeof(mh)) < 0)
     return -EFAULT;
-
-  // [FIX] Calcular primero cuánto necesitamos realmente. Antes era
-  // kmalloc(65536) en cada llamada, lo cual fragmenta el heap y añade
-  // latencia en handshakes TLS (decenas de recvmsg seguidos).
-  size_t want = 0;
-  struct k_iovec iovs[16];
-  uint64_t iovcnt = mh.msg_iovlen;
-  for (uint64_t done = 0; done < iovcnt;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0)
-      return -EFAULT;
-    for (uint64_t i = 0; i < batch; i++) {
-      if (iovs[i].iov_len > MSG_BUFFER_MAX - want)
-        return -EMSGSIZE;
-      want += iovs[i].iov_len;
-    }
-    done += batch;
-  }
-  if (want == 0)
-    want = 1;
-  if (want > MSG_BUFFER_MAX)
-    want = MSG_BUFFER_MAX;
-
-  void *kbuf = kmalloc(want);
-  if (!kbuf)
-    return -ENOMEM;
-
-  uint32_t sip = 0;
-  uint16_t sp = 0;
-  int wb = 0;
-  int n = socket_recvfrom_flags(s, kbuf, want, flags, &sip, &sp, &wb);
-  if (n < 0) {
-    kfree(kbuf);
-    return (wb && socket_is_nonblock(s)) ? -EAGAIN : n;
-  }
-
-  size_t left = (size_t)n;
-  size_t off = 0;
-  for (uint64_t done = 0; done < iovcnt && left > 0;) {
-    uint64_t batch = iovcnt - done;
-    if (batch > 16)
-      batch = 16;
-    if (copy_from_user(iovs,
-                       (void *)(mh.msg_iov + done * sizeof(struct k_iovec)),
-                       batch * sizeof(struct k_iovec)) < 0) {
-      kfree(kbuf);
-      return -EFAULT;
-    }
-    for (uint64_t i = 0; i < batch && left > 0; i++) {
-      size_t to_copy = iovs[i].iov_len;
-      if (to_copy > left)
-        to_copy = left;
-      if (to_copy == 0)
-        continue;
-      if (!access_ok((void *)iovs[i].iov_base, to_copy)) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      if (copy_to_user((void *)iovs[i].iov_base, (char *)kbuf + off, to_copy) <
-          0) {
-        kfree(kbuf);
-        return -EFAULT;
-      }
-      off += to_copy;
-      left -= to_copy;
-    }
-    done += batch;
-  }
-  kfree(kbuf);
+  int stream = socket_type(s) == SOCK_STREAM;
+  size_t want;
+  struct u_iovec fast[UIO_FAST], *iov;
+  int64_t n = uio_load(mh.msg_iov, mh.msg_iovlen, fast, &iov, &want);
+  if (n < 0)
+    return n;
+  uiter_t it = {iov, (size_t)mh.msg_iovlen, 0, false};
+  sock_rx_t ri;
+  uint8_t last_ttl = 0;
+  n = inet_sys_recv(proc, (int)fd, &it, want, (int)flags, &ri, &last_ttl);
+  uio_drop(iov, fast);
+  if (n < 0)
+    return n;
 
   int wrote_cmsg = 0;
-  if (mh.msg_control && mh.msg_controllen >= 24) {
+  if (!stream && mh.msg_control && mh.msg_controllen >= 24) {
     uint8_t cmsg[24];
     memset(cmsg, 0, sizeof(cmsg));
     *(uint64_t *)(cmsg + 0) = 20;
     *(int32_t *)(cmsg + 8) = 0;
     *(int32_t *)(cmsg + 12) = 2;
-    int32_t ttl = (int32_t)socket_get_last_ttl(s);
+    int32_t ttl = (int32_t)last_ttl;
     *(int32_t *)(cmsg + 16) = ttl;
     if (access_ok((void *)mh.msg_control, 24)) {
       if (copy_to_user((void *)mh.msg_control, cmsg, 24) == 0)
@@ -8567,21 +8445,17 @@ static int64_t k_recvmsg(uint64_t fd, uint64_t msg_uptr, uint64_t flags,
   }
 
   struct k_msghdr out = mh;
-  if (mh.msg_name) {
-    struct k_sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(sp);
-    sa.sin_addr = htonl(sip);
-    if (access_ok((void *)mh.msg_name, sizeof(sa)))
-      (void)copy_to_user((void *)mh.msg_name, &sa, sizeof(sa));
-    out.msg_namelen = sizeof(sa);
+  out.msg_namelen = 0;
+  if (mh.msg_name && !stream) {
+    put_sockaddr_in(mh.msg_name, mh.msg_namelen, ri.ip, ri.port);
+    out.msg_namelen = sizeof(struct k_sockaddr_in);
   }
   out.msg_controllen = wrote_cmsg ? 24 : 0;
-  out.msg_flags = 0;
+  int cut = !stream && ri.full_len > (size_t)n;
+  out.msg_flags = cut ? 0x20 : 0; // MSG_TRUNC
   (void)copy_to_user((void *)msg_uptr, &out, sizeof(out));
 
-  return n;
+  return cut && (flags & 0x20) ? (int64_t)ri.full_len : n;
 }
 
 // struct mmsghdr de Linux x86_64: msghdr (56 B) + msg_len (4 B) + padding.
@@ -8683,7 +8557,7 @@ static int64_t k_shutdown(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
   process_t *proc = process_current();
   if (proc && unix_fd_is_socket(proc, (int)a1))
     return unix_sys_shutdown(proc, (int)a1, (int)a2);
-  return -EOPNOTSUPP;
+  return proc ? inet_sys_shutdown(proc, (int)a1, (int)a2) : -EFAULT;
 }
 static int64_t k_socketpair(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                             uint64_t a5) {
@@ -9053,7 +8927,9 @@ static int64_t k_mount(uint64_t src_ptr, uint64_t tgt_ptr, uint64_t type_ptr,
     return rc;
   }
 
-  int is_vfat = strcmp(type, "vfat") == 0 || strcmp(type, "msdos") == 0;
+  // "fat32" es el nombre que da fsprobe (mount sin -t lo pasa tal cual)
+  int is_vfat = strcmp(type, "vfat") == 0 || strcmp(type, "msdos") == 0 ||
+                strcmp(type, "fat32") == 0;
   int is_iso = strcmp(type, "iso9660") == 0;
   // ext3/ext4 se aceptan como nombre: el driver rechaza lo que no soporta.
   int is_ext2 = strcmp(type, "ext2") == 0 || strcmp(type, "ext3") == 0 ||
@@ -10633,6 +10509,52 @@ static int64_t k_process_vm_writev(uint64_t pid, uint64_t lv, uint64_t lc,
   return do_process_vm(pid, lv, lc, rv, rc_, regs ? regs->r9 : 0, 1);
 }
 
+// kcmp(2): ¿dos procesos comparten el mismo objeto? Mesa lo usa (KCMP_FILE)
+// para saber si dos fd de la GPU son el mismo fichero abierto. 0 = iguales;
+// 1 y 2 ordenan los distintos.
+static int may_kcmp(process_t *me, process_t *tp) {
+  return tp == me || capable(CAP_SYS_PTRACE) ||
+         (me->fsuid == tp->uid && me->fsuid == tp->euid &&
+          me->fsuid == tp->suid && me->fsgid == tp->gid &&
+          me->fsgid == tp->egid && me->fsgid == tp->sgid);
+}
+
+static int64_t k_kcmp(uint64_t pid1, uint64_t pid2, uint64_t type,
+                      uint64_t idx1, uint64_t idx2) {
+  enum { KCMP_FILE, KCMP_VM, KCMP_FILES, KCMP_FS };
+  process_t *me = process_current();
+  process_t *a = find_user_pid((uint32_t)pid1);
+  process_t *b = find_user_pid((uint32_t)pid2);
+  if (!me || !a || !b || a->is_zombie || b->is_zombie)
+    return -ESRCH;
+  if (!may_kcmp(me, a) || !may_kcmp(me, b))
+    return -EPERM;
+  uintptr_t x, y;
+  switch ((int)type) {
+  case KCMP_FILE: {
+    // Solo se comparan los punteros: no hace falta sujetar los ficheros.
+    if (idx1 >= MAX_PROCESS_FDS || idx2 >= MAX_PROCESS_FDS)
+      return -EBADF;
+    x = (uintptr_t)a->fds[idx1];
+    y = (uintptr_t)b->fds[idx2];
+    if (!x || !y)
+      return -EBADF;
+    break;
+  }
+  case KCMP_VM:
+    x = (uintptr_t)a->pml4_phys;
+    y = (uintptr_t)b->pml4_phys;
+    break;
+  case KCMP_FS:
+    x = (uintptr_t)a->fs;
+    y = (uintptr_t)b->fs;
+    break;
+  default:
+    return -EINVAL;
+  }
+  return x == y ? 0 : x < y ? 1 : 2;
+}
+
 // ---------- AIO del kernel de Linux: io_setup/destroy/submit/getevents/cancel ----------
 // Implementacion SINCRONA: io_submit ejecuta cada operacion en el momento
 // (pread/pwrite/preadv/pwritev/fsync/fdsync/noop) y deja el resultado en la
@@ -10862,6 +10784,7 @@ static const syscall_entry_t linux_table[] = {
     [210] = {k_io_cancel, "io_cancel"},
     [310] = {k_process_vm_readv, "process_vm_readv"},
     [311] = {k_process_vm_writev, "process_vm_writev"},
+    [312] = {k_kcmp, "kcmp"},
     [274] = {k_get_robust_list, "get_robust_list"},
     [314] = {k_sched_setattr, "sched_setattr"},
     [315] = {k_sched_getattr, "sched_getattr"},
@@ -11067,7 +10990,16 @@ static const syscall_entry_t linux_table[] = {
     [325] = {k_mlock, "mlock2"},
     [327] = {k_preadv2, "preadv2"},
     [328] = {k_pwritev2, "pwritev2"},
+    [329] = {k_pkey_mprotect, "pkey_mprotect"},
+    [330] = {k_pkey_alloc, "pkey_alloc"},
+    [331] = {k_pkey_free, "pkey_free"},
+    [425] = {k_io_uring_off, "io_uring_setup"},
+    [426] = {k_io_uring_off, "io_uring_enter"},
+    [427] = {k_io_uring_off, "io_uring_register"},
     [436] = {k_close_range, "close_range"},
+    [444] = {k_landlock_off, "landlock_create_ruleset"},
+    [445] = {k_landlock_off, "landlock_add_rule"},
+    [446] = {k_landlock_off, "landlock_restrict_self"},
     [SYS_SET_ROBUST_LIST] = {k_set_robust_list, "set_robust_list"},
     [SYS_PRLIMIT64] = {k_prlimit64, "prlimit64"},
     [SYS_GETRLIMIT] = {k_getrlimit, "getrlimit"},

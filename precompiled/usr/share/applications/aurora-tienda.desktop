@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Tienda
+Exec=/usr/bin/tienda --paquete %f
+Icon=/system/icons/app-tienda.bmp
+NoDisplay=true
+MimeType=application/vnd.debian.binary-package;application/x-deb;application/x-debian-package;

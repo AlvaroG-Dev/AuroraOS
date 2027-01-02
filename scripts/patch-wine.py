@@ -104,3 +104,76 @@ for arch, stub in (('x86_64', bytes.fromhex('b801000000c3')),          # mov eax
     os.chmod(tmp, os.stat(dll).st_mode)
     os.replace(tmp, dll)
     print(f'[patch-wine] {arch} user32.dll: DrawFocusRect sin dibujar (offset {off:#x})')
+
+
+# ---------------------------------------------------------------------------
+# comdlg32.dll y shell32.dll: las funciones que abren el dialogo de archivos o de
+# carpetas de Wine se reenvian a aurorafd.dll (user/aurora-wine), que pone el
+# selector de Aurora. Solo cambia la tabla de exportacion: cada entrada pasa a ser
+# un reenvio normal de Windows ("aurorafd.Funcion"). Detras quedan las direcciones
+# originales ("AURORAFD", cuantas, RVA...) para lo que aurorafd.dll no atienda.
+# El orden es el de los enum C_* y S_* de aurorafd.cpp.
+# ---------------------------------------------------------------------------
+FORWARD = {
+    'comdlg32.dll': ('GetOpenFileNameA', 'GetOpenFileNameW', 'GetSaveFileNameA', 'GetSaveFileNameW',
+                     'DllGetClassObject', 'CommDlgExtendedError'),
+    'shell32.dll': ('SHBrowseForFolder', 'SHBrowseForFolderA', 'SHBrowseForFolderW'),
+}
+
+
+def forward_exports(path, names):
+    data = bytearray(open(path, 'rb').read())
+    pe = struct.unpack_from('<I', data, 0x3C)[0]
+    nsec, opt = struct.unpack_from('<H', data, pe + 6)[0], struct.unpack_from('<H', data, pe + 20)[0]
+    o = pe + 24
+    dd = o + (112 if struct.unpack_from('<H', data, o)[0] == 0x20B else 96)
+    erva, esz = struct.unpack_from('<II', data, dd)
+    hdr = next((h for h in (o + opt + 40 * i for i in range(nsec))
+                if struct.unpack_from('<I', data, h + 12)[0] <= erva < struct.unpack_from('<I', data, h + 12)[0] +
+                struct.unpack_from('<I', data, h + 16)[0]), None)
+    if hdr is None:
+        return 'sin tabla de exportacion'
+    va, rs, rp = struct.unpack_from('<III', data, hdr + 12)
+    off = rp - va  # RVA -> fichero, todo dentro de la misma seccion
+    if b'AURORAFD' in data[erva + off:erva + esz + off]:
+        return None
+    _, nn, af, an, ao = struct.unpack_from('<IIIII', data, erva + off + 20)
+    slot = {}
+    for i in range(nn):
+        p = struct.unpack_from('<I', data, an + off + 4 * i)[0] + off
+        slot[data[p:data.index(b'\0', p)].decode()] = af + off + 4 * struct.unpack_from('<H', data, ao + off + 2 * i)[0]
+    if any(n not in slot for n in names):
+        return 'faltan funciones'
+    tail, at, orig, new = bytearray(), erva + esz, [], {}
+    for n in names:
+        orig.append(struct.unpack_from('<I', data, slot[n])[0])
+        new[n] = at + len(tail)
+        tail += b'aurorafd.' + n.encode() + b'\0'
+    tail += b'AURORAFD' + struct.pack(f'<{len(orig) + 1}I', len(orig), *orig)
+    end = esz + erva - va + len(tail)
+    if end > rs or any(data[at + off:at + off + len(tail)]):
+        return 'no queda sitio tras la tabla de exportacion'
+    for n in names:
+        struct.pack_into('<I', data, slot[n], new[n])
+    data[at + off:at + off + len(tail)] = tail
+    struct.pack_into('<I', data, dd + 4, esz + len(tail))
+    if struct.unpack_from('<I', data, hdr + 8)[0] < end:
+        struct.pack_into('<I', data, hdr + 8, end)
+    with open(path + '.tmp', 'wb') as f:
+        f.write(data)
+    os.chmod(path + '.tmp', os.stat(path).st_mode)
+    os.replace(path + '.tmp', path)
+    return None
+
+
+fd_src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'installer/wine/lib')
+for arch in ('x86_64', 'i386'):
+    libdir = os.path.join(root, f'usr/lib/wine/{arch}-windows')
+    src = os.path.join(fd_src, f'{arch}-windows/aurorafd.dll')
+    if not os.path.isdir(libdir) or not os.path.exists(src):
+        continue
+    with open(src, 'rb') as f, open(os.path.join(libdir, 'aurorafd.dll'), 'wb') as g:
+        g.write(f.read())
+    for dll, names in FORWARD.items():
+        err = forward_exports(os.path.join(libdir, dll), names)
+        print(f'[patch-wine] {arch} {dll}: ' + (f'AVISO: {err}; sigue el selector de Wine' if err else 'selector de archivos de Aurora'))

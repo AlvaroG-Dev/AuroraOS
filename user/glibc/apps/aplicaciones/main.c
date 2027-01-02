@@ -56,7 +56,7 @@
 extern void _exit(int status) __attribute__((noreturn));
 char *strstr(const char *haystack, const char *needle);
 
-#define MENUBAR_H 28 // = AURORA_MENUBAR_H (kernel/gfx/theme.h): el panel empieza debajo
+#define MENUBAR_H 40 // = AURORA_MENUBAR_H (kernel/gfx/theme.h): el panel empieza debajo
 #define WIN_FLAGS_OVERLAY (1u << 9) // kernel/gfx/window.h
 #define TOP_H 112   // zona del campo de búsqueda
 #define FOOT_H 128  // descripción + hueco del Dock (se dibuja encima del panel)
@@ -75,10 +75,10 @@ typedef struct {
   uint32_t tile; // baldosa bajo los iconos que no llenan su cuadro
 } palette_t;
 
-static const palette_t PAL_DARK = {0x78101216, 0x00000000, 0x2EFFFFFF, 0xFFF3F4F6,
+static const palette_t PAL_DARK = {0x700F1430, 0x00000000, 0x2EFFFFFF, 0xFFF3F4F6,
                                    0xFFB3B8C2, 0x2EFFFFFF, 0x30FFFFFF, 0xFFFFFFFF,
-                                   0xFF2FB5AE, 0xFFFFFFFF, 0xFF2C2F35};
-static const palette_t PAL_LIGHT = {0x94EEF0F3, 0x00000000, 0x2E000000, 0xFF16181B,
+                                   0xFF2FB5AE, 0xFFFFFFFF, 0xFF1C2340};
+static const palette_t PAL_LIGHT = {0x8CF1F4FF, 0x00000000, 0x2E000000, 0xFF16181B,
                                     0xFF4B5361, 0x66FFFFFF, 0x2E000000, 0xFF16181B,
                                     0xFF1F7A78, 0xFFFFFFFF, 0xFFFFFFFF};
 static const palette_t *P = &PAL_DARK;
@@ -95,8 +95,9 @@ typedef struct {
   int terminal;  // 1: Terminal=true, se abre dentro del Terminal de Aurora
   uint32_t *pix; // ICON x ICON ARGB (NULL = baldosa con iniciales)
   int icon_tried;
-  int backing;   // icono que no llena su cuadro: 1 = baldosa del tema,
+  int backing;   // glifo plano neutro: 1 = baldosa del tema,
                  // 2 = baldosa clara (glifo oscuro, p. ej. XTerm)
+  int ring;      // filete alrededor: solo si lo que se ve es una baldosa
 } app_t;
 
 static app_t g_apps[MAX_APPS];
@@ -829,23 +830,37 @@ static int icon_step(void) {
     if (a->icon_tried)
       continue;
     a->icon_tried = 1;
+    a->backing = a->ring = 0;
     a->pix = find_icon(a);
     if (!a->pix)
       icon_convert(a); // p. ej. solo SVG: se reintenta cuando acabe
-    if (a->pix) { // como el Dock: baldosa detrás de los iconos "sueltos"
+    // Como el Dock: los iconos dibujados van sin baldosa; solo un glifo plano
+    // de un tono neutro la lleva detrás. Los de Aurora nunca se recortan.
+    if (a->pix && strncmp(a->icon, "/system/icons/", 14)) {
       int opaque = 0;
-      uint64_t lum = 0;
+      long lum = 0, lum2 = 0, chroma = 0;
       for (int i = 0; i < ICON * ICON; i++) {
         uint32_t c = a->pix[i];
         if ((c >> 24) > 128) {
+          int r = (c >> 16) & 0xFF, gr = (c >> 8) & 0xFF, b = c & 0xFF;
+          int mx = r > gr ? r : gr, mn = r < gr ? r : gr;
+          long y = (r * 3 + gr * 6 + b) / 10;
+          if (b > mx) mx = b;
+          if (b < mn) mn = b;
           opaque++;
-          lum += (((c >> 16) & 0xFF) * 3 + ((c >> 8) & 0xFF) * 6 + (c & 0xFF)) / 10;
+          lum += y;
+          lum2 += y * y;
+          chroma += mx - mn;
         }
       }
-      if (opaque < ICON * ICON / 2)
-        a->backing = opaque && lum / opaque < 90 ? 2 : 1;
-      else
+      if (opaque >= ICON * ICON * 7 / 10) {
         tile_mask(a->pix);
+        a->ring = 1;
+      } else if (opaque && chroma / opaque < 40 &&
+                 lum2 / opaque - (lum / opaque) * (lum / opaque) < 50 * 50) {
+        a->backing = lum / opaque < 90 ? 2 : 1;
+        a->ring = 1;
+      }
     }
     return 1;
   }
@@ -1034,7 +1049,7 @@ static void launch(const app_t *a) {
     if (!have) {
       char h[96];
       snprintf(h, sizeof(h), "No se pudo abrir %s", a->name);
-      fail(h, "Las apps de Linux necesitan el escritorio Wayland (aurora-wayland), que aún no está en marcha.");
+      fail(h, "El escritorio aún está arrancando. Inténtalo de nuevo en unos segundos.");
       return;
     }
     // Entorno como el que pone aurora-wayland al lanzar desde el Dock.
@@ -1393,7 +1408,7 @@ static void redraw(void) {
     int hy = top + y - SECTION_H - g_scroll;
     if (hy + fh > top && hy < bottom) {
       char h[48];
-      snprintf(h, sizeof(h), "%s  (%d)", sec == 0 ? "Aurora" : "Apps de Linux", last - first);
+      snprintf(h, sizeof(h), "%s  (%d)", sec == 0 ? "Aurora" : "Más aplicaciones", last - first);
       text(grid_x0() + 10, hy + 8, h, P->dim);
       fill(grid_x0() + 10, hy + 8 + fh + 6, cols() * CELL_W - 20, 1, P->line);
     }
@@ -1416,7 +1431,8 @@ static void redraw(void) {
       g_clip_y1 = 1 << 30;
       if (a->pix) {
         blit_icon(a->pix, ix, iy, top, bottom);
-        tile_ring(ix, iy, top, bottom);
+        if (a->ring)
+          tile_ring(ix, iy, top, bottom);
       } else {
         tile_initials(a, ix, iy, top, bottom);
         tile_ring(ix, iy, top, bottom);

@@ -1,0 +1,11 @@
+LIBRARY aurorafd.dll
+EXPORTS
+  GetOpenFileNameA = GetOpenFileNameA_
+  GetOpenFileNameW = GetOpenFileNameW_
+  GetSaveFileNameA = GetSaveFileNameA_
+  GetSaveFileNameW = GetSaveFileNameW_
+  CommDlgExtendedError = CommDlgExtendedError_
+  DllGetClassObject = DllGetClassObject_
+  SHBrowseForFolderA = SHBrowseForFolderA_
+  SHBrowseForFolderW = SHBrowseForFolderW_
+  SHBrowseForFolder = SHBrowseForFolderA_

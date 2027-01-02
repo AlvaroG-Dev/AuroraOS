@@ -50,13 +50,9 @@ static void chacha20_block(const uint8_t key[32], uint32_t counter,
     QR(x[2], x[7], x[8], x[13]);
     QR(x[3], x[4], x[9], x[14]);
   }
-  for (int i = 0; i < 16; i++) {
-    uint32_t v = x[i] + s[i];
-    out[4 * i] = (uint8_t)v;
-    out[4 * i + 1] = (uint8_t)(v >> 8);
-    out[4 * i + 2] = (uint8_t)(v >> 16);
-    out[4 * i + 3] = (uint8_t)(v >> 24);
-  }
+  for (int i = 0; i < 16; i++)
+    x[i] += s[i];
+  memcpy(out, x, 64); // x86 ya es little-endian
 }
 
 // ---------------------------------------------------------------------------
@@ -196,14 +192,35 @@ void random_bytes(void *buf, size_t n) {
     nonce[2] = 0;
     g_ctr++;
     chacha20_block(g_key, 0, nonce, blk);
+    // Lo que pase de 32 bytes sale de los bloques siguientes de la misma clave, ya sin
+    // el cerrojo.
+    uint8_t key[32];
+    if (n > 32)
+      memcpy(key, g_key, 32);
     memcpy(g_key, blk, 32); // borrado rápido de clave: la salida no revela la clave
     spin_unlock_irqrestore(&g_rng_lock, fl);
 
     size_t c = n < 32 ? n : 32;
     memcpy(out, blk + 32, c);
-    memset(blk, 0, sizeof(blk));
     out += c;
     n -= c;
+    if (n) {
+      for (uint32_t k = 1; n && k < 256; k++) {
+        c = n < 64 ? n : 64;
+        if (c == 64) {
+          chacha20_block(key, k, nonce, out);
+        } else {
+          chacha20_block(key, k, nonce, blk);
+          memcpy(out, blk, c);
+        }
+        out += c;
+        n -= c;
+      }
+      memset(key, 0, sizeof(key));
+      __asm__ volatile("" : : "r"(key) : "memory");
+    }
+    memset(blk, 0, sizeof(blk));
+    __asm__ volatile("" : : "r"(blk) : "memory");
   }
 }
 

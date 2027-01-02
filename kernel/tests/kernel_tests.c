@@ -6181,6 +6181,24 @@ static void test_evdev_keyboard_events(void) {
 REGISTER_TEST("evdev: teclado, SYN, autorepeat, ioctl",
               test_evdev_keyboard_events);
 
+// mini-VM: solo comprueba que la sonda de capacidades no cuelga y es coherente
+// (las baterias QEMU sin KVM no tienen VMX: se acepta y se salta).
+#include "../vmx.h"
+static void test_vmx_caps(void) {
+  struct avm_caps c;
+  bool ok = vmx_probe(&c);
+  TEST_ASSERT(ok == ((c.flags & AVM_CAP_USABLE) != 0), "usable coherente");
+  if (c.flags & AVM_CAP_USABLE)
+    TEST_ASSERT((c.flags & AVM_CAP_VMX) && (c.flags & AVM_CAP_EPT) &&
+                    (c.flags & AVM_CAP_UNRESTRICTED),
+                "USABLE implica VMX+EPT+unrestricted");
+  vfs_node_t *n = vfs_lookup("/dev/aurora-vm");
+  TEST_ASSERT(n != NULL, "/dev/aurora-vm registrado");
+  if (n)
+    vfs_node_free(n);
+}
+REGISTER_TEST("vmx: sonda de capacidades y /dev/aurora-vm", test_vmx_caps);
+
 // --- Plazos de espera con resolución de 1 ms ---------------------------------
 // El plazo despierta en su instante, no en el siguiente múltiplo de 8 ticks. Se
 // mide cuándo se decide el despertar (deja de estar BLOCKED), no cuándo vuelve

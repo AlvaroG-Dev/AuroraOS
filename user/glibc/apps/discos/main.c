@@ -36,7 +36,7 @@ int main(void) {
   if (!aui_canvas_resize(&cv, 1040, 660)) return 1;
   int win = sys_win_create(110, 60, WIN_W, WIN_H + TITLEBAR_H, "Discos");
   if (win < 0) return 1;
-  sys_win_set_icon(win, "/system/icons/app-generic.bmp");
+  sys_win_set_icon(win, "/system/icons/app-discos.bmp");
   sys_win_set_min_size(win, 800, 600); // las hojas de edición necesitan este hueco
   dm_open(cv, 0);
   uint32_t theme = sys_theme_get();

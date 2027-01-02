@@ -56,7 +56,7 @@ static char *default_envp[] = {
     "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus",
     "WAYLAND_DISPLAY=wayland-0",
     "LANG=C.UTF-8",
-    "XDG_DATA_DIRS=/var/lib/flatpak/exports/share:/usr/share",
+    "XDG_DATA_DIRS=/var/lib/flatpak/exports/share:/usr/local/share:/usr/share",
     // Que ningun toolkit dibuje su propia barra de titulo: la unica es la de
     // Aurora (los que no lo respetan se recortan en aurora-wayland, ver
     // /usr/share/aurora/csd-rules.conf).
@@ -86,16 +86,21 @@ static char *default_envp[] = {
     "XENVIRONMENT=/usr/share/aurora/xdg/Xresources",
     "GDK_BACKEND=wayland",
     "GTK_THEME=Aurora",
+    // GTK4 pide los diálogos y los ajustes al escritorio (aurora-portal).
+    "GDK_DEBUG=portals",
     // Modulo que cambia el tema GTK3 en vivo con el modo claro/oscuro.
+    // (Flatpak no debe heredarlo: ver flatpak_env_override().)
     "GTK_MODULES=aurora-theme",
     "GTK_PATH=/usr/lib/aurora-gtk",
+    "TK_LIBRARY=/usr/share/aurora/tk",
     "GSETTINGS_BACKEND=memory",
     "GSETTINGS_SCHEMA_DIR=/usr/share/glib-2.0/schemas",
     "GDK_PIXBUF_MODULE_FILE=/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache",
     "NO_AT_BRIDGE=1",
     "QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins",
-    // Tema de plataforma de Aurora: Fusion + paleta + QSS (user/aurora-qt-theme).
-    "QT_QPA_PLATFORMTHEME=aurora",
+    // Diálogos del escritorio para toda Qt (5, 6 o la que traiga un AppImage). En la Qt5
+    // del sistema responde además el tema de Aurora (user/aurora-qt-theme).
+    "QT_QPA_PLATFORMTHEME=xdgdesktopportal",
     "XDG_CONFIG_HOME=/tmp/.config",
     "XDG_CONFIG_DIRS=/usr/share/aurora/xdg",
     "XDG_CACHE_HOME=/tmp/.cache",
@@ -175,8 +180,8 @@ static struct passwd g_sess_pw;
 static char g_sess_buf[512];
 static int g_sess_ok;
 static int g_sess_bad; // usuario de sesion no valido
-static char g_sess_env[9][160];
-static char *g_sess_envp[96];
+static char g_sess_env[10][256];
+static char *g_sess_envp[104];
 
 static void write_session_file(const char *name) {
   int fd = open("/run/aurora-session", O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -288,6 +293,57 @@ static void fix_home_owner(const struct passwd *pw) {
     close(mfd);
 }
 
+// Las jaulas de Flatpak heredan el entorno, pero el modulo GTK de Aurora vive en otra
+// ruta dentro: /opt/aurora/caja, que se les deja ver (selector de archivos y tema). Sin
+// ella, que no lo hereden ("Failed to load module"). Hace falta en las dos
+// instalaciones: las apps de --user no leen los ajustes del sistema, y los de usuario
+// mandan sobre estos. Lo mismo escribe installer/dbus/aurora-dbus. No se tocan unos
+// ajustes que ya existan. `base` = directorio de una instalacion.
+static void write_flatpak_override(const char *base) {
+  char p[320];
+  int n = snprintf(p, sizeof(p), "%s/overrides/global", base);
+  if (n <= 0 || n >= (int)sizeof(p))
+    return;
+  for (char *c = p + 1; *c; c++) // mkdir -p
+    if (*c == '/') {
+      *c = 0;
+      (void)mkdir(p, 0755);
+      *c = '/';
+    }
+  int fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+  if (fd < 0)
+    return;
+#define CAJA "/opt/aurora/caja"
+  const char *txt = access(CAJA, F_OK) == 0
+                        ? "[Context]\nfilesystems=" CAJA ":ro;\n\n[Environment]\n"
+                          "GTK_MODULES=aurora-theme\nGTK_PATH=" CAJA "/gtk\n"
+                          "TK_LIBRARY=" CAJA "/tk\nAURORA_PORTAL=" CAJA "/bin/aurora-portal\n"
+                        : "[Context]\nunset-environment=GTK_MODULES;GTK_PATH;TK_LIBRARY;\n";
+#undef CAJA
+  if (write(fd, txt, strlen(txt)) < 0)
+    (void)unlink(p);
+  close(fd);
+}
+
+// Instalacion del sistema y, sin privilegios, la de "flatpak --user".
+static void flatpak_env_override(void) {
+  write_flatpak_override("/var/lib/flatpak");
+  if (!g_sess_ok)
+    return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    char base[256];
+    if (setgid(g_sess_pw.pw_gid) == 0 && setuid(g_sess_pw.pw_uid) == 0 &&
+        snprintf(base, sizeof(base), "%s/.local/share/flatpak",
+                 g_sess_pw.pw_dir) < (int)sizeof(base))
+      write_flatpak_override(base);
+    _exit(0);
+  }
+  if (pid > 0)
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR)
+      ;
+}
+
 static void session_init(const char *name) {
   g_sess_ok = 0;
   g_sess_bad = 0;
@@ -315,13 +371,14 @@ static void session_init(const char *name) {
   // XDG_DATA_HOME va en tmpfs: las apps de "flatpak --user" en la casa, para que duren.
   snprintf(g_sess_env[4], 160, "FLATPAK_USER_DIR=%s/.local/share/flatpak", res->pw_dir);
   int j = 0;
-  for (int i = 0; default_envp[i] && j < 90; i++) {
+  for (int i = 0; default_envp[i] && j < 89; i++) {
     const char *e = default_envp[i];
     if (!strncmp(e, "XDG_RUNTIME_DIR=", 16) || !strncmp(e, "HOME=", 5) ||
         !strncmp(e, "USER=", 5) || !strncmp(e, "LOGNAME=", 8) ||
         !strncmp(e, "XDG_CONFIG_HOME=", 16) || !strncmp(e, "XDG_DATA_HOME=", 14) ||
         !strncmp(e, "XDG_CACHE_HOME=", 15) ||
-        !strncmp(e, "DBUS_SESSION_BUS_ADDRESS=", 25))
+        !strncmp(e, "DBUS_SESSION_BUS_ADDRESS=", 25) ||
+        !strncmp(e, "XDG_DATA_DIRS=", 14))
       continue;
     g_sess_envp[j++] = default_envp[i];
   }
@@ -331,7 +388,12 @@ static void session_init(const char *name) {
   snprintf(g_sess_env[7], 160, "XDG_CACHE_HOME=%s/.cache", res->pw_dir);
   snprintf(g_sess_env[8], 160, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%u/bus",
            res->pw_uid);
-  for (int i = 0; i < 9; i++)
+  // Las apps de "flatpak --user" publican sus lanzadores e iconos en la casa.
+  snprintf(g_sess_env[9], sizeof(g_sess_env[9]),
+           "XDG_DATA_DIRS=%s/.local/share/flatpak/exports/share:"
+           "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share",
+           res->pw_dir);
+  for (int i = 0; i < 10; i++)
     g_sess_envp[j++] = g_sess_env[i];
   g_sess_envp[j] = NULL;
 
@@ -699,7 +761,9 @@ static struct svc g_svcs[] = {
     // Iconos del escritorio (~/Escritorio): capa bajo las ventanas.
     {"/usr/bin/escritorio", "exec /usr/bin/escritorio > /dev/kmsg 2>&1", 0, 0, 0, 0},
     // Bus de sistema D-Bus (Flatpak, polkit...). Puede instalarse con apt sin reiniciar.
-    {"/usr/sbin/aurora-dbus", "exec /usr/sbin/aurora-dbus > /dev/kmsg 2>&1", 0, 0, 0, 0,
+    {"/usr/sbin/aurora-dbus",
+     "exec /usr/sbin/aurora-dbus > /dev/kmsg 2>&1",
+     0, 0, 0, 0,
      "/usr/bin/dbus-daemon", 0},
     // Bus de sesion (no hay systemd --user): apps de GNOME, Flatpak y portales
     // lo buscan en $XDG_RUNTIME_DIR/bus. Lo que el active hereda la sesion.
@@ -1019,6 +1083,7 @@ int main(void) {
   // Recorre toda la casa (solo la primera vez): con el bloqueo ya en pantalla.
   if (g_sess_ok)
     fix_home_owner(&g_sess_pw);
+  flatpak_env_override();
   run_fstab();
   run_cowspill();
   if (!testing)

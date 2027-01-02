@@ -19,6 +19,8 @@ pref("security.sandbox.socket.process.level", 0);
 pref("dom.ipc.processCount", 2);
 // Sin servicios de segundo plano que no tienen sentido en un sistema recien instalado.
 pref("browser.shell.checkDefaultBrowser", false);
+// Abrir y guardar con el selector de Aurora (xdg-desktop-portal).
+pref("widget.use-xdg-desktop-portal.file-picker", 1);
 pref("app.update.auto", false);
 pref("datareporting.policy.dataSubmissionEnabled", false);
 pref("toolkit.telemetry.enabled", false);

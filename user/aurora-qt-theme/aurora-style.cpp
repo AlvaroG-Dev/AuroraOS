@@ -43,11 +43,13 @@ bool pollLight() {
 }
 QColor GC(int r, int g, int b) {
   const int mx = qMax(r, qMax(g, b)), mn = qMin(r, qMin(g, b));
-  if (!gLight || mx >= 0x60 || mx - mn > 4)
+  if (mx >= 0x60 || mx - mn > 4)
     return QColor(r, g, b);
   const int l = (r + g + b) / 3;
+  if (!gLight) // gris neutro -> tinta azulada de la paleta oscura (theme.c)
+    return QColor(l * 78 / 100, l * 92 / 100, l * 110 / 100 + 11);
   const int o = 255 - int((l - 0x10) * 0.42) - 12;
-  return QColor(o - 1, o, o - 1);
+  return QColor(o - 3, o, qMin(255, o + 8));
 }
 #define kMenuBg GC(0x2A, 0x2A, 0x2C)
 #define kBar GC(0x26, 0x26, 0x28) // AURORA_TITLEBAR_ACTIVE
@@ -56,8 +58,8 @@ QColor alpha(QColor c, int a) {
   c.setAlpha(a);
   return c;
 }
-QColor white(int a) { return alpha(gLight ? QColor(0x14, 0x21, 0x1B) : QColor(Qt::white), a); }
-QColor fg() { return gLight ? QColor(0x14, 0x21, 0x1B) : QColor(Qt::white); }
+QColor white(int a) { return alpha(gLight ? QColor(0x15, 0x1B, 0x33) : QColor(Qt::white), a); }
+QColor fg() { return gLight ? QColor(0x15, 0x1B, 0x33) : QColor(Qt::white); }
 QColor shade(const QColor &c, int amount) { // >0 aclara, <0 oscurece
   return amount >= 0 ? c.lighter(100 + amount) : c.darker(100 - amount);
 }

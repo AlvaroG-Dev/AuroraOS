@@ -34,8 +34,16 @@ En el PC: `make update-bundle` y luego `cd build/update && python3 -m http.serve
 En el portátil: `echo url=http://IP-DEL-PC:8000 > /data/etc/aurora-update.conf` y actualizar como siempre.
 
 ## Avisos automáticos
-En `/data/etc/aurora-update.conf` (todo opcional): `auto=off` (no mirar), `auto=check` (avisar, por
-defecto) o `auto=apply` (descargar e instalar solo y pedir reinicio); `interval=6` (horas).
+En `/data/etc/aurora-update.conf` (todo opcional): `auto=download` (por defecto: descarga la versión nueva
+en segundo plano, con la prioridad mínima, y avisa; al pulsar *Actualizar* solo queda instalarla),
+`auto=check` (solo avisar), `auto=apply` (también instalarla sola) o `auto=off` (no mirar); `interval=6` (horas).
+Si la descarga pasa de 300 MB no se hace sola: espera a que pulses *Actualizar*.
+
+## Por qué es rápida, y cuándo hay que reiniciar
+- Solo se bajan los trozos que faltan, aunque te hayas saltado varias versiones.
+- Los ficheros nuevos se preparan aparte y se ponen de golpe; los anteriores se guardan sin copiarlos.
+- Si el kernel no ha cambiado **no hay que reiniciar**. Los programas que estén abiertos usan lo nuevo
+  al volver a abrirse; el aviso dice cuáles son. Si el kernel cambia, se prueba al reiniciar, como siempre.
 
 ## Qué pasa con /etc
 La actualización también lleva a `/etc` los cambios del sistema, siempre comparando tres versiones:

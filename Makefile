@@ -97,6 +97,9 @@ WITH_WINE ?= 1
 # WITH_FIREFOX=1 (por defecto) instala Firefox (navegador): scripts/fetch-firefox.sh. =0 lo omite.
 WITH_FIREFOX ?= 1
 WITH_PULSE ?= 1
+# WITH_PORTAL=1 (por defecto): D-Bus y portal de escritorio, para que las apps de Linux
+# usen el selector de archivos, los avisos y las apps de Aurora. =0 lo omite.
+WITH_PORTAL ?= 1
 export WITH_NVIDIA
 export WITH_MESA
 
@@ -129,7 +132,7 @@ sysroot:
 assets-check: sysroot | env
 	@missing=0; \
 	for f in system/icons/app-terminal.bmp system/icons/app-monitor.bmp \
-	         system/icons/folder-icon.bmp system/wallpapers/aurora-sereno.bmp \
+	         system/icons/folder-icon.bmp system/wallpapers/aurora-viva.bmp \
 	         lib/modules/linuxkpi/linuxkpi.kur usr/lib/aur \
 	         usr/bin/aurora-wayland usr/bin/weston usr/bin/foot \
 	         usr/lib/aurora-gtk/modules/libaurora-theme.so \
@@ -167,6 +170,13 @@ FORCE:
 
 # Imagenes de disco de prueba: las crea scripts/setup-env.sh.
 tests/test_disk.img tests/extra_disk.img: | env
+
+# Disco de 45 GB para la mini-VM: sda3 en ext4 con windows.iso y win.img.
+#   make vm-disk ISO=~/Descargas/Win10_x64.iso
+.PHONY: vm-disk
+vm-disk:
+	@if [ -z "$(ISO)" ]; then echo "uso: make vm-disk ISO=ruta/a/windows.iso"; exit 1; fi
+	@bash scripts/mk_vm_disk.sh "$(ISO)" $(VM_DISK_SIZE) $(VM_GUEST_DISK)
 
 # ---------------------------------------------------------------------------
 # Userland: nativo (user/, ABI Aurora) + apps y herramientas estaticas contra
@@ -532,17 +542,16 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 
 # ---------------------------------------------------------------------------
 # Codigo fuente de AuroraOS dentro de la ISO (para compilar desde AuroraOS):
-# /usr/src/auroraos.tar.gz (ficheros versionados en git, sin toolchain cruzado
-# del host, sin build/). Se extrae con `aurora-src [dir]`
+# /usr/src/auroraos.tar.gz (codigo) y /usr/src/auroraos.d/ (binarios y cache versionados, en trozos;
+# ver scripts/mk-source-tars.py). Se extrae con `aurora-src [dir]`
 # (por defecto /root/AuroraOS). WITH_SOURCE=0 lo omite.
 # ---------------------------------------------------------------------------
 	@if [ "$(WITH_SOURCE)" = "1" ] && git rev-parse --git-dir >/dev/null 2>&1; then \
-		echo "[Makefile] Empaquetando codigo fuente en /usr/src/auroraos.tar.gz..."; \
+		echo "[Makefile] Empaquetando codigo fuente en /usr/src..."; \
 		mkdir -p sysroot/usr/src sysroot/usr/bin; \
-		git ls-files -z | grep -zvE '^(build/capturas/|build/[a-z_]*shot\.png|sysroot/|toolchain/|kernel/initrd\.tar|.*\.iso$$)' \
-		  | tar --null -T - --transform 's,^,AuroraOS/,S' -czf sysroot/usr/src/auroraos.tar.gz; \
+		python3 -I scripts/mk-source-tars.py sysroot/usr/src || exit 1; \
 		install -m 755 scripts/aurora-src sysroot/usr/bin/aurora-src; \
-		ls -lh sysroot/usr/src/auroraos.tar.gz; \
+		du -sh sysroot/usr/src; \
 	fi
 
 # ---------------------------------------------------------------------------
@@ -611,6 +620,14 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 	@install -m 644 installer/aurora-run/run.conf sysroot/etc/aurora/run.conf
 	@install -m 755 installer/aurora-identidad sysroot/usr/bin/aurora-identidad
 	@install -m 644 installer/aurora-run/run-defaults.conf sysroot/etc/aurora/run-defaults.conf
+# El selector de archivos de Aurora en los programas Tk (TK_LIBRARY, ver installer/tk/tk.tcl).
+	@mkdir -p sysroot/usr/share/aurora/tk
+	@install -m 644 installer/tk/tk.tcl sysroot/usr/share/aurora/tk/tk.tcl
+# Lo mismo para las apps de Flatpak, que no ven /usr (ver installer/dbus/aurora-dbus).
+	@mkdir -p sysroot/opt/aurora/caja/gtk sysroot/opt/aurora/caja/tk sysroot/opt/aurora/caja/bin
+	@cp -a precompiled/usr/lib/aurora-gtk/. sysroot/opt/aurora/caja/gtk/
+	@install -m 644 installer/tk/tk.tcl sysroot/opt/aurora/caja/tk/tk.tcl
+	@install -m 755 precompiled/usr/libexec/aurora-portal sysroot/opt/aurora/caja/bin/aurora-portal
 
 # ---------------------------------------------------------------------------
 # Wine 11 de Arch (WoW64: programas Windows de 32 y 64 bits con un solo ntdll.so
@@ -678,6 +695,27 @@ initrd.tar: sysroot user elf_malformed python-stdlib drivers $(NVIDIA_DEP) asset
 		install -m 644 installer/pulse/99-aurora-pulse.conf sysroot/etc/alsa/conf.d/; \
 		install -m 755 installer/pulse/aurora-pulseaudio sysroot/usr/bin/aurora-pulseaudio; \
 		test -x sysroot/usr/bin/pulseaudio || exit 1; \
+	fi
+
+# ---------------------------------------------------------------------------
+# Escritorio para las apps de Linux: bus D-Bus, xdg-desktop-portal y quien contesta,
+# aurora-portal (selector de archivos, abrir con, avisos, claro/oscuro).
+# ---------------------------------------------------------------------------
+	@if [ "$(WITH_PORTAL)" = "1" ]; then \
+		bash scripts/fetch-portal.sh || exit 1; \
+		echo "[Makefile] Instalando el portal de escritorio..."; \
+		cp -an build/portal/root/usr/. sysroot/usr/ || true; \
+		cp -an build/portal/root/etc/. sysroot/etc/ || true; \
+		for l in build/portal/root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3*; do \
+			for d in lib usr/lib; do cp -af $$l sysroot/$$d/x86_64-linux-gnu/; done; \
+		done; \
+		mkdir -p sysroot/usr/share/xdg-desktop-portal/portals sysroot/usr/share/dbus-1/services sysroot/usr/local/bin; \
+		install -m 644 installer/portal/aurora.portal sysroot/usr/share/xdg-desktop-portal/portals/; \
+		install -m 644 installer/portal/portals.conf sysroot/usr/share/xdg-desktop-portal/; \
+		install -m 644 installer/portal/*.service sysroot/usr/share/dbus-1/services/; \
+		ln -sf /usr/libexec/aurora-open sysroot/usr/local/bin/xdg-open; \
+		cp -f sysroot/usr/bin/xdg-open sysroot/usr/libexec/aurora-open; \
+		test -x sysroot/usr/bin/dbus-daemon && test -x sysroot/usr/libexec/aurora-portal || exit 1; \
 	fi
 
 	@# Identidad del juego de modulos (aurora-boot la compara antes de cargar los de la raiz).

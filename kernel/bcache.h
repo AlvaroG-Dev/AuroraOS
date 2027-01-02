@@ -49,11 +49,19 @@ uint64_t bc_block_no(const bc_buf_t *b);
 void bc_mark_dirty(bc_buf_t *b);
 // Datos de ficheros: se vuelcan antes que los metadatos (data=ordered).
 void bc_mark_dirty_data(bc_buf_t *b);
+// Datos que reescriben un bloque que el fichero ya tenia, dentro de su tamaño: ningun
+// metadato depende de ellos y solo los espera bc_sync_ino(ino), sync y el volcado.
+void bc_mark_dirty_over(bc_buf_t *b, uint32_t ino);
 void bc_put(bc_buf_t *b);
 
 // Escribe todos los búfers sucios de `bdev` y hace bdev_flush. 0 o -EIO.
 int bc_sync_dev(block_device_t *bdev);
 int bc_sync_data_dev(block_device_t *bdev);
+// fsync de un fichero: sus datos y los metadatos, no los datos de los demas.
+int bc_sync_ino(block_device_t *bdev, uint32_t ino);
+// Solo los metadatos, con los datos que tienen que salir antes que ellos.
+int bc_commit_dev(block_device_t *bdev);
+int bc_sync_ordered_dev(block_device_t *bdev);
 size_t bc_cache_bytes(void);
 int bc_sync_all(void);
 // Descarta todos los búfers de `bdev` (tras sync). -EBUSY si alguno tiene
@@ -66,13 +74,15 @@ int bc_invalidate_dev(block_device_t *bdev);
 void bc_set_fs(block_device_t *bdev, mutex_t *lock, void (*pre)(void *),
                void *arg);
 uint32_t bc_dirty_meta(block_device_t *bdev); // bloques de metadatos sucios
+uint32_t bc_dirty_ordered(block_device_t *bdev); // datos que esperaria un fsync
 void bc_balance(block_device_t *bdev, uint32_t bs); // tras escribir, sin cerrojos
 
 // Journal (jbd2) de un dispositivo: los metadatos sucios (los que no son datos de
 // ficheros) se escriben como UNA transacción por commit(), que al volver la ha
 // dejado firme en el disco (y con ella los datos escritos antes). A su sitio van
 // más tarde (bc_home_writeback, bc_checkpoint) y sin barrera. commit() devuelve 1
-// si va quedando poco log (entonces van enseguida) y -ENOSPC si está lleno; ckpt()
+// si va quedando poco log (el hilo de volcado lo vacia), 2 si ya no caben otras dos
+// (van a su sitio en el momento) y -ENOSPC si está lleno; ckpt()
 // lo vacía cuando lo confirmado ya está firme en su sitio.
 // `bufs` es un retrato privado. Ninguna de las dos puede llamar a bc_sync_*.
 // Cada commit() lleva TODOS los metadatos sucios: el FS cuida de que quepan en el log.

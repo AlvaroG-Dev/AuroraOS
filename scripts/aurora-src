@@ -5,6 +5,8 @@ dest="${1:-/root}"
 tgz=/usr/src/auroraos.tar.gz
 [ -f "$tgz" ] || { echo "aurora-src: falta $tgz (ISO hecha con WITH_SOURCE=0)"; exit 1; }
 mkdir -p "$dest" || exit 1
-echo "Extrayendo $tgz en $dest/AuroraOS ..."
-tar -xzf "$tgz" -C "$dest" || exit 1
+echo "Extrayendo el codigo fuente en $dest/AuroraOS ..."
+for t in "$tgz" /usr/src/auroraos.d/*.tar.gz; do   # scripts/mk-source-tars.py
+  [ ! -f "$t" ] || tar -xzf "$t" -C "$dest" || exit 1
+done
 echo "Listo. Compila con:  cd $dest/AuroraOS && make SELFHOST=1 iso"

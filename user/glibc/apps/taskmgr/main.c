@@ -52,12 +52,12 @@ typedef struct {
   uint32_t bg, side, line, text, dim, accent, accent_text, sel, danger, field, hover;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B, 0xFFFFFFFF,
-                                   0xFFA3A3A8, 0xFF9A78F0, 0xFFFFFFFF, 0xFF3A3150,
-                                   0xFFFF6A3D, 0xFF2E2E31, 0xFF2C2C2F};
-static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF, 0xFF14211B,
-                                    0xFF5F6E66, 0xFF6D45D1, 0xFFFFFFFF, 0xFFE4DCF8,
-                                    0xFFD9481F, 0xFFE9EEEB, 0xFFE9EEEB};
+static const palette_t PAL_DARK = {0xFF171C2C, 0xFF1E2335, 0xFF2C344A, 0xFFFFFFFF,
+                                   0xFFA9B1CC, 0xFFA47CFF, 0xFFFFFFFF, 0xFF4D359E,
+                                   0xFFFF6A3D, 0xFF252B3F, 0xFF23293D};
+static const palette_t PAL_LIGHT = {0xFFF5F7FF, 0xFFFFFFFF, 0xFFDADFF0, 0xFF151B33,
+                                    0xFF596382, 0xFF6B3BE8, 0xFFFFFFFF, 0xFFDCCBFF,
+                                    0xFFD9481F, 0xFFE8ECFA, 0xFFE8ECFA};
 static const palette_t *P = &PAL_DARK;
 
 static aui_canvas_t cv;
@@ -201,7 +201,7 @@ static void load_apps(void) {
       {"taskmgr", "Monitor de rendimiento", "monitor"}, {"terminal", "Terminal", "terminal"},
       {"calculadora", "Calculadora", "calculadora"}, {"configuracion", "Configuración", "configuracion"},
       {"imagenes", "Imágenes", "imagenes"}, {"tienda", "Tienda", "tienda"},
-      {"discos", "Discos", "generic"}, {"aurora-installer", "Instalador de AuroraOS", "generic"}};
+      {"discos", "Discos", "discos"}, {"aurora-installer", "Instalador de AuroraOS", "generic"}};
   for (unsigned i = 0; i < sizeof(native) / sizeof(native[0]); i++) {
     char ic[64];
     snprintf(ic, sizeof(ic), "/system/icons/app-%s.bmp", native[i][2]);
@@ -261,9 +261,9 @@ static const char *service_name(const char *n) {
   static const char *const m[][2] = {
       {"init", "Arranque del sistema"}, {"escritorio", "Servicio del escritorio"},
       {"aplicaciones", "Panel de aplicaciones"}, {"bloqueo", "Pantalla de bloqueo"},
-      {"aurora-wayland", "Ventanas de apps de Linux"}, {"Xwayland", "Ventanas de apps X11"},
+      {"aurora-wayland", "Ventanas de aplicaciones"}, {"Xwayland", "Ventanas de apps X11"},
       {"pulseaudio", "Sonido"}, {"dbus-daemon", "Mensajes entre aplicaciones"},
-      {"aurora-run", "Lanzador de apps de Linux"}, {"aurora-bt", "Bluetooth"},
+      {"aurora-run", "Lanzador de aplicaciones"}, {"aurora-bt", "Bluetooth"},
       {"wpa_supplicant", "Conexión Wi-Fi"}, {"aurora-notify", "Notificaciones"},
       {"wineserver", "Servidor de Wine"}, {"bash", "Consola (bash)"}, {"sh", "Consola (sh)"}};
   for (unsigned i = 0; i < sizeof(m) / sizeof(m[0]); i++)

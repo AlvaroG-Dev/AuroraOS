@@ -14,6 +14,7 @@
 #include "process.h"
 #include "smp_boot.h"
 #include "serial.h"
+#include "vmx.h"
 #include "spinlock.h"
 #include "string.h"
 #include <stddef.h>
@@ -1037,6 +1038,7 @@ static void sched_switch(int how) {
   sched_charge(old, now_ns);
   next->run_start_ns = next->charge_ns = now_ns;
   old->rseq_sw++; // rseq: la tarea sale de la CPU (preemption/migracion)
+  vmx_sched_out(); // VMCLEAR del VMCS que aurora-vm dejo activo en esta CPU
   gdt_load_tls(next); // TLS de 32 bits (set_thread_area) de next en esta GDT
   tlb_switch(next->cr3, next->is_idle);
   task_switch(old, next, &sched_lock);
@@ -1099,6 +1101,18 @@ void sched_cancel_block(void) {
 // obtener la tarea de su CPU anterior, y p. ej. preempt_disable() subia el
 // contador de otra tarea.
 task_t *sched_current(void) { return (task_t *)this_cpu_current_task(); }
+
+// Punto de expulsion para bucles largos en el kernel (p. ej. la VM de aurora-vm):
+// cede la CPU solo si hay otra tarea lista; si no, sigue la actual. A diferencia
+// de sched_yield no salta al idle (eso costaba un tick entero en cada llamada).
+void sched_preempt_point(void) {
+  task_t *cur = sched_current();
+  if (!cur || cur->preempt_count)
+    return;
+  cur->yield_requested = 0;
+  __atomic_store_n((int *)&cur->need_resched, 1, __ATOMIC_RELEASE);
+  sched_tick();
+}
 
 // ---------------------------------------------------------------------------
 // [SMP 4.4] Marcar need_resched en la tarea actual.

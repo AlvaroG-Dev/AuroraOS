@@ -639,10 +639,9 @@ static uint64_t setup_arg_block(uint64_t *pml4, uint64_t stack_top, int argc,
     return 0;
   uint64_t new_rsp = (stack_top - total) & ~0xFULL;
 
-  uint8_t *scratch = (uint8_t *)kmalloc(total);
+  uint8_t *scratch = (uint8_t *)kzalloc(total);
   if (!scratch)
     return 0;
-  memset(scratch, 0, total);
 
   uint64_t off = 0;
   *(uint64_t *)(scratch + off) = (uint64_t)argc;
@@ -746,10 +745,18 @@ static uint64_t setup_arg_block(uint64_t *pml4, uint64_t stack_top, int argc,
       chunk = avail;
 
     uint64_t phys = paging_get_phys_in(pml4, page_va);
-    if (!phys) {
-      LOG_ERR("[PROC] setup_arg_block: VA %p sin mapear", (void *)page_va);
-      kfree(scratch);
-      return 0;
+    if (!phys) { // argumentos y entorno de mas de USER_STACK_SIZE
+      phys = pmm_alloc_page();
+      if (phys)
+        clear_page(phys_to_virt(phys));
+      if (!phys ||
+          paging_map_page_in(pml4, page_va, phys,
+                             PTE_USER | PTE_WRITABLE | PTE_PRESENT | PTE_NX) != 0) {
+        if (phys)
+          pmm_free_page(phys);
+        kfree(scratch);
+        return 0;
+      }
     }
     memcpy((uint8_t *)phys_to_virt(phys) + page_off, scratch + src, chunk);
     va += chunk;
@@ -789,6 +796,47 @@ static void process_init_creds(process_t *proc) {
     proc->groups[i] = 0;
 
   process_init_rlimits(proc);
+}
+
+// VMA de los segmentos de un ELF cargado por elf_load_streaming*. 0 o -1.
+static int map_elf_segs(process_t *proc, const elf_segment_t *segs, int n,
+                        vfs_node_t *node) {
+  file_descriptor_t *lf = NULL;
+  int rc = 0;
+  for (int i = 0; i < n && rc == 0; i++) {
+    const elf_segment_t *g = &segs[i];
+    uint64_t fl = elf_seg_to_pte_flags(g->flags);
+    uint64_t file_end = elf_seg_file_end(g);
+    if (!g->lazy) {
+      if (!vma_create_elf(proc, g->vaddr_start, g->vaddr_end, fl, node))
+        rc = -1;
+      continue;
+    }
+    if (file_end > g->vaddr_start) {
+      if (!lf && !(lf = vfs_kernel_fd_new(node, O_RDONLY))) {
+        rc = -1;
+        break;
+      }
+      vma_t *v = vma_create_file(proc, g->vaddr_start, file_end, fl, lf,
+                                 g->file_off);
+      if (!v) {
+        rc = -1;
+        break;
+      }
+      v->type = VMA_SHARED;
+      v->pad = VMA_F_PRIVRO;
+      uint64_t len = file_end - g->vaddr_start;
+      if (len >= (256u << 10) && node->fs && node->fs->name &&
+          strcmp(node->fs->name, "ext2") == 0)
+        ext2_warm_mapping(node, g->file_off, len);
+    }
+    if (g->vaddr_end > file_end &&
+        !vma_create(proc, file_end, g->vaddr_end, fl, VMA_ANON))
+      rc = -1;
+  }
+  if (lf)
+    vfs_fd_put_ref(lf);
+  return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,6 +1110,7 @@ static process_t *process_spawn_with_ppid(const char *name,
   proc->mm_depth = 0;
   mutex_init(&proc->fd_lock);
   wait_queue_init(&proc->child_wq);
+  wait_queue_init(&proc->mm_wq);
 
   // Enlazar tarea ↔ proceso ANTES de publicar la tarea.
   task->proc = proc;
@@ -1197,7 +1246,10 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   elf_segment_t exe_segs[ELF_MAX_SEGMENTS];
   int n_exe_segs = 0;
 
-  if (elf_load_streaming(read, read_ctx, file_size, pml4, load_base, &entry,
+  // Con el nodo delante, `read` es elf_read_vfs sobre el (process_load_*).
+  if ((exe_node && exe_node->ops && exe_node->ops->get_page
+           ? elf_load_streaming_lazy
+           : elf_load_streaming)(read, read_ctx, file_size, pml4, load_base, &entry,
                          &elf_vma_start, &elf_vma_end, &phdr_vaddr, &phnum,
                          &phent, interp_path, sizeof(interp_path), &interp_len,
                          exe_segs, &n_exe_segs, ELF_MAX_SEGMENTS) != 0) {
@@ -1243,7 +1295,8 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     uint64_t interp_entry = 0, interp_phdr = 0;
     uint16_t interp_phnum = 0, interp_phent = 0;
 
-    int irc = elf_load_streaming(
+    int irc = (interp_inode->ops->get_page ? elf_load_streaming_lazy
+                                           : elf_load_streaming)(
         elf_read_vfs, &ictx, interp_inode->size, pml4, interp_load_base,
         &interp_entry, &interp_vma_start, &interp_vma_end, &interp_phdr,
         &interp_phnum, &interp_phent, NULL, 0, NULL, interp_segs,
@@ -1416,43 +1469,20 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
     kfree(proc);
     return NULL;
   }
-  for (int i = 0; i < n_exe_segs; i++) {
-    uint64_t fl = elf_seg_to_pte_flags(exe_segs[i].flags);
-    if (!vma_create_elf(proc, exe_segs[i].vaddr_start, exe_segs[i].vaddr_end,
-                        fl, exe_node)) {
-      LOG_ERR("[PROC] No se pudo crear VMA ELF seg %d", i);
-      vma_destroy_all(proc);
-      process_clear_envp(proc);
-      process_clear_argv(proc);
-      task_put(task);
-      task_put(task);
-      if (interp_inode)
-        vfs_node_free(interp_inode);
-      paging_free_user_space(pml4_phys);
-      fs_put(proc->fs);
-      kfree(proc);
-      return NULL;
-    }
-  }
-
-  // [2.4] Un VMA_ELF por cada PT_LOAD del intérprete.
-  for (int i = 0; i < n_interp_segs; i++) {
-    uint64_t fl = elf_seg_to_pte_flags(interp_segs[i].flags);
-    if (!vma_create_elf(proc, interp_segs[i].vaddr_start,
-                        interp_segs[i].vaddr_end, fl, interp_inode)) {
-      LOG_ERR("[PROC] No se pudo crear VMA ELF interp seg %d", i);
-      vma_destroy_all(proc);
-      process_clear_envp(proc);
-      process_clear_argv(proc);
-      task_put(task);
-      task_put(task);
-      if (interp_inode)
-        vfs_node_free(interp_inode);
-      paging_free_user_space(pml4_phys);
-      fs_put(proc->fs);
-      kfree(proc);
-      return NULL;
-    }
+  if (map_elf_segs(proc, exe_segs, n_exe_segs, exe_node) != 0 ||
+      map_elf_segs(proc, interp_segs, n_interp_segs, interp_inode) != 0) {
+    LOG_ERR("[PROC] No se pudieron crear los VMA del ELF");
+    vma_destroy_all(proc);
+    process_clear_envp(proc);
+    process_clear_argv(proc);
+    task_put(task);
+    task_put(task);
+    if (interp_inode)
+      vfs_node_free(interp_inode);
+    paging_free_user_space(pml4_phys);
+    fs_put(proc->fs);
+    kfree(proc);
+    return NULL;
   }
   if (interp_inode)
     vfs_node_free(interp_inode);
@@ -1515,6 +1545,7 @@ static process_t *process_spawn_streaming_with_ppid_args_cwd_fds(
   proc->mm_depth = 0;
   mutex_init(&proc->fd_lock);
   wait_queue_init(&proc->child_wq);
+  wait_queue_init(&proc->mm_wq);
 
   if (exe_node) {
     proc->exe_file = exe_node;
@@ -2048,6 +2079,7 @@ static bool has_matching_event(void *arg) {
 // ---------------------------------------------------------------------------
 // Libera un zombi ya desenlazado de process_list. `zombie_task` es la
 // referencia tomada bajo process_lock (puede ser NULL).
+static void free_reaped_rest(process_t *z);
 static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
   // [CONCURRENCIA] Esperar a que la tarea que ejecutó la salida (el último
   // hilo, que no siempre es el principal) haya terminado de salir
@@ -2070,6 +2102,17 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
     zombie_task->proc = NULL;
     task_put(zombie_task);
   }
+  // Un hijo de vfork puede usar nuestra memoria todo lo que quiera (murio el padre y el
+  // no): quien recoge no le espera, lo acaba de soltar el (mm_return).
+  if (__atomic_fetch_or(&z->mm_users, MM_REAPED, __ATOMIC_ACQ_REL) & ~MM_ORPHAN)
+    return;
+  free_reaped_rest(z);
+}
+
+static void free_reaped_rest(process_t *z) {
+  // Un hijo que está saliendo puede estar despertando nuestra child_wq.
+  while (__atomic_load_n(&z->pin_count, __ATOMIC_ACQUIRE))
+    sched_yield();
   // Con mm_lock: swapoff puede estar trayendo una de sus paginas.
   mm_lock(z);
   uint64_t z_pml4 = z->pml4_phys;
@@ -2095,9 +2138,6 @@ static void free_reaped_zombie(process_t *z, task_t *zombie_task) {
     task_put(z->task);
     z->task = NULL;
   }
-  // Un hijo que está saliendo puede estar despertando nuestra child_wq.
-  while (__atomic_load_n(&z->pin_count, __ATOMIC_ACQUIRE))
-    sched_yield();
   kfree(z);
 }
 
@@ -2360,20 +2400,50 @@ int process_waitpid(process_t *parent, int32_t pid, int *status_out,
 // El ultimo hilo devuelve la memoria del proceso al salir, como exit_mm() de
 // Linux. Antes la soltaba quien recogia al zombi: uno que nadie esperaba (todo lo
 // lanzado desde el Dock) se la quedaba entera para siempre.
-static void process_exit_mm(process_t *proc) {
-  if (!proc->pml4_phys)
-    return;
+static void mm_teardown(process_t *proc, int self) {
   mm_lock(proc);
-  proc->exit_rss = process_rss_pages(proc);
   vma_destroy_all(proc); // aun con las tablas: los VMA de dispositivo las usan
   // Con vma_lock: /proc o swap pueden estar recorriendolas.
   unsigned long f = vma_readers_lock(proc);
   uint64_t old = proc->pml4_phys;
   proc->pml4_phys = 0;
   vma_readers_unlock(proc, f);
-  sched_drop_mm();
+  if (self)
+    sched_drop_mm();
   paging_free_user_space(old);
   mm_unlock(proc);
+}
+
+// Un hijo de vfork deja la memoria de `owner` (ya con otro CR3): el padre sigue, y si
+// el dueño salio mientras tanto, la libera el ultimo que la usaba.
+static void mm_return(process_t *child, process_t *owner) {
+  uint32_t left = __atomic_sub_fetch(&owner->mm_users, 1, __ATOMIC_ACQ_REL);
+  int last = !(left & ~(MM_ORPHAN | MM_REAPED));
+  if (last && (left & MM_ORPHAN))
+    mm_teardown(owner, 0);
+  __atomic_store_n(&child->vfork_done, 1, __ATOMIC_RELEASE);
+  wake_up_all(&owner->mm_wq);
+  process_unpin(owner);
+  if (last && (left & MM_REAPED))
+    free_reaped_rest(owner);
+}
+
+static void process_exit_mm(process_t *proc) {
+  process_t *owner = proc->mm_from;
+  if (owner) {
+    sched_drop_mm();
+    proc->mm_from = NULL;
+    mm_return(proc, owner);
+    return;
+  }
+  if (!proc->pml4_phys)
+    return;
+  proc->exit_rss = process_rss_pages(proc);
+  if (__atomic_fetch_or(&proc->mm_users, MM_ORPHAN, __ATOMIC_ACQ_REL)) {
+    sched_drop_mm(); // la usa aun un hijo de vfork: la libera el (mm_return)
+    return;
+  }
+  mm_teardown(proc, 1);
 }
 
 void process_exit(process_t *proc, int exit_code) {
@@ -2581,7 +2651,7 @@ __attribute__((noreturn)) void process_exit_group_current(int exit_code) {
 // que tenga cogidos y, con CLONE_CHILD_CLEARTID, escribe 0 en *clear_child_tid y
 // despierta a quien espere (pthread_join).
 static void thread_release_mm(process_t *proc, task_t *cur) {
-  if (!cur || !proc || !proc->pml4_phys)
+  if (!cur || !proc || !mm_proc(proc)->pml4_phys)
     return;
   futex_exit_robust();
   if (cur->clear_child_tid) {
@@ -2643,6 +2713,7 @@ __attribute__((noreturn)) void process_exit_current(int exit_code) {
 void *process_sbrk(process_t *proc, int64_t increment) {
   if (!proc)
     return (void *)-1;
+  proc = mm_proc(proc);
 
   mm_lock(proc);
   uint64_t old_brk = proc->heap_end;
@@ -2907,10 +2978,17 @@ int process_may_create_child(process_t *parent) {
   return 0;
 }
 
+static bool vfork_is_done(void *c) {
+  return __atomic_load_n(&((process_t *)c)->vfork_done, __ATOMIC_ACQUIRE);
+}
+static bool mm_not_shared(void *p) {
+  return !__atomic_load_n(&((process_t *)p)->mm_users, __ATOMIC_ACQUIRE);
+}
+
 // share_fs: clone(CLONE_FS), el hijo comparte raiz, cwd y umask con el padre.
-int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
+static int64_t clone_process(uint64_t child_rsp, uint32_t *ptid,
                              uint32_t *ctid_set, uint32_t *ctid_clear,
-                             int share_fs) {
+                             int share_fs, int vfork) {
   process_t *parent = process_current();
   if (!parent) {
     LOG_ERR("[FORK] sin proceso actual");
@@ -2926,30 +3004,34 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     return -EINVAL;
   }
 
+  // El padre puede ser a su vez un hijo de vfork, con la memoria prestada.
+  process_t *mp = mm_proc(parent);
+
   // 1. Freeze the parent's address space while its page tables and VMA list
   // are cloned. The lock is sleepable because swapped pages may need I/O.
-  mm_lock(parent);
+  mm_lock(mp);
 
   // 2. Clonar PML4 (kernel half compartido).
-  uint64_t child_pml4_phys = paging_clone_kernel_space();
-  if (!child_pml4_phys) {
+  uint64_t child_pml4_phys = vfork ? 0 : paging_clone_kernel_space();
+  if (!child_pml4_phys && !vfork) {
     LOG_ERR("[FORK] paging_clone_kernel_space falló");
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
-  uint64_t *child_pml4 = (uint64_t *)phys_to_virt(child_pml4_phys);
 
   // 2. Copiar user space.
   int degraded = 0;
-  int cu_rc = clone_user_space(parent, child_pml4, &degraded);
+  int cu_rc = vfork ? 0
+                    : clone_user_space(
+                          mp, (uint64_t *)phys_to_virt(child_pml4_phys), &degraded);
   // [COW] Los PTE del padre pasaron a solo lectura: ninguna CPU puede seguir
   // escribiendo por un TLB viejo. Un solo shootdown para todo el espacio
   // (tambien si el clon fallo a medias).
   if (degraded)
-    tlb_flush_mm(parent->pml4_phys, 0, USER_LIMIT, 0);
+    tlb_flush_mm(mp->pml4_phys, 0, USER_LIMIT, 0);
   if (cu_rc != 0) {
     paging_free_user_space(child_pml4_phys);
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
 
@@ -2957,13 +3039,14 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   registers_t fork_regs = *regs;
   if (child_rsp)
     fork_regs.rsp = child_rsp;
-  task_t *child_task = sched_create_forked_user_task(&fork_regs, child_pml4_phys);
+  task_t *child_task = sched_create_forked_user_task(
+      &fork_regs, vfork ? mp->pml4_phys : child_pml4_phys);
   if (child_task)
     sched_inherit_fpu(child_task, regs); // regs original, no la copia local
   if (!child_task) {
     LOG_ERR("[FORK] sched_create_forked_user_task falló");
     paging_free_user_space(child_pml4_phys);
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
   {
@@ -2982,6 +3065,11 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
       }
       for (int i = 0; i < 3; i++)
         child_task->tls_desc[i] = ct->tls_desc[i];
+      if (!vfork) { // la copia sigue registrada, como en Linux
+        child_task->rseq_ptr = ct->rseq_ptr;
+        child_task->rseq_len = ct->rseq_len;
+        child_task->rseq_sig = ct->rseq_sig;
+      }
       child_task->ss_sp = ct->ss_sp;
       child_task->ss_size = ct->ss_size;
       child_task->ss_flags = ct->ss_flags;
@@ -2996,7 +3084,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     if (child_task->stack)
       kfree(child_task->stack);
     kfree(child_task);
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
 
@@ -3014,7 +3102,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
       kfree(child_task->stack);
     kfree(child_task);
     kfree(child);
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
   child->pid = pid_alloc();
@@ -3069,16 +3157,16 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   child->task = child_task;
   task_get(child_task);
   child->pml4_phys = child_pml4_phys;
-  child->load_base = parent->load_base;
-  child->heap_start = parent->heap_start;
-  child->heap_end = parent->heap_end;
-  child->heap_max = parent->heap_max;
-  child->next_mmap_addr = parent->next_mmap_addr;
-  child->stack_base = parent->stack_base;
-  child->stack_low = parent->stack_low;
-  child->stack_top = parent->stack_top;
+  child->load_base = mp->load_base;
+  child->heap_start = mp->heap_start;
+  child->heap_end = mp->heap_end;
+  child->heap_max = mp->heap_max;
+  child->next_mmap_addr = mp->next_mmap_addr;
+  child->stack_base = mp->stack_base;
+  child->stack_low = mp->stack_low;
+  child->stack_top = mp->stack_top;
   child->persona = parent->persona;
-  child->stack_guard = parent->stack_guard;
+  child->stack_guard = mp->stack_guard;
 
   child->fs_base = parent->fs_base;
 
@@ -3109,7 +3197,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     pidns_unassign(child);
     fs_put(child->fs);
     kfree(child);
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
 
@@ -3123,11 +3211,11 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     pidns_unassign(child);
     fs_put(child->fs);
     kfree(child);
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
 
-  if (clone_vmas(parent, child) != 0) {
+  if (!vfork && clone_vmas(mp, child) != 0) {
     LOG_ERR("[FORK] clone_vmas falló");
     paging_free_user_space(child_pml4_phys);
     if (child_task->stack)
@@ -3136,11 +3224,11 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
     pidns_unassign(child);
     fs_put(child->fs);
     kfree(child);
-    mm_unlock(parent);
+    mm_unlock(mp);
     return -ENOMEM;
   }
 
-  mm_unlock(parent);
+  mm_unlock(mp);
 
   for (int f = 0; f < MAX_PROCESS_FDS; f++) {
     child->fds[f] = parent->fds[f];
@@ -3154,6 +3242,7 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   child->mm_depth = 0;
   mutex_init(&child->fd_lock);
   wait_queue_init(&child->child_wq);
+  wait_queue_init(&child->mm_wq);
   child_task->proc = child;
   // glibc guarda asi el tid en el TCB del hijo. Sin esto se quedaba con el del
   // padre: en el hijo, los mutex recursivos, robustos y con comprobacion de
@@ -3167,6 +3256,13 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   // recojan en cuanto corra.
   const uint32_t upid = process_user_pid(child, parent);
   const uint32_t gpid = child->pid;
+
+  if (vfork) {
+    child->mm_from = mp;
+    __atomic_fetch_add(&mp->mm_users, 1, __ATOMIC_ACQ_REL);
+    __atomic_fetch_add(&mp->pin_count, 1, __ATOMIC_ACQ_REL);
+    child->pin_count = 1; // se mira abajo su vfork_done
+  }
 
   unsigned long flags = spin_lock_irqsave(&process_lock);
   child->next = process_list;
@@ -3183,7 +3279,28 @@ int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
   LOG_INFO("[FORK] '%s' (PID=%u) clonado a PID=%u", parent->name, parent->pid,
            gpid);
 
+  if (vfork) {
+    // Como Linux, solo SIGKILL interrumpe esta espera.
+    task_t *me = sched_current();
+    uint64_t mask = me->sig_blocked;
+    me->sig_blocked = ~(1ULL << SIGKILL);
+    wait_event_interruptible(&mp->mm_wq, vfork_is_done, child);
+    me->sig_blocked = mask;
+    process_unpin(child);
+  }
   return (int64_t)upid;
+}
+
+int64_t sys_clone_process_fs(uint64_t child_rsp, uint32_t *ptid,
+                             uint32_t *ctid_set, uint32_t *ctid_clear,
+                             int share_fs) {
+  return clone_process(child_rsp, ptid, ctid_set, ctid_clear, share_fs, 0);
+}
+
+int64_t sys_vfork_process(uint64_t child_rsp, uint32_t *ptid,
+                          uint32_t *ctid_set, uint32_t *ctid_clear,
+                          int share_fs) {
+  return clone_process(child_rsp, ptid, ctid_set, ctid_clear, share_fs, 1);
 }
 
 task_t *process_clone_thread(process_t *parent, registers_t *regs,
@@ -3362,7 +3479,7 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     return -ENOENT;
   if (exe_node->flags & VFS_DIRECTORY) {
     vfs_node_free(exe_node);
-    return -EISDIR;
+    return -EACCES; // como Linux
   }
   if (!exe_node->ops || !exe_node->ops->read) {
     vfs_node_free(exe_node);
@@ -3458,7 +3575,8 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     uint64_t interp_phdr = 0;
     uint16_t interp_phnum = 0, interp_phent = 0;
 
-    int irc = elf_load_streaming(
+    int irc = (interp_inode->ops->get_page ? elf_load_streaming_lazy
+                                           : elf_load_streaming)(
         elf_read_vfs, &ictx, interp_inode->size, new_pml4, interp_load_base,
         &interp_entry, &interp_vma_start, &interp_vma_end, &interp_phdr,
         &interp_phnum, &interp_phent, NULL, 0, NULL, interp_segs,
@@ -3536,11 +3654,16 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     return dt;
   }
 
+  // Un hijo de vfork de otro hilo puede estar usando aun esta memoria.
+  wait_event(&proc->mm_wq, mm_not_shared, proc);
+
   // ===== COMMIT =====
   // Con la memoria vieja aun puesta: si no, al morir se escribiria en esas
   // direcciones de la imagen nueva.
   thread_release_mm(proc, sched_current());
   uint64_t old_pml4_phys = proc->pml4_phys;
+  process_t *lender = proc->mm_from; // vfork: la memoria vieja es del padre
+  proc->mm_from = NULL;
 
   vma_destroy_all(proc);
 
@@ -3613,44 +3736,12 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
     proc->comm[0] = '\0'; // execve: el comm vuelve a ser el del binario
   }
 
-  // [2.4] Un VMA_ELF por PT_LOAD del binario y del intérprete.
-  if (n_exe_segs == 0) {
+  // [2.4] Los VMA de cada PT_LOAD del binario y del intérprete.
+  if (n_exe_segs == 0)
     LOG_ERR("[EXECVE] ELF sin PT_LOAD");
-  } else {
-    for (int i = 0; i < n_exe_segs; i++) {
-      uint64_t fl = elf_seg_to_pte_flags(exe_segs[i].flags);
-      if (exe_segs[i].lazy) {
-        // Segmento grande de solo lectura: comparte las paginas del fichero.
-        file_descriptor_t *lf = vfs_kernel_fd_new(exe_node, O_RDONLY);
-        vma_t *lv = lf ? vma_create_file(proc, exe_segs[i].vaddr_start,
-                                         exe_segs[i].vaddr_end, fl, lf,
-                                         exe_segs[i].file_off)
-                       : NULL;
-        if (lv) {
-          lv->type = VMA_SHARED;
-          lv->pad = VMA_F_PRIVRO;
-          if (exe_node->fs && exe_node->fs->name &&
-              strcmp(exe_node->fs->name, "ext2") == 0)
-            ext2_warm_mapping(exe_node, exe_segs[i].file_off,
-                              exe_segs[i].vaddr_end - exe_segs[i].vaddr_start);
-        } else {
-          LOG_ERR("[EXECVE] vma lazy exe seg %d falló", i);
-        }
-        if (lf)
-          vfs_fd_put_ref(lf);
-        continue;
-      }
-      if (!vma_create_elf(proc, exe_segs[i].vaddr_start, exe_segs[i].vaddr_end,
-                          fl, exe_node))
-        LOG_ERR("[EXECVE] vma_create_elf exe seg %d falló", i);
-    }
-  }
-  for (int i = 0; i < n_interp_segs; i++) {
-    uint64_t fl = elf_seg_to_pte_flags(interp_segs[i].flags);
-    if (!vma_create_elf(proc, interp_segs[i].vaddr_start,
-                        interp_segs[i].vaddr_end, fl, interp_inode))
-      LOG_ERR("[EXECVE] vma_create_elf interp seg %d falló", i);
-  }
+  if (map_elf_segs(proc, exe_segs, n_exe_segs, exe_node) != 0 ||
+      map_elf_segs(proc, interp_segs, n_interp_segs, interp_inode) != 0)
+    LOG_ERR("[EXECVE] '%s': no se pudieron crear los VMA del ELF", path);
   if (interp_inode)
     vfs_node_free(interp_inode);
 
@@ -3676,6 +3767,8 @@ int process_execve_prepare(const char *path, int argc, const char *const *argv,
 
   wrmsr(0xC0000100, 0);
   paging_free_user_space(old_pml4_phys);
+  if (lender)
+    mm_return(proc, lender);
 
   for (int f = 0; f < MAX_PROCESS_FDS; f++) {
     if fd_cloexec_test(proc, f) {

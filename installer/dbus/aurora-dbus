@@ -38,5 +38,27 @@ RULES
 chmod 755 /etc/polkit-1/rules.d
 chmod 644 /etc/polkit-1/rules.d/49-aurora-flatpak.rules
 
+# El selector de archivos de Aurora tambien en las apps de Flatpak: la caja de arena ve, en
+# solo lectura, el modulo de GTK y la biblioteca de Tk que lo ponen (ajuste global).
+caja=/opt/aurora/caja; g=/var/lib/flatpak/overrides/global
+if [ -d $caja ] && ! grep -qs $caja $g; then
+  if [ -s $g ] && command -v flatpak >/dev/null 2>&1; then # ya hay ajustes: se suman
+    flatpak override --system --filesystem=$caja:ro --env=GTK_MODULES=aurora-theme \
+      --env=GTK_PATH=$caja/gtk --env=TK_LIBRARY=$caja/tk --env=AURORA_PORTAL=$caja/bin/aurora-portal
+  else
+    mkdir -p /var/lib/flatpak/overrides
+    cat > $g <<CAJA
+[Context]
+filesystems=$caja:ro;
+
+[Environment]
+GTK_MODULES=aurora-theme
+GTK_PATH=$caja/gtk
+TK_LIBRARY=$caja/tk
+AURORA_PORTAL=$caja/bin/aurora-portal
+CAJA
+  fi
+fi
+
 rm -f /run/dbus/pid
 exec /usr/bin/dbus-daemon --system --nofork --nopidfile

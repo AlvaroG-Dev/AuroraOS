@@ -13,6 +13,7 @@
 #include "vfs.h"
 #include "fuse.h"
 #include "tmpfs.h"
+#include "net/inet_socket.h"
 #include "unix_socket.h"
 #include "memfd.h"
 #include "sched.h"
@@ -4409,8 +4410,10 @@ int64_t vfs_read_for_proc(void *proc_ptr, int fd, void *buf, size_t count) {
   file_descriptor_t *f = fd_get_for_proc(proc, fd);
   if (!f)
     return -EBADF;
-  // Las tuberias tienen sus propios cerrojos y no los retienen mientras duermen.
-  if (vfs_node_is_pipe(f->node) && f->node->ops->read_fd) {
+  // Las tuberias y los sockets tienen sus propios cerrojos y no los retienen
+  // mientras duermen.
+  if ((vfs_node_is_pipe(f->node) && f->node->ops->read_fd) ||
+      unix_node_is(f->node) || inet_node_is(f->node)) {
     int64_t r = f->node->ops->read_fd(f, buf, count, &f->offset);
     fd_put(f);
     return r;
@@ -4542,11 +4545,14 @@ int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
   process_t *pp = (process_t *)proc_ptr;
   if (!pp || !buf)
     return -1;
-  if (count == 0)
-    return 0;
   file_descriptor_t *f = fd_get_for_proc(pp, fd);
   if (!f)
-    return -1;
+    return count ? -1 : 0;
+  // En un socket, escribir 0 bytes puede ser un datagrama vacio.
+  if (count == 0 && !unix_node_is(f->node) && !inet_node_is(f->node)) {
+    fd_put(f);
+    return 0;
+  }
   {
     vfs_node_t *n = f->node;
     if (n && vfs_node_is_pipe(n))
@@ -4583,7 +4589,8 @@ int64_t vfs_write_for_proc(void *proc_ptr, int fd, const void *buf,
 // Escribe en `f` y suelta la referencia que trae.
 static int64_t vfs_write_file(file_descriptor_t *f, const void *buf,
                               size_t count) {
-  if (vfs_node_is_pipe(f->node) && f->node->ops->write_fd) {
+  if ((vfs_node_is_pipe(f->node) && f->node->ops->write_fd) ||
+      unix_node_is(f->node) || inet_node_is(f->node)) {
     int64_t r = f->node->ops->write_fd(f, buf, count, &f->offset);
     fd_put(f);
     return r;

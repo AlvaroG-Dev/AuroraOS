@@ -6,16 +6,16 @@
 /* ---- Paleta (AURORA_* de theme.h) ---- */
 @define-color aurora_accent #3EE89B;
 @define-color aurora_accent_hover #1C8A5C;
-@define-color aurora_win #F4F7F5;       /* AURORA_WIN_BG */
-@define-color aurora_titlebar #E6EBE9;  /* AURORA_TITLEBAR_ACTIVE */
+@define-color aurora_win #F5F7FF;       /* AURORA_WIN_BG */
+@define-color aurora_titlebar #E6EBFA;  /* AURORA_TITLEBAR_ACTIVE */
 @define-color aurora_card #FFFFFF;      /* AURORA_GRAY_800 */
 @define-color aurora_field #FFFFFF;     /* AURORA_GRAY_900 */
-@define-color aurora_raised #E9EEEC;    /* AURORA_GRAY_700 */
-@define-color aurora_raised_hover #DDE4E1; /* AURORA_GRAY_600 */
+@define-color aurora_raised #E8ECFA;    /* AURORA_GRAY_700 */
+@define-color aurora_raised_hover #DCE2F4; /* AURORA_GRAY_600 */
 @define-color aurora_line rgba(0, 0, 0, 0.14);
-@define-color aurora_text #14211B;
-@define-color aurora_text_2 rgba(20, 33, 27, 0.80);
-@define-color aurora_text_3 rgba(20, 33, 27, 0.60);
+@define-color aurora_text #151B33;
+@define-color aurora_text_2 rgba(21, 27, 51, 0.80);
+@define-color aurora_text_3 rgba(21, 27, 51, 0.60);
 
 @define-color theme_bg_color @aurora_win;
 @define-color theme_fg_color @aurora_text;
@@ -31,10 +31,10 @@
 @define-color theme_unfocused_text_color @aurora_text_2;
 @define-color theme_unfocused_selected_bg_color #2DB878;
 @define-color theme_unfocused_selected_fg_color #04261A;
-@define-color insensitive_bg_color #E9EEEC;
-@define-color insensitive_fg_color rgba(20, 33, 27, 0.35);
-@define-color insensitive_base_color #F0F3F1;
-@define-color insensitive_base_fg_color rgba(20, 33, 27, 0.35);
+@define-color insensitive_bg_color #E8ECFA;
+@define-color insensitive_fg_color rgba(21, 27, 51, 0.35);
+@define-color insensitive_base_color #F1F4FD;
+@define-color insensitive_base_fg_color rgba(21, 27, 51, 0.35);
 @define-color borders rgba(0, 0, 0, 0.14);
 @define-color unfocused_borders rgba(0, 0, 0, 0.10);
 @define-color warning_color #FEBC2E;
@@ -105,14 +105,14 @@ button {
   text-shadow: none;
   transition: background-color 120ms ease;
 }
-button:hover { background-image: linear-gradient(to bottom, #EEF2F0, #EEF2F0); }
+button:hover { background-image: linear-gradient(to bottom, #EEF2FD, #EEF2FD); }
 button:active, button:checked {
   background-image: linear-gradient(to bottom, #FFFFFF, #FFFFFF);
   box-shadow: none;
 }
 button:disabled {
   background-image: none;
-  background-color: #E9EEEC;
+  background-color: #E8ECFA;
   color: @insensitive_fg_color;
   box-shadow: none;
 }
@@ -198,7 +198,7 @@ check:checked, check:indeterminate, radio:checked, radio:indeterminate {
 check:disabled, radio:disabled { opacity: 0.4; }
 switch {
   background-image: none;
-  background-color: #C9D3CE;
+  background-color: #FFFFFF;
   border: 1px solid rgba(0, 0, 0, 0.06);
   border-radius: 9999px;
   min-height: 22px;
@@ -236,7 +236,7 @@ scrollbar button { min-width: 0; min-height: 0; padding: 0; opacity: 0; }
 
 /* ---- Escalas y barras de progreso ---- */
 scale trough, progressbar trough {
-  background-color: #C9D3CE;
+  background-color: #FFFFFF;
   border: none;
   border-radius: 9999px;
   min-height: 4px;
@@ -258,7 +258,7 @@ scale slider {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
 }
 levelbar block.filled { background-color: @aurora_accent; border-radius: 3px; }
-levelbar block.empty { background-color: #C9D3CE; border-radius: 3px; }
+levelbar block.empty { background-color: #FFFFFF; border-radius: 3px; }
 
 /* ---- Pestanas ---- */
 notebook > header {
@@ -336,7 +336,7 @@ menubar, .menubar {
 }
 menubar > menuitem { border-radius: 5px; margin: 2px; padding: 2px 8px; }
 tooltip, tooltip.background {
-  background-color: #2E2E2E;
+  background-color: #242A3E;
   color: #FFFFFF;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 6px;
@@ -376,3 +376,80 @@ button.suggested-action:backdrop, button.default:backdrop {
   background-color: #2DB878;
   color: #04261A;
 }
+
+/* ---- Superficies con gris fijo en Adwaita ---- */
+.background:backdrop, window:backdrop, dialog:backdrop,
+notebook > stack:not(:only-child), notebook > stack:not(:only-child):backdrop {
+  background-color: @aurora_win;
+}
+headerbar:backdrop, .titlebar:not(headerbar):backdrop, toolbar:backdrop, actionbar:backdrop,
+menubar:backdrop, notebook > header:backdrop, treeview.view header button:backdrop {
+  background-image: none;
+  background-color: @aurora_titlebar;
+}
+textview text, textview text:backdrop, .view text, .view text:backdrop, textview border, textview border:backdrop,
+.view:not(:selected), .view:not(:selected):backdrop,
+list:backdrop, treeview.view:not(:selected):backdrop, iconview:not(:selected):backdrop,
+entry:backdrop, spinbutton:not(.vertical), spinbutton:not(.vertical):backdrop {
+  background-image: none;
+  background-color: @aurora_field;
+}
+entry:disabled, entry:disabled:backdrop, spinbutton:disabled:not(.vertical),
+spinbutton:disabled:not(.vertical):backdrop, textview text:disabled {
+  background-image: none;
+  background-color: @insensitive_base_color;
+}
+button:not(.flat):not(.suggested-action):not(.default):not(.destructive-action):backdrop {
+  background-image: none;
+  background-color: @aurora_raised;
+}
+button:disabled, button:disabled:checked, button:disabled:backdrop, switch:disabled, switch:disabled slider,
+scale:disabled slider, scale:disabled trough {
+  background-image: none;
+  background-color: @insensitive_bg_color;
+}
+headerbar button:not(.suggested-action):backdrop, toolbar button:backdrop,
+spinbutton:not(.vertical) button, spinbutton:not(.vertical) button:disabled,
+spinbutton:not(.vertical) button:backdrop {
+  background-image: none;
+  background-color: transparent;
+}
+stackswitcher button:checked, headerbar stackswitcher button:checked {
+  background-image: none;
+  background-color: @aurora_raised_hover;
+}
+notebook > header > tabs > tab:checked { background-color: @aurora_raised_hover; }
+notebook > header.top > tabs > tab:checked { box-shadow: inset 0 -3px @aurora_accent; }
+notebook > header.bottom > tabs > tab:checked { box-shadow: inset 0 3px @aurora_accent; }
+notebook > header.left > tabs > tab:checked { box-shadow: inset -3px 0 @aurora_accent; }
+notebook > header.right > tabs > tab:checked { box-shadow: inset 3px 0 @aurora_accent; }
+levelbar block.filled, levelbar block.filled:backdrop { background-color: @aurora_accent; border-color: @aurora_accent; }
+levelbar trough, levelbar trough:backdrop { background-color: @aurora_field; }
+check:checked, radio:checked, check:indeterminate, radio:indeterminate,
+check:checked:backdrop, radio:checked:backdrop, check:indeterminate:backdrop, radio:indeterminate:backdrop,
+check.view:checked:not(:selected), radio.view:checked:not(:selected),
+check.view:checked:not(:selected):backdrop, radio.view:checked:not(:selected):backdrop {
+  background-image: none;
+  background-color: @aurora_accent;
+  border-color: transparent;
+  color: #04261A;
+}
+check:checked:disabled, radio:checked:disabled, check:indeterminate:disabled, radio:indeterminate:disabled,
+check:checked:disabled:backdrop, radio:checked:disabled:backdrop,
+check:indeterminate:disabled:backdrop, radio:indeterminate:disabled:backdrop {
+  background-image: none;
+  background-color: #2DB878;
+}
+check:backdrop:not(:checked):not(:indeterminate), radio:backdrop:not(:checked):not(:indeterminate),
+switch:backdrop:not(:checked),
+scale:not(.marks-before):not(.marks-after) slider:backdrop {
+  background-image: none;
+  background-color: @aurora_raised;
+}
+scale trough:backdrop, progressbar trough:backdrop { background-color: @aurora_raised; }
+switch:backdrop slider { background-image: none; background-color: @aurora_text; opacity: 0.6; }
+selection:backdrop, entry selection:backdrop, .view text selection:backdrop { color: @aurora_text; }
+/* GtkMenuButton lleva la clase .popup: no es un menu, no lleva su sombra. */
+button.popup { box-shadow: none; }
+headerbar button.popup:not(:hover):not(:checked):not(:backdrop) { background-color: transparent; border-color: transparent; }
+scale highlight:backdrop { background-color: @aurora_accent; }

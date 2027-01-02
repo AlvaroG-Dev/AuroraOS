@@ -20,13 +20,17 @@
 #include "klog.h"
 #include "ktime.h"
 #include "mutex.h"
+#include "net/inet_socket.h"
+#include "pipe.h"
 #include "process.h"
 #include "sched.h"
 #include "signal.h"
 #include "spinlock.h"
 #include "string.h"
 #include "syscall.h"
+#include "timerfd.h"
 #include "uaccess.h"
+#include "unix_socket.h"
 #include "vfs.h"
 #include "wait.h"
 #include <stdbool.h>
@@ -83,6 +87,7 @@ typedef struct epoll_entry {
   uint32_t quiet_seq;          // wake_seq cuando se vio sin eventos
   bool quiet;                  // quiet_seq vale
   bool own_wq;                 // la cola es la de su nodo: avisa de verdad
+  bool sure;                   // y lo hace en todos los casos: ver REPASO_*
   bool disabled;               // EPOLLONESHOT ya disparado
   struct epoll_entry *next;
 } epoll_entry_t;
@@ -99,6 +104,7 @@ typedef struct epoll_instance {
 // Todas las instancias. El cerrojo protege tambien ep_refs de los ficheros y
 // los cambios en las listas de entradas (que ademas exigen ep->lock).
 // Orden: g_ep_lock -> ep->lock -> wq->lock.
+static vfs_ops_t eventfd_node_ops;
 static spinlock_t g_ep_lock;
 static epoll_t *g_epolls;
 
@@ -323,8 +329,11 @@ static void epoll_entry_arm(epoll_entry_t *e) {
 // a preguntarle (Linux lleva por lo mismo una lista de listos). Un nodo que cambie
 // sin avisar lo cubre el repaso completo: antes de cada espera, al vencer un
 // plazo y cada EPOLL_FULL_NS.
-static inline bool epoll_entry_quiet(epoll_entry_t *e) {
-  return e->quiet &&
+// Tuberias, sockets, eventfd y timerfd avisan siempre: esos solo los repasa el vencimiento
+// de una espera, y dormir no cuesta mas por tener muchos abiertos.
+enum { REPASO_NO, REPASO_DUDOSOS, REPASO_TODOS };
+static inline bool epoll_entry_quiet(epoll_entry_t *e, int full) {
+  return full < (e->sure ? REPASO_TODOS : REPASO_DUDOSOS) && e->quiet &&
          __atomic_load_n(&e->wake_seq, __ATOMIC_ACQUIRE) == e->quiet_seq;
 }
 
@@ -422,6 +431,11 @@ static int epoll_get(int fd, file_descriptor_t **out, epoll_t **ep) {
   return 0;
 }
 
+static bool epoll_node_sure(const vfs_node_t *n) {
+  return unix_node_is(n) || inet_node_is(n) || vfs_node_is_pipe(n) ||
+         n->ops == &eventfd_node_ops || timerfd_node_is(n);
+}
+
 static int epoll_add(epoll_t *ep, int fd, file_descriptor_t *target,
                      const struct k_epoll_event *uev) {
   if ((uev->events & EPOLLEXCLUSIVE) &&
@@ -442,6 +456,7 @@ static int epoll_add(epoll_t *ep, int fd, file_descriptor_t *target,
     wq = target->node->ops->poll_wq(target->node);
   e->subscribed_wq = wq ? wq : &target->read_wq;
   e->own_wq = wq != NULL;
+  e->sure = wq && epoll_node_sure(target->node);
 
   int rc = 0;
   unsigned long fl = spin_lock_irqsave(&g_ep_lock);
@@ -543,7 +558,7 @@ int64_t k_epoll_ctl(uint64_t epfd, uint64_t op, uint64_t fd,
 // ============ epoll_wait ============
 struct epoll_wait_ctx {
   epoll_t *ep;
-  bool full;
+  int full;
 };
 
 // Para /proc/aurora-prof: una vez por repaso, no por entrada.
@@ -556,12 +571,13 @@ static inline void epoll_prof(uint64_t t0, uint64_t n) {
 static bool epoll_any_ready(void *arg) {
   struct epoll_wait_ctx *w = (struct epoll_wait_ctx *)arg;
   epoll_t *ep = w->ep;
-  bool full = w->full, ready = false;
+  int full = w->full;
+  bool ready = false;
   uint64_t t0 = __builtin_ia32_rdtsc(), n = 0;
-  w->full = false;
+  w->full = REPASO_NO;
   unsigned long flags = spin_lock_irqsave(&ep->lock);
   for (epoll_entry_t *e = ep->entries; e; e = e->next) {
-    if (!full && epoll_entry_quiet(e))
+    if (epoll_entry_quiet(e, full))
       continue;
     n++;
     if (epoll_entry_eval(e, false) != 0) {
@@ -575,17 +591,17 @@ static bool epoll_any_ready(void *arg) {
 }
 
 static int epoll_collect(epoll_t *ep, struct k_epoll_event *out, int max,
-                         bool full) {
+                         int full) {
   int n = 0;
   uint64_t t0 = __builtin_ia32_rdtsc(), seen = 0, now = ktime_ns();
   unsigned long flags = spin_lock_irqsave(&ep->lock);
-  if (now - ep->full_ns >= EPOLL_FULL_NS)
-    full = true;
+  if (!full && now - ep->full_ns >= EPOLL_FULL_NS)
+    full = REPASO_DUDOSOS;
   if (full)
     ep->full_ns = now;
   epoll_entry_t **pp = &ep->entries;
   for (; *pp && n < max; pp = &(*pp)->next) {
-    if (!full && epoll_entry_quiet(*pp))
+    if (epoll_entry_quiet(*pp, full))
       continue;
     seen++;
     uint32_t reported = epoll_entry_eval(*pp, true);
@@ -639,7 +655,8 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
 
   int64_t ret;
   uint64_t start = ktime_ns();
-  bool full = false, slept = false;
+  int full = REPASO_NO;
+  bool slept = false;
   for (;;) {
     int n = epoll_collect(ep, kout, maxev, full);
     if (n > 0) {
@@ -656,7 +673,7 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
       // epoll_collect ya mira a todos cada EPOLL_FULL_NS.
       if (full || !slept)
         break;
-      full = true; // ultima mirada, a todos
+      full = REPASO_TODOS; // ultima mirada, a todos
       continue;
     }
     // Duerme en ep->wq hasta que un fd observado avise (cascada desde su
@@ -665,13 +682,13 @@ static int64_t do_epoll_wait(int epfd, uint64_t events_uptr, int maxev,
                                          : EPOLL_NET_NS);
     if (deadline && deadline < until)
       until = deadline;
-    struct epoll_wait_ctx w = {ep, true};
+    struct epoll_wait_ctx w = {ep, REPASO_DUDOSOS};
     int r = wait_event_interruptible_until(&ep->wq, epoll_any_ready, &w, until);
     if (r < 0) {
       ret = -EINTR;
       break;
     }
-    full = r == 0;
+    full = r == 0 ? REPASO_TODOS : REPASO_NO;
     slept = true;
   }
   if (kout != small)

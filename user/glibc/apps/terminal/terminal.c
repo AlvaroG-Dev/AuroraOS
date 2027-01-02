@@ -13,23 +13,23 @@
 // PALETTE y a g_def_fg/g_def_bg; terminal_set_theme() reasigna los colores ya
 // dibujados de una a otra por valor.
 static const uint32_t PALETTE_DARK[16] = {
-    0x1B2622, 0xFF6B6B, 0x3EE89B, 0xF2C14E, 0x5AB0FF, 0xC792EA,
-    0x5EEAD4, 0xC9D6D0, 0x4A5A54, 0xFF8E8E, 0x6BF083, 0xFFD97A,
+    0x1E2542, 0xFF6B6B, 0x3EE89B, 0xFFC93D, 0x5AB0FF, 0xC792EA,
+    0x5EEAD4, 0xCBD3EA, 0x56618A, 0xFF8E8E, 0x6BF083, 0xFFD97A,
     0x8CC6FF, 0xDDB6F5, 0x8FF3E3, 0xFFFFFF,
 };
 static const uint32_t PALETTE_LIGHT[16] = {
-    0x24332D, 0xD93636, 0x16A15F, 0xB7791F, 0x2563C9, 0x9C4BC4,
-    0x0F8F8A, 0x6B7B74, 0x7C8B85, 0xE05757, 0x1FB872, 0xD08A2A,
-    0x3F7FE0, 0xB466D8, 0x22A8A2, 0x2B3A34,
+    0x232B4A, 0xD93636, 0x16A15F, 0xB7791F, 0x2563C9, 0x9C4BC4,
+    0x0F8F8A, 0x667196, 0x7A86AB, 0xE05757, 0x1FB872, 0xD08A2A,
+    0x3F7FE0, 0xB466D8, 0x22A8A2, 0x2A3357,
 };
-#define DEF_FG_DARK 0xE6EFEA
-#define DEF_BG_DARK 0x0E1412
-#define DEF_FG_LIGHT 0x1B2B24
-#define DEF_BG_LIGHT 0xF7FAF8
+#define DEF_FG_DARK 0xEAEFFF
+#define DEF_BG_DARK 0x10152A
+#define DEF_FG_LIGHT 0x1A2140
+#define DEF_BG_LIGHT 0xF7F9FF
 
 static uint32_t PALETTE[16] = {
-    0x1B2622, 0xFF6B6B, 0x3EE89B, 0xF2C14E, 0x5AB0FF, 0xC792EA,
-    0x5EEAD4, 0xC9D6D0, 0x4A5A54, 0xFF8E8E, 0x6BF083, 0xFFD97A,
+    0x1E2542, 0xFF6B6B, 0x3EE89B, 0xFFC93D, 0x5AB0FF, 0xC792EA,
+    0x5EEAD4, 0xCBD3EA, 0x56618A, 0xFF8E8E, 0x6BF083, 0xFFD97A,
     0x8CC6FF, 0xDDB6F5, 0x8FF3E3, 0xFFFFFF,
 };
 static uint32_t g_def_fg = DEF_FG_DARK;
@@ -313,6 +313,7 @@ static void cursor_clamp(terminal_t *t) {
 }
 
 static void cursor_set(terminal_t *t, int x, int y) {
+  t->wrap_pending = 0;
   t->cx = x;
   t->cy = y;
   cursor_clamp(t);
@@ -323,6 +324,17 @@ static void cursor_set(terminal_t *t, int x, int y) {
 // ============================================================================
 static void put_cell(terminal_t *t, uint32_t cp) {
   screen_t *s = cur_screen(t);
+
+  if (t->wrap_pending) {
+    t->wrap_pending = 0;
+    cell_at(s, s->cols - 1, t->cy)->wrapped = 1; // la línea sigue abajo
+    dirty_mark(t, t->cx, t->cy);
+    t->cx = 0;
+    if (t->cy == t->scroll_bottom)
+      scroll_up(t, 1);
+    else if (t->cy < s->rows - 1)
+      t->cy++;
+  }
 
   if (t->mode_insert) {
     for (int x = s->cols - 1; x > t->cx; x--) {
@@ -337,26 +349,17 @@ static void put_cell(terminal_t *t, uint32_t cp) {
   c->fg = t->cur_fg;
   c->bg = t->cur_bg;
   c->attrs = t->cur_attrs;
-  c->wrapped = t->cx + 1 >= s->cols && t->mode_autowrap;
+  c->wrapped = 0;
   dirty_mark(t, t->cx, t->cy);
+  t->last_cp = cp;
 
-  if (t->cx + 1 >= s->cols) {
-    if (t->mode_autowrap) {
-      t->cx = 0;
-      // El salto de línea en autowrap: LF + CR.
-      if (t->cy == t->scroll_bottom)
-        scroll_up(t, 1);
-      else if (t->cy < s->rows - 1)
-        t->cy++;
-      // Marcar la fila entera como sucia (el scroll cambia todo).
-      dirty_mark(t, 0, t->cy);
-      dirty_mark(t, s->cols - 1, t->cy);
-    } else {
-      // Sin autowrap, el cursor se queda en la última columna.
-    }
-  } else {
+  // Como xterm (terminfo `xenl`): tras escribir en la última columna el cursor
+  // se queda en ella y el salto ocurre al llegar el carácter siguiente. Saltar ya
+  // desplazaba la pantalla al escribir en la esquina inferior derecha.
+  if (t->cx + 1 >= s->cols)
+    t->wrap_pending = t->mode_autowrap;
+  else
     t->cx++;
-  }
 }
 
 // ============================================================================
@@ -392,7 +395,7 @@ static void reset_modes(terminal_t *t) {
   t->active_charset = 0;
   t->single_shift = 0;
 
-  for (int i = 0; i < 256; i++)
+  for (int i = 0; i < TERM_MAX_COLS; i++)
     t->tabs[i] = (i % 8 == 0) ? 1 : 0;
 }
 
@@ -462,151 +465,181 @@ void terminal_shutdown(terminal_t *t) {
   t->history = NULL;
 }
 
-// user/glibc/apps/terminal/terminal.c
-//
-// Resize con alloc buffer separado del tamaño lógico.
-//
-// El buffer físico de cada pantalla (alloc_cols × alloc_rows) SOLO crece.
-// Al encoger, solo cambiamos cols/rows (lógico) y las celdas de fuera se
-// conservan en el buffer. Al volver a agrandar hasta el tamaño previo,
-// esas celdas reaparecen. No hay reflow (el texto no se reorganiza),
-// pero tampoco se pierde.
+// ============================================================================
+// Cambio de tamaño: el texto se vuelve a repartir al ancho nuevo
+// ============================================================================
+// El historial y la pantalla se recorren como una sola lista de filas. Las que
+// siguen en la de abajo (wrapped) forman una línea, que se vuelve a cortar al
+// ancho nuevo. Encoger y volver a agrandar deja todo como estaba.
+static int cell_blank(const cell_t *c) {
+  return (c->codepoint == ' ' || c->codepoint == 0) && c->bg == DEF_BG && !c->attrs;
+}
+
+static void cells_blank(cell_t *c, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    memset(&c[i], 0, sizeof(c[i]));
+    c[i].codepoint = ' ';
+    c[i].fg = DEF_FG;
+    c[i].bg = DEF_BG;
+  }
+}
+
+typedef struct {
+  const terminal_t *t;
+  int cols, total;   // ancho viejo y filas (historial + pantalla usada)
+  int ccol, crow;    // cursor, en la lista de filas
+  int top;           // primera fila de la pantalla, en la lista
+} reflow_src_t;
+
+static const cell_t *reflow_row(const reflow_src_t *r, int i) {
+  const terminal_t *t = r->t;
+  if (i < t->history_count)
+    return &t->history[(size_t)((t->history_head + i) % t->history_size) * r->cols];
+  const screen_t *p = &t->primary;
+  return &p->cells[(size_t)(i - t->history_count + p->y_top) * p->alloc_cols];
+}
+
+// Reparte las líneas en filas de `nc` columnas. Con `out` las copia, salvo las
+// `skip` primeras; sin él solo cuenta. Devuelve cuántas filas salen y dónde
+// quedan el cursor y el principio de la pantalla.
+static int reflow_run(const reflow_src_t *r, int nc, cell_t *out, int skip, int *cx,
+                      int *cy, int *top) {
+  int n = 0;
+  for (int i = 0; i < r->total;) {
+    int first = i, len = 0;
+    while (i < r->total) { // filas de esta línea
+      const cell_t *row = reflow_row(r, i++);
+      if (row[r->cols - 1].wrapped && i < r->total) {
+        len += r->cols;
+        continue;
+      }
+      int w = r->cols;
+      while (w > 0 && cell_blank(&row[w - 1]))
+        w--;
+      len += w;
+      break;
+    }
+    int rows = len > 0 ? (len + nc - 1) / nc : 1;
+    if (r->top >= first && r->top < i)
+      *top = n + (r->top - first) * r->cols / nc;
+    if (r->crow >= first && r->crow < i) {
+      int off = (r->crow - first) * r->cols + r->ccol;
+      *cx = off % nc;
+      *cy = n + off / nc;
+      if (off / nc >= rows)
+        rows = off / nc + 1;
+    }
+    if (out)
+      for (int k = 0; k < rows; k++) {
+        if (n + k < skip)
+          continue;
+        cell_t *d = &out[(size_t)(n + k - skip) * nc];
+        for (int x = 0; x < nc && k * nc + x < len; x++) {
+          int o = k * nc + x;
+          d[x] = reflow_row(r, first + o / r->cols)[o % r->cols];
+          d[x].wrapped = 0;
+        }
+        if (k + 1 < rows && (k + 1) * nc < len)
+          d[nc - 1].wrapped = 1;
+      }
+    n += rows;
+  }
+  return n;
+}
+
 void terminal_resize(terminal_t *t, int new_cols, int new_rows) {
   if (!t || new_cols <= 0 || new_rows <= 0)
     return;
+  if (new_cols > TERM_MAX_COLS)
+    new_cols = TERM_MAX_COLS;
   if (new_cols == t->primary.cols && new_rows == t->primary.rows)
     return;
 
-  int old_cols = t->primary.cols;
-  int old_rows = t->primary.rows;
-
-  // ---------------------------------------------------------------------
-  // 1. Realloc del buffer físico si hace falta (solo crece).
-  // ---------------------------------------------------------------------
-  screen_t *screens[2] = {&t->primary, &t->alternate};
-  for (int k = 0; k < 2; k++) {
-    screen_t *s = screens[k];
-    int need_realloc = (new_cols > s->alloc_cols) || (new_rows > s->alloc_rows);
-    if (need_realloc) {
-      int ac = s->alloc_cols;
-      int ar = s->alloc_rows;
-      if (ac < new_cols)
-        ac = new_cols * 2;
-      if (ar < new_rows)
-        ar = new_rows * 2;
-      if (ac < new_cols)
-        ac = new_cols;
-      if (ar < new_rows)
-        ar = new_rows;
-
-      cell_t *nc = malloc(sizeof(cell_t) * (size_t)ac * ar);
-      if (!nc)
-        return;
-
-      // Copia el buffer viejo, cambiando stride. Todas las filas
-      // físicas se copian (no solo las visibles), para que el
-      // contenido "por encima" siga ahí.
-      for (int y = 0; y < s->alloc_rows; y++) {
-        cell_t *src = &s->cells[y * s->alloc_cols];
-        cell_t *dst = &nc[y * ac];
-        for (int x = 0; x < s->alloc_cols; x++)
-          dst[x] = src[x];
-        for (int x = s->alloc_cols; x < ac; x++) {
-          dst[x].codepoint = ' ';
-          dst[x].fg = DEF_FG;
-          dst[x].bg = DEF_BG;
-          dst[x].attrs = 0;
-        }
-      }
-      for (int y = s->alloc_rows; y < ar; y++) {
-        cell_t *dst = &nc[y * ac];
-        for (int x = 0; x < ac; x++) {
-          dst[x].codepoint = ' ';
-          dst[x].fg = DEF_FG;
-          dst[x].bg = DEF_BG;
-          dst[x].attrs = 0;
-        }
-      }
-
-      free(s->cells);
-      s->cells = nc;
-      s->alloc_cols = ac;
-      s->alloc_rows = ar;
-    }
-
-    s->cols = new_cols;
-    s->rows = new_rows;
-  }
-
-  // ---------------------------------------------------------------------
-  // 2. Realloc del history al nuevo ancho.
-  // ---------------------------------------------------------------------
-  if (t->history && t->history_size > 0 && new_cols != old_cols) {
-    cell_t *new_hist =
-        malloc(sizeof(cell_t) * (size_t)t->history_size * new_cols);
-    if (new_hist) {
-      int copy_cols = (new_cols < old_cols) ? new_cols : old_cols;
-      for (int row = 0; row < t->history_count; row++) {
-        int slot_old = (t->history_head + row) % t->history_size;
-        cell_t *src = &t->history[slot_old * old_cols];
-        cell_t *dst = &new_hist[row * new_cols];
-        for (int x = 0; x < copy_cols; x++)
-          dst[x] = src[x];
-        for (int x = copy_cols; x < new_cols; x++) {
-          dst[x].codepoint = ' ';
-          dst[x].fg = DEF_FG;
-          dst[x].bg = DEF_BG;
-          dst[x].attrs = 0;
-        }
-      }
-      free(t->history);
-      t->history = new_hist;
-      t->history_head = 0;
-    } else {
-      t->history_count = 0;
-      t->history_head = 0;
-    }
-  }
-
-  // ---------------------------------------------------------------------
-  // 3. Ajuste de y_top (solo primary; alternate siempre 0).
-  //
-  // Al ENCOGER: si el cursor quedaría fuera del grid visible, subimos
-  // y_top lo justo para que quede en la última fila visible. El
-  // contenido del buffer NO se mueve, solo cambia qué trozo se ve.
-  //
-  // Al AGRANDAR: bajamos y_top hasta 0 para recuperar el contenido
-  // que quedó por encima. Así, encoger+agrandar no pierde nada.
-  // ---------------------------------------------------------------------
   screen_t *p = &t->primary;
-  int cy = t->cy;
+  const int alt = t->using_alternate;
+  // Con un programa a pantalla completa, el cursor de la shell es el guardado.
+  int cx = alt ? t->s_cx : t->cx, cy = alt ? t->s_cy : t->cy;
+  cx = cx < 0 ? 0 : cx >= p->cols ? p->cols - 1 : cx;
+  cy = cy < 0 ? 0 : cy >= p->rows ? p->rows - 1 : cy;
+  int used = cy + 1;
+  for (int y = p->rows - 1; y >= used; y--)
+    for (int x = 0; x < p->cols; x++)
+      if (!cell_blank(cell_at(p, x, y))) {
+        used = y + 1;
+        break;
+      }
 
-  if (new_rows < old_rows) {
-    if (cy >= new_rows) {
-      int shift = cy - (new_rows - 1);
-      // Invariante: p->y_top + old_rows <= p->alloc_rows
-      // → new y_top = p->y_top + shift ≤ p->alloc_rows - new_rows. OK.
-      p->y_top += shift;
-      cy = new_rows - 1;
-    }
-  } else if (new_rows > old_rows) {
-    int delta = new_rows - old_rows;
-    int dec = (p->y_top < delta) ? p->y_top : delta;
-    p->y_top -= dec;
-    cy += dec;
+  reflow_src_t r = {t, p->cols, t->history_count + used, cx, t->history_count + cy,
+                    t->history_count};
+  int ncx = 0, ncy = 0, top = 0;
+  int n = reflow_run(&r, new_cols, NULL, 0, &ncx, &ncy, &top);
+  // La pantalla empieza donde estaba; si no cabe, lo de arriba pasa al historial,
+  // y si estaba llena y ahora sobra sitio, baja de él.
+  int s0 = top;
+  if (used == p->rows || n - s0 > new_rows)
+    s0 = n - new_rows;
+  if (s0 > ncy)
+    s0 = ncy;
+  if (s0 < 0)
+    s0 = 0;
+  int hist = s0 < t->history_size ? s0 : t->history_size, skip = s0 - hist;
+
+  cell_t *flat = malloc(sizeof(cell_t) * (size_t)(n - skip) * new_cols);
+  cell_t *nh = malloc(sizeof(cell_t) * (size_t)t->history_size * new_cols);
+  cell_t *np = malloc(sizeof(cell_t) * (size_t)new_rows * new_cols);
+  cell_t *na = malloc(sizeof(cell_t) * (size_t)new_rows * new_cols);
+  if (!flat || !nh || !np || !na) { // sin memoria: se queda como estaba
+    free(flat);
+    free(nh);
+    free(np);
+    free(na);
+    return;
   }
-  t->alternate.y_top = 0;
+  cells_blank(flat, (size_t)(n - skip) * new_cols);
+  reflow_run(&r, new_cols, flat, skip, &ncx, &ncy, &top);
+  memcpy(nh, flat, sizeof(cell_t) * (size_t)hist * new_cols);
+  cells_blank(np, (size_t)new_rows * new_cols);
+  int vis = n - s0 < new_rows ? n - s0 : new_rows;
+  memcpy(np, flat + (size_t)hist * new_cols, sizeof(cell_t) * (size_t)vis * new_cols);
+  free(flat);
 
-  t->cy = cy;
+  // La alterna no se reparte: el programa la redibuja entera al enterarse.
+  cells_blank(na, (size_t)new_rows * new_cols);
+  for (int y = 0; y < new_rows && y < t->alternate.rows; y++)
+    for (int x = 0; x < new_cols && x < t->alternate.cols; x++)
+      na[y * new_cols + x] = *cell_at(&t->alternate, x, y);
+
+  free(p->cells);
+  free(t->alternate.cells);
+  free(t->history);
+  p->cells = np;
+  t->alternate.cells = na;
+  t->history = nh;
+  screen_t *both[2] = {p, &t->alternate};
+  for (int k = 0; k < 2; k++) {
+    both[k]->cols = both[k]->alloc_cols = new_cols;
+    both[k]->rows = both[k]->alloc_rows = new_rows;
+    both[k]->y_top = 0;
+  }
+  t->history_head = 0;
+  t->history_count = hist;
+  g_hist_cols = new_cols;
+
+  if (alt) {
+    t->s_cx = ncx;
+    t->s_cy = ncy - s0;
+  } else {
+    t->cx = ncx;
+    t->cy = ncy - s0;
+  }
+  t->wrap_pending = 0;
   t->scroll_top = 0;
   t->scroll_bottom = new_rows - 1;
   cursor_clamp(t);
   t->scroll_offset = 0;
-
-  t->any_dirty = 1;
-  t->dirty_min_x = t->dirty_min_y = 0;
-  t->dirty_max_x = new_cols - 1;
-  t->dirty_max_y = new_rows - 1;
+  t->sel_on = 0;
+  dirty_mark(t, 0, 0);
+  dirty_mark(t, new_cols - 1, new_rows - 1);
 }
 
 // ============================================================================
@@ -639,6 +672,25 @@ static int param(terminal_t *t, int i, int default_val) {
     return default_val;
   int v = t->params[i];
   return v == 0 ? default_val : v;
+}
+
+static int strchr_csi(const char *set, int c) {
+  while (*set && *set != c)
+    set++;
+  return *set != 0;
+}
+
+// Color 16..255 de la paleta de xterm: cubo 6x6x6 y 24 grises.
+static uint32_t color256(int i) {
+  if (i < 16)
+    return PALETTE[i];
+  if (i >= 232) {
+    uint32_t v = 8 + 10 * (uint32_t)(i - 232);
+    return v << 16 | v << 8 | v;
+  }
+  static const uint8_t lv[6] = {0, 95, 135, 175, 215, 255};
+  i -= 16;
+  return (uint32_t)lv[i / 36] << 16 | (uint32_t)lv[i / 6 % 6] << 8 | lv[i % 6];
 }
 
 static void sgr(terminal_t *t) {
@@ -680,11 +732,7 @@ static void sgr(terminal_t *t) {
       t->cur_fg = PALETTE[p - 30];
     else if (p == 38) {
       if (i + 2 < t->nparams && t->params[i + 1] == 5) {
-        int idx = t->params[i + 2] & 0xFF;
-        if (idx < 16)
-          t->cur_fg = PALETTE[idx];
-        else
-          t->cur_fg = 0x808080;
+        t->cur_fg = color256(t->params[i + 2] & 0xFF);
         i += 2;
       } else if (i + 4 < t->nparams && t->params[i + 1] == 2) {
         uint32_t r = t->params[i + 2] & 0xFF;
@@ -699,11 +747,7 @@ static void sgr(terminal_t *t) {
       t->cur_bg = PALETTE[p - 40];
     else if (p == 48) {
       if (i + 2 < t->nparams && t->params[i + 1] == 5) {
-        int idx = t->params[i + 2] & 0xFF;
-        if (idx < 16)
-          t->cur_bg = PALETTE[idx];
-        else
-          t->cur_bg = 0x303030;
+        t->cur_bg = color256(t->params[i + 2] & 0xFF);
         i += 2;
       } else if (i + 4 < t->nparams && t->params[i + 1] == 2) {
         uint32_t r = t->params[i + 2] & 0xFF;
@@ -723,6 +767,14 @@ static void sgr(terminal_t *t) {
 
 static void csi_dispatch(terminal_t *t, int final) {
   screen_t *s = cur_screen(t);
+
+  // Con prefijo (CSI > 4 m, CSI ? 1 s...) son órdenes distintas que no
+  // atendemos: tomarlas por SGR dejaba el texto subrayado al abrir vim.
+  if (t->private_marker && final != 'h' && final != 'l' && final != 'c' &&
+      final != 'n' && final != 'J' && final != 'K')
+    return;
+  if (!strchr_csi("mhlncqt", final))
+    t->wrap_pending = 0;
 
   switch (final) {
   // ---- Cursor movement ----
@@ -801,6 +853,27 @@ static void csi_dispatch(terminal_t *t, int final) {
     cursor_clamp(t);
     break;
   }
+
+  case 'b': { // REP: repite el último carácter
+    int n = param(t, 0, 1);
+    if (n > s->cols * s->rows)
+      n = s->cols * s->rows;
+    while (t->last_cp && n-- > 0)
+      put_cell(t, t->last_cp);
+    break;
+  }
+  case 'I': // tabuladores hacia delante
+  case 'Z': // ...y hacia atrás
+    for (int n = param(t, 0, 1); n > 0; n--) {
+      int d = final == 'I' ? 1 : -1;
+      do
+        t->cx += d;
+      while (t->cx > 0 && t->cx < s->cols - 1 && !t->tabs[t->cx]);
+      cursor_clamp(t);
+      if (t->cx == 0 || t->cx == s->cols - 1)
+        break;
+    }
+    break;
 
   // ---- Erase ----
   case 'J': {
@@ -1079,7 +1152,7 @@ static void csi_dispatch(terminal_t *t, int final) {
     if (n == 0)
       t->tabs[t->cx] = 0;
     else if (n == 3)
-      for (int i = 0; i < 256; i++)
+      for (int i = 0; i < TERM_MAX_COLS; i++)
         t->tabs[i] = 0;
     break;
   }
@@ -1183,6 +1256,8 @@ static void parser_push_param(terminal_t *t) {
 
 static void parser_execute_control(terminal_t *t, uint8_t c) {
   screen_t *s = cur_screen(t);
+  if (c >= 0x08 && c <= 0x0D)
+    t->wrap_pending = 0;
   switch (c) {
   case 0x07:
     break;
@@ -1192,7 +1267,7 @@ static void parser_execute_control(terminal_t *t, uint8_t c) {
     break;
   case 0x09: {
     int x = t->cx + 1;
-    while (x < s->cols && !t->tabs[x])
+    while (x < s->cols && x < TERM_MAX_COLS && !t->tabs[x])
       x++;
     if (x >= s->cols)
       x = s->cols - 1;
@@ -1202,7 +1277,8 @@ static void parser_execute_control(terminal_t *t, uint8_t c) {
   case 0x0B:
   case 0x0C:
     do_linefeed(t);
-    t->cx = 0;
+    if (t->mode_lnm) // el CR lo pone el tty (ONLCR), no el terminal
+      t->cx = 0;
     break;
   case 0x0D:
     t->cx = 0;
@@ -1317,9 +1393,11 @@ static void parser_feed_one(terminal_t *t, uint8_t c) {
       decrc(t);
       break;
     case 'D':
+      t->wrap_pending = 0;
       do_linefeed(t);
       break;
     case 'E':
+      t->wrap_pending = 0;
       do_linefeed(t);
       t->cx = 0;
       break;
@@ -1327,6 +1405,7 @@ static void parser_feed_one(terminal_t *t, uint8_t c) {
       t->tabs[t->cx] = 1;
       break;
     case 'M':
+      t->wrap_pending = 0;
       do_reverse_index(t);
       break;
     case 'c':
@@ -1392,6 +1471,7 @@ static void parser_feed_one(terminal_t *t, uint8_t c) {
     if (c >= 0x20 && c <= 0x2F) {
       if (t->n_inter < 4)
         t->inter[t->n_inter++] = c;
+      parser_push_param(t); // CSI 5 SP q: el 5 también cuenta
       t->parser_state = PS_CSI_INTERMEDIATE;
       return;
     }

@@ -110,3 +110,7 @@ third_party/frotz/
 third_party/gnu-efi/
 third_party/tcc/
 /build/firefox/
+# Generados por make iso (prefijo de Wine y cache de la compilacion)
+build/.cache/
+build/wine-prefix/
+build/wine-prefix.log

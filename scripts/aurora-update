@@ -3,7 +3,8 @@
 #
 #   aurora-update status               version instalada y servidor configurado
 #   aurora-update check [--url U]      mira si hay version nueva (no cambia nada)
-#   aurora-update apply [--url U] [--yes]   descarga, verifica y aplica a la raiz
+#   aurora-update prepare [--url U]    descarga y verifica, sin instalar: luego apply tarda segundos
+#   aurora-update apply [--url U] [--yes]   descarga (si no esta preparada), verifica y aplica a la raiz
 #   aurora-update rollback             deshace la ultima actualizacion aplicada
 #   aurora-update etc [--yes]          que cambiaria en /etc; con --yes, lo aplica
 #   aurora-update bootloader           instala el cargador UEFI nuevo (con soporte de slots)
@@ -14,9 +15,14 @@
 # Servidor: --url, o 'url=' en /data/etc/aurora-update.conf; por omision el canal dev de
 # GitHub (pre-release dev-latest del repo publico). Para el canal LAN, p. ej.:
 #   url=http://192.168.1.10:8000      (canal LAN: scripts/mk-update-bundle.sh)
-# Automatico (conf): auto=off|check|apply (por omision check: avisa; apply: tambien aplica y
-# pide reiniciar), interval=<horas> (6). Estado en /run/aurora-update/{status,log}; el panel
+# Automatico (conf): auto=off|check|download|apply (por omision download: la deja descargada en segundo
+# plano y avisa; check: solo avisa; apply: tambien la instala), interval=<horas> (6). Estado en /run/aurora-update/{status,log}; el panel
 # de Configuracion escribe check|apply|rollback en /run/aurora-update/cmd.
+# Rapidez: del servidor se baja solo el tramo de cada full-NN.tar.xz que trae lo que falta (INDEX.xz, ver
+# scripts/mk-update-packs.py), se venga de la version que se venga. Lo nuevo se prepara en
+# /usr/share/aurora-update/stage, en el disco de la raiz, y se pone con rename; lo anterior se guarda con
+# enlaces duros en .../old. Todo eso lo hace aurora-upd en un proceso. Si el kernel no cambia no hay que
+# reiniciar: los programas abiertos que usen algo actualizado lo cogen al volver a abrirlos.
 # Seguridad: MANIFEST firmado (ed25519, clave en /usr/share/aurora-update/dev.pub) y
 # sha256 de cada fichero; sin firma valida no se aplica nada. Solo se tocan los
 # ficheros del manifiesto: lo de apt, /data y /home no se modifica.
@@ -55,6 +61,9 @@ URL=${URL%/}
 INST_VER=$(cat "$SHARE/version" 2>/dev/null || echo "(sin version)")
 INST_MAN=$SHARE/installed.manifest
 STAGE=$STATE/stage
+# En el disco de la raiz (/data es otra particion): rename y enlaces duros. Solo los ve root.
+NEWD=$SHARE/stage; OLDD=$SHARE/old
+UPD=$ROOT/usr/bin/aurora-upd
 ESPDIR=${AURORA_UPDATE_ESP:-/run/aurora-esp}
 SLOTS_MAX_TRIES=3
 
@@ -64,26 +73,54 @@ etc_merge() {   # etc_merge status|apply|rollback
   AURORA_UPDATE_ROOT=$ROOT AURORA_UPDATE_STATE=$STATE "$ETCM" "$1" 2>&1 | while IFS= read -r l; do say "$l"; done
   return "${PIPESTATUS[0]}"
 }
-enc() { sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g'; }
 # En modo archive (GitHub Releases) los ficheros de boot/ van sueltos como boot-<nombre>.
 asset() { if [ "${MODE:-files}" = archive ]; then case $1 in boot/*) echo "boot-${1#boot/}"; return ;; esac; fi; echo "$1"; }
-get() { curl -fsSL --connect-timeout 10 --max-time "${2:-120}" -o "$3" "$URL/$(asset "$1")"; }
+get() {   # get FICHERO SEGUNDOS DESTINO : si se corta a medias se reintenta; si no existe (22), no
+  local n r=1
+  for n in 1 2 3; do
+    curl -fsSL --connect-timeout 10 --max-time "${2:-120}" -o "$3" "$URL/$(asset "$1")"; r=$?
+    case $r in 0|22) break ;; esac; sleep "$n"
+  done
+  return $r
+}
+
+prog() { [ -z "${AURORA_UPDATE_PROG:-}" ] || { echo "busy|$*" > "$AURORA_UPDATE_PROG.p" && mv -f "$AURORA_UPDATE_PROG.p" "$AURORA_UPDATE_PROG"; }; }
+mib() { awk -v b="$1" 'BEGIN{if (b < 1048576) printf "%d KiB", (b + 1023) / 1024; else printf "%.1f MiB", b / 1048576}'; }
+hash_of() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+# Rutas por la entrada, "sha256<TAB>ruta" por la salida (las que no existan, no salen).
+hashes() {   # hashes DIR [procesos]
+  tr '\n' '\0' | (cd "$1" 2>/dev/null && xargs -0 -r -n 64 -P "${2:-$(nproc 2>/dev/null || echo 2)}" sha256sum -- 2>/dev/null) |
+    awk '{e = sub(/^\\/, ""); h = substr($0, 1, 64); r = substr($0, 67); if (e) gsub(/\\\\/, "\\", r); print h "\t" r}'
+}
+chan() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$STAGE/channel.json"; }
 
 fetch_meta() {
   [ -n "$URL" ] || die "sin servidor: usa --url o url= en $CONF"
   [ "$ROOT" != "" ] || [ "$(id -u)" = 0 ] || die "necesita root (sudo aurora-update $cmd)"
-  rm -rf "$STAGE"; mkdir -p "$STAGE"
-  get channel.json 30 "$STAGE/channel.json" || die "no se pudo leer $URL/channel.json (red/servidor)"
-  get MANIFEST 300 "$STAGE/MANIFEST" || die "no se pudo descargar MANIFEST"
-  get MANIFEST.sig 30 "$STAGE/MANIFEST.sig" || die "no se pudo descargar MANIFEST.sig"
   [ -f "$PUB" ] || die "falta la clave publica $PUB"
+  local n=$STATE/stage.new same=0
+  mkdir -p "$STAGE" "$n"; rm -f "$n"/*
+  if ! curl -fsSL --connect-timeout 10 --max-time 60 -o "$n/channel.json" "$URL/channel.json" -o "$n/MANIFEST.sig" "$URL/MANIFEST.sig"; then
+    # Sin red se puede instalar lo que ya se habia descargado entero.
+    [ "$cmd" = apply ] && [ -f "$STAGE/ready" ] && [ "$(cat "$STAGE/ready")" = "$INST_VER" ] \
+      || die "no se pudo leer $URL/channel.json (red/servidor)"
+    say "sin conexion con el servidor: uso la version ya descargada"; same=1
+  elif cmp -s "$n/channel.json" "$STAGE/channel.json" && cmp -s "$n/MANIFEST.sig" "$STAGE/MANIFEST.sig"; then same=1
+  fi
+  if [ "$same" = 0 ] || [ ! -s "$STAGE/MANIFEST" ]; then
+    # Otra version: fuera lo de la anterior (lo ya preparado en NEWD se aprovecha si sigue sirviendo).
+    rm -rf "$STAGE"; mkdir -p "$STAGE"; mv -f "$n/channel.json" "$n/MANIFEST.sig" "$STAGE/"
+    if ! { [ -n "$(chan index)" ] && get MANIFEST.xz 300 "$STAGE/MANIFEST.xz" && xz -df "$STAGE/MANIFEST.xz"; } 2>/dev/null; then
+      get MANIFEST 300 "$STAGE/MANIFEST" || { rm -f "$STAGE/MANIFEST"; die "no se pudo descargar MANIFEST"; }
+    fi
+  fi
   cat "$STAGE/channel.json" "$STAGE/MANIFEST" > "$STAGE/.signed"
   openssl pkeyutl -verify -pubin -inkey "$PUB" -rawin -in "$STAGE/.signed" \
-      -sigfile "$STAGE/MANIFEST.sig" >/dev/null 2>&1 || die "FIRMA INVALIDA: no se aplica nada"
+      -sigfile "$STAGE/MANIFEST.sig" >/dev/null 2>&1 || { rm -rf "$STAGE"; die "FIRMA INVALIDA: no se aplica nada"; }
   grep -P '^b\t' "$STAGE/MANIFEST" > "$STAGE/BOOT.manifest" || : > "$STAGE/BOOT.manifest"
   grep -vP '^b\t' "$STAGE/MANIFEST" > "$STAGE/MANIFEST.root"
   MODE=files; grep -q '"mode":"archive"' "$STAGE/channel.json" && MODE=archive
-  NEW_VER=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$STAGE/channel.json")
+  NEW_VER=$(chan version)
   [ -n "$NEW_VER" ] || die "channel.json sin version"
 }
 
@@ -91,24 +128,146 @@ fetch_meta() {
 # ficheros locales listados en el remoto.
 local_manifest() {
   if [ -f "$INST_MAN" ]; then cat "$INST_MAN"; return; fi
-  say "primera vez: calculando el estado local (puede tardar)..."
-  awk -F'\t' '{print $5}' "$STAGE/MANIFEST.root" | while IFS= read -r r; do
-    f=$ROOT/$r
-    if [ -L "$f" ]; then printf 'l\t%s\t%s\t%s\t%s\n' "$(readlink "$f")" 120777 "$(stat -c %u:%g "$f")" "$r"
-    elif [ -d "$f" ]; then printf 'd\t-\t%s\t%s\t%s\n' "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
-    elif [ -f "$f" ]; then printf 'f\t%s\t%s\t%s\t%s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %a "$f")" "$(stat -c %u:%g "$f")" "$r"
-    fi
-  done
+  say "primera vez: calculando el estado local (puede tardar)..." >&2
+  local st=$STAGE/.stat
+  cut -f5 "$STAGE/MANIFEST.root" | tr '\n' '\0' |
+    (cd "${ROOT:-/}" && xargs -0 -r stat --printf '%F\t%a\t%u:%g\t%n\n' -- 2>/dev/null) > "$st"
+  grep '^regular' "$st" | cut -f4- | hashes "${ROOT:-/}" 2 > "$st.h"
+  grep '^symbolic' "$st" | cut -f4- > "$st.l"
+  tr '\n' '\0' < "$st.l" | (cd "${ROOT:-/}" && xargs -0 -r readlink --) | paste - "$st.l" > "$st.t"
+  awk -F'\t' -v OFS='\t' 'FILENAME==ARGV[1]{h[$2]=$1; next} FILENAME==ARGV[2]{t[$2]=$1; next}
+    /^directory/{print "d","-",$2,$3,$4} /^symbolic/{print "l",t[$4],"120777",$3,$4}
+    /^regular/ && ($4 in h){print "f",h[$4],$2,$3,$4}' "$st.h" "$st.t" "$st"
 }
 
 plan() {   # genera $STAGE/todo (lineas remotas distintas) y $STAGE/del (rutas a borrar)
   local_manifest > "$STAGE/local.manifest"
-  awk -F'\t' 'NR==FNR{a[$5]=$0; next} !($5 in a) || a[$5]!=$0' \
+  awk -F'\t' 'FILENAME==ARGV[1]{a[$5]=$0; next} !($5 in a) || a[$5]!=$0' \
       "$STAGE/local.manifest" "$STAGE/MANIFEST.root" > "$STAGE/todo"
   if [ -f "$INST_MAN" ]; then
-    awk -F'\t' 'NR==FNR{r[$5]=1; next} !($5 in r){print $1"\t"$5}' "$STAGE/MANIFEST.root" "$INST_MAN" > "$STAGE/del"
+    awk -F'\t' 'FILENAME==ARGV[1]{r[$5]=1; next} !($5 in r){print $1"\t"$5}' "$STAGE/MANIFEST.root" "$INST_MAN" > "$STAGE/del"
   else : > "$STAGE/del"; fi
   NF=$(grep -c '^f' "$STAGE/todo"); NT=$(wc -l < "$STAGE/todo"); ND=$(wc -l < "$STAGE/del")
+}
+
+# ---- descarga: lo que falta acaba en $NEWD/<ruta>, verificado --------------------------
+falta() {   # $STAGE/miss: "sha256<TAB>ruta" de lo que aun no esta (bien) en $NEWD
+  awk -F'\t' -v OFS='\t' '$1=="f"{print $2,$5}' "$STAGE/todo" > "$STAGE/need"
+  cut -f2- "$STAGE/need" | hashes "$NEWD" > "$STAGE/have"
+  awk 'FILENAME==ARGV[1]{h[$0]=1; next} !($0 in h)' "$STAGE/have" "$STAGE/need" > "$STAGE/miss"
+  [ -s "$STAGE/miss" ]
+}
+tramos() {   # $STAGE/ranges: "full-NN inicio longitud" a pedir, a partir de miss; deja DL_BYTES y RAW_BYTES
+  DL_BYTES=0; RAW_BYTES=0; : > "$STAGE/ranges"
+  local h; h=$(chan index); [ -n "$h" ] || return 1
+  if [ ! -s "$STAGE/INDEX" ]; then
+    get INDEX.xz 120 "$STAGE/INDEX.xz" && [ "$(hash_of "$STAGE/INDEX.xz")" = "$h" ] && xz -df "$STAGE/INDEX.xz" || { rm -f "$STAGE/INDEX.xz"; return 1; }
+  fi
+  awk -F'\t' 'FILENAME==ARGV[1]{m[$2]=1; next} $5 in m' "$STAGE/miss" "$STAGE/INDEX" > "$STAGE/index.miss"
+  [ "$(wc -l < "$STAGE/index.miss")" = "$(wc -l < "$STAGE/miss")" ] || return 1
+  # Tramos seguidos o casi (hueco de hasta 128 KiB, y mas si salen muchas peticiones) se piden juntos: lo
+  # que hay en medio son otros flujos completos, asi que el resultado sigue siendo un tar valido.
+  cut -f1-3 "$STAGE/index.miss" | sort -u | sort -k1,1 -k2,2n > "$STAGE/ranges.all"
+  local gap=131072
+  while :; do
+    awk -v g="$gap" '{e = $2 + $3} $1==p && $2 <= fin + g {if (e > fin) fin = e; next}
+      p != "" {printf "%s %.0f %.0f\n", p, ini, fin - ini} {p = $1; ini = $2; fin = e} END{if (p != "") printf "%s %.0f %.0f\n", p, ini, fin - ini}' "$STAGE/ranges.all" > "$STAGE/ranges"
+    [ "$(wc -l < "$STAGE/ranges")" -gt 64 ] || break
+    gap=$((gap * 2))
+  done
+  DL_BYTES=$(awk '{n += $3} END{printf "%.0f", n}' "$STAGE/ranges")
+  RAW_BYTES=$(awk -F'\t' '{n += $4} END{printf "%.0f", n}' "$STAGE/index.miss")
+}
+baja_tramos() {   # descarga $STAGE/ranges en $STAGE/parts y los extrae en $NEWD
+  local P=$STAGE/parts f o l try u last left
+  mkdir -p "$P"
+  for try in 1 2 3; do
+    left=0; last=; : > "$STAGE/curl.cfg"
+    while read -r f o l; do
+      [ "$(stat -c %s "$P/$f.$o.$l" 2>/dev/null)" = "$l" ] && continue
+      left=$((left + 1))
+      if [ "$f" != "$last" ]; then
+        # GitHub redirige a una direccion temporal: se averigua una vez y no en cada tramo.
+        last=$f; u=$(curl -fsSL --connect-timeout 10 --max-time 30 --max-filesize 65536 -r 0-0 -o /dev/null -w '%{url_effective}' "$URL/$f") || { [ $? != 63 ] || return 1; u=$URL/$f; }   # 63: no admite tramos
+      fi
+      [ "$left" = 1 ] || echo next
+      printf 'url = "%s"\nrange = "%s-%s"\noutput = "%s"\nfail\nlocation\nconnect-timeout = 10\nspeed-limit = 1000\nspeed-time = 30\n' "$u" "$o" "$((o + l - 1))" "$P/$f.$o.$l"
+    done < "$STAGE/ranges" > "$STAGE/curl.cfg"
+    [ -s "$STAGE/curl.cfg" ] || break
+    curl -sS -Z --parallel-max 6 -K "$STAGE/curl.cfg" && continue
+    sleep "$try"
+  done
+  while read -r f o l; do
+    [ "$(stat -c %s "$P/$f.$o.$l" 2>/dev/null)" = "$l" ] || return 1
+    awk -F'\t' -v f="$f" -v a="$o" -v b="$((o + l))" '$1==f && $2 >= a && $2 < b{print $5}' "$STAGE/index.miss" > "$P/$f.$o.$l.lst"
+    printf '%s\0' "$P/$f.$o.$l"
+  done < "$STAGE/ranges" > "$STAGE/parts.list"
+  xargs -0 -r -n 1 -P "$(nproc 2>/dev/null || echo 2)" sh -c \
+    'xz -dc "$2" | tar -C "$1" --no-same-owner --verbatim-files-from --no-unquote -xf - -T "$2.lst" 2>/dev/null; rm -f "$2" "$2.lst"' _ "$NEWD" < "$STAGE/parts.list"
+  rm -rf "$P"
+}
+baja_archivos() {   # sin INDEX (servidor antiguo) o sin soporte de tramos: delta o sistema entero
+  local arch from; from=$(chan delta_from)
+  if [ -n "$from" ] && [ "$from" = "$INST_VER" ]; then arch=delta.tar.xz
+  else arch=$(sed -n 's/.*"full":\[\([^]]*\)\].*/\1/p' "$STAGE/channel.json" | tr -d '"' | tr ',' ' '); fi
+  cut -f2- "$STAGE/miss" > "$STAGE/miss.lst"
+  # Si la delta no lo trae todo (ficheros tocados o que faltaban en este equipo), el sistema entero.
+  [ "$arch" != delta.tar.xz ] || { baja_lista delta.tar.xz && ! falta && return 0
+    arch=$(sed -n 's/.*"full":\[\([^]]*\)\].*/\1/p' "$STAGE/channel.json" | tr -d '"' | tr ',' ' '); cut -f2- "$STAGE/miss" > "$STAGE/miss.lst"; }
+  baja_lista $arch
+}
+baja_lista() {
+  local a
+  for a in "$@"; do
+    say "descargando $a ..."
+    curl -fsSL --connect-timeout 10 --retry 3 -o "$STAGE/$a" "$URL/$a" || return 1
+    xz -dc "$STAGE/$a" | tar -C "$NEWD" --no-same-owner --verbatim-files-from --no-unquote -xf - -T "$STAGE/miss.lst" 2>/dev/null
+    rm -f "$STAGE/$a"
+  done
+}
+baja_ficheros() {   # canal LAN: un fichero por ruta
+  cut -f2- "$STAGE/miss" | awk -v u="$URL" -v d="$NEWD" '{r = $0; q = $0; gsub(/%/, "%25", q); gsub(/ /, "%20", q); gsub(/#/, "%23", q); gsub(/\?/, "%3F", q); gsub(/\\/, "%5C", q); gsub(/"/, "%22", q)
+    gsub(/\\/, "\\\\", r); gsub(/"/, "\\\"", r)
+    printf "url = \"%s/files/%s\"\noutput = \"%s/%s\"\n", u, q, d, r}' > "$STAGE/curl.cfg"
+  curl -fsSL -g -Z --parallel-max 8 --create-dirs --connect-timeout 10 --retry 3 -K "$STAGE/curl.cfg"
+}
+prepare() {   # todo lo de $STAGE/todo en $NEWD y kernel+initrd en $STAGE/boot, verificado. No cambia nada.
+  local libre
+  mkdir -p "$NEWD" && chmod 700 "$NEWD" || die "no se puede escribir en $NEWD; no se ha cambiado nada"
+  # Solo cambian permisos o dueño: el contenido ya esta aqui.
+  awk -F'\t' 'FILENAME==ARGV[1]{a[$5]=$1 $2; next} $1=="f" && a[$5]==$1 $2{print $5}' "$STAGE/local.manifest" "$STAGE/todo" > "$STAGE/igual"
+  [ ! -s "$STAGE/igual" ] || tar -C "${ROOT:-/}" --verbatim-files-from --no-unquote -cf - -T "$STAGE/igual" 2>/dev/null | tar -C "$NEWD" -xf - 2>/dev/null
+  if falta; then
+    DL_BYTES=0
+    if [ "$MODE" = files ]; then baja_ficheros || die "fallo la descarga; no se ha cambiado nada"
+    else
+      if tramos; then
+        libre=$(df -Pk "$NEWD" 2>/dev/null | awk 'NR==2{print $4}')
+        [ -z "$libre" ] || [ "$libre" -gt $((RAW_BYTES / 1024 + 65536)) ] \
+          || die "faltan $(mib $(((RAW_BYTES / 1024 + 65536 - libre) * 1024))) libres en el disco del sistema; no se ha cambiado nada"
+        say "descargando $(mib "$DL_BYTES") ($(wc -l < "$STAGE/miss") ficheros)"; prog "Descargando $(mib "$DL_BYTES")..."
+        baja_tramos || true
+        ! falta || say "los tramos no han llegado bien: bajo los archivos enteros"
+      fi
+      [ ! -s "$STAGE/miss" ] || baja_archivos || die "fallo la descarga; no se ha cambiado nada"
+    fi
+    if falta; then
+      cut -f2- "$STAGE/miss" | head -5 | while IFS= read -r r; do say "sha256 incorrecto: $r"; done
+      die "verificacion fallida; no se ha cambiado nada"
+    fi
+  fi
+  if boot_wanted; then
+    prog "Descargando el kernel..."
+    boot_fetch || die "fallo la descarga de kernel/initrd; no se ha cambiado nada"
+  fi
+  sync; echo "$INST_VER" > "$STAGE/ready"
+}
+en_uso() {   # programas abiertos que usan algo de lo que se va a cambiar
+  [ -z "$ROOT" ] || return 0
+  awk -F'\t' '$1=="f"{print "/" $5}' "$STAGE/todo" > "$STAGE/paths"
+  for p in /proc/[0-9]*; do echo "@ $(cat "$p/comm")"; cat "$p/maps"; done 2>/dev/null |
+    awk 'FILENAME==ARGV[1]{p[$0]=1; next} $1=="@"{c = substr($0, 3); next} $6 in p && !(c in v){v[c]=1; print c}' "$STAGE/paths" - |
+    sort | paste -sd, - | sed 's/,/, /g'
 }
 
 # ---- U1: slots A/B de kernel+initrd en la ESP -------------------------------------
@@ -131,14 +290,18 @@ st_write() {   # st_write default trial tries failed   (256 bytes, relleno con \
 slot_name() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40; }
 boot_wanted() {   # hay kernel/initrd nuevos respecto a los instalados?
   [ -s "$STAGE/BOOT.manifest" ] || return 1
-  ! cmp -s "$STAGE/BOOT.manifest" "$SHARE/boot.installed" 2>/dev/null
+  # Si solo cambia el cargador no hace falta un slot: lo actualiza loader_stale.
+  ! cmp -s <(grep 'kernel\.elf$\|initrd\.tar$' "$STAGE/BOOT.manifest") <(grep 'kernel\.elf$\|initrd\.tar$' "$SHARE/boot.installed" 2>/dev/null)
 }
-boot_fetch() {   # descarga y verifica kernel/initrd a $STAGE/boot (no toca nada)
+boot_fetch() {   # descarga y verifica kernel/initrd a $STAGE/boot (no toca nada); lo ya bajado se aprovecha
   mkdir -p "$STAGE/boot"
   while IFS=$'\t' read -r t h m o r; do
     case $r in boot/kernel.elf|boot/initrd.tar) ;; *) continue ;; esac
-    get "$r" 900 "$STAGE/$r" || return 1
-    [ "$(sha256sum "$STAGE/$r" | cut -d' ' -f1)" = "$h" ] || { say "sha256 incorrecto: $r"; return 1; }
+    [ "$(hash_of "$STAGE/$r")" = "$h" ] && continue
+    if ! { [ "$MODE" = archive ] && [ -n "$(chan index)" ] && get "$r.xz" 900 "$STAGE/$r.xz" && xz -df "$STAGE/$r.xz"; } 2>/dev/null; then
+      get "$r" 900 "$STAGE/$r" || return 1
+    fi
+    [ "$(hash_of "$STAGE/$r")" = "$h" ] || { say "sha256 incorrecto: $r"; return 1; }
   done < "$STAGE/BOOT.manifest"
   [ -s "$STAGE/boot/kernel.elf" ] && [ -s "$STAGE/boot/initrd.tar" ]
 }
@@ -241,8 +404,10 @@ boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del s
   fi
   mkdir -p "$d" || return 1
   for f in kernel.elf initrd.tar; do
-    if ! { cp "$STAGE/boot/$f" "$d/$f.new" && sync && \
-      [ "$(sha256sum "$d/$f.new" | cut -d' ' -f1)" = "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ]; }; then
+    # Se comprueba una vez, releido del disco (boot_slot_verify). Si es el slot que arranca por defecto,
+    # ademas antes de sustituirlo.
+    if ! { cp "$STAGE/boot/$f" "$d/$f.new" && \
+      { [ "$SLOT" != "$keep" ] || { sync && [ "$(hash_of "$d/$f.new")" = "$(hash_of "$STAGE/boot/$f")" ]; }; }; }; then
       rm -f "$d/$f.new"; [ "$SLOT" = "$keep" ] || rm -rf "$d"; return 1
     fi
     mv -f "$d/$f.new" "$d/$f"
@@ -251,8 +416,8 @@ boot_slot_copy() {   # copia a la ESP, relee y compara; devuelve el nombre del s
 boot_slot_verify() {   # desmonta y vuelve a montar la ESP para releer el slot del DISCO, no de la cache
   [ -n "${AURORA_UPDATE_ESP:-}" ] && return 0
   local d f
-  sync; umount "$ESPDIR" 2>/dev/null || return 0   # sin desmontar no se puede saltar la cache: se da por bueno
-  esp_mount || return 1
+  # Si no se puede desmontar, al menos se compara lo que hay en la cache.
+  sync; if umount "$ESPDIR" 2>/dev/null; then esp_mount || return 1; fi
   d=$ESPDIR/aurora/slots/$SLOT
   for f in kernel.elf initrd.tar; do
     if [ "$(sha256sum "$d/$f" 2>/dev/null | cut -d' ' -f1)" != "$(sha256sum "$STAGE/boot/$f" | cut -d' ' -f1)" ]; then
@@ -260,6 +425,24 @@ boot_slot_verify() {   # desmonta y vuelve a montar la ESP para releer el slot d
       [ "$SLOT" = "$(st_get default)" ] || rm -rf "$d"; return 1
     fi
   done
+}
+# Si la actualizacion anterior aun espera su reinicio ($STATE/backup/trial = su slot), el sistema que se
+# sabe que funciona es el de ANTES de ella: se conserva esa copia (aurora-upd save solo le anade lo que
+# falte) y su prueba se suspende mientras se toca la raiz. Asi un corte o un kernel que no arranque
+# vuelven siempre a una raiz con su kernel.
+PEND=
+pend_hold() {
+  [ -s "$STATE/backup/trial" ] && [ -f "$STATE/backup/version" ] && cmp -s "$STATE/backup/id" "$OLDD/.id" || return 0
+  esp_mount || die "no se pudo montar la particion de arranque; no se ha cambiado nada"
+  PEND=$(cat "$STATE/backup/trial")
+  : > "$STATE/backup/applying"; sync
+  st_write "$(st_get default)" "" 0 ""; sync
+}
+aborta() {   # deja todo como estaba y termina
+  if [ -n "$PEND" ]; then
+    esp_mount && st_write "$(st_get default)" "$PEND" 0 "" && sync && rm -f "$STATE/backup/applying"
+  fi
+  esp_umount 2>/dev/null; die "$*; no se ha cambiado nada"
 }
 boot_arm() {   # deja el slot en prueba: trial=<slot> tries=0, conservando default
   st_write "$(st_get default)" "$SLOT" 0 ""
@@ -270,10 +453,17 @@ LOCK=${AURORA_UPDATE_LOCK:-/run/aurora-update.lock}
 take_lock() {
   if ! mkdir "$LOCK" 2>/dev/null; then
     p=$(cat "$LOCK/pid" 2>/dev/null)
+    w=$(cat "$LOCK/what" 2>/dev/null)   # lo del servicio en segundo plano no hace fallar una orden
+    if [ "$w" = check ] || { [ "$w" = prepare ] && [ "$cmd" != prepare ]; }; then
+      [ "$w" = check ] || say "se esta descargando la actualizacion en segundo plano: espero a que acabe"
+      while [ -n "$p" ] && kill -0 "$p" 2>/dev/null && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$p" ]; do sleep 1; done
+      if mkdir "$LOCK" 2>/dev/null; then echo $$ > "$LOCK/pid"; echo "$cmd" > "$LOCK/what"; trap 'rm -rf "$LOCK"' EXIT; return; fi
+      p=$(cat "$LOCK/pid" 2>/dev/null)
+    fi
     if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then die "ya hay otra actualizacion en curso (pid $p)"; fi
     rm -rf "$LOCK"; mkdir "$LOCK" 2>/dev/null || die "no se pudo crear el bloqueo $LOCK"
   fi
-  echo $$ > "$LOCK/pid"; trap 'rm -rf "$LOCK"' EXIT
+  echo $$ > "$LOCK/pid"; echo "$cmd" > "$LOCK/what"; trap 'rm -rf "$LOCK"' EXIT
 }
 loader_stale() {   # el cargador de la ESP difiere del publicado? (0 = si; 1 = igual o no se sabe)
   [ -s "$STAGE/BOOT.manifest" ] || return 1
@@ -283,7 +473,7 @@ loader_stale() {   # el cargador de la ESP difiere del publicado? (0 = si; 1 = i
   esp_umount
   return $r
 }
-case $cmd in check|apply|rollback|bootloader|etc) take_lock ;; esac
+case $cmd in check|prepare|apply|rollback|bootloader|etc) take_lock ;; esac
 
 case $cmd in
   status)
@@ -293,9 +483,20 @@ case $cmd in
   check)
     fetch_meta; plan
     echo "instalada: $INST_VER   servidor: $NEW_VER"
-    if [ "$NT" = 0 ] && [ "$ND" = 0 ]; then echo "al dia."; else echo "pendiente: $NF ficheros ($NT entradas), $ND a borrar."; fi
+    if [ "$NT" = 0 ] && [ "$ND" = 0 ]; then echo "al dia."; else echo "pendiente: $NF ficheros ($NT entradas), $ND a borrar."
+      if [ "$MODE" = archive ] && falta && tramos; then echo "descarga: $(mib "$DL_BYTES")"; fi
+    fi
     if boot_wanted; then echo "kernel/initrd nuevos disponibles (se instalan con 'apply' en un slot de prueba)."
     elif loader_stale; then echo "el cargador de arranque de la ESP no es el publicado ('apply' lo actualiza)."; fi ;;
+  prepare)
+    fetch_meta; plan
+    if [ "$NT" = 0 ] && [ "$ND" = 0 ] && ! boot_wanted; then echo "al dia."; exit 0; fi
+    # En segundo plano no se baja el sistema casi entero (equipo muy atrasado o servidor sin tramos).
+    if [ "${AURORA_UPDATE_MAX_MB:-0}" -gt 0 ] && [ "$MODE" = archive ] && falta; then
+      tramos && [ "$DL_BYTES" -le $((AURORA_UPDATE_MAX_MB * 1048576)) ] || { echo "descarga grande: se hara al instalar"; exit 3; }
+    fi
+    prepare
+    say "$NEW_VER descargada y comprobada: 'aurora-update apply' la instala" ;;
   apply)
     fetch_meta; plan
     BOOTCHG=0; boot_wanted && BOOTCHG=1
@@ -313,83 +514,50 @@ case $cmd in
     fi
     say "actualizando $INST_VER -> $NEW_VER: $NF ficheros, $ND a borrar"
     if [ "$YES" != 1 ] && [ -t 0 ]; then printf 'Continuar? [s/N] '; read -r a; [ "$a" = s ] || [ "$a" = S ] || die cancelado; fi
-    # 1) descargar y verificar TODO junto a su destino (.aurora-new); aun no cambia nada
-    cleanup_new() { awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do rm -f "$ROOT/$r.aurora-new"; done; }
-    awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do mkdir -p "$(dirname "$ROOT/$r")"; done
-    if [ "$MODE" = archive ]; then
-      # GitHub Releases: delta.tar.xz si parte de la version instalada; si no, los full-NN.tar.xz.
-      FROM=$(sed -n 's/.*"delta_from":"\([^"]*\)".*/\1/p' "$STAGE/channel.json")
-      if [ -n "$FROM" ] && [ "$FROM" = "$INST_VER" ]; then ARCH="delta.tar.xz"
-      else ARCH=$(sed -n 's/.*"full":\[\([^]]*\)\].*/\1/p' "$STAGE/channel.json" | tr -d '"' | tr ',' ' '); fi
-      mkdir -p "$STAGE/x"; awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" > "$STAGE/todo.list"
-      if [ -s "$STAGE/todo.list" ]; then
-        for a in $ARCH; do
-          say "descargando $a ..."
-          curl -fsSL --connect-timeout 10 --retry 3 -o "$STAGE/$a" "$URL/$a" || { cleanup_new; die "fallo la descarga de $a; no se ha cambiado nada"; }
-          tar -C "$STAGE/x" -xJf "$STAGE/$a" -T "$STAGE/todo.list" 2>/dev/null; rm -f "$STAGE/$a"
-        done
-        while IFS= read -r r; do
-          [ -f "$STAGE/x/$r" ] && { cp "$STAGE/x/$r" "$ROOT/$r.aurora-new" || { cleanup_new; die "sin espacio o error al copiar $r"; }; }
-        done < "$STAGE/todo.list"
-        rm -rf "$STAGE/x"
-      fi
-    else
-      : > "$STAGE/curl.cfg"
-      awk -F'\t' '$1=="f"{print $5}' "$STAGE/todo" | while IFS= read -r r; do
-        printf 'url = "%s/files/%s"\noutput = "%s.aurora-new"\n' "$URL" "$(printf '%s' "$r" | enc)" "$ROOT/$r" >> "$STAGE/curl.cfg"
-      done
-      if [ -s "$STAGE/curl.cfg" ]; then
-        curl -fsSL --connect-timeout 10 --retry 3 -K "$STAGE/curl.cfg" || { cleanup_new; die "fallo la descarga; no se ha cambiado nada"; }
-      fi
-    fi
-    bad=0
-    while IFS=$'\t' read -r t h m o r; do
-      [ "$t" = f ] || continue
-      [ -f "$ROOT/$r.aurora-new" ] && [ "$(sha256sum "$ROOT/$r.aurora-new" | cut -d' ' -f1)" = "$h" ] || { say "sha256 incorrecto: $r"; bad=1; }
-    done < "$STAGE/todo"
-    [ "$bad" = 0 ] || { cleanup_new; die "verificacion fallida; no se ha cambiado nada"; }
-    # 1b) kernel+initrd: descargar, verificar y copiar al slot nuevo de la ESP (aun sin activarlo)
+    [ -x "$UPD" ] || die "falta $UPD; no se ha cambiado nada"
+    T0=$(date +%s)
+    # 1) descargar y verificar TODO (o comprobar lo ya preparado); aun no cambia nada
+    prepare; T1=$(date +%s)
+    prog "Instalando..."
+    # 1b) kernel+initrd al slot nuevo de la ESP (aun sin activarlo)
+    pend_hold
     if [ "$BOOTCHG" = 1 ]; then
-      if ! esp_mount; then cleanup_new; die "no se pudo montar la particion de arranque; no se ha cambiado nada"
+      if ! esp_mount; then aborta "no se pudo montar la particion de arranque"
       elif ! { loader_fetch && { loader_same || { say "actualizo el cargador de arranque (menu de arranque nuevo)"; install_loader || say "AVISO: no se pudo escribir el cargador nuevo"; }; }; } && ! loader_has_slots; then
-        cleanup_new; esp_umount
-        die "no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles); no se ha cambiado nada"
+        aborta "no se pudo instalar un cargador con slots A/B ('aurora-update bootloader' da mas detalles)"
       else
-        boot_fetch || { cleanup_new; esp_umount; die "fallo la descarga de kernel/initrd; no se ha cambiado nada"; }
-        boot_slot_copy || { cleanup_new; esp_umount; die "$SLOT_ERR; no se ha cambiado nada"; }
-        boot_slot_verify || { cleanup_new; esp_umount; die "el slot $SLOT de la ESP no coincide al releerlo del disco; no se ha cambiado nada"; }
+        boot_slot_copy || aborta "$SLOT_ERR"
+        boot_slot_verify || aborta "el slot $SLOT de la ESP no coincide al releerlo del disco"
       fi
     fi
-    # 2) copia de seguridad de lo que se reemplaza/borra (y lista de lo nuevo)
-    rm -rf "$STATE/backup"; mkdir -p "$STATE/backup"
-    : > "$STATE/backup/existing"; : > "$STATE/backup/added"
-    { awk -F'\t' '{print $5}' "$STAGE/todo"; awk -F'\t' '{print $2}' "$STAGE/del"; } | while IFS= read -r r; do
-      if [ -e "$ROOT/$r" ] || [ -L "$ROOT/$r" ]; then echo "$r" >> "$STATE/backup/existing"; else echo "$r" >> "$STATE/backup/added"; fi
-    done
-    tar -C "${ROOT:-/}" --numeric-owner --no-recursion -cf "$STATE/backup/files.tar" -T "$STATE/backup/existing" 2>/dev/null \
-      || { cleanup_new; die "no se pudo hacer la copia de seguridad; no se ha cambiado nada"; }
-    echo "$INST_VER" > "$STATE/backup/version"
-    [ -f "$INST_MAN" ] && cp "$INST_MAN" "$STATE/backup/installed.manifest"
+    INUSE=$(en_uso)
+    # 2) guardar lo que se reemplaza/borra (enlaces duros en $OLDD) y la lista de lo nuevo
+    if [ -z "$PEND" ]; then
+      rm -rf "$STATE/backup" "$OLDD"; mkdir -p "$STATE/backup" "$OLDD" && chmod 700 "$OLDD"
+    fi
+    "$UPD" save "$ROOT" "$OLDD" "$STATE/backup" "$STAGE/todo" "$STAGE/del" \
+      || { [ -n "$PEND" ] || rm -rf "$STATE/backup" "$OLDD"; aborta "no se pudo hacer la copia de seguridad"; }
+    if [ -z "$PEND" ]; then
+      echo "$NEW_VER" > "$OLDD/.id"; echo "$NEW_VER" > "$STATE/backup/id"
+      [ "$BOOTCHG" = 1 ] || : > "$STATE/backup/sameboot"   # rollback no toca el kernel
+      [ ! -f "$INST_MAN" ] || cp "$INST_MAN" "$STATE/backup/installed.manifest"
+      echo "$INST_VER" > "$STATE/backup/version"
+    fi
     # Marca de "a medias": si se corta la luz antes de armar el slot, boot-restore deshace lo aplicado.
     sync; : > "$STATE/backup/applying"; sync
     # 3) aplicar (rename atomico por fichero)
-    while IFS=$'\t' read -r t h m o r; do
-      d=$ROOT/$r
-      case $t in
-        d) mkdir -p "$d"; [ -n "$ROOT" ] || chown "$o" "$d"; chmod "$m" "$d" ;;
-        l) ln -sfn "$h" "$d.aurora-new" && mv -T "$d.aurora-new" "$d" ;;
-        f) [ -n "$ROOT" ] || chown "$o" "$d.aurora-new"; chmod "$m" "$d.aurora-new"; mv -f "$d.aurora-new" "$d" ;;
-      esac
-    done < "$STAGE/todo"
-    while IFS=$'\t' read -r t r; do
-      case $t in d) rmdir "$ROOT/$r" 2>/dev/null ;; *) rm -f "$ROOT/$r" ;; esac
-    done < "$STAGE/del"
+    if ! "$UPD" apply "$ROOT" "$NEWD" "$STAGE/todo" "$STAGE/del"; then
+      esp_umount 2>/dev/null; rm -rf "$LOCK"; "$0" rollback
+      die "no se pudo instalar todo; se ha restaurado la version anterior"
+    fi
     mkdir -p "$SHARE"; cp "$STAGE/MANIFEST.root" "$INST_MAN"; echo "$NEW_VER" > "$SHARE/version"
     : > "$STATE/backup/etc-merged"
     etc_merge apply || say "AVISO: no se pudo actualizar todo /etc (lo pendiente queda como estaba)"
     sync
-    if [ "$BOOTCHG" = 1 ]; then
-      if boot_arm && cp "$STAGE/BOOT.manifest" "$SHARE/boot.installed"; then
+    if [ "$BOOTCHG" = 1 ] || [ -n "$PEND" ]; then
+      [ "$BOOTCHG" = 1 ] || SLOT=$PEND
+      echo "$SLOT" > "$STATE/backup/trial"
+      if esp_mount && boot_arm && cp "$STAGE/BOOT.manifest" "$SHARE/boot.installed"; then
         say "kernel/initrd nuevos en el slot $SLOT: se probaran en el proximo reinicio (hasta $SLOTS_MAX_TRIES intentos; si no arrancan, vuelve el anterior y se restaura la raiz)"
         esp_umount
       else
@@ -400,14 +568,17 @@ case $cmd in
     fi
     rm -f "$STATE/backup/applying"; sync
     # Sin kernel/initrd nuevos el cargador tambien puede haber cambiado (p. ej. un arreglo de lectura).
-    if [ "$BOOTCHG" = 0 ] && loader_stale; then
+    if [ "$BOOTCHG" = 0 ] && [ -z "$PEND" ] && loader_stale; then
       say "el cargador de arranque de la ESP no es el publicado: lo actualizo"
       esp_mount && loader_fetch && install_loader && say "cargador actualizado (sirve desde el proximo reinicio)" \
         || say "AVISO: no se pudo actualizar el cargador ('aurora-update bootloader' da mas detalles)"
       esp_umount
     fi
-    say "actualizado a $NEW_VER. Para volver atras: aurora-update rollback"
-    rm -rf "$STAGE" ;;
+    say "actualizado a $NEW_VER ($((T1 - T0)) s descargando y comprobando, $(($(date +%s) - T1)) s instalando). Para volver atras: aurora-update rollback"
+    if [ "$BOOTCHG" = 1 ] || [ -n "$PEND" ]; then say "resultado: reiniciar (kernel nuevo)"
+    elif [ -n "$INUSE" ]; then say "resultado: instalado; lo usaran al volver a abrirse o al reiniciar: $INUSE"
+    else say "resultado: instalado, no hace falta reiniciar"; fi
+    rm -rf "$STAGE" "$NEWD" ;;
   etc)
     if [ "$YES" = 1 ]; then
       [ -n "$ROOT" ] || [ "$(id -u)" = 0 ] || die "necesita root (sudo aurora-update etc --yes)"
@@ -422,24 +593,39 @@ case $cmd in
     if is_bios; then say "cargador BIOS instalado (copias: aurora/stage2.old y aurora/mbr-before-update.bin en la ESP)"
     else say "cargador instalado (copia anterior: EFI/BOOT/BOOTX64.OLD)"; fi ;;
   daemon)
-    # 0) /etc pendiente: la version que instalo este script pudo ser anterior a aurora-etc.
-    "$0" etc --yes
-    # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
-    "$0" boot-check &
+    # Tras actualizar, el servicio se relanza con la version nueva de si mismo (RESUME).
+    RESUME=${AURORA_UPDATE_RESUME:-}; unset AURORA_UPDATE_RESUME
+    if [ -z "$RESUME" ]; then
+      # 0) /etc pendiente: la version que instalo este script pudo ser anterior a aurora-etc.
+      "$0" etc --yes
+      # 1) confirmar/revertir tras un arranque de prueba (en segundo plano)
+      "$0" boot-check &
+    fi
     # 2) servicio: atiende las ordenes del panel de Configuracion (/run/aurora-update/cmd:
-    #    check|apply|rollback) y comprueba cada interval= horas segun auto=off|check|apply.
+    #    check|apply|rollback) y comprueba cada interval= horas segun auto=off|check|download|apply.
     RD=${AURORA_UPDATE_RUN:-/run/aurora-update}
     mkdir -p "$RD"; chmod 755 "$RD"; : > "$RD/cmd"; chmod 666 "$RD/cmd"
     setst() { echo "$1|$2" > "$RD/status.new"; mv -f "$RD/status.new" "$RD/status"; chmod 644 "$RD/status"; }
-    auto=$(sed -n 's/^auto=//p' "$CONF" 2>/dev/null | head -1); [ -n "$auto" ] || auto=check
+    auto=$(sed -n 's/^auto=//p' "$CONF" 2>/dev/null | head -1); [ -n "$auto" ] || auto=download
     hours=$(sed -n 's/^interval=//p' "$CONF" 2>/dev/null | head -1); [ -n "$hours" ] || hours=6
     notify() { command -v aurora-notify >/dev/null 2>&1 && aurora-notify -a "Actualizaciones" "$1" "$2" 2>/dev/null; }
-    setst idle "Sin comprobar todavia"
-    run_cmd() {   # run_cmd check|apply|rollback [auto]
+    [ -n "$RESUME" ] || setst idle "Sin comprobar todavia"
+    idle() { if [ -x "$UPD" ]; then "$UPD" idle "$@"; else "$@"; fi; }
+    AVAIL=
+    run_cmd() {   # run_cmd check|prepare|apply|rollback [auto]
       local c=$1 mode=${2:-manual} out rc v
       case $c in
         check)    setst busy "Comprobando..."; out=$("$0" check 2>&1); rc=$? ;;
-        apply)    setst busy "Actualizando (no apagues el equipo)..."; out=$("$0" apply --yes 2>&1); rc=$? ;;
+        apply)    setst busy "Actualizando (no apagues el equipo)..."; out=$(AURORA_UPDATE_PROG=$RD/status "$0" apply --yes 2>&1); rc=$? ;;
+        prepare)
+          # Con la prioridad minima de CPU y disco. Si falla no pasa nada: apply lo descargara.
+          setst busy "Descargando la version $AVAIL en segundo plano..."
+          out=$(AURORA_UPDATE_PROG=$RD/status AURORA_UPDATE_MAX_MB=300 idle "$0" prepare 2>&1); rc=$?
+          if [ $rc = 0 ]; then setst available "Version $AVAIL descargada: se instala en unos segundos"
+          else setst available "Hay una version nueva: $AVAIL"; fi
+          printf '%s\n' "$out" | tail -40 > "$RD/log"; chmod 644 "$RD/log"
+          [ "$mode" != auto ] || notify "Actualizacion disponible" "Version $AVAIL. Abre Configuracion > Actualizaciones."
+          return ;;
         rollback) setst busy "Revirtiendo..."; out=$("$0" rollback 2>&1); rc=$? ;;
         *) return ;;
       esac
@@ -447,15 +633,26 @@ case $cmd in
       v=$(printf '%s' "$out" | sed -n 's/.*servidor: *//p' | head -1)
       if [ $rc != 0 ]; then setst error "$(printf '%s' "$out" | tail -1)"
         [ "$mode" != auto ] || [ "$c" != apply ] || notify "Actualizacion fallida" "El sistema no ha cambiado."
-      elif [ "$c" = apply ]; then setst applied "Instalado. Reinicia para probar el kernel nuevo."
-        [ "$mode" != auto ] || notify "AuroraOS actualizado" "Reinicia para probar el kernel nuevo."
-      elif [ "$c" = rollback ]; then setst idle "Revertido a la version anterior"
+      elif [ "$c" = apply ]; then
+        case $out in
+          *"resultado: reiniciar"*) v="Instalado. Reinicia para usar el kernel nuevo." ;;
+          *"resultado: instalado; "*) v="Instalado. Algunos programas abiertos lo usaran al reiniciar." ;;
+          *"resultado: instalado"*) v="Instalado. No hace falta reiniciar." ;;
+          *) v="Al dia" ;;
+        esac
+        setst applied "$v"; [ "$mode" != auto ] || notify "AuroraOS actualizado" "$v"
+        case $out in *resultado:*) AURORA_UPDATE_RESUME=1 exec "$0" daemon ;; esac
+      elif [ "$c" = rollback ]; then
+        setst idle "Revertido a la version anterior. Reinicia para terminar."
+        AURORA_UPDATE_RESUME=1 exec "$0" daemon
       elif printf '%s' "$out" | grep -q "^al dia" && ! printf '%s' "$out" | grep -q "kernel/initrd nuevos"; then setst uptodate "Al dia ($INST_VER)"
-      else setst available "Hay una version nueva: ${v:-?}"
+      else AVAIL=${v:-?}; setst available "Hay una version nueva: $AVAIL"
+        case $auto in download|apply) run_cmd prepare "$mode"; return ;; esac
         [ "$mode" != auto ] || notify "Actualizacion disponible" "Version ${v:-?}. Abre Configuracion > Actualizaciones."
       fi
     }
     next=$(( $(date +%s) + ${AURORA_UPDATE_FIRST_DELAY:-120} ))
+    [ -z "$RESUME" ] || next=$(( $(date +%s) + hours * 3600 ))
     while :; do
       c=$(head -1 "$RD/cmd" 2>/dev/null | tr -d '\r\0 ')
       if [ -n "$c" ]; then
@@ -509,7 +706,8 @@ case $cmd in
         old=$(st_get default)
         st_write "$cur" "" 0 "" && say "slot $cur CONFIRMADO (escritorio estable)"
         # El slot anterior es el del kernel que va con la copia de seguridad: rollback vuelve a el.
-        if [ "$old" != "$cur" ] && [ -f "$STATE/backup/files.tar" ]; then echo "$old" > "$STATE/backup/slot"; fi
+        rm -f "$STATE/backup/trial"
+        if [ "$old" != "$cur" ] && [ -f "$STATE/backup/version" ] && [ ! -f "$STATE/backup/sameboot" ]; then echo "$old" > "$STATE/backup/slot"; fi
         # limpiar slots antiguos (se conserva el confirmado y el anterior)
         for d in "$ESPDIR"/aurora/slots/*/; do n=$(basename "$d"); [ "$n" = "$cur" ] || [ "$n" = "$old" ] || rm -rf "$d"; done ;;
       *" aur.slotfailed=1 "*)
@@ -531,7 +729,7 @@ case $cmd in
           say "el slot $failed no arranco: se vuelve al kernel anterior; restaurando la raiz"
           esp_umount
           # El estado se limpia al final: si se corta la luz ahora, el proximo arranque lo repite.
-          if [ -f "$STATE/backup/files.tar" ]; then "$0" rollback || exit 1; fi
+          if [ -f "$STATE/backup/version" ]; then "$0" rollback || exit 1; fi
           esp_mount && st_write "$(st_get default)" "" 0 ""
           rm -f "$SHARE/boot.installed"
           echo "slot $failed no arranco; sistema restaurado" > "$STATE/last-failure"
@@ -546,7 +744,11 @@ case $cmd in
 
   rollback)
     B=$STATE/backup
-    [ -f "$B/files.tar" ] || die "no hay copia de seguridad que restaurar"
+    # files.tar: copias hechas por versiones anteriores de este programa.
+    if [ ! -f "$B/files.tar" ]; then
+      [ -f "$B/version" ] || die "no hay copia de seguridad que restaurar"
+      [ -s "$B/id" ] && cmp -s "$B/id" "$OLDD/.id" || die "falta la copia de seguridad ($OLDD); no se ha cambiado nada"
+    fi
     # Kernel que va con esa raiz. Sin $B/slot: aun en prueba (basta con cancelarla) o copia antigua.
     BACK=; HAVE=0; if [ -f "$B/slot" ]; then BACK=$(cat "$B/slot"); HAVE=1; fi
     if [ "$HAVE" = 1 ]; then
@@ -557,18 +759,23 @@ case $cmd in
     say "restaurando $(cat "$B/version")"
     : > "$B/rolling"; sync   # si se corta a medias, boot-restore lo repite
     [ ! -f "$B/etc-merged" ] || etc_merge rollback || say "AVISO: no se pudo restaurar /etc"
-    tar -C "${ROOT:-/}" --numeric-owner -xpf "$B/files.tar" || die "fallo al restaurar"
-    while IFS= read -r r; do rm -f "$ROOT/$r"; done < "$B/added"
+    if [ -f "$B/files.tar" ]; then
+      tar -C "${ROOT:-/}" --numeric-owner -xpf "$B/files.tar" || die "fallo al restaurar"
+      while IFS= read -r r; do rm -f "$ROOT/$r"; done < "$B/added"
+    else
+      "$UPD" restore "$ROOT" "$OLDD" "$B" || die "fallo al restaurar"
+    fi
     if [ -f "$B/installed.manifest" ]; then cp "$B/installed.manifest" "$INST_MAN"; else rm -f "$INST_MAN"; fi
     cat "$B/version" > "$SHARE/version"
-    rm -f "$SHARE/boot.installed"; sync   # la proxima actualizacion vuelve a instalar su kernel
+    [ -f "$B/sameboot" ] || rm -f "$SHARE/boot.installed"   # la proxima actualizacion vuelve a instalar su kernel
+    sync
     # El kernel vuelve con la raiz: se cancela el slot en prueba, o se deja por defecto el anterior.
-    if esp_mount 2>/dev/null; then
+    if [ ! -f "$B/sameboot" ] && esp_mount 2>/dev/null; then
       if [ -n "$(st_get trial)" ]; then st_write "$(st_get default)" "" 0 ""; say "prueba de kernel cancelada"
       elif [ "$HAVE" = 1 ]; then st_write "$BACK" "" 0 ""; say "kernel anterior (${BACK:-el instalado}) por defecto desde el proximo reinicio"; fi
       esp_umount
     fi
-    rm -rf "$B"; sync
+    rm -rf "$B"; sync; rm -rf "$OLDD"
     say "restaurado." ;;
   *) sed -n 2,20p "$0"; exit 2 ;;
 esac

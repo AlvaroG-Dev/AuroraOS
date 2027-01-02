@@ -314,9 +314,9 @@ static uint32_t *load_wallpaper(int *iw, int *ih) {
   char path[256];
   path[0] = 0;
   int n = sys_wallpaper_get(path, sizeof(path));
-  const char *cands[3] = {path, NULL, "/system/wallpapers/aurora-sereno.bmp"};
-  cands[1] = (sys_theme_get() & 1) ? "/system/wallpapers/aurora-claro.bmp"
-                                    : "/system/wallpapers/aurora-sereno.bmp";
+  const char *cands[3] = {path, NULL, "/system/wallpapers/aurora-viva.bmp"};
+  cands[1] = (sys_theme_get() & 1) ? "/system/wallpapers/aurora-amanecer.bmp"
+                                    : "/system/wallpapers/aurora-viva.bmp";
   for (int k = (n > 0 && path[0]) ? 0 : 1; k < 3; k++) {
     size_t sz;
     uint8_t *d = read_file(cands[k], &sz);
@@ -416,6 +416,35 @@ static void box_blur_v(uint32_t *p, uint32_t *tmp, int w, int h, int r) {
     p[i] = tmp[i];
 }
 
+// Baja un fondo claro hasta la luminancia media `target` para que el texto blanco
+// se lea. Usa una curva de potencia (c, c^2, c^3... con pasos de 1/8) y no negro
+// encima: el negro agrisa los tonos pastel y la curva los vuelve intensos. Un
+// fondo que ya es oscuro queda intacto.
+static void deepen(uint32_t *p, int n, int target) {
+  uint8_t lut[256];
+  for (int step = 0; step <= 40; step++) {
+    for (int c = 0; c < 256; c++) {
+      int lo = c;
+      for (int k = step / 8; k > 0; k--)
+        lo = (lo * c + 127) / 255;
+      int hi = (lo * c + 127) / 255;
+      lut[c] = (uint8_t)((lo * (8 - step % 8) + hi * (step % 8) + 4) / 8);
+    }
+    uint64_t sum = 0;
+    int cnt = 0;
+    for (int i = 0; i < n; i += 97, cnt++)
+      sum += (lut[(p[i] >> 16) & 255] * 54 + lut[(p[i] >> 8) & 255] * 183 +
+              lut[p[i] & 255] * 19) >> 8;
+    if (!cnt || (int)(sum / cnt) <= target) {
+      if (step == 0)
+        return;
+      break;
+    }
+  }
+  for (int i = 0; i < n; i++)
+    p[i] = 0xFF000000u | (uint32_t)lut[(p[i] >> 16) & 255] << 16 |
+           (uint32_t)lut[(p[i] >> 8) & 255] << 8 | lut[p[i] & 255];
+}
 static void dim(uint32_t *p, int n, int pct_black) { // oscurece pct_black %
   int k = 256 - pct_black * 256 / 100;
   for (int i = 0; i < n; i++) {
@@ -451,7 +480,8 @@ static void build_login_bg(void) {
   free(tmp);
   free(g_bg_lock_raw);
   g_bg_lock_raw = NULL;
-  dim(g_bg_login, W * H, 46);
+  deepen(g_bg_login, W * H, 100);
+  dim(g_bg_login, W * H, 30);
 }
 
 static int build_backgrounds(void) {
@@ -470,7 +500,8 @@ static int build_backgrounds(void) {
       g_bg_lock[i] = 0xFF1B2230;
   }
   memcpy(g_bg_lock_raw, g_bg_lock, (size_t)W * H * 4); /* sin oscurecer */
-  dim(g_bg_lock, W * H, 28);
+  deepen(g_bg_lock, W * H, 118);
+  dim(g_bg_lock, W * H, 12);
   return 0;
 }
 
@@ -729,7 +760,7 @@ static void draw_chevron_hint(int alpha, int dy) {
   text_center(&lk_ui, cx, y + 36, msg, 0xFFFFFF, mul255(alpha, 210));
 }
 
-static const uint32_t k_avatar_cols[] = {0x5B6B82, 0x6F7A69, 0x7D6E8C, 0x8B7060, 0x5F8088};
+static const uint32_t k_avatar_cols[] = {0x3D7BFF, 0x14B88A, 0x8A5CF6, 0xFF7A3D, 0x0EA5C6};
 
 static uint32_t avatar_color(const char *name) {
   unsigned h = 5381;

@@ -73,11 +73,11 @@ typedef struct {
   uint32_t bg, side, line, card, text, dim, accent, sel, sel_text, ok, warn;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B, 0xFF2A2A2D,
-                                   0xFFFFFFFF, 0xFFA3A3A8, 0xFF8A94A6, 0xFF3A3A3E,
-                                   0xFFFFFFFF, 0xFF3FCF8E, 0xFFFFB020};
-static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF, 0xFFFFFFFF,
-                                    0xFF14211B, 0xFF5F6E66, 0xFF59606B, 0xFFDCE6E0,
+static const palette_t PAL_DARK = {0xFF171C2C, 0xFF1E2335, 0xFF2C344A, 0xFF22283A,
+                                   0xFFFFFFFF, 0xFFA9B1CC, 0xFF7C8CFF, 0xFF3A47A8,
+                                   0xFFFFFFFF, 0xFF35DB92, 0xFFFFB020};
+static const palette_t PAL_LIGHT = {0xFFF5F7FF, 0xFFFFFFFF, 0xFFDADFF0, 0xFFFFFFFF,
+                                    0xFF151B33, 0xFF596382, 0xFF4656E0, 0xFFD3DAFF,
                                     0xFF1B1F26, 0xFF1F9D63, 0xFFC77700};
 static const palette_t *P = &PAL_DARK;
 
@@ -818,7 +818,7 @@ static void load_upd(void) {
   }
   snprintf(u->url, sizeof(u->url), "%s",
            "https://github.com/AlvaroG-Dev/AuroraOS/releases/download/dev-latest");
-  snprintf(u->auto_mode, sizeof(u->auto_mode), "check");
+  snprintf(u->auto_mode, sizeof(u->auto_mode), "download");
   if (read_small("/data/etc/aurora-update.conf", b, sizeof(b)) > 0) {
     for (char *l = strtok(b, "\n"); l; l = strtok(NULL, "\n")) {
       if (!strncmp(l, "url=", 4))
@@ -857,7 +857,7 @@ static void load_upd(void) {
     for (int i = nl > 6 ? nl - 6 : 0; i < nl; i++)
       snprintf(u->log[u->nlog++], sizeof(u->log[0]), "%s", ls[i]);
   }
-  FILE *bf = fopen("/data/update/backup/files.tar", "r");
+  FILE *bf = fopen("/data/update/backup/version", "r");
   if (bf) {
     u->can_rollback = 1;
     fclose(bf);
@@ -1258,7 +1258,7 @@ static void draw_fondo(void) {
       stroke_round(x - 4, y - 4, TH_W + 8, TH_H + 8, 10, 3, P->accent, P->bg);
     if (i == 0) {
       // Automático: mitad claro y mitad oscuro (los fondos por defecto).
-      int a = wall_find("/aurora-claro.bmp"), b = wall_find("/aurora-sereno.bmp");
+      int a = wall_find("/aurora-amanecer.bmp"), b = wall_find("/aurora-viva.bmp");
       if (a > 0 && g_wall[a].thumb)
         blit_thumb(g_wall[a].thumb, x, y, 0, TH_W / 2);
       else
@@ -1458,7 +1458,7 @@ static void glyph(int kind, int x, int y, int s, uint32_t bg) {
 // Icono de la sección o del dispositivo: PNG simbólico del initrd, monocromo.
 static void tile(int kind, int x, int y, int s, uint32_t col) {
   static const char *const n[S_COUNT + 2] = {
-      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-focus-top-bar", "sim-video-display",
+      "sim-preferences-desktop-appearance", "sim-preferences-desktop-wallpaper", "sim-top-bar", "sim-video-display",
       "sim-audio-volume-high",
       "sim-network-workgroup", "sim-network-wireless-signal-excellent", "sim-bluetooth-active",
       "sim-security-high", "sim-computer", "sim-battery-full", "sim-preferences-system-time", "sim-drive-harddisk", "sim-view-refresh", "sim-help-about",
@@ -2038,7 +2038,8 @@ static void draw_actual(void) {
   ry = row_kv(CX, ry, w, "Arranque de prueba", u->trial ? "sí (se confirma al llegar al escritorio)" : "no");
   card_sep(CX, ry, w);
   row_kv(CX, ry, w, "Comprobación automática", !strcmp(u->auto_mode, "off") ? "desactivada"
-         : !strcmp(u->auto_mode, "apply") ? "cada 6 h, aplica y avisa" : "cada 6 h, avisa");
+         : !strcmp(u->auto_mode, "apply") ? "cada 6 h, instala y avisa"
+         : !strcmp(u->auto_mode, "download") ? "cada 6 h, descarga y avisa" : "cada 6 h, avisa");
   y += 36 * 4 + 14;
   if (u->nlog) {
     text(CX, y, "Último resultado", P->dim);
@@ -2716,7 +2717,7 @@ static void draw_presets(void) {
     uint32_t deco = light ? 0xFFF2B8A0 : 0xFF2E6B5E;
     fill_round(x, y, w, PRE_H, 8, desk);
     fill_round(x + w / 2, y + 8, w / 2 - 6, PRE_H / 2, 20, deco); // "paisaje" del fondo
-    uint32_t base = i == 4 ? (light ? 0xFFDADDE2 : 0xFF262A31) : (light ? 0xFFFFFFFF : 0xFF1E1E1E);
+    uint32_t base = i == 4 ? (light ? 0xFFDADDE2 : 0xFF262A31) : (light ? 0xFFFFFFFF : 0xFF171C2C);
     uint32_t winc = mix(desk, base, k_preset_alpha[i]);
     uint32_t barc = mix(desk, base, k_preset_alpha[i] - 40 > 0 ? k_preset_alpha[i] - 40 : 0);
     fill(x, y, w, 7, barc);

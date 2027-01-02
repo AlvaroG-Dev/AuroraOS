@@ -500,6 +500,16 @@ static inline int sys_win_set_state(int win_id, int state) {
 static inline int sys_win_set_min_size(int win_id, int w, int h) {
   return sys_win_set_state(win_id, (1 << 28) | (w << 14) | h);
 }
+// `win_id` es un diálogo de la ventana `parent_id` del mismo proceso: siempre encima
+// de ella y juntas en el Dock. Con `modal`, la de debajo no recibe clics hasta que
+// se cierre. WIN_PARENT_AUTO = la ventana del proceso que esté delante.
+// WIN_PARENT_FRONT = la que esté delante, de cualquier proceso (sin bloquearla).
+#define WIN_PARENT_AUTO 0xFE
+#define WIN_PARENT_FRONT 0xFD
+#define WIN_PARENT_NONE 0xFF
+static inline int sys_win_set_parent(int win_id, int parent_id, int modal) {
+  return sys_win_set_state(win_id, (1 << 27) | (modal ? 1 << 8 : 0) | (parent_id & 0xFF));
+}
 // Zona del contenido que nunca se vuelve cristal translúcido (una foto). Vale para
 // lo que se pinte después; con w o h 0, ninguna.
 static inline void sys_win_set_solid(int win_id, int x, int y, int w, int h) {

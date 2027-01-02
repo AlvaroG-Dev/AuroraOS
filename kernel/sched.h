@@ -222,6 +222,7 @@ void cputime_split(uint64_t ns, uint64_t tick_user, uint64_t tick_sys,
 // hay una CPU ociosa avisada para ella, 2 si todas estan ocupadas.
 int sched_make_ready(task_t *t);
 void sched_mark_need_resched(void);
+void sched_preempt_point(void);
 void sched_publish_task(task_t *t);
 
 void sched_stop_task(task_t *t);

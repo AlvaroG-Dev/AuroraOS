@@ -16,7 +16,7 @@ typedef struct {
   uint32_t border_active, border_inactive, tl_inactive;
   uint32_t text_primary, text_secondary, text_tertiary, text_disabled;
   uint32_t menu_tint, tooltip_tint, dock_tint;
-  uint32_t menubar_scrim, menubar_text_shadow, menubar_pill;
+  uint32_t menubar_scrim, menubar_pill;
   uint32_t icon_tile;   /* baldosa que se pone detrás de iconos sin fondo */
   uint32_t accent_text; /* texto sobre el acento */
   uint32_t bar_tint;    /* tinte de la barra de menús sobre el Mica */
@@ -106,7 +106,7 @@ uint32_t theme_generation(void); /* sube con cada cambio de modo */
 
 // --- Barra de menús: transparente (Tahoe). Solo un velo muy tenue arriba para
 // que el texto blanco se lea sobre fondos claros. ---
-#define AURORA_MENUBAR_H 28
+#define AURORA_MENUBAR_H 40
 
 /* Modo quiosco (cmdline aur.kiosk=1): instalador a pantalla completa, sin Dock
  * ni barra de menus y con las ventanas sin decoracion y centradas. */
@@ -114,17 +114,17 @@ int aurora_kiosk(void);
 int aurora_lock_or_curtain(void); /* bloqueo o cortina de arranque */
 int aurora_locked(void); /* hay una pantalla de bloqueo (WIN_FLAGS_LOCK) */
 #define AURORA_MENUBAR_SCRIM (g_theme->menubar_scrim)
-#define AURORA_MENUBAR_TEXT_SHADOW (g_theme->menubar_text_shadow)
 #define AURORA_MENUBAR_PILL (g_theme->menubar_pill)
 
 // --- Cristal líquido ---
 #define AURORA_GLASS_BLUR (uip_glass_blur(12))             /* radio del box-blur (2 pasadas) */
-#define AURORA_GLASS_SAT 300              /* saturación del fondo, 256 = igual */
+#define AURORA_GLASS_SAT 240              /* saturación del fondo, 256 = igual */
 #define AURORA_DOCK_TINT (g_theme->dock_tint)
 #define AURORA_MENU_TINT (g_theme->menu_tint)
 #define AURORA_TOOLTIP_TINT (g_theme->tooltip_tint)
 #define AURORA_MENU_BG AURORA_MENU_TINT
-#define AURORA_MENU_HILITE AURORA_ACCENT
+/* Fila señalada en un menú: realce neutro (el verde queda para la identidad). */
+#define AURORA_MENU_HILITE (g_theme->light ? 0x16101830u : 0x22FFFFFFu)
 
 // --- Taskbar (legado: ya no se dibuja; se mantiene el modelo de items) ---
 #define AURORA_TASKBAR_BG 0xE81A1A1A

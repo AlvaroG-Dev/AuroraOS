@@ -46,8 +46,13 @@ enum { CUR_BLOCK = 0, CUR_UNDERLINE = 1, CUR_BAR = 2 };
 // Capacidad del ring buffer de scrollback (líneas).
 #define TERM_HISTORY_LINES 5000
 
+// Columnas como mucho (una pantalla 4K entera con la letra normal cabe de sobra).
+#define TERM_MAX_COLS 1024
+
 typedef struct {
   int cx, cy;
+  int wrap_pending; // escrito en la última columna: el próximo carácter salta
+  uint32_t last_cp; // último carácter (CSI b lo repite)
   int cursor_visible;
   int cursor_blink_on;
   int cursor_shape;
@@ -95,7 +100,7 @@ typedef struct {
   int active_charset;
   int single_shift;
 
-  uint8_t tabs[256];
+  uint8_t tabs[TERM_MAX_COLS];
 
   screen_t primary;
   screen_t alternate;

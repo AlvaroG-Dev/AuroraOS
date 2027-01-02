@@ -48,13 +48,16 @@ for d in i915 aurora; do [ -d "$SYS/lib/firmware/$d" ] && cp -a "$SYS/lib/firmwa
 # /system sin el catalogo completo de fondos (solo el de por defecto).
 (cd "$SYS" && tar --exclude='system/wallpapers/*' -cf - system) | tar -xf - -C "$T"
 mkdir -p "$T/system/wallpapers"
-cp -a "$SYS"/system/wallpapers/aurora-sereno.bmp "$SYS"/system/wallpapers/aurora-claro.bmp "$T/system/wallpapers/" 2>/dev/null || true
+cp -a "$SYS"/system/wallpapers/aurora-viva.bmp "$SYS"/system/wallpapers/aurora-amanecer.bmp "$T/system/wallpapers/" 2>/dev/null || true
 # Relleno de 1 MiB al FINAL del tar: si el ultimo trozo del fichero no llega bien
 # al disco (visto en el Portege: el ultimo fichero, lkpi_ttm.kur, desaparecia y con
 # el i915 no cargaba), solo se pierde esto. El kernel para de leer al no ver "ustar".
 head -c 1048576 /dev/zero > "$T/.aurora-pad"
-tar --format=ustar --owner=0 --group=0 --exclude=./.aurora-pad -cf "$OUT" -C "$T" .
-tar --format=ustar --owner=0 --group=0 -rf "$OUT" -C "$T" ./.aurora-pad
+# Mismo contenido = mismo fichero (orden y fechas fijos): si no, aurora-update veria un initrd "nuevo" en
+# cada compilacion y pediria reiniciar sin necesidad.
+REPRO="--format=ustar --owner=0 --group=0 --numeric-owner --sort=name --mtime=@1767225600"
+tar $REPRO --exclude=./.aurora-pad -cf "$OUT" -C "$T" .
+tar $REPRO -rf "$OUT" -C "$T" ./.aurora-pad
 ls -lh "$OUT"
 # Tope: con mas, kernel+initrd dejarian de caber tres veces en la ESP de 512 MiB y las actualizaciones
 # fallarian en los equipos ya instalados. Lo que no haga falta para montar la raiz no va aqui.

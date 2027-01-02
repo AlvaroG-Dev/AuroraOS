@@ -80,7 +80,7 @@ static inline bool key_eq(const futex_key_t *a, const futex_key_t *b) {
 // PTHREAD_PROCESS_SHARED). En memoria normal vale la direccion virtual: la
 // fisica cambia con una copia por fork.
 static int futex_get_key(uint64_t uaddr, bool shared, futex_key_t *k) {
-  process_t *proc = process_current();
+  process_t *proc = mm_proc(process_current());
   if (!proc)
     return -EFAULT;
   if (uaddr & 3)

@@ -95,9 +95,73 @@ skb_t *skb_alloc(void) {
   return s;
 }
 
+// Los buffers propios llevan su cuenta de usos al final.
+static inline uint8_t *skb_slot(const skb_t *s) {
+  return &g_skb_bufs[(size_t)(s - g_skb_pool) * SKB_BUF_SIZE];
+}
+static inline int *skb_big_refs(const skb_t *s) {
+  return (int *)(s->head_buf + s->end);
+}
+
+skb_t *skb_alloc_size(size_t n) {
+  skb_t *s = skb_alloc();
+  if (!s || n <= SKB_BUF_SIZE - SKB_DEFAULT_HEADROOM)
+    return s;
+  size_t end = (SKB_DEFAULT_HEADROOM + n + 7) & ~(size_t)7;
+  uint8_t *b = (uint8_t *)kmalloc_dirty(end + sizeof(int));
+  if (!b) {
+    skb_free(s);
+    return NULL;
+  }
+  s->head_buf = b;
+  s->end = (uint32_t)end;
+  *skb_big_refs(s) = 1;
+  return s;
+}
+
+skb_t *skb_clone(skb_t *s) {
+  skb_t *c = skb_alloc();
+  if (!c)
+    return NULL;
+  uint8_t *slot = c->head_buf;
+  c->head = s->head;
+  c->tail = s->tail;
+  c->end = s->end;
+  c->ttl = s->ttl;
+  c->flags = s->flags;
+  c->tcp_seq = s->tcp_seq;
+  if (s->head_buf != skb_slot(s)) {
+    __atomic_add_fetch(skb_big_refs(s), 1, __ATOMIC_RELAXED);
+    c->head_buf = s->head_buf;
+  } else {
+    memcpy(slot + s->head, s->head_buf + s->head, skb_len(s));
+  }
+  return c;
+}
+
+int skb_can_append(const skb_t *s) {
+  return s->head_buf == skb_slot(s) ||
+         __atomic_load_n(skb_big_refs(s), __ATOMIC_ACQUIRE) == 1;
+}
+
+void skb_to_front(skb_t *s) {
+  if (s->head_buf != skb_slot(s) || s->head == 0)
+    return;
+  size_t n = skb_len(s);
+  memmove(s->head_buf, skb_data(s), n);
+  s->head = 0;
+  s->tail = (uint32_t)n;
+}
+
 void skb_free(skb_t *s) {
   if (!s)
     return;
+  uint8_t *slot = skb_slot(s);
+  if (s->head_buf != slot) {
+    if (__atomic_sub_fetch(skb_big_refs(s), 1, __ATOMIC_ACQ_REL) == 0)
+      kfree(s->head_buf);
+    s->head_buf = slot;
+  }
   unsigned long flags = spin_lock_irqsave(&g_skb_lock);
   s->next = g_skb_free_list;
   g_skb_free_list = s;

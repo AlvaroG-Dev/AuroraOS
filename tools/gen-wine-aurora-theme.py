@@ -26,14 +26,14 @@ ON_GREEN = (4, 38, 26)  # texto sobre verde (HilightText)
 WINE_BLUE = (48, 150, 250)
 
 # Gris de aero (0..255) -> color de Aurora, por tramos. Oscuro: se invierte
-# (controles blancos -> grafito, texto negro -> blanco). Claro: se conserva con
-# el leve tinte verde de la paleta clara.
+# (controles blancos -> tinta, texto negro -> blanco). Claro: se conserva con
+# el leve tinte azulado de la paleta clara.
 RAMPS = {
-    "dark": [(0, (240, 240, 240)), (106, (150, 150, 155)), (166, (96, 96, 101)),
-             (189, (82, 82, 86)), (227, (62, 62, 66)), (240, (52, 52, 55)),
-             (255, (44, 44, 46))],
-    "light": [(0, (20, 33, 27)), (106, (100, 110, 105)), (166, (160, 166, 163)),
-              (189, (193, 200, 197)), (227, (225, 232, 229)), (245, (244, 247, 245)),
+    "dark": [(0, (240, 240, 240)), (106, (150, 150, 155)), (166, (75, 88, 117)),
+             (189, (65, 76, 102)), (227, (49, 58, 80)), (240, (41, 49, 69)),
+             (255, (34, 40, 59))],
+    "light": [(0, (21, 27, 51)), (106, (89, 99, 130)), (166, (150, 159, 188)),
+              (189, (187, 195, 220)), (227, (223, 229, 246)), (245, (245, 247, 255)),
               (255, (255, 255, 255))],
 }
 

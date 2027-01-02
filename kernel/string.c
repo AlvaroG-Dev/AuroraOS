@@ -16,14 +16,18 @@ void *memset(void *dest, int c, size_t n) {
   uint8_t *d = (uint8_t *)dest;
   uint8_t v = (uint8_t)c;
 
-  // Si n es grande, usar rep stosb (ERMSB en CPUs modernas es rápido).
-  // Para n pequeño, un bucle simple es más rápido (evita setup de rep).
+  uint64_t w = 0x0101010101010101ULL * v;
+  // Con `rep` por palabras, rapido tambien en las CPU sin ERMS. Para n pequeño,
+  // un bucle simple es más rápido (evita setup de rep).
   if (n >= 64) {
-    __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(v) : "memory");
+    size_t q = n >> 3;
+    __asm__ volatile("rep stosq" : "+D"(d), "+c"(q) : "a"(w) : "memory");
+    n &= 7;
+    while (n--)
+      *d++ = v;
     return dest;
   }
 
-  uint64_t w = 0x0101010101010101ULL * v;
   if (n >= 8) { // palabras de 8 bytes; la ultima se solapa con la anterior
     for (size_t i = 0; i + 8 <= n; i += 8)
       *(uint64_t *)(d + i) = w;
@@ -51,7 +55,11 @@ void *memcpy(void *dest, const void *src, size_t n) {
   const uint8_t *s = (const uint8_t *)src;
 
   if (n >= 64) {
-    __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+    size_t q = n >> 3;
+    __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(q) : : "memory");
+    n &= 7;
+    while (n--)
+      *d++ = *s++;
     return dest;
   }
   // Hacia delante y leyendo la cola antes de escribir: vale tambien si dest y
@@ -84,6 +92,11 @@ void *memmove(void *dest, const void *src, size_t n) {
     // Copia hacia atrás (solapamiento)
     d += n;
     s += n;
+    for (; n >= 8; n -= 8) {
+      d -= 8;
+      s -= 8;
+      *(uint64_t *)d = *(const uint64_t *)s;
+    }
     while (n--) {
       *--d = *--s;
     }

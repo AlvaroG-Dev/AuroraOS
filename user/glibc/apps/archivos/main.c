@@ -59,12 +59,12 @@ typedef struct {
   uint32_t bg, side, line, text, dim, accent, accent_text, sel, sel_text, folder, file, hover, field;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B, 0xFFFFFFFF,
-                                   0xFFA3A3A8, 0xFF3D8BFF, 0xFFFFFFFF, 0xFF24426E,
-                                   0xFFFFFFFF, 0xFF3D8BFF, 0xFFA3A3A8, 0xFF2C2C2F, 0xFF2E2E31};
-static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF, 0xFF14211B,
-                                    0xFF5F6E66, 0xFF2F78F0, 0xFFFFFFFF, 0xFFD6E6FF,
-                                    0xFF0F2A55, 0xFF3D8BFF, 0xFF98A2B3, 0xFFE9EEEB, 0xFFE9EEEB};
+static const palette_t PAL_DARK = {0xFF171C2C, 0xFF1E2335, 0xFF2C344A, 0xFFFFFFFF,
+                                   0xFFA9B1CC, 0xFF3D8BFF, 0xFFFFFFFF, 0xFF2457B8,
+                                   0xFFFFFFFF, 0xFF3D8BFF, 0xFFA9B1CC, 0xFF23293D, 0xFF252B3F};
+static const palette_t PAL_LIGHT = {0xFFF5F7FF, 0xFFFFFFFF, 0xFFDADFF0, 0xFF151B33,
+                                    0xFF596382, 0xFF2F78F0, 0xFFFFFFFF, 0xFFC4DBFF,
+                                    0xFF0F2A55, 0xFF3D8BFF, 0xFF98A2B3, 0xFFE8ECFA, 0xFFE8ECFA};
 static const palette_t *P = &PAL_DARK;
 
 #define g_px cv.px
@@ -411,9 +411,15 @@ static void open_entry(int i) {
     else if (++g_children)
       snprintf(g_msg, sizeof(g_msg), "Abriendo %s en Notas", g_ent[ei].name);
   } else {
-    char m[160];
-    snprintf(m, sizeof(m), "Aurora no tiene ninguna app instalada que sepa abrir «%s».", g_ent[ei].name);
-    aui_info("No hay app para este archivo", m);
+    // Lo demás, con el programa que tenga ese tipo (PDF, vídeo, audio...): xdg-open
+    // lo busca y, si no hay ninguno, lo dice.
+    char *argv[] = {"/usr/bin/xdg-open", full, NULL};
+    if (spawn_args("/usr/bin/xdg-open", argv, 2) < 0) {
+      char m[160];
+      snprintf(m, sizeof(m), "Aurora no tiene ninguna app instalada que sepa abrir «%s».", g_ent[ei].name);
+      aui_info("No hay app para este archivo", m);
+    } else
+      g_children++;
   }
   g_dirty = 1;
 }
@@ -991,7 +997,7 @@ static void draw_side(void) {
     int on = !strcmp(g_places[i].path, g_cwd);
     if (on || g_hover == 200 + i)
       fill_round(10, y, bw, 34, 9, on ? P->sel : P->hover);
-    aic_draw(&cv, g_places[i].icon, 21, y + 9, 16, on ? P->accent : P->dim);
+    aic_draw(&cv, g_places[i].icon, 21, y + 9, 16, on ? P->sel_text : P->dim);
     aui_text_box(&cv, 48, y, bw - 46, 34, g_places[i].label, on ? P->sel_text : P->text, g_font, 0);
   }
   y += 10;
@@ -1006,7 +1012,7 @@ static void draw_side(void) {
     char a[32], b[32], l[80];
     if (on || g_hover == 500 + i || g_hover == 600 + i)
       fill_round(10, y, bw, DISK_H - 4, 9, on ? P->sel : P->hover);
-    aic_draw(&cv, d->icon, 21, y + 8, 16, on ? P->accent : P->dim);
+    aic_draw(&cv, d->icon, 21, y + 8, 16, on ? P->sel_text : P->dim);
     aui_text_box(&cv, 48, y + 4, bw - 46 - (eject ? 28 : 0), 24, d->label, on ? P->sel_text : P->text, g_font, 0);
     if (eject)
       aic_draw(&cv, "sim-media-eject", SIDE_W - 40, y + 8, 16, g_hover == 600 + i ? P->accent : P->dim);
@@ -1020,8 +1026,8 @@ static void draw_side(void) {
       snprintf(l, sizeof(l), "%s libres de %s", a, b);
       float frac = d->total ? (float)((double)d->used / (double)d->total) : 0;
       aui_meter(&cv, 48, y + 30, bw - 54, 5, (int)(frac * 100 + 0.99f),
-                on ? aui_mix(P->sel, P->text, 40) : P->line,
-                frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : P->accent);
+                on ? aui_mix(P->sel, P->sel_text, 60) : P->line,
+                frac > 0.92f ? 0xFFE5533A : frac > 0.80f ? 0xFFFF8A3D : on ? P->sel_text : P->accent);
     }
     aui_text_box(&cv, 48, y + (d->unmounted || optical ? 28 : 38), bw - 46, 16, l, on ? P->sel_text : P->dim, fs, 0);
   }
@@ -1067,8 +1073,8 @@ static void draw_top(void) {
   int vx = WIN_W - 14 - 76;
   fill_round(vx, cy, 76, 32, 9, P->field);
   fill_round(vx + (g_grid ? 38 : 0) + 3, cy + 3, 32, 26, 7, P->sel);
-  aic_draw(&cv, "sim-view-list", vx + 11, cy + 8, 16, g_grid ? P->dim : P->accent);
-  aic_draw(&cv, "sim-view-grid", vx + 49, cy + 8, 16, g_grid ? P->accent : P->dim);
+  aic_draw(&cv, "sim-view-list", vx + 11, cy + 8, 16, g_grid ? P->dim : P->sel_text);
+  aic_draw(&cv, "sim-view-grid", vx + 49, cy + 8, 16, g_grid ? P->sel_text : P->dim);
   fill(SIDE_W, TOOL_H + CMD_H - 1, WIN_W - SIDE_W, 1, P->line);
 }
 

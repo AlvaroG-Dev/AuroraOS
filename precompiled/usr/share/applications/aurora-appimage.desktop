@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Abrir AppImage
+Exec=/usr/bin/tienda --ejecutar %f
+Icon=/system/icons/app-tienda.bmp
+NoDisplay=true
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;

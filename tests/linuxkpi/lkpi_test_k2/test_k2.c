@@ -183,9 +183,12 @@ static void test_time(void)
 	t0 = ktime_get();
 	usleep_range(300, 600);	/* corto: espera activa */
 	KT_ASSERT(ktime_us_delta(ktime_get(), t0) >= 300, "usleep_range(300, 600)");
-	j0 = jiffies;
+	/* En ktime, que es lo que promete: jiffies lo lleva el tick de la CPU 0,
+	 * que en una VM cargada puede ir retrasado al acabar la espera. */
+	t0 = ktime_get();
 	usleep_range(5000, 6000);
-	KT_ASSERT(time_after_eq(jiffies, j0 + 5), "usleep_range(5000, 6000)");
+	d = ktime_us_delta(ktime_get(), t0);
+	KT_ASSERT(d >= 5000, "usleep_range(5000, 6000): %lld us", d);
 
 	j0 = jiffies;
 	KT_EQ(schedule_timeout_uninterruptible(10), 0);

@@ -8,6 +8,7 @@
 #ifndef KERNEL_NET_SOCKET_H
 #define KERNEL_NET_SOCKET_H
 
+#include "../uiter.h"
 #include "../wait.h"
 #include "skb.h"
 #include <stddef.h>
@@ -28,6 +29,7 @@
 #define SOCK_CLOEXEC 0x80000
 
 #define SOCKET_MSG_PEEK 0x02
+#define SOCKET_MSG_WAITALL 0x100
 
 // Protocolo especial: 0 → autoseleccionar según type.
 #define SOCK_PROTO_AUTO 0
@@ -111,5 +113,20 @@ socket_t *socket_accept(socket_t *listener, uint64_t timeout_ms);
 // Tipo del socket (SOCK_DGRAM o SOCK_STREAM). Para uso interno de
 // inet_socket.c.
 int socket_type(const socket_t *s);
+
+// Bytes que se pueden leer ya (FIONREAD).
+size_t socket_rx_bytes(socket_t *s);
+// Las de las syscalls: de y a la memoria del programa. En TCP no se mira el destino.
+typedef struct {
+  uint32_t ip; // de quien es
+  uint16_t port;
+  size_t full_len; // longitud real del datagrama
+} sock_rx_t;
+int64_t socket_send_iter(socket_t *s, uiter_t *it, size_t len, int nonblock,
+                         uint32_t dst_ip, uint16_t dst_port);
+int64_t socket_recv_iter(socket_t *s, uiter_t *it, size_t len, int flags,
+                         int nonblock, sock_rx_t *ri);
+int socket_shutdown(socket_t *s, int how); // SHUT_RD 0, SHUT_WR 1, SHUT_RDWR 2
+void socket_set_sndtimeo(socket_t *s, uint64_t ms);
 
 #endif

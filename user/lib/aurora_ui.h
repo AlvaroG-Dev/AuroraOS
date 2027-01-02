@@ -40,12 +40,12 @@ typedef struct {
   uint32_t press;   // botón neutro pulsado
 } aui_pal_t;
 
-static const aui_pal_t AUI_PAL_DARK = {0xFF1E1E1E, 0xFF262628, 0xFF38383B,
-                                       0xFFFFFFFF, 0xFFA3A3A8, 0xFF2E2E31,
-                                       0xFF38383B, 0xFF444448};
-static const aui_pal_t AUI_PAL_LIGHT = {0xFFF4F7F5, 0xFFFFFFFF, 0xFFDCE2DF,
-                                        0xFF14211B, 0xFF5F6E66, 0xFFE6EBE8,
-                                        0xFFDCE2DF, 0xFFC9D1CD};
+static const aui_pal_t AUI_PAL_DARK = {0xFF171C2C, 0xFF1E2335, 0xFF2C344A,
+                                       0xFFFFFFFF, 0xFFA9B1CC, 0xFF252B3F,
+                                       0xFF2C344A, 0xFF363F57};
+static const aui_pal_t AUI_PAL_LIGHT = {0xFFF5F7FF, 0xFFFFFFFF, 0xFFDADFF0,
+                                        0xFF151B33, 0xFF596382, 0xFFE4E9F8,
+                                        0xFFDADFF0, 0xFFC4CCE4};
 
 static inline const aui_pal_t *aui_pal(void) {
   return (sys_theme_get() & 1) ? &AUI_PAL_LIGHT : &AUI_PAL_DARK;
@@ -55,11 +55,11 @@ static inline const aui_pal_t *aui_pal(void) {
 enum { AUI_ERROR = 0, AUI_WARNING, AUI_INFO, AUI_QUESTION, AUI_OK };
 static inline uint32_t aui_kind_color(int kind) {
   switch (kind) {
-  case AUI_ERROR:    return 0xFFE5533A; // = cerrar del semáforo, un punto más hondo
-  case AUI_WARNING:  return 0xFFE59A12;
-  case AUI_INFO:     return 0xFF3B8FEA; // = minimizar del semáforo
-  case AUI_QUESTION: return 0xFF17A3A8; // turquesa de la identidad
-  default:           return 0xFF2DA66B;
+  case AUI_ERROR:    return 0xFFFF5436; // = cerrar del semáforo, un punto más hondo
+  case AUI_WARNING:  return 0xFFFFA51F;
+  case AUI_INFO:     return 0xFF2F93FF; // = minimizar del semáforo
+  case AUI_QUESTION: return 0xFF0FB5C4; // turquesa de la identidad
+  default:           return 0xFF1FB871;
   }
 }
 static inline const char *aui_kind_title(int kind) {
@@ -687,6 +687,8 @@ static inline int aui_empty(aui_canvas_t *c, int x, int y, int w, int h,
 #define AUI_DLG_MAXBTN 4
 #define AUI_DLG_MAXLINES 12
 
+// Ventana de otro proceso sobre la que salen los diálogos (la pone `selector`).
+static int aui_dlg_parent __attribute__((unused)) = -1;
 static inline int aui__create_fixed_window(int w, int h, const char *title) {
   struct {
     uint32_t flags;
@@ -704,8 +706,12 @@ static inline int aui__create_fixed_window(int w, int h, const char *title) {
   int x = (sw - w) / 2, y = (sh - h) / 3;
   if (x < 0) x = 0;
   if (y < 28) y = 28;
-  return (int)syscall(ASYS_WIN_CREATE_EX, (uint64_t)x, (uint64_t)y, (uint64_t)w,
-                      (uint64_t)h, (uint64_t)&req);
+  int win = (int)syscall(ASYS_WIN_CREATE_EX, (uint64_t)x, (uint64_t)y, (uint64_t)w,
+                         (uint64_t)h, (uint64_t)&req);
+  // Siempre delante de la ventana que lo abre (si la hay), que queda bloqueada.
+  if (win >= 0)
+    sys_win_set_parent(win, aui_dlg_parent >= 0 ? aui_dlg_parent : WIN_PARENT_AUTO, 1);
+  return win;
 }
 
 // Muestra un diálogo de tipo `kind` con título `heading` (negrita), detalle

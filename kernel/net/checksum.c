@@ -14,6 +14,26 @@ uint32_t inet_csum_partial(const void *data, size_t len, uint32_t initial) {
   // de bytes caen alineados con la palabra de 16 bits de red).
   if (len >= 32 && (((uintptr_t)p & 1) == 0)) {
     uint64_t acc = 0;
+    size_t blk = len / 64;
+    if (blk) {
+      len -= blk * 64;
+      __asm__ volatile("1:\n\t"
+                       "addq (%[p]), %[a]\n\t"
+                       "adcq 8(%[p]), %[a]\n\t"
+                       "adcq 16(%[p]), %[a]\n\t"
+                       "adcq 24(%[p]), %[a]\n\t"
+                       "adcq 32(%[p]), %[a]\n\t"
+                       "adcq 40(%[p]), %[a]\n\t"
+                       "adcq 48(%[p]), %[a]\n\t"
+                       "adcq 56(%[p]), %[a]\n\t"
+                       "adcq $0, %[a]\n\t"
+                       "addq $64, %[p]\n\t"
+                       "decq %[n]\n\t"
+                       "jnz 1b"
+                       : [a] "+r"(acc), [p] "+r"(p), [n] "+r"(blk)
+                       :
+                       : "cc", "memory");
+    }
     while (len >= 8) {
       uint64_t w;
       __builtin_memcpy(&w, p, 8);

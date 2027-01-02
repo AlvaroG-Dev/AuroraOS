@@ -50,7 +50,7 @@ static const char *const kind_name[] = {"desconocido", "aurora", "linux", "windo
 static const char *const kind_desc[] = {
     "no se reconoce el formato",
     "app de Aurora: se ejecuta tal cual",
-    "app Linux: se ejecuta tal cual con el entorno del escritorio",
+    "aplicación: se ejecuta tal cual con el entorno del escritorio",
     "app Windows: se abre con Wine (aurora-wine)",
     "mini-VM: para apps que Wine no puede abrir",
 };
@@ -245,16 +245,17 @@ static void desktop_env(void) {
   // el plugin xcb (que no existe) y abortaria. Mismos valores que user/glibc/apps/init.
   static const char *const tk[][2] = {
       {"LANG", "C.UTF-8"},
-      {"XDG_DATA_DIRS", "/usr/share"}, {"GTK_CSD", "0"}, {"GDK_BACKEND", "wayland"},
+      {"XDG_DATA_DIRS", "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share"},
+      {"GTK_CSD", "0"}, {"GDK_BACKEND", "wayland"},
       {"QT_QPA_PLATFORM", "wayland"}, {"QT_WAYLAND_DISABLE_WINDOWDECORATION", "1"},
       {"QT_PLUGIN_PATH", "/usr/lib/x86_64-linux-gnu/qt5/plugins"},
-      {"QT_QPA_PLATFORMTHEME", "aurora"}, {"SDL_VIDEODRIVER", "wayland"},
+      {"QT_QPA_PLATFORMTHEME", "xdgdesktopportal"}, {"SDL_VIDEODRIVER", "wayland"},
       {"SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR", "0"}, {"MOZ_ENABLE_WAYLAND", "1"},
       // Aurora no tiene FUSE: los AppImage se descomprimen en /tmp y se ejecutan.
       {"APPIMAGE_EXTRACT_AND_RUN", "1"},
       {"ELECTRON_OZONE_PLATFORM_HINT", "wayland"}, {"DOTNET_EnableDiagnostics", "0"},
-      {"GTK_MODULES", "aurora-theme"},
-      {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"GSETTINGS_BACKEND", "memory"},
+      {"GTK_MODULES", "aurora-theme"}, {"GDK_DEBUG", "portals"},
+      {"GTK_PATH", "/usr/lib/aurora-gtk"}, {"TK_LIBRARY", "/usr/share/aurora/tk"}, {"GSETTINGS_BACKEND", "memory"},
       {"GSETTINGS_SCHEMA_DIR", "/usr/share/glib-2.0/schemas"},
       {"GDK_PIXBUF_MODULE_FILE", "/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"},
       {"NO_AT_BRIDGE", "1"}, {"XENVIRONMENT", "/usr/share/aurora/xdg/Xresources"},
@@ -272,6 +273,13 @@ static void desktop_env(void) {
       snprintf(b, sizeof(b), "%s%s", home, xdg[i][1]);
       setenv(xdg[i][0], b, 0);
     }
+    // Las apps de "flatpak --user" publican sus lanzadores en la casa.
+    char dirs[768];
+    snprintf(dirs, sizeof(dirs),
+             "%s/.local/share/flatpak/exports/share:"
+             "/var/lib/flatpak/exports/share:/usr/local/share:/usr/share",
+             home);
+    setenv("XDG_DATA_DIRS", dirs, 0);
   }
   for (size_t i = 0; i < sizeof(tk) / sizeof(tk[0]); i++)
     setenv(tk[i][0], tk[i][1], 0);
@@ -495,6 +503,68 @@ static void load_defaults(void) {
     }
   }
   fclose(f);
+}
+
+// ---- Java ----
+// El agente que pone el selector de archivos de Aurora en Swing y AWT. Va como argumento de
+// `java`; JAVA_TOOL_OPTIONS haría lo mismo, pero escribe un aviso en cada ejecución y hay
+// programas que leen esa salida. Queda para las apps que llevan su propia máquina virtual.
+#define JAVA_AGENT "/usr/share/aurora/java/aurora.jar"
+
+// Java saca os.name de uname, que aquí no dice "Linux". Java 8 no arranca con un nombre que no
+// conoce, y muchos programas eligen por él sus bibliotecas nativas (LWJGL, JNA, SQLite...).
+#define JAVA_OS "-Dos.name=Linux"
+
+// ¿`home` es una máquina virtual de Java con esta biblioteca? (las recortadas pueden no traer
+// `instrument`, la de los agentes)
+static int jvm_has(const char *home, const char *name) {
+  static const char *const lib[] = {"lib", "lib/amd64", "jre/lib/amd64"};
+  char p[1200];
+  for (int i = 0; i < 3; i++) {
+    snprintf(p, sizeof(p), "%s/%s/lib%s.so", home, lib[i], name);
+    if (is_file(p))
+      return 1;
+  }
+  return 0;
+}
+
+// Argumentos que van delante de los del programa: pone hasta 2 en `out` y devuelve cuántos.
+// Para `java`, el nombre del sistema y el agente; para las herramientas del JDK (javac, jar...),
+// el nombre. Si es una app con la máquina virtual dentro (jpackage, JetBrains...), deja puesta
+// JAVA_TOOL_OPTIONS y devuelve 0.
+static int java_args(const char *path, char **out) {
+  static char real[4096];
+  if (!realpath(path, real))
+    return 0;
+  const char *b = base_name(real);
+  int launcher = !strcmp(b, "java");
+  for (int up = 0; up < 2; up++) { // <raíz>/bin/java -> <raíz>
+    char *sl = strrchr(real, '/');
+    if (!sl || sl == real)
+      return 0;
+    *sl = 0;
+  }
+  if (jvm_has(real, "java")) {
+    out[0] = launcher ? JAVA_OS : "-J" JAVA_OS;
+    out[1] = "-javaagent:" JAVA_AGENT;
+    return launcher && is_file(JAVA_AGENT) && jvm_has(real, "instrument") ? 2 : 1;
+  }
+  static const char *const in[] = {"lib/runtime", "jbr", "jre", "runtime"};
+  for (int i = 0; i < 4; i++) {
+    char h[1200];
+    snprintf(h, sizeof(h), "%.1000s/%s", real, in[i]);
+    if (jvm_has(h, "java")) {
+      const char *o = getenv("JAVA_TOOL_OPTIONS");
+      char v[4096];
+      if (o && strstr(o, JAVA_OS))
+        return 0;
+      snprintf(v, sizeof(v), "%s%s" JAVA_OS "%s", o ? o : "", o && *o ? " " : "",
+               is_file(JAVA_AGENT) && jvm_has(h, "instrument") ? " -javaagent:" JAVA_AGENT : "");
+      setenv("JAVA_TOOL_OPTIONS", v, 1);
+      return 0;
+    }
+  }
+  return 0;
 }
 
 // Electron/Chromium: junto al binario hay resources.pak / icudtl.dat.
@@ -950,6 +1020,8 @@ int main(int argc, char **argv) {
         strstr(path, "/code")) // VS Code: mismo perfil que al lanzarlo a mano
       nargv[nc++] = "--user-data-dir=/data/vsc";
   }
+  int java = k == K_LINUX && nc < MAX_ARGS + 4 ? java_args(path, nargv + nc) : 0;
+  nc += java;
   if (k == K_LINUX) {
     static char real[4096]; // realpath exige PATH_MAX
     if (realpath(path, real)) {
@@ -1034,7 +1106,12 @@ int main(int argc, char **argv) {
       return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     }
   }
-  mark_launched(prog);
+  // Ese argumento ya le dice al kernel que `java` pasó por aquí; con la marca, los programas Java
+  // que lance otro con la misma máquina virtual se quedarían sin él.
+  if (java)
+    unsetenv("AURORA_RUN");
+  else
+    mark_launched(prog);
   execv(prog, nargv);
   fprintf(stderr, "aurora-run: %s: %s\n", prog, strerror(errno));
   return errno == ENOENT ? 127 : 126;

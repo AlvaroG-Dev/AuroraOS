@@ -1,0 +1,5 @@
+#!/bin/sh
+# Lo llaman las apps de Linux para abrir algo en una terminal: la de Aurora.
+[ "$1" = -e ] && shift
+[ $# = 0 ] && exec /usr/bin/terminal
+exec /usr/bin/terminal -e "$@"

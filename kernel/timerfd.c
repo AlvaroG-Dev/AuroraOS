@@ -391,3 +391,5 @@ int64_t k_timerfd_gettime(uint64_t fd, uint64_t cur_uptr, uint64_t a3,
     return -EFAULT;
   return 0;
 }
+
+bool timerfd_node_is(const vfs_node_t *n) { return n->ops == &tfd_ops; }

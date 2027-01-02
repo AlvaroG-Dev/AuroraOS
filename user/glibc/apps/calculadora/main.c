@@ -50,14 +50,14 @@ typedef struct {
   uint32_t bg, disp_text, dim, num, num_text, fn, fn_text, op, op_text, pressed;
 } palette_t;
 
-static const palette_t PAL_DARK = {0xFF1E1E1E, 0xFFFFFFFF, 0xFFA3A3A8,
-                                   0xFF343437, 0xFFFFFFFF, 0xFF4A4A4E,
-                                   0xFFFFFFFF, 0xFFFF8A3D, 0xFF2A1404,
-                                   0xFF5C5C61};
-static const palette_t PAL_LIGHT = {0xFFF4F7F5, 0xFF14211B, 0xFF5F6E66,
-                                    0xFFFFFFFF, 0xFF14211B, 0xFFDCE2DF,
-                                    0xFF14211B, 0xFFFF8A3D, 0xFF2A1404,
-                                    0xFFC5CCC8};
+static const palette_t PAL_DARK = {0xFF171C2C, 0xFFFFFFFF, 0xFFA9B1CC,
+                                   0xFF293145, 0xFFFFFFFF, 0xFF3A455E,
+                                   0xFFFFFFFF, 0xFFFF8526, 0xFF2A1404,
+                                   0xFF495671};
+static const palette_t PAL_LIGHT = {0xFFF5F7FF, 0xFF151B33, 0xFF596382,
+                                    0xFFFFFFFF, 0xFF151B33, 0xFFDADFF0,
+                                    0xFF151B33, 0xFFFF8526, 0xFF2A1404,
+                                    0xFFC4CCE4};
 static const palette_t *P = &PAL_DARK;
 
 #define g_px cv.px

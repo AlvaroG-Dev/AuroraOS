@@ -132,7 +132,9 @@ int aur_loader_parse_streaming(elf_read_fn read, void *ctx,
   }
 
   for (int i = 0; i < ehdr.e_shnum; i++) {
-    if (shdrs[i].sh_type != SHT_PROGBITS)
+    // aurbuild la pone sin nombre, y es la unica asi: mirar el principio de todas
+    // las secciones eran unas 30 lecturas repartidas por el fichero en cada exec.
+    if (shdrs[i].sh_type != SHT_PROGBITS || shdrs[i].sh_name != 0)
       continue;
     if (shdrs[i].sh_size < sizeof(struct aur_manifest))
       continue;

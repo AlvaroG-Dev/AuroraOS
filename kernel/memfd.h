@@ -23,6 +23,10 @@ int memfd_get_pages(struct vfs_node *node, uint64_t pgoff, uint32_t n,
 // ¿El nodo es un memfd? (comparación de ops->).
 int memfd_is_node(struct vfs_node *node);
 
+// La mini-VM mapea las paginas del memfd en su EPT (+1 al crear el slot, -1 al
+// soltarlo). Si el nodo se cerrara con alguna aun puesta, no se liberan.
+void memfd_vm_hold(struct vfs_node *node, int delta);
+
 // Nodo nuevo que comparte el contenido del memfd `src` (NULL si no lo es).
 struct vfs_node *memfd_reopen_node(struct vfs_node *src);
 

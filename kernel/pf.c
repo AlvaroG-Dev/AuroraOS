@@ -1068,7 +1068,7 @@ static void user_fault_bad(struct process *proc, registers_t *regs, uint64_t cr2
   }
   if (rc == MF_PERM) {
     uint64_t dpte = 0;
-    paging_get_pte_in((uint64_t *)phys_to_virt(proc->pml4_phys), cr2 & ~0xFFFULL,
+    paging_get_pte_in((uint64_t *)phys_to_virt(mm_proc(proc)->pml4_phys), cr2 & ~0xFFFULL,
                       &dpte);
     LOG_WARN("[PF] violacion de permisos: PID=%u rip=%p cr2=%p err=0x%lx "
              "pte=0x%lx vma=[%p-%p) flags=0x%lx tipo=%u",
@@ -1080,7 +1080,8 @@ static void user_fault_bad(struct process *proc, registers_t *regs, uint64_t cr2
     return;
   }
 
-  if (cr2 >= proc->stack_guard && cr2 < proc->stack_guard + PAGE_SIZE) {
+  if (cr2 >= mm_proc(proc)->stack_guard &&
+      cr2 < mm_proc(proc)->stack_guard + PAGE_SIZE) {
     LOG_WARN("[PF] PID=%u: desbordamiento de pila (guarda) -> SIGSEGV",
              proc->pid);
     signal_force_fault(SIGSEGV, 1 /* SEGV_MAPERR */, cr2, regs);
@@ -1099,14 +1100,14 @@ static void user_fault_bad(struct process *proc, registers_t *regs, uint64_t cr2
     // En que fichero estan rip y la direccion de retorno (biblioteca +
     // offset dentro del fichero, para buscar el simbolo con nm/objdump).
     uint64_t where[2] = {regs->rip, ret};
-    mm_lock(proc);
+    mm_lock(mm_proc(proc));
     for (int i = 0; i < 2; i++) {
-      vma_t *cv = where[i] ? vma_find(proc, where[i]) : NULL;
+      vma_t *cv = where[i] ? vma_find(mm_proc(proc), where[i]) : NULL;
       if (cv && cv->file_node)
         LOG_ERR("[PF]   %s en %s+0x%lx", i ? "ret" : "rip", cv->file_node->name,
                 (unsigned long)(where[i] - cv->start + cv->file_offset));
     }
-    mm_unlock(proc);
+    mm_unlock(mm_proc(proc));
   }
   user_diag_stack(regs);
   sysring_dump_current();
@@ -1117,6 +1118,7 @@ int handle_page_fault(registers_t *regs) {
   uint64_t cr2 = read_cr2();
   uint64_t err = regs->error_code;
   struct process *proc = process_current();
+  struct process *mp = mm_proc(proc);
 
   // 1. Fallo en modo usuario.
   if (err & 0x04) {
@@ -1128,7 +1130,7 @@ int handle_page_fault(registers_t *regs) {
     if (proc->pid < 128)
       g_pf_per_pid[proc->pid]++;
     vma_t vma;
-    int rc = mm_fault(proc, cr2, err, &vma);
+    int rc = mm_fault(mp, cr2, err, &vma);
     // [RUSAGE] ru_minflt / ru_majflt (getrusage, wait4, /proc/PID/stat).
     __atomic_fetch_add(rc == MF_MAJOR ? &proc->ru_majflt : &proc->ru_minflt, 1,
                        __ATOMIC_RELAXED);
@@ -1155,7 +1157,7 @@ int handle_page_fault(registers_t *regs) {
   // copy_to_user y demas: pagina aun sin traer, o compartida por fork (COW; con
   // CR0.WP llega aqui como fallo de proteccion).
   if (proc && ((err & 0x01) == 0 || (err & 0x02))) {
-    int rc = mm_fault(proc, cr2, err, NULL);
+    int rc = mm_fault(mp, cr2, err, NULL);
     if (rc == MF_OK || rc == MF_MAJOR)
       return 1;
   }
@@ -1929,6 +1931,7 @@ static int64_t sys_madvise_check(uint64_t addr, uint64_t len, uint64_t *start,
 int64_t sys_madvise(struct process *proc, uint64_t addr, uint64_t len, uint64_t advice) {
   if (!proc)
     return -EINVAL;
+  proc = mm_proc(proc);
   if (len == 0)
     return 0;
   uint64_t start, end;
@@ -2058,6 +2061,7 @@ void vma_dev_zap(vma_t *vma, uint64_t start, uint64_t end) {
 int64_t sys_munmap(struct process *proc, uint64_t addr, uint64_t length) {
   if (!proc)
     return -EINVAL;
+  proc = mm_proc(proc);
   mm_lock(proc);
   int64_t r = sys_munmap_nolock(proc, addr, length);
   mm_unlock(proc);
@@ -2067,6 +2071,7 @@ int64_t sys_munmap(struct process *proc, uint64_t addr, uint64_t length) {
 int64_t sys_mprotect(struct process *proc, uint64_t addr, uint64_t length, uint64_t prot) {
   if (!proc)
     return -EINVAL;
+  proc = mm_proc(proc);
   mm_lock(proc);
   int64_t r = sys_mprotect_nolock(proc, addr, length, prot);
   mm_unlock(proc);
@@ -2084,6 +2089,7 @@ int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length, uint64_t 
     if (!f)
       return -EBADF;
   }
+  proc = mm_proc(proc); // los fd son suyos; la memoria puede ser prestada
   mm_lock(proc);
   int64_t r = sys_mmap_nolock(proc, addr, length, prot, flags, f, offset);
   mm_unlock(proc);
@@ -2100,6 +2106,7 @@ int64_t sys_mmap(struct process *proc, uint64_t addr, uint64_t length, uint64_t 
 int64_t sys_mremap(struct process *proc, uint64_t old_addr, uint64_t old_size, uint64_t new_size, uint64_t flags, uint64_t new_addr) {
   if (!proc)
     return -EINVAL;
+  proc = mm_proc(proc);
   mm_lock(proc);
   int64_t r = sys_mremap_nolock(proc, old_addr, old_size, new_size, flags, new_addr);
   mm_unlock(proc);

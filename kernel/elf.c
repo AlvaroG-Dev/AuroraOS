@@ -84,7 +84,7 @@ static int map_page_in_pml4(uint64_t *pml4, uint64_t virt, uint64_t flags) {
   // Linux entrega memoria de usuario a cero. ld.so (dl-minimal.c) y
   // musl/glibc dependen de ello: el resto de la última página tras _end
   // se usa como heap inicial sin limpiar.
-  memset(phys_to_virt(phys), 0, PAGE_SIZE);
+  clear_page(phys_to_virt(phys));
 
   if (paging_map_page_in(pml4, virt, phys, flags) != 0) {
     LOG_ERR("[ELF] paging_map_page_in falló: va=%p phys=%p", (void *)virt,
@@ -193,6 +193,9 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
     return -1;
   }
 
+  int rc = -1;
+  uint8_t *tmp = NULL;
+
   /* --- 3b. Leer PT_INTERP si existe --- */
   if (interp_path && interp_max > 0) {
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
@@ -219,7 +222,6 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
   }
 
   /* --- 4. Preflight PT_LOAD --- */
-  int rc = -1;
   const uint64_t user_canon_max = 0x00007FFFFFFFFFFFULL;
   const uint64_t user_canon_limit = 0x0000800000000000ULL;
 
@@ -307,15 +309,6 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
   // Buffer de 64 KiB: los segmentos con datos (.data.rel.ro de Electron: 6 MB)
   // se leian de 4 en 4 KiB con el cerrojo global de execve tomado.
   size_t tmp_sz = 16 * PAGE_SIZE;
-  uint8_t *tmp = (uint8_t *)kmalloc(tmp_sz);
-  if (!tmp) {
-    tmp_sz = PAGE_SIZE;
-    tmp = (uint8_t *)kmalloc(tmp_sz);
-  }
-  if (!tmp) {
-    rc = -ENOMEM;
-    goto out;
-  }
 
   uint64_t vma_start = ~0ULL;
   uint64_t vma_end = 0;
@@ -352,28 +345,51 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
       segs_out[*n_segs_out].flags = ph->p_flags & (PF_R | PF_W | PF_X);
       segs_out[*n_segs_out].lazy = 0;
       segs_out[*n_segs_out].file_off = 0;
-      // Segmento grande de solo lectura, alineado y sin solaparse (en
-      // paginas) con otro PT_LOAD: no se copia, se comparte por demanda.
-      if (allow_lazy && !(ph->p_flags & PF_W) && filesz == memsz &&
-          filesz >= (256ULL << 10) && ((vaddr ^ offset) & 0xFFFULL) == 0 &&
-          (offset & ~0xFFFULL) + (end_page - start_page) <= file_size + 0xFFFULL) {
-        int clash = 0;
-        for (uint16_t k = 0; k < ehdr.e_phnum; k++) {
-          const Elf64_Phdr *o = &phdrs[k];
-          if (k == i || o->p_type != PT_LOAD || o->p_memsz == 0)
-            continue;
-          uint64_t ov = o->p_vaddr + (ehdr.e_type == ET_DYN ? load_base : 0);
-          uint64_t os = ov & ~0xFFFULL;
-          uint64_t oe = (ov + o->p_memsz + 0xFFFULL) & ~0xFFFULL;
-          if (os < end_page && start_page < oe)
-            clash = 1;
+      segs_out[*n_segs_out].file_pages = 0;
+      // Alineado con el fichero y sin compartir pagina con otro PT_LOAD: no se
+      // copia, se comparte por demanda.
+      int lazy = allow_lazy && ((vaddr ^ offset) & 0xFFFULL) == 0;
+      for (uint16_t k = 0; lazy && k < ehdr.e_phnum; k++) {
+        const Elf64_Phdr *o = &phdrs[k];
+        if (k == i || o->p_type != PT_LOAD || o->p_memsz == 0)
+          continue;
+        uint64_t ov = o->p_vaddr + (ehdr.e_type == ET_DYN ? load_base : 0);
+        uint64_t os = ov & ~0xFFFULL;
+        uint64_t oe = (ov + o->p_memsz + 0xFFFULL) & ~0xFFFULL;
+        if (os < end_page && start_page < oe)
+          lazy = 0;
+      }
+      if (lazy) {
+        uint64_t data_end = vaddr + filesz;
+        uint64_t file_end =
+            filesz ? (data_end + 0xFFFULL) & ~0xFFFULL : start_page;
+        uint64_t last = data_end & ~0xFFFULL;
+        if (filesz && memsz > filesz && last != data_end) {
+          uint64_t from = last > vaddr ? last : vaddr;
+          uint64_t pf = PTE_USER | PTE_PRESENT |
+                        ((ph->p_flags & PF_W) ? PTE_WRITABLE : 0) |
+                        ((ph->p_flags & PF_X) ? 0 : PTE_NX);
+          if (map_page_in_pml4(pml4, last, pf) != 0) {
+            rc = -ENOMEM;
+            goto out;
+          }
+          uint64_t phys = paging_get_phys_in(pml4, last);
+          size_t n = (size_t)(data_end - from);
+          if (!phys ||
+              read(ctx, offset + (from - vaddr), n,
+                   (uint8_t *)phys_to_virt(phys) + (from - last)) !=
+                  (int64_t)n) {
+            LOG_ERR("[ELF] Short read copiando segmento");
+            rc = -EIO;
+            goto out;
+          }
         }
-        if (!clash) {
-          segs_out[*n_segs_out].lazy = 1;
-          segs_out[*n_segs_out].file_off = offset & ~0xFFFULL;
-          (*n_segs_out)++;
-          continue; // ni mapear ni copiar
-        }
+        segs_out[*n_segs_out].lazy = 1;
+        segs_out[*n_segs_out].file_off = offset & ~0xFFFULL;
+        segs_out[*n_segs_out].file_pages =
+            (uint32_t)((file_end - segs_out[*n_segs_out].vaddr_start) >> 12);
+        (*n_segs_out)++;
+        continue; // ni mapear ni copiar
       }
       (*n_segs_out)++;
     }
@@ -391,7 +407,6 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
       if (!pte_path_exists || !(existing_pte & PTE_PRESENT)) {
         if (map_page_in_pml4(pml4, page_vaddr, page_flags) != 0) {
           LOG_ERR("[ELF] Error mapeando página");
-          kfree(tmp);
           goto out;
         }
       } else {
@@ -402,12 +417,18 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
         merged_flags |= PTE_PRESENT;
         if (paging_set_pte_in(pml4, page_vaddr, merged_flags) != 0) {
           LOG_ERR("[ELF] Error actualizando permisos de página compartida");
-          kfree(tmp);
           goto out;
         }
       }
     }
 
+    if (filesz && !tmp && !(tmp = (uint8_t *)kmalloc_dirty(tmp_sz))) {
+      tmp_sz = PAGE_SIZE;
+      if (!(tmp = (uint8_t *)kmalloc_dirty(tmp_sz))) {
+        rc = -ENOMEM;
+        goto out;
+      }
+    }
     for (uint64_t off = 0; off < filesz;) {
       uint64_t first_po = (vaddr + off) & 0xFFFULL;
       uint64_t span = tmp_sz - first_po; // el primer trozo acaba en limite de pagina
@@ -415,7 +436,6 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
         span = filesz - off;
       if (read(ctx, offset + off, span, tmp) != (int64_t)span) {
         LOG_ERR("[ELF] Short read copiando segmento");
-        kfree(tmp);
         rc = -EIO;
         goto out;
       }
@@ -428,7 +448,6 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
         uint64_t phys = paging_get_phys_in(pml4, page_vaddr);
         if (!phys) {
           LOG_ERR("[ELF] Física no encontrada: va=%p", (void *)page_vaddr);
-          kfree(tmp);
           goto out;
         }
         memcpy((uint8_t *)phys_to_virt(phys) + page_offset, tmp + done, chunk);
@@ -451,7 +470,6 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
         if (!phys) {
           LOG_ERR("[ELF] Física no encontrada (BSS): va=%p",
                   (void *)page_vaddr);
-          kfree(tmp);
           goto out;
         }
         uint8_t *dest = (uint8_t *)phys_to_virt(phys) + page_offset;
@@ -461,7 +479,6 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
     }
   }
 
-  kfree(tmp);
   *vma_start_out = vma_start;
   *vma_end_out = vma_end;
   LOG_INFO("[ELF] Entry point: %p (VMA %p - %p)", (void *)*entry_out,
@@ -474,6 +491,7 @@ static int elf_load_impl(elf_read_fn read, void *ctx, uint64_t file_size,
   rc = 0;
 
 out:
+  kfree(tmp);
   if (phdrs_on_heap)
     kfree(phdrs);
   return rc;
