@@ -582,7 +582,7 @@ static char *gen_cpuinfo(size_t *out_len) {
             {0, 15, "cmov"},   {0, 19, "clflush"}, {0, 23, "mmx"},
             {0, 24, "fxsr"},   {0, 25, "sse"},     {0, 26, "sse2"},
             {0, 28, "ht"},     {1, 0, "pni"},      {1, 1, "pclmulqdq"},
-            {1, 9, "ssse3"},   {1, 12, "fma"},     {1, 13, "cx16"},
+            {1, 5, "vmx"},     {1, 9, "ssse3"},   {1, 12, "fma"},     {1, 13, "cx16"},
             {1, 19, "sse4_1"}, {1, 20, "sse4_2"},  {1, 22, "movbe"},
             {1, 23, "popcnt"}, {1, 25, "aes"},     {1, 26, "xsave"},
             {1, 28, "avx"},    {1, 29, "f16c"},    {1, 30, "rdrand"},

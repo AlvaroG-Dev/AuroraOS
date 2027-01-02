@@ -2728,5 +2728,6 @@ void vmx_init(void) {
   }
   LOG_INFO("[VMX] caps=%x ept_vpid=%lx usable=%d", g_vmx.caps.flags,
            g_vmx.caps.ept_vpid_cap, (int)g_vmx.usable);
-  devtmpfs_register("aurora-vm", DEVT_MKDEV(10, 233), 0660, 0, 0, &avm_ops, NULL);
+  // 0666 como /dev/kvm en Linux: la VM queda aislada por EPT y no necesita root.
+  devtmpfs_register("aurora-vm", DEVT_MKDEV(10, 233), 0666, 0, 0, &avm_ops, NULL);
 }

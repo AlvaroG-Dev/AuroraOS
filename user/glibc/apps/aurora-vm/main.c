@@ -1967,7 +1967,10 @@ static int open_vm(void) {
   int fd = open(DEV, O_RDWR | O_CLOEXEC);
   if (fd < 0) {
     fprintf(stderr, "aurora-vm: no puedo abrir %s: %s\n", DEV, strerror(errno));
-    fprintf(stderr, "  (sin VT-x/EPT en esta CPU, o virtualizacion apagada en la BIOS)\n");
+    if (errno == EACCES || errno == EPERM)
+      fprintf(stderr, "  (sin permiso: prueba con sudo)\n");
+    else
+      fprintf(stderr, "  (sin VT-x/EPT en esta CPU, o virtualizacion apagada en la BIOS)\n");
   }
   return fd;
 }
